@@ -31,8 +31,15 @@ pub extern "C" fn soyokaze_scan_holds_zero(word: u64) -> u64 {
 }
 
 /// A word marking which octets of `word` are below `bound`.
+///
+/// `bound` must be at most `0x80`: above that the trick borrows across octets
+/// and has no meaningful answer, so nothing is marked.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_scan_holds_less(word: u64, bound: u64) -> u64 {
+    if bound > 0x80 {
+        return 0;
+    }
+
     crate::helpers::scan::holds_less(word, bound)
 }
 

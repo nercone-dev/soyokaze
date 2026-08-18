@@ -74,7 +74,10 @@ pub fn roundtrip(sections: &[Vec<HeaderField>]) {
             Err(err) => panic!("a block this encoder produced did not decode: {err}"),
         };
 
-        assert_eq!(&decoded, fields, "a field section changed in transit");
+        // A field the encoder may not index arrives marked never-indexed
+        // (RFC 7541 §6.2.3); everything else arrives as it was sent.
+        let expected: Vec<HeaderField> = fields.iter().map(|field| field.clone().with_never_indexed(!field.indexable())).collect();
+        assert_eq!(decoded, expected, "a field section changed in transit");
         assert_eq!(
             encoder.dynamic_table().len(),
             decoder.dynamic_table().len(),

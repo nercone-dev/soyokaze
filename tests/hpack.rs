@@ -174,7 +174,7 @@ fn never_indexes_a_sensitive_field() {
     let mut decoder = Decoder::new();
 
     let block = encoder.encode(std::slice::from_ref(&secret));
-    assert_eq!(decoder.decode(&block), Ok(vec![secret.clone()]));
+    assert_eq!(decoder.decode(&block), Ok(vec![secret.clone().with_never_indexed(true)]), "RFC 7541 6.2.3: the field arrives marked never-indexed");
 
     assert!(encoder.dynamic_table().is_empty(), "a sensitive field was stored by the encoder");
     assert!(decoder.dynamic_table().is_empty(), "a sensitive field was stored by the decoder");
@@ -273,4 +273,147 @@ fn errors_describe_themselves() {
     assert_eq!(Error::IndexOutOfRange(9).to_string(), "index 9 is out of range");
     assert_eq!(Error::IntegerOverflow.to_string(), "integer representation overflowed");
     assert_eq!(Error::Incomplete.to_string(), "representation ends before the block does");
+}
+
+/// RFC 7541 §4.2: "This dynamic table size update MUST occur at the beginning
+/// of the first header block following the change", and §6.3 makes one
+/// anywhere else a decoding error.
+#[test]
+fn refuses_a_size_update_after_a_field() {
+    let mut decoder = Decoder::new();
+
+    let mut block = vec![0x82];
+    Integer::encode(&mut block, 256, 5, 0x20);
+
+    assert_eq!(decoder.decode(&block), Err(Error::MisplacedCapacityUpdate));
+}
+
+/// RFC 7541 §4.2: two updates may open a block, the smallest size reached and
+/// then the final one.
+#[test]
+fn accepts_two_size_updates_that_open_a_block() {
+    let mut decoder = Decoder::new();
+
+    let mut block = Vec::new();
+    Integer::encode(&mut block, 0, 5, 0x20);
+    Integer::encode(&mut block, 4096, 5, 0x20);
+    block.push(0x82);
+
+    assert_eq!(decoder.decode(&block), Ok(vec![field(":method", "GET")]));
+    assert_eq!(decoder.dynamic_table().capacity(), 4096);
+}
+
+/// RFC 7541 §4.2: "the smallest maximum table size that occurs in that
+/// interval MUST be signaled in a dynamic table size update", so a table that
+/// went down and back up is announced at both sizes, smallest first, and the
+/// peer's decoder evicts what the smaller table would have.
+#[test]
+fn a_table_that_shrank_and_grew_announces_the_smallest_size_first() {
+    let mut encoder = Encoder::new();
+    let mut decoder = Decoder::new();
+
+    let warm = encoder.encode(&[field("x-a", "1")]);
+    decoder.decode(&warm).expect("the first block did not decode");
+    assert_eq!(decoder.dynamic_table().len(), 1);
+
+    encoder.set_max_capacity(0);
+    encoder.set_max_capacity(4096);
+
+    let block = encoder.encode(&[field("x-b", "2")]);
+    let mut expected = Vec::new();
+    Integer::encode(&mut expected, 0, 5, 0x20);
+    Integer::encode(&mut expected, 4096, 5, 0x20);
+    assert!(block.starts_with(&expected), "the block opens with {:02x?} rather than both updates", &block[..block.len().min(4)]);
+
+    assert_eq!(decoder.decode(&block), Ok(vec![field("x-b", "2")]));
+    assert_eq!(decoder.dynamic_table().len(), encoder.dynamic_table().len(), "the two tables parted ways");
+}
+
+/// A ceiling that leaves the table as it was changes nothing the peer holds,
+/// so nothing needs announcing.
+#[test]
+fn an_unchanged_ceiling_announces_nothing() {
+    let mut encoder = Encoder::new();
+    encoder.set_max_capacity(DynamicTable::DEFAULT_CAPACITY);
+
+    let block = encoder.encode(&[field("x-a", "1")]);
+    assert_ne!(block[0] & 0xe0, 0x20, "a size update was sent for a table that did not change");
+}
+
+// ------------------------------------------------------ never indexed
+
+/// RFC 7541 Appendix C.2.3: "password: secret" as a literal never indexed.
+/// The decoder adds nothing to its table, and the field carries the mark.
+#[test]
+fn a_literal_never_indexed_is_decoded_with_its_mark() {
+    let block = [0x10, 0x08, b'p', b'a', b's', b's', b'w', b'o', b'r', b'd', 0x06, b's', b'e', b'c', b'r', b'e', b't'];
+
+    let mut decoder = Decoder::new();
+    let decoded = decoder.decode(&block).expect("the RFC example did not decode");
+
+    assert_eq!(decoded, vec![field("password", "secret").with_never_indexed(true)]);
+    assert!(decoder.dynamic_table().is_empty(), "C.2.3: the dynamic table stays empty");
+}
+
+/// RFC 7541 Appendix C.2.2: a literal without indexing is not never-indexed;
+/// the two representations differ by exactly this.
+#[test]
+fn a_literal_without_indexing_carries_no_mark() {
+    let block = [0x04, 0x0c, b'/', b's', b'a', b'm', b'p', b'l', b'e', b'/', b'p', b'a', b't', b'h'];
+
+    let decoded = Decoder::new().decode(&block).expect("the RFC example did not decode");
+    assert_eq!(decoded, vec![field(":path", "/sample/path")]);
+    assert!(!decoded[0].never_indexed);
+}
+
+/// RFC 7541 §6.2.3: "Intermediaries MUST use the same representation for
+/// encoding this header field." A section decoded and handed straight to an
+/// encoder goes out never-indexed again, and stays out of both tables.
+#[test]
+fn a_field_received_never_indexed_is_forwarded_never_indexed() {
+    let block = [0x10, 0x08, b'p', b'a', b's', b's', b'w', b'o', b'r', b'd', 0x06, b's', b'e', b'c', b'r', b'e', b't'];
+    let decoded = Decoder::new().decode(&block).expect("the RFC example did not decode");
+
+    let mut forwarder = Encoder::new();
+    let mut next = Decoder::new();
+
+    for _ in 0..2 {
+        let forwarded = forwarder.encode(&decoded);
+        assert_eq!(forwarded[0] & 0xf0, 0x10, "a never-indexed field was forwarded in another representation");
+        assert_eq!(next.decode(&forwarded), Ok(decoded.clone()));
+    }
+
+    assert!(forwarder.dynamic_table().is_empty(), "the forwarder indexed a never-indexed field");
+    assert!(next.dynamic_table().is_empty());
+}
+
+/// RFC 7541 §6.2.3: a never-indexed field is a literal, even when a table
+/// holds it whole; only its name may be referenced. `:method: GET` is static
+/// entry 2, so it goes out as name index 2 and a literal value.
+#[test]
+fn a_never_indexed_field_is_never_sent_as_a_full_index() {
+    let mut encoder = Encoder::new();
+    let block = encoder.encode(&[field(":method", "GET").with_never_indexed(true)]);
+
+    assert_eq!(block[0], 0x12, "a never-indexed field went out as {block:02x?}");
+    assert_eq!(Decoder::new().decode(&block), Ok(vec![field(":method", "GET").with_never_indexed(true)]));
+
+    // A field already in the dynamic table is not referenced whole either.
+    let mut encoder = Encoder::new();
+    encoder.encode(&[field("x-token", "abc")]);
+    assert_eq!(encoder.dynamic_table().len(), 1);
+
+    let block = encoder.encode(&[field("x-token", "abc").with_never_indexed(true)]);
+    assert_eq!(block[0] & 0xf0, 0x10, "{block:02x?}");
+    assert_eq!(encoder.dynamic_table().len(), 1, "a never-indexed field was inserted");
+}
+
+/// RFC 7541 §7.1.3: credentials are always sent never-indexed, even when the
+/// caller did not mark them, including an empty cookie the static table
+/// holds whole (entry 32).
+#[test]
+fn a_sensitive_field_is_never_indexed_unmarked() {
+    let block = Encoder::new().encode(&[field("cookie", "")]);
+    assert_eq!(block[0], 0x1f, "{block:02x?}");
+    assert_eq!(block[1], 32 - 15, "{block:02x?}");
 }

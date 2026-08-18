@@ -2,12 +2,16 @@
 //!
 //! [`Cookie`] and [`SetCookie`] are the two sides of the exchange — what a
 //! client sends and what a server sets — and [`CookieJar`] is the client-side
-//! store that turns one into the other across requests.
+//! store that turns one into the other across requests. Which domains no
+//! cookie may be scoped to is [`PublicSuffixes`]' to say: [`SingleLabel`]
+//! with no list, or a [`PublicSuffixList`] the caller supplies.
 
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::errors::Error;
+use crate::helpers::punycode::Punycode;
 use crate::helpers::sync::Lock;
 use crate::models::{Limits, URL};
 
@@ -135,15 +139,48 @@ impl SetCookie {
         }
     }
 
+    /// The most octets a cookie's name and value may take together, per
+    /// RFC 6265bis §5.6 step 4; a longer cookie is ignored outright.
+    pub const MAX_PAIR_SIZE: usize = 4096;
+    /// The most octets one attribute value may take, per RFC 6265bis §5.6;
+    /// a longer attribute is ignored and the cookie kept.
+    pub const MAX_ATTRIBUTE_SIZE: usize = 1024;
+    /// The longest lifetime a cookie may be given, in seconds: 400 days, per
+    /// RFC 6265bis §5.6.1 and §5.6.2. A longer `Max-Age` or `Expires` is
+    /// clamped to it.
+    pub const MAX_LIFETIME: i64 = 400 * 24 * 60 * 60;
+
+    /// Whether an octet is a control character a `Set-Cookie` field may not
+    /// carry: every CTL except horizontal tab (RFC 6265bis §5.6 step 1).
+    pub fn is_forbidden_octet(byte: u8) -> bool {
+        (byte < 0x20 && byte != b'\t') || byte == 0x7f
+    }
+
+    /// Whether a value may be written as a cookie attribute value.
+    ///
+    /// Printable ASCII and space, and no `;`, which would end the attribute
+    /// and let the rest of the value read as attributes of its own.
+    pub fn is_attribute_value(value: &str) -> bool {
+        value.len() <= Self::MAX_ATTRIBUTE_SIZE && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte) && byte != b';')
+    }
+
     /// Reads a `Set-Cookie` field value.
     ///
     /// Attribute names are matched case-insensitively, and ones that are not
-    /// recognised are ignored.
+    /// recognised are ignored, as are attribute values longer than
+    /// [`SetCookie::MAX_ATTRIBUTE_SIZE`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the field carries no `name=value` pair.
+    /// Returns [`Error::Protocol`] when the field carries no `name=value`
+    /// pair, carries a control character other than tab, or has a name and
+    /// value longer than [`SetCookie::MAX_PAIR_SIZE`] together — all of which
+    /// RFC 6265bis §5.6 says to ignore the cookie for.
     pub fn parse(value: &str) -> Result<Self, Error> {
+        if value.bytes().any(Self::is_forbidden_octet) {
+            return Err(Error::Protocol("Set-Cookie carries a control character".into()));
+        }
+
         let mut parts = value.split(';');
 
         let pair = parts.next().unwrap_or_default();
@@ -151,13 +188,22 @@ impl SetCookie {
             .split_once('=')
             .ok_or_else(|| Error::Protocol("Set-Cookie has no name=value pair".into()))?;
 
-        let mut cookie = Self::new(name.trim().to_owned(), value.trim().to_owned());
+        let (name, value) = (name.trim(), value.trim());
+        if name.len() + value.len() > Self::MAX_PAIR_SIZE {
+            return Err(Error::Protocol(format!("Set-Cookie exceeds {} octets", Self::MAX_PAIR_SIZE)));
+        }
+
+        let mut cookie = Self::new(name.to_owned(), value.to_owned());
 
         for attribute in parts {
             let (key, raw) = match attribute.split_once('=') {
                 Some((key, raw)) => (key.trim().to_ascii_lowercase(), raw.trim()),
                 None => (attribute.trim().to_ascii_lowercase(), ""),
             };
+
+            if raw.len() > Self::MAX_ATTRIBUTE_SIZE {
+                continue;
+            }
 
             match key.as_str() {
                 "expires" => cookie.expires = Some(raw.to_owned()),
@@ -191,14 +237,146 @@ impl SetCookie {
         Some(sign * digits.parse::<i64>().unwrap_or(i64::MAX))
     }
 
+    /// Reads a cookie-date, per the algorithm of RFC 6265 §5.1.1, as seconds
+    /// since the Unix epoch.
+    ///
+    /// This is deliberately looser than an HTTP-date: servers write `Expires`
+    /// in many shapes, and the RFC says how to read all of them the same way.
+    /// `None` when a time, day, month or year is missing, out of range, or
+    /// names a date that does not exist.
+    pub fn date(text: &str) -> Option<i64> {
+        fn delimiter(byte: u8) -> bool {
+            matches!(byte, 0x09 | 0x20..=0x2f | 0x3b..=0x40 | 0x5b..=0x60 | 0x7b..=0x7e)
+        }
+
+        // A run of 1..=max digits at the start of `token`, then either the end
+        // or a non-digit; the value of the run.
+        fn digits(token: &[u8], min: usize, max: usize) -> Option<(u32, usize)> {
+            let count = token.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            if count < min || count > max {
+                return None;
+            }
+            let value = token[..count].iter().fold(0u32, |sum, byte| sum * 10 + u32::from(byte - b'0'));
+            Some((value, count))
+        }
+
+        fn time(token: &[u8]) -> Option<(u32, u32, u32)> {
+            let (hour, used) = digits(token, 1, 2)?;
+            let rest = token[used..].strip_prefix(b":")?;
+            let (minute, used) = digits(rest, 1, 2)?;
+            let rest = rest[used..].strip_prefix(b":")?;
+            let (second, _) = digits(rest, 1, 2)?;
+            Some((hour, minute, second))
+        }
+
+        const MONTHS: [&[u8; 3]; 12] = [b"jan", b"feb", b"mar", b"apr", b"may", b"jun", b"jul", b"aug", b"sep", b"oct", b"nov", b"dec"];
+
+        let mut clock = None;
+        let mut day = None;
+        let mut month = None;
+        let mut year = None;
+
+        for token in text.as_bytes().split(|byte| delimiter(*byte)).filter(|token| !token.is_empty()) {
+            if clock.is_none() && let Some(found) = time(token) {
+                clock = Some(found);
+            } else if day.is_none() && let Some((found, _)) = digits(token, 1, 2) {
+                day = Some(found);
+            } else if month.is_none()
+                && token.len() >= 3
+                && let Some(index) = MONTHS.iter().position(|name| token[..3].eq_ignore_ascii_case(*name))
+            {
+                month = Some(index as u32 + 1);
+            } else if year.is_none() && let Some((found, _)) = digits(token, 2, 4) {
+                year = Some(found);
+            }
+        }
+
+        let (hour, minute, second) = clock?;
+        let (day, month, mut year) = (day?, month?, year?);
+
+        if (70..=99).contains(&year) {
+            year += 1900;
+        } else if year <= 69 {
+            year += 2000;
+        }
+
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let length = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+
+        if year < 1601 || day < 1 || day > length || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+
+        // Days from the civil date, after Howard Hinnant's days_from_civil.
+        let (y, m, d) = (i64::from(year) - i64::from(month <= 2), i64::from(month), i64::from(day));
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+
+        Some(days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
+    }
+
+    /// The cookie's lifetime in seconds from `wall`, the current time as
+    /// seconds since the Unix epoch.
+    ///
+    /// `Max-Age` wins over `Expires` (RFC 6265 §5.3 step 3); an `Expires` that
+    /// does not parse is ignored. `None` means a session cookie, zero or less
+    /// means one that is already gone, and anything longer than
+    /// [`SetCookie::MAX_LIFETIME`] is clamped to it.
+    pub fn lifetime(&self, wall: i64) -> Option<i64> {
+        let lifetime = match self.max_age {
+            Some(age) => age,
+            None => self.expires.as_deref().and_then(Self::date)?.saturating_sub(wall),
+        };
+
+        Some(lifetime.min(Self::MAX_LIFETIME))
+    }
+
+    /// Whether the name carries a cookie prefix, matched case-insensitively
+    /// as RFC 6265bis §5.7 steps 20 and 21 do.
+    pub fn prefixed(&self, prefix: &str) -> bool {
+        self.name.len() >= prefix.len() && self.name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    }
+
+    /// Whether a response from a secure origin or not may set this cookie, by
+    /// the `Secure` attribute and the prefixes of RFC 6265bis §4.1.3.
+    ///
+    /// A non-secure origin may not set a `Secure` cookie (§5.7 step 10). A
+    /// `__Secure-` cookie must be `Secure` and come from a secure origin; a
+    /// `__Host-` one must also be host-only and scoped to `/`.
+    pub fn admissible(&self, secure_origin: bool) -> bool {
+        if self.secure && !secure_origin {
+            return false;
+        }
+
+        if (self.prefixed("__Secure-") || self.prefixed("__Host-")) && !self.secure {
+            return false;
+        }
+
+        if self.prefixed("__Host-") && (self.domain.as_deref().is_some_and(|domain| !domain.is_empty()) || self.path.as_deref() != Some("/")) {
+            return false;
+        }
+
+        true
+    }
+
     /// Writes the cookie out as a `Set-Cookie` field value.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the name is not a token, or when the
+    /// Returns [`Error::Protocol`] when the name is not a token, when the
     /// value carries an octet that would let it break out of the field —
     /// whitespace, a quote, a comma, a semicolon, a backslash, or anything
-    /// outside printable ASCII.
+    /// outside printable ASCII — or when `Expires`, `Domain` or `Path` is not
+    /// [`SetCookie::is_attribute_value`], which would let it smuggle in
+    /// attributes of its own (`Path=/; Domain=elsewhere`).
     pub fn build(&self) -> Result<String, Error> {
         if self.name.is_empty() || self.name.bytes().any(Cookie::is_separator) {
             return Err(Error::Protocol(format!("cookie name {:?} is not a token", self.name)));
@@ -206,6 +384,18 @@ impl SetCookie {
 
         if self.value.bytes().any(|byte| !(0x21..=0x7e).contains(&byte) || b" \",;\\".contains(&byte)) {
             return Err(Error::Protocol(format!("cookie value of {:?} carries a forbidden octet", self.name)));
+        }
+
+        for (attribute, value) in [("Expires", &self.expires), ("Domain", &self.domain), ("Path", &self.path)] {
+            if let Some(value) = value
+                && !Self::is_attribute_value(value)
+            {
+                return Err(Error::Protocol(format!("cookie {attribute} of {:?} carries a forbidden octet", self.name)));
+            }
+        }
+
+        if self.domain.as_deref().is_some_and(|domain| domain.contains(' ')) {
+            return Err(Error::Protocol(format!("cookie Domain of {:?} carries whitespace", self.name)));
         }
 
         let mut out = format!("{}={}", self.name, self.value);
@@ -239,6 +429,189 @@ impl SetCookie {
         }
 
         Ok(out)
+    }
+}
+
+/// Which domains are public suffixes: names under which anyone may register,
+/// such as `com`, `co.uk` or `github.io`.
+///
+/// RFC 6265 §5.3 step 5: a cookie whose `Domain` is a public suffix would be
+/// sent to every site registered under it, so a jar refuses one unless it is
+/// exactly the host that set it, in which case it becomes host-only. Without
+/// this, `evil.github.io` sets `Domain=github.io` and the cookie reaches
+/// `victim.github.io` ("cookie tossing").
+///
+/// `domain` is lowercase, without a leading or trailing dot, and in the ASCII
+/// (`xn--`) form hosts reach the jar in.
+pub trait PublicSuffixes: Send + Sync {
+    /// Whether `domain` is a public suffix.
+    fn is_public_suffix(&self, domain: &str) -> bool;
+}
+
+/// The bound that can be drawn with no list: a single label (`com`, `local`)
+/// is a public suffix, and nothing longer is.
+///
+/// This is the Public Suffix List's own default rule, `*`, applied alone. It
+/// stops a cookie scoped to a whole top-level domain and nothing more;
+/// `co.uk`- and `github.io`-shaped suffixes need a [`PublicSuffixList`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SingleLabel;
+
+impl PublicSuffixes for SingleLabel {
+    fn is_public_suffix(&self, domain: &str) -> bool {
+        StoredCookie::too_broad(domain)
+    }
+}
+
+/// A Public Suffix List, read from the text format published at
+/// <https://publicsuffix.org/list/>.
+///
+/// This crate ships no list and fetches none: a list goes stale, and which
+/// copy to trust and how often to refresh it is the caller's decision. Load
+/// the caller's copy with [`PublicSuffixList::parse`] or
+/// [`PublicSuffixList::load`] and hand it to [`CookieJar::set_suffixes`].
+///
+/// The format, per the list's specification: one rule per line, read up to
+/// the first whitespace; lines that are empty or begin with `//` carry no
+/// rule; `*.` as the leftmost label makes a wildcard rule, matching any one
+/// label there; `!` makes an exception, which takes priority over every
+/// other rule. Rules are compared lowercased and with each non-ASCII label in
+/// its Punycode form (RFC 3492), since that is the form hosts arrive in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublicSuffixList {
+    /// Plain rules, such as `co.uk`.
+    pub rules: HashSet<String>,
+    /// Wildcard rules, held without their leading `*.`: `ck` for `*.ck`.
+    pub wildcards: HashSet<String>,
+    /// Exception rules, held without their leading `!`: `www.ck` for `!www.ck`.
+    pub exceptions: HashSet<String>,
+}
+
+impl PublicSuffixList {
+    /// Reads a list in the Public Suffix List text format.
+    ///
+    /// Reading never fails: a line that is not a rule this format describes
+    /// — a `*` anywhere but as the whole leftmost label, an empty label, a
+    /// label Punycode cannot encode — is skipped, as a comment would be. The
+    /// list carries the default rule `*` implicitly, so a single label is
+    /// always a public suffix whatever the text says.
+    pub fn parse(text: &str) -> Self {
+        let mut list = Self::default();
+
+        for line in text.lines() {
+            let rule = line.split_whitespace().next().unwrap_or_default();
+            if rule.is_empty() || rule.starts_with("//") {
+                continue;
+            }
+
+            let (exception, rule) = match rule.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, rule),
+            };
+            let (wildcard, rule) = match rule.strip_prefix("*.") {
+                Some(rest) if !exception => (true, rest),
+                _ => (false, rule),
+            };
+
+            let Some(rule) = Self::canonical(rule) else {
+                continue;
+            };
+
+            let set = match (exception, wildcard) {
+                (true, _) => &mut list.exceptions,
+                (false, true) => &mut list.wildcards,
+                (false, false) => &mut list.rules,
+            };
+            set.insert(rule);
+        }
+
+        list
+    }
+
+    /// Reads a list from a file in the Public Suffix List text format.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`std::io::Error`] reading the file failed with, including
+    /// one of kind [`std::io::ErrorKind::InvalidData`] when it is not UTF-8.
+    pub fn load(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        Ok(Self::parse(&std::fs::read_to_string(path)?))
+    }
+
+    /// A rule's text in the form hosts are compared in: lowercase, each
+    /// non-ASCII label in Punycode. `None` for a rule with an empty label or
+    /// a `*` left in it, which this format does not allow.
+    pub fn canonical(rule: &str) -> Option<String> {
+        let rule = rule.trim_end_matches('.');
+        let mut out = String::with_capacity(rule.len());
+
+        for label in rule.split('.') {
+            if label.is_empty() || label.contains('*') {
+                return None;
+            }
+
+            if !out.is_empty() {
+                out.push('.');
+            }
+
+            if label.is_ascii() {
+                out.push_str(&label.to_ascii_lowercase());
+            } else {
+                out.push_str("xn--");
+                out.push_str(&Punycode::encode(&label.to_lowercase())?);
+            }
+        }
+
+        Some(out)
+    }
+
+    /// The public suffix of `domain`, as the list's algorithm finds it.
+    ///
+    /// Every rule matching `domain` is noted; an exception rule prevails
+    /// over the rest, and otherwise the rule with the most labels does; with
+    /// none, the default rule `*` does. An exception rule loses its leftmost
+    /// label. The suffix is the part of `domain` the prevailing rule covers.
+    /// `domain` is taken as [`PublicSuffixes`] describes.
+    pub fn public_suffix<'a>(&self, domain: &'a str) -> &'a str {
+        // Where each label begins, leftmost first.
+        let starts: Vec<usize> = std::iter::once(0).chain(domain.match_indices('.').map(|(index, _)| index + 1)).collect();
+
+        let mut longest: Option<usize> = None;
+        let mut exception: Option<usize> = None;
+
+        for (label, &start) in starts.iter().enumerate() {
+            let suffix = &domain[start..];
+
+            // `!rule` prevails, less its leftmost label.
+            if exception.is_none() && self.exceptions.contains(suffix) {
+                exception = Some(starts.get(label + 1).copied().unwrap_or(domain.len()));
+            }
+
+            // `*.rule` covers one label more than `rule`, if there is one,
+            // so it is asked first: with both present it has more labels.
+            let covered = if label > 0 && self.wildcards.contains(suffix) {
+                Some(starts[label - 1])
+            } else if self.rules.contains(suffix) {
+                Some(start)
+            } else {
+                None
+            };
+
+            // Walked leftmost first, so the first match has the most labels.
+            if longest.is_none() {
+                longest = covered;
+            }
+        }
+
+        // With no rule matching, the default rule `*` covers the last label.
+        let start = exception.or(longest).unwrap_or_else(|| starts.last().copied().unwrap_or(0));
+        &domain[start..]
+    }
+}
+
+impl PublicSuffixes for PublicSuffixList {
+    fn is_public_suffix(&self, domain: &str) -> bool {
+        !domain.is_empty() && self.public_suffix(domain).len() == domain.len()
     }
 }
 
@@ -314,21 +687,37 @@ impl StoredCookie {
     ///
     /// `attribute` is the `Domain` the server asked for, and `host` the host
     /// the response came from, already lowercased. `None` means the cookie
-    /// must be ignored entirely: RFC 6265 §5.3 refuses one whose `Domain`
-    /// the request host does not domain-match, which is what stops a server
-    /// setting cookies for hosts that are not its own.
-    pub fn scope(host: &str, attribute: Option<&str>) -> Option<(String, bool)> {
+    /// must be ignored entirely. RFC 6265 §5.3:
+    ///
+    /// - step 5: a `Domain` that `suffixes` calls a public suffix is refused,
+    ///   unless it is the request host itself, in which case the cookie
+    ///   becomes host-only — it may then reach that one host and nothing
+    ///   under it;
+    /// - step 6: a `Domain` the request host does not domain-match is
+    ///   refused, which is what stops a server setting cookies for hosts
+    ///   that are not its own.
+    ///
+    /// A `Domain` ending in the root dot is refused too. `com.` names the
+    /// same zone as `com`, but carries a dot, so it would pass the
+    /// single-label rule, and its empty last label matches no public suffix
+    /// rule; taking it would let any host under `com.` set a cookie for all
+    /// of them.
+    pub fn scope(host: &str, attribute: Option<&str>, suffixes: &dyn PublicSuffixes) -> Option<(String, bool)> {
         let domain = attribute.map(|domain| domain.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|domain| !domain.is_empty());
 
         let Some(domain) = domain else {
             return Some((host.to_owned(), true));
         };
 
-        if domain == host {
-            return Some((domain, false));
+        if domain.ends_with('.') {
+            return None;
         }
 
-        if Self::too_broad(&domain) || !Self::domain_matches(host, &domain) {
+        if suffixes.is_public_suffix(&domain) {
+            return (domain == host).then_some((domain, true));
+        }
+
+        if !Self::domain_matches(host, &domain) {
             return None;
         }
 
@@ -357,10 +746,16 @@ impl StoredCookie {
             return false;
         }
 
-        let host = url.host.to_ascii_lowercase();
+        let lowered;
+        let host = if url.host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            lowered = url.host.to_ascii_lowercase();
+            lowered.as_str()
+        } else {
+            url.host.as_str()
+        };
         let domain_ok = match self.host_only {
             true => host == self.domain,
-            false => Self::domain_matches(&host, &self.domain),
+            false => Self::domain_matches(host, &self.domain),
         };
 
         domain_ok && Self::path_matches(&url.target, &self.path)
@@ -400,13 +795,36 @@ impl From<Limits> for CookieLimits {
 /// [`CookieLimits::max_cookies`] and [`CookieLimits::max_cookies_per_domain`],
 /// and the oldest entry is evicted when either ceiling is reached.
 ///
+/// Which `Domain` attributes it refuses as public suffixes is
+/// [`CookieJar::suffixes`]; [`SingleLabel`] unless the caller supplies a
+/// [`PublicSuffixList`].
+///
 /// [`Client`]: crate::api::client::Client
-#[derive(Default)]
 pub struct CookieJar {
     /// The cookies held, in the order they were stored.
     pub entries: Mutex<Vec<StoredCookie>>,
     /// The ceilings the jar keeps itself under.
     pub limits: CookieLimits,
+    /// What decides which domains are public suffixes (RFC 6265 §5.3 step 5).
+    ///
+    /// Behind a lock so a jar already shared — a [`Client`]'s — can be given
+    /// a list; see [`CookieJar::set_suffixes`]. Cookies already stored are
+    /// not re-examined.
+    ///
+    /// [`Client`]: crate::api::client::Client
+    pub suffixes: Mutex<Arc<dyn PublicSuffixes>>,
+}
+
+impl Default for CookieJar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for CookieJar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CookieJar").field("entries", &self.entries).field("limits", &self.limits).finish_non_exhaustive()
+    }
 }
 
 impl CookieJar {
@@ -424,8 +842,11 @@ impl CookieJar {
             entries.remove(oldest);
         }
 
-        while !entries.is_empty() && entries.len() >= limits.max_cookies as usize {
-            entries.remove(0);
+        // Drop the oldest entries in one pass rather than one shift per entry.
+        let room = (limits.max_cookies as usize).saturating_sub(1);
+        if entries.len() > room {
+            let excess = entries.len() - room;
+            entries.drain(..excess);
         }
     }
 
@@ -437,9 +858,29 @@ impl CookieJar {
         limits.max_cookies > 0
     }
 
-    /// An empty jar with the default [`CookieLimits`].
+    /// An empty jar with the default [`CookieLimits`], refusing only
+    /// single-label domains as public suffixes ([`SingleLabel`]).
     pub fn new() -> Self {
-        Self { entries: Mutex::new(Vec::new()), limits: CookieLimits::default() }
+        Self { entries: Mutex::new(Vec::new()), limits: CookieLimits::default(), suffixes: Mutex::new(Arc::new(SingleLabel)) }
+    }
+
+    /// The same jar, deciding public suffixes with `suffixes`.
+    pub fn with_suffixes(self, suffixes: Arc<dyn PublicSuffixes>) -> Self {
+        *Lock::on(&self.suffixes) = suffixes;
+        self
+    }
+
+    /// Decides public suffixes with `suffixes` from now on.
+    ///
+    /// Takes `&self` so a jar that is already shared can be given a list.
+    /// Cookies stored before are kept as they are.
+    pub fn set_suffixes(&self, suffixes: Arc<dyn PublicSuffixes>) {
+        *Lock::on(&self.suffixes) = suffixes;
+    }
+
+    /// What decides public suffixes now.
+    pub fn suffixes(&self) -> Arc<dyn PublicSuffixes> {
+        Lock::on(&self.suffixes).clone()
     }
 
     /// The same jar, bounded by `limits`.
@@ -448,15 +889,46 @@ impl CookieJar {
         self
     }
 
+    /// Whether a non-secure response may store `name` at `domain` and `path`.
+    ///
+    /// RFC 6265bis §5.7 step 16 ("Leave Secure Cookies Alone"): a response
+    /// from a non-secure origin may not set a cookie that would shadow,
+    /// overwrite or delete a `Secure` one of the same name whose domain and
+    /// path overlap it. Without this, anyone on the path of one plaintext
+    /// request can fix or destroy a session that only ever travels over TLS.
+    pub fn shadows_secure(entries: &[StoredCookie], name: &str, domain: &str, path: &str) -> bool {
+        entries.iter().any(|stored| {
+            stored.secure
+                && stored.name == name
+                && (StoredCookie::domain_matches(domain, &stored.domain) || StoredCookie::domain_matches(&stored.domain, domain))
+                && StoredCookie::path_matches(path, &stored.path)
+        })
+    }
+
+    /// The current time as seconds since the Unix epoch, which an `Expires`
+    /// date is measured against.
+    pub fn wall_clock() -> i64 {
+        match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+            Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
+        }
+    }
+
     /// Takes in the `Set-Cookie` values a response for `url` carried.
     ///
     /// A cookie replaces any it shares a name, domain and path with. One whose
-    /// `Max-Age` has already passed deletes rather than stores. Values that do
-    /// not parse, and ones whose `Domain` names a host the response did not
-    /// come from, are skipped rather than failing the whole batch — see
-    /// [`StoredCookie::scope`].
+    /// `Max-Age` or `Expires` has already passed deletes rather than stores.
+    /// Values that do not parse, ones whose `Domain` names a host the response
+    /// did not come from or a public suffix (see [`StoredCookie::scope`] and
+    /// [`CookieJar::suffixes`]), and ones a response of
+    /// this security may not set (see [`SetCookie::admissible`] and
+    /// [`CookieJar::shadows_secure`]) are skipped rather than failing the
+    /// whole batch.
     pub fn learn(&self, url: &URL, values: &[&str], now: Instant) {
         let host = url.host.to_ascii_lowercase();
+        let secure_origin = url.secure();
+        let wall = Self::wall_clock();
+        let suffixes = self.suffixes();
         let mut entries = Lock::on(&self.entries);
 
         for value in values {
@@ -464,16 +936,26 @@ impl CookieJar {
                 continue;
             };
 
-            let Some((domain, host_only)) = StoredCookie::scope(&host, cookie.domain.as_deref()) else {
+            if !cookie.admissible(secure_origin) {
+                continue;
+            }
+
+            let Some((domain, host_only)) = StoredCookie::scope(&host, cookie.domain.as_deref(), suffixes.as_ref()) else {
                 continue;
             };
-            let path = cookie.path.clone().unwrap_or_else(|| StoredCookie::default_path(&url.target));
+            let path = match cookie.path.as_deref() {
+                Some(path) if path.starts_with('/') => path.to_owned(),
+                _ => StoredCookie::default_path(&url.target),
+            };
 
-            let expires = cookie
-                .max_age
-                .and_then(|seconds| now.checked_add(Duration::from_secs(seconds.max(0) as u64)));
+            if !secure_origin && Self::shadows_secure(&entries, &cookie.name, &domain, &path) {
+                continue;
+            }
 
-            let expired = cookie.max_age.is_some_and(|seconds| seconds <= 0);
+            let lifetime = cookie.lifetime(wall);
+            let expired = lifetime.is_some_and(|seconds| seconds <= 0);
+            let expires = lifetime.and_then(|seconds| now.checked_add(Duration::from_secs(seconds.max(0) as u64)));
+
             entries.retain(|stored| !(stored.name == cookie.name && stored.domain == domain && stored.path == path));
 
             if expired {
@@ -502,13 +984,28 @@ impl CookieJar {
     /// The `Cookie` field value for a request to `url`, if any cookie matches.
     pub fn cookie(&self, url: &URL, now: Instant) -> Option<String> {
         let entries = Lock::on(&self.entries);
-        let pairs: Vec<String> = entries
-            .iter()
-            .filter(|cookie| cookie.matches(url, now))
-            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-            .collect();
+        let mut matched: Vec<&StoredCookie> = entries.iter().filter(|cookie| cookie.matches(url, now)).collect();
 
-        (!pairs.is_empty()).then(|| pairs.join("; "))
+        if matched.is_empty() {
+            return None;
+        }
+
+        // Longer paths first, and among equals the earlier stored first, per
+        // RFC 6265 §5.4 step 2; the sort is stable, so storage order holds.
+        matched.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
+
+        let size = matched.iter().map(|cookie| cookie.name.len() + cookie.value.len() + 3).sum();
+        let mut out = String::with_capacity(size);
+        for cookie in matched {
+            if !out.is_empty() {
+                out.push_str("; ");
+            }
+            out.push_str(&cookie.name);
+            out.push('=');
+            out.push_str(&cookie.value);
+        }
+
+        Some(out)
     }
 
     /// Drops every cookie that has expired by `now`.

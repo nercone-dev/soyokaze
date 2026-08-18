@@ -151,10 +151,7 @@ pub unsafe extern "C" fn soyokaze_compression_quality(entry: *const u8, entry_le
 /// `text` must either be null or point to `text_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_compression_qvalue(text: *const u8, text_len: usize) -> f32 {
-    match unsafe { Slice::borrow_text(text, text_len) }.and_then(Coding::qvalue) {
-        Some(quality) => quality,
-        None => -1.0,
-    }
+    unsafe { Slice::borrow_text(text, text_len) }.and_then(Coding::qvalue).unwrap_or(-1.0)
 }
 
 /// Encodes octets in `compression` through `out`.

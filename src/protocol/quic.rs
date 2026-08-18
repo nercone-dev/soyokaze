@@ -42,7 +42,8 @@ pub use tokio_quiche::QuicConnection as QUICGuard;
 
 use crate::models::{ALPN, Role, Version};
 use crate::protocol::common::Error;
-use crate::tls::{ECHKeys, Identity, Security, TLSConfig};
+use crate::tls::{ECHKeys, Identity, Security, TLSConfig, TicketKeys};
+use boring::x509::store::X509Store;
 use crate::helpers::sync;
 
 /// A QUIC variable-length integer.
@@ -68,11 +69,12 @@ impl Varint {
     ///
     /// # Panics
     ///
-    /// Debug builds assert that `value` does not go past [`Varint::MAXIMUM`]:
+    /// Panics when `value` goes past [`Varint::MAXIMUM`], in every build:
     /// anything larger does not fit the encoding, and the two high bits that
-    /// carry the length would overwrite it.
+    /// carry the length would overwrite it, so a release build would
+    /// otherwise write a different number than it was given.
     pub fn encode(out: &mut impl bytes::BufMut, value: u64) {
-        debug_assert!(value <= Varint::MAXIMUM, "{value} does not fit a variable-length integer");
+        assert!(value <= Varint::MAXIMUM, "{value} does not fit a variable-length integer");
 
         match Varint::len(value) {
             1 => out.put_u8(value as u8),
@@ -345,6 +347,15 @@ pub struct QUICConfig {
     pub versions: Vec<Version>,
     /// In seconds, how long the connection may sit idle (0 waits forever).
     pub idle_timeout: f64,
+    /// In seconds, how long the handshake may take before the connection is
+    /// abandoned (0 waits forever).
+    ///
+    /// The QUIC counterpart of [`Limits::handshake_timeout`]: without it, a
+    /// peer that sends an Initial and then goes quiet holds its connection
+    /// until the idle timeout, which is meant for connections that did speak.
+    ///
+    /// [`Limits::handshake_timeout`]: crate::models::Limits::handshake_timeout
+    pub handshake_timeout: f64,
     /// How many bidirectional streams the peer may open, when bounded.
     pub max_streams_bidi: Option<u64>,
     /// Whether QUIC datagrams are offered.
@@ -357,6 +368,9 @@ impl QUICConfig {
         let mut settings = tokio_quiche::settings::QuicSettings::default();
         settings.alpn = ALPN::list(&self.versions);
         settings.max_idle_timeout = sync::Timeout::duration(self.idle_timeout);
+        settings.handshake_timeout = sync::Timeout::duration(self.handshake_timeout);
+        // 0-RTT stays off: see [`TLSConfig::quic_server`].
+        settings.enable_early_data = false;
         settings.enable_dgram = self.enable_dgram;
 
         if let Some(max) = self.max_streams_bidi {
@@ -417,6 +431,11 @@ impl QUICDialer {
     /// Dials a QUIC connection over an already-connected UDP socket and
     /// drives `application` on it.
     ///
+    /// `server_name` is sent as SNI and the certificate is checked against
+    /// it. Pass `None` when the host is an IP literal: RFC 6066 §3 forbids an
+    /// address in SNI, and the address is then verified through
+    /// [`QUICClientTLS::ip`] instead.
+    ///
     /// The returned handle keeps the connection alive; the application runs
     /// inside `tokio-quiche`'s worker until the connection ends.
     ///
@@ -424,13 +443,13 @@ impl QUICDialer {
     ///
     /// Returns [`Error::IO`] when the socket cannot be adopted and
     /// [`Error::TLS`] when the QUIC handshake fails.
-    pub async fn connect(host: &str, udp: tokio::net::UdpSocket, config: &QUICConfig, hook: Arc<dyn tokio_quiche::quic::ConnectionHook + Send + Sync>, application: impl ApplicationOverQuic) -> Result<tokio_quiche::QuicConnection, Error> {
+    pub async fn connect(server_name: Option<&str>, udp: tokio::net::UdpSocket, config: &QUICConfig, hook: Arc<dyn tokio_quiche::quic::ConnectionHook + Send + Sync>, application: impl ApplicationOverQuic) -> Result<tokio_quiche::QuicConnection, Error> {
         let socket: tokio_quiche::socket::Socket<Arc<tokio::net::UdpSocket>, Arc<tokio::net::UdpSocket>> = udp.try_into().map_err(Error::IO)?;
 
         let hooks = tokio_quiche::settings::Hooks { connection_hook: Some(hook) };
         let params = tokio_quiche::ConnectionParams::new_client(config.settings(), Some(QUICConfig::placeholder_certificate()), hooks);
 
-        tokio_quiche::quic::connect_with_config(socket, Some(host), &params, application)
+        tokio_quiche::quic::connect_with_config(socket, server_name, &params, application)
             .await
             .map_err(|err| Error::TLS(err.to_string()))
     }
@@ -444,6 +463,12 @@ pub struct QUICServerTLS {
     pub ech: Option<ECHKeys>,
     /// The TLS details the context is built with.
     pub tls: TLSConfig,
+    /// The session ticket keys every context this hook builds shares.
+    ///
+    /// The hook runs once per endpoint, so a server with one endpoint per
+    /// worker builds one context per worker; handing each the same keys is
+    /// what lets a ticket one worker issued resume on another.
+    pub tickets: Option<Arc<TicketKeys>>,
 }
 
 impl tokio_quiche::quic::ConnectionHook for QUICServerTLS {
@@ -452,16 +477,27 @@ impl tokio_quiche::quic::ConnectionHook for QUICServerTLS {
     /// A failure returns `None`, which `tokio-quiche` turns into a failed
     /// connection.
     fn create_custom_ssl_context_builder(&self, _settings: tokio_quiche::settings::TlsCertificatePaths<'_>) -> Option<SslContextBuilder> {
-        self.tls.quic_server(&self.identity, self.ech.as_ref()).ok()
+        self.tls.quic_server(&self.identity, self.ech.as_ref(), self.tickets.as_ref()).ok()
     }
 }
 
 /// Gives a QUIC client its TLS context.
 pub struct QUICClientTLS {
-    /// The trusted roots, each DER or PEM; empty uses the platform trust store.
-    pub roots: Vec<Vec<u8>>,
+    /// The certificates to verify the server against, from
+    /// [`TLSConfig::trust_store`].
+    ///
+    /// Shared rather than copied into each context, so a client loads its
+    /// roots — the platform store above all — once rather than on every dial.
+    pub store: Arc<X509Store>,
     /// The TLS details the context is built with.
     pub tls: TLSConfig,
+    /// The address the certificate must be issued to, when the host dialled
+    /// is an IP literal rather than a name.
+    ///
+    /// A name is checked by `quiche` from the SNI it sends; an address is not
+    /// sent as SNI, so it is checked here instead, against the certificate's
+    /// IP subject alternative names.
+    pub ip: Option<std::net::IpAddr>,
 }
 
 impl tokio_quiche::quic::ConnectionHook for QUICClientTLS {
@@ -470,6 +506,17 @@ impl tokio_quiche::quic::ConnectionHook for QUICClientTLS {
     /// A failure returns `None`, which `tokio-quiche` turns into a failed
     /// connection.
     fn create_custom_ssl_context_builder(&self, _settings: tokio_quiche::settings::TlsCertificatePaths<'_>) -> Option<SslContextBuilder> {
-        self.tls.quic_client(&self.roots).ok()
+        let builder = self.tls.quic_client(&self.store).ok()?;
+
+        if let Some(ip) = self.ip {
+            use foreign_types::ForeignTypeRef;
+
+            // Every connection made from this context inherits its verify
+            // parameters, the expected address among them.
+            let param = unsafe { boring::x509::verify::X509VerifyParamRef::from_ptr_mut(boring_sys::SSL_CTX_get0_param(builder.as_ptr())) };
+            param.set_ip(ip).ok()?;
+        }
+
+        Some(builder)
     }
 }

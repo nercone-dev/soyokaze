@@ -37,6 +37,14 @@
 //!   consuming a handle frees it itself, and the caller must not.
 //! - A null handle is treated as absent wherever that is meaningful, and is
 //!   never dereferenced.
+//! - A call that takes a handle through a non-const pointer may change it, so
+//!   it must not run alongside any other call on the same handle; calls that
+//!   take it through a const pointer may run together. Freeing a handle while
+//!   a call on it is still running is a use after free. A caller that reaches
+//!   one handle from several threads serialises its calls accordingly. The
+//!   one exception is an `_interrupt` call, which may be made from any thread
+//!   while another call on the same handle is running — it is how a call that
+//!   is waiting on the peer is made to give up.
 
 pub mod models;
 pub mod errors;
@@ -234,6 +242,68 @@ pub extern "C" fn soyokaze_version() -> Slice {
 pub struct SendPtr<T: ?Sized>(pub *mut T);
 
 unsafe impl<T: ?Sized> Send for SendPtr<T> {}
+
+/// A flag one thread raises to make another thread's blocking call give up.
+///
+/// A blocking call on a connection holds the connection mutably for as long
+/// as it waits, so nothing else may touch the connection meanwhile — closing
+/// it included. What may be touched is this, which sits beside the connection
+/// in its handle and is only ever reached shared: [`Interrupt::raise`] from
+/// one thread wakes [`Interrupt::guard`] in another, which drops the work it
+/// was waiting on and reports [`Error::Closed`].
+///
+/// Once raised it stays raised, so every later guarded call fails at once.
+/// Work that was dropped partway may have left the connection's framing
+/// mid-message, so an interrupted connection is fit only to be closed and
+/// freed.
+///
+/// [`Error::Closed`]: crate::errors::Error::Closed
+#[derive(Default)]
+pub struct Interrupt {
+    /// Whether the flag has been raised.
+    raised: std::sync::atomic::AtomicBool,
+    /// What a guarded call waits on alongside its work.
+    waiters: tokio::sync::Notify,
+}
+
+impl Interrupt {
+    /// A flag that has not been raised.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Raises the flag, waking every guarded call that is waiting.
+    pub fn raise(&self) {
+        self.raised.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.waiters.notify_waiters();
+    }
+
+    /// Whether the flag has been raised.
+    pub fn raised(&self) -> bool {
+        self.raised.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Runs `work` until it finishes or the flag is raised, whichever is
+    /// first.
+    ///
+    /// The wait is registered before the flag is read, so a raise that lands
+    /// between the two is not missed.
+    pub async fn guard<T>(&self, work: impl std::future::Future<Output = Result<T, crate::errors::Error>>) -> Result<T, crate::errors::Error> {
+        let notified = self.waiters.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if self.raised() {
+            return Err(crate::errors::Error::Closed);
+        }
+
+        tokio::select! {
+            biased;
+            _ = notified => Err(crate::errors::Error::Closed),
+            result = work => result,
+        }
+    }
+}
 
 /// The runtime the blocking calls in this module drive.
 ///

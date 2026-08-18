@@ -137,8 +137,9 @@ pub mod helpers {
     //! [`huffman`], [`hpack`] and [`qpack`] are the field compression formats,
     //! over the shared vocabulary in [`fields`]; [`compression`] is the other
     //! kind, the content codings a body is carried in; [`base64`] and [`sha1`]
-    //! are what the WebSocket handshake needs; and [`text`], [`scan`] and
-    //! [`sync`] are small pieces the parsers lean on.
+    //! are what the WebSocket handshake needs; [`punycode`] is how a host
+    //! label outside ASCII is written; and [`text`], [`scan`] and [`sync`]
+    //! are small pieces the parsers lean on.
 
     pub mod base64;
     pub mod scan;
@@ -146,6 +147,7 @@ pub mod helpers {
     pub mod sha1;
     pub mod sync;
     pub mod huffman;
+    pub mod punycode;
     pub mod fields;
     pub mod hpack;
     pub mod qpack;
@@ -154,7 +156,7 @@ pub mod helpers {
 
 pub use errors::Error;
 pub use models::{ALPN, Body, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Port, Role, StreamID, TransportKind, URL, Version};
-pub use cookies::{Cookie, CookieJar, CookieLimits, SameSite, SetCookie};
+pub use cookies::{Cookie, CookieJar, CookieLimits, PublicSuffixList, PublicSuffixes, SameSite, SetCookie, SingleLabel};
 pub use finalizer::{DateCache, RequestFinalizer, ResponseFinalizer};
 pub use api::common::VERSIONS;
 pub use api::client::{Client, ClientConfig, ClientLimits};

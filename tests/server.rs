@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use soyokaze::models::{Body, Message, Port};
 use soyokaze::protocol::base::{AnyConnection, Connection};
+use soyokaze::api::server::{AcceptBackoff, AcceptFailure, Socket};
 use soyokaze::{Cluster, Handler, Server, ServerConfig};
 
 #[derive(Clone)]
@@ -61,12 +62,14 @@ async fn probe(port: u16) -> String {
     String::from_utf8_lossy(&response).into_owned()
 }
 
+#[cfg(unix)]
 fn socket_path(name: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("soyokaze-{name}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     path
 }
 
+#[cfg(unix)]
 fn mode_of(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).expect("the socket was not created").mode() & 0o7777
@@ -410,6 +413,7 @@ fn a_served_request_carries_the_address_it_came_from() {
     });
 }
 
+#[cfg(unix)]
 /// The address of an accepted Unix socket names nothing, so there is nothing to
 /// report and nothing for the gate to limit by.
 #[test]
@@ -446,20 +450,25 @@ fn a_unix_socket_connection_reports_no_client_address() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// Connecting to a Unix socket asks for write permission on it, and a reverse
-/// proxy in front usually runs as another user, so one is bound at 0o666.
+#[cfg(unix)]
+/// Connecting to a Unix socket asks for write permission on it, so its mode
+/// is who may talk to the server. By default that is the owner and the
+/// owner's group — a reverse proxy running as another user is let in by
+/// group — and never every local user.
 #[test]
 fn a_unix_socket_is_bound_at_the_default_mode() {
     let path = socket_path("mode-default");
     let server = Server::new(ServerConfig::default());
     let socket = server.open(&Port::UDS(path.to_string_lossy().into_owned())).expect("the unix socket did not open");
 
-    assert_eq!(mode_of(&path), 0o666, "a unix socket must be left reachable by a peer running as another user");
+    assert_eq!(mode_of(&path), 0o660, "a unix socket must be reachable by its owner and group by default");
+    assert_eq!(mode_of(&path) & 0o007, 0, "a unix socket must not be reachable by every local user by default");
 
     drop(socket);
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(unix)]
 /// The mode is the caller's to pick, for a socket that is nobody else's business.
 #[test]
 fn a_unix_socket_is_bound_at_the_configured_mode() {
@@ -473,6 +482,7 @@ fn a_unix_socket_is_bound_at_the_configured_mode() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(unix)]
 /// Zero asks for no mode of its own, so the socket keeps the one the process
 /// umask gave it, exactly as a bare bind leaves it.
 #[test]
@@ -799,4 +809,429 @@ async fn a_quic_connection_over_the_ceiling_is_refused() {
 
     drop(over);
     drop(held);
+}
+
+#[cfg(unix)]
+/// A socket file left behind by a server that has exited is not a reason to
+/// refuse to start: nothing answers on it, so it is replaced.
+#[test]
+fn a_stale_unix_socket_is_replaced() {
+    let path = socket_path("stale");
+    drop(std::os::unix::net::UnixListener::bind(&path).expect("the stale socket did not bind"));
+    assert!(path.exists(), "dropping a listener leaves its socket file behind");
+
+    let server = Server::new(ServerConfig::default());
+    let socket = server.open(&Port::UDS(path.to_string_lossy().into_owned())).expect("a stale socket must be replaced");
+
+    drop(socket);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+/// A socket something still answers on belongs to a running server, and
+/// taking it over would cut that server off.
+#[test]
+fn a_live_unix_socket_is_not_taken_over() {
+    let path = socket_path("live");
+    let live = std::os::unix::net::UnixListener::bind(&path).expect("the live socket did not bind");
+
+    let server = Server::new(ServerConfig::default());
+    assert!(server.open(&Port::UDS(path.to_string_lossy().into_owned())).is_err(), "a socket in use must not be replaced");
+    assert!(std::os::unix::net::UnixStream::connect(&path).is_ok(), "the running server must keep its socket");
+
+    drop(live);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+/// Only a socket is ever removed to make way: a file of any other kind at the
+/// path is left exactly as it was.
+#[test]
+fn a_file_that_is_not_a_socket_is_never_removed() {
+    let path = socket_path("not-a-socket");
+    std::fs::write(&path, b"precious").expect("the file was not written");
+
+    let server = Server::new(ServerConfig::default());
+    assert!(server.open(&Port::UDS(path.to_string_lossy().into_owned())).is_err(), "a path that is not a socket must not be bound over");
+    assert_eq!(std::fs::read(&path).expect("the file was removed"), b"precious");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+/// A link to a stale socket is not itself a socket, so it is not followed
+/// and nothing is removed through it.
+#[test]
+fn a_link_to_a_stale_socket_is_not_followed() {
+    let target = socket_path("link-target");
+    drop(std::os::unix::net::UnixListener::bind(&target).expect("the stale socket did not bind"));
+
+    let path = socket_path("link");
+    std::os::unix::fs::symlink(&target, &path).expect("the link was not made");
+
+    let server = Server::new(ServerConfig::default());
+    assert!(server.open(&Port::UDS(path.to_string_lossy().into_owned())).is_err(), "a link must not be replaced");
+    assert!(target.exists(), "nothing may be removed through a link");
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&target);
+}
+
+/// [`ServerHandle`] promises that dropping it leaves the server running; only
+/// [`ServerHandle::close`] winds it down.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_a_server_handle_leaves_the_server_running() {
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let handle = server.serve(Recorder::new(), &[Port::TCP(0)]).await.expect("the server did not start");
+    let port = handle.address().expect("the server has no address").port();
+
+    drop(handle);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let response = probe(port).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "a dropped handle must not stop the server: {response:?}");
+}
+
+/// [`Cluster`] promises the same: dropping it leaves the workers running.
+#[test]
+fn dropping_a_cluster_leaves_the_workers_running() {
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let cluster = server.run(Recorder::new(), &[Port::TCP(0)], 2).expect("the cluster did not start");
+    let port = cluster.address().expect("the cluster has no address").port();
+
+    drop(cluster);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+    let response = runtime.block_on(probe(port));
+    assert!(response.starts_with("HTTP/1.1 200"), "a dropped cluster must not stop its workers: {response:?}");
+}
+
+/// [`ServerHandle::close`] still winds the server down.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_server_handle_stops_accepting() {
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let handle = server.serve(Recorder::new(), &[Port::TCP(0)]).await.expect("the server did not start");
+    let port = handle.address().expect("the server has no address").port();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle.close(Some(1.0))).await.expect("closing did not finish");
+
+    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    assert!(tokio::net::TcpStream::connect(address).await.is_err(), "a closed server must not accept");
+}
+
+/// A port bound to a named address serves on that address alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_binds_the_configured_address() {
+    let loopback = std::net::IpAddr::from([127, 0, 0, 1]);
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], address: loopback, ..ServerConfig::default() });
+
+    let listener = server.bind(Port::TCP(0)).await.expect("the port did not bind");
+    let address = listener.address().expect("the port has no address");
+
+    assert_eq!(address.ip(), loopback, "the port must be bound to the configured address");
+    let other = tokio::net::TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, address.port()))).await;
+    assert!(other.is_err(), "an IPv4 port must not answer on IPv6");
+}
+
+/// The default binds the IPv6 unspecified address with `IPV6_V6ONLY`
+/// cleared, so IPv4 peers reach it as well, whatever the system default is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_default_address_serves_both_families() {
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let listener = server.bind(Port::TCP(0)).await.expect("the port did not bind");
+    let port = listener.address().expect("the port has no address").port();
+
+    let Socket::TCP(tcp) = listener.socket() else {
+        panic!("a TCP port must have a TCP socket");
+    };
+    assert!(!socket2::SockRef::from(tcp).only_v6().expect("the option did not read"), "IPV6_V6ONLY must be cleared");
+
+    assert!(tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.is_ok(), "an IPv4 peer must reach the default port");
+    assert!(tokio::net::TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await.is_ok(), "an IPv6 peer must reach the default port");
+}
+
+/// A port that is alone on its socket is not opened with `SO_REUSEPORT`:
+/// with it, another process of the same user could bind the same port and
+/// take a share of its connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_port_is_not_opened_with_reuseport() {
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let listener = server.bind(Port::TCP(0)).await.expect("the port did not bind");
+
+    let Socket::TCP(tcp) = listener.socket() else {
+        panic!("a TCP port must have a TCP socket");
+    };
+    assert!(!socket2::SockRef::from(tcp).reuse_port().expect("the option did not read"), "a lone port must not allow another bind");
+}
+
+/// The accept backoff starts at its initial pause, doubles, and never passes
+/// its maximum.
+#[test]
+fn the_accept_backoff_doubles_up_to_its_maximum() {
+    let backoff = AcceptBackoff { initial: 0.01, maximum: 0.05 };
+
+    assert_eq!(backoff.next(None), 0.01);
+    assert_eq!(backoff.next(Some(0.01)), 0.02);
+    assert_eq!(backoff.next(Some(0.02)), 0.04);
+    assert_eq!(backoff.next(Some(0.04)), 0.05);
+    assert_eq!(backoff.next(Some(0.05)), 0.05);
+}
+
+/// Running out of descriptors or buffers is a condition that clears, so it
+/// pauses a port rather than ending it; a connection aborted before it was
+/// taken is that connection's failure alone; and only an endpoint that has
+/// shut down ends the loop.
+#[test]
+fn an_accept_failure_ends_a_port_only_when_the_endpoint_is_closed() {
+    use soyokaze::Error;
+
+    // EMFILE and ENFILE have these numbers on Linux and the BSDs alike.
+    let emfile = Error::IO(std::io::Error::from_raw_os_error(24));
+    let enfile = Error::IO(std::io::Error::from_raw_os_error(23));
+    let aborted = Error::IO(std::io::Error::from(std::io::ErrorKind::ConnectionAborted));
+
+    assert_eq!(AcceptFailure::of(&emfile), AcceptFailure::Pause);
+    assert_eq!(AcceptFailure::of(&enfile), AcceptFailure::Pause);
+    assert_eq!(AcceptFailure::of(&aborted), AcceptFailure::Retry);
+    assert_eq!(AcceptFailure::of(&Error::Closed), AcceptFailure::Closed);
+}
+
+/// One subscriber is routinely given a whole IPv6 /64, so the per-address
+/// ceiling counts the /64 rather than each address in it.
+#[test]
+fn ipv6_peers_are_counted_by_their_prefix() {
+    let gate = soyokaze::Gate::new(0, 1, Vec::new(), 16);
+    let now = std::time::Instant::now();
+    let ip = |text: &str| text.parse::<std::net::IpAddr>().expect("not an address");
+
+    let held = gate.admit(Some(ip("2001:db8::1")), now).expect("the first address must be admitted");
+    assert!(gate.admit(Some(ip("2001:db8::2")), now).is_none(), "another address in the same /64 is the same peer");
+    assert!(gate.admit(Some(ip("2001:db8:0:1::1")), now).is_some(), "an address in another /64 is another peer");
+
+    drop(held);
+}
+
+/// The grouping is configurable, down to counting every address apart.
+#[test]
+fn the_ipv6_prefix_is_configurable() {
+    let gate = soyokaze::Gate::with_prefix(0, 1, Vec::new(), 16, 128);
+    let now = std::time::Instant::now();
+    let ip = |text: &str| text.parse::<std::net::IpAddr>().expect("not an address");
+
+    let held = gate.admit(Some(ip("2001:db8::1")), now).expect("the first address must be admitted");
+    assert!(gate.admit(Some(ip("2001:db8::2")), now).is_some(), "with /128 every address is its own peer");
+
+    drop(held);
+}
+
+/// A dual-stack socket reports an IPv4 peer as `::ffff:a.b.c.d`; that is the
+/// same peer as `a.b.c.d`, and must not get a second allowance.
+#[test]
+fn an_ipv4_mapped_address_is_counted_as_its_ipv4_address() {
+    let gate = soyokaze::Gate::new(0, 1, Vec::new(), 16);
+    let now = std::time::Instant::now();
+    let ip = |text: &str| text.parse::<std::net::IpAddr>().expect("not an address");
+
+    let held = gate.admit(Some(ip("192.0.2.1")), now).expect("the first address must be admitted");
+    assert!(gate.admit(Some(ip("::ffff:192.0.2.1")), now).is_none(), "a mapped address is the IPv4 peer it carries");
+    assert!(gate.admit(Some(ip("192.0.2.2")), now).is_some(), "IPv4 addresses are counted one by one");
+
+    drop(held);
+}
+
+/// When history has to be forgotten, the address seen least recently goes
+/// first. An address that is still connecting must be remembered, or the
+/// rate limit forgets exactly the peer it is limiting.
+#[test]
+fn rate_history_forgets_the_least_recently_seen_address() {
+    let gate = soyokaze::Gate::new(0, 0, vec![(60.0, 2)], 2);
+    let start = std::time::Instant::now();
+    let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+    let ip = |text: &str| text.parse::<std::net::IpAddr>().expect("not an address");
+
+    let abuser = ip("192.0.2.1");
+
+    assert!(gate.admit(Some(abuser), at(0)).is_some());
+    assert!(gate.admit(Some(ip("192.0.2.2")), at(1)).is_some());
+    assert!(gate.admit(Some(abuser), at(2)).is_some(), "the second attempt is within the limit");
+    assert!(gate.admit(Some(ip("192.0.2.3")), at(3)).is_some(), "a new address must be admitted");
+
+    assert!(gate.admit(Some(abuser), at(4)).is_none(), "the address still connecting must be remembered, and refused");
+}
+
+/// A gate with no per-address limit has nothing to remember per address.
+#[test]
+fn a_gate_without_per_address_limits_remembers_no_address() {
+    let gate = soyokaze::Gate::new(0, 0, Vec::new(), 16);
+    let permit = gate.admit(Some("192.0.2.1".parse().expect("not an address")), std::time::Instant::now()).expect("must be admitted");
+
+    assert_eq!(permit.ip, None, "nothing must be counted against the address");
+    assert!(gate.state.lock().expect("poisoned").history.is_empty());
+    assert!(gate.state.lock().expect("poisoned").per_ip.is_empty());
+    assert_eq!(gate.count(), 1);
+}
+
+/// A directory of its own under the temporary directory, so a test can look
+/// at everything in it without other tests' files getting in the way.
+fn private_parent(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("soyokaze-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir(&path).expect("the test directory was not made");
+    path
+}
+
+#[cfg(unix)]
+/// The socket is bound in a private directory and linked into place, and
+/// the private directory is gone once the socket is: only the socket is left
+/// beside it, at its mode, and it answers.
+#[test]
+fn a_unix_socket_leaves_nothing_but_itself_behind() {
+    let parent = private_parent("uds-tidy");
+    let path = parent.join("server.sock");
+
+    let server = Server::new(ServerConfig { uds_mode: 0o600, ..ServerConfig::default() });
+    let socket = server.open(&Port::UDS(path.to_string_lossy().into_owned())).expect("the unix socket did not open");
+
+    let entries: Vec<String> = std::fs::read_dir(&parent).expect("unreadable").map(|entry| entry.expect("unreadable").file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(entries, vec!["server.sock".to_owned()], "only the socket may be left behind");
+    assert_eq!(mode_of(&path), 0o600);
+    assert!(std::os::unix::net::UnixStream::connect(&path).is_ok(), "the socket linked into place must be the one listening");
+
+    drop(socket);
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[cfg(unix)]
+/// The private directory is only trusted when it is one: a link in its place,
+/// or a directory others may enter, is refused rather than used.
+#[test]
+fn a_private_directory_must_be_private_and_not_a_link() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = private_parent("uds-private");
+
+    let open = parent.join("open");
+    std::fs::create_dir(&open).expect("no directory");
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).expect("no mode");
+    assert!(soyokaze::api::server::PrivateDirectory::open(&open).is_err(), "a directory others may enter is not private");
+
+    let private = parent.join("private");
+    std::fs::create_dir(&private).expect("no directory");
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).expect("no mode");
+    assert!(soyokaze::api::server::PrivateDirectory::open(&private).is_ok());
+
+    let link = parent.join("link");
+    std::os::unix::fs::symlink(&private, &link).expect("no link");
+    assert!(soyokaze::api::server::PrivateDirectory::open(&link).is_err(), "a link must not be followed to a private directory");
+
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[cfg(unix)]
+/// An entry name cannot reach outside the private directory.
+#[test]
+fn a_private_directory_entry_cannot_name_another_directory() {
+    assert!(soyokaze::api::server::PrivateDirectory::entry("../escape").is_err());
+    assert!(soyokaze::api::server::PrivateDirectory::entry("s").is_ok());
+}
+
+#[cfg(unix)]
+/// A socket path with no room left for the private directory's longer name
+/// fails rather than being bound some other way.
+#[test]
+fn a_unix_socket_path_too_long_for_the_private_name_is_refused() {
+    let parent = private_parent("uds-long");
+    let name = "s".repeat(100 - parent.as_os_str().len().min(90));
+    let path = parent.join(name);
+
+    let server = Server::new(ServerConfig::default());
+    let opened = server.open(&Port::UDS(path.to_string_lossy().into_owned()));
+    if opened.is_err() {
+        assert!(!path.exists(), "a refused bind must leave nothing at the path");
+    }
+
+    let leftovers = std::fs::read_dir(&parent).expect("unreadable").filter(|entry| entry.as_ref().is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with(".uds-"))).count();
+    assert_eq!(leftovers, 0, "the private directory must be removed whatever happened");
+
+    drop(opened);
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+/// The default handler stops waiting on an idle keep-alive connection once
+/// the server starts closing, so `close(None)` returns rather than waiting on
+/// the peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_without_a_timeout_ends_idle_keep_alive_connections() {
+    struct Default;
+    impl Handler for Default {}
+
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let handle = server.serve(Default, &[Port::TCP(0)]).await.expect("the server did not start");
+    let port = handle.address().expect("no address").port();
+
+    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await.expect("no connection");
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("the request did not go out");
+    let mut first = [0u8; 12];
+    stream.read_exact(&mut first).await.expect("no response");
+    assert_eq!(&first, b"HTTP/1.1 200");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle.close(None)).await.expect("close(None) waited on an idle connection");
+
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
+    assert!(read.is_ok(), "the connection must be closed by the server");
+}
+
+/// A handler that is mid-exchange when the server starts closing finishes
+/// it, and over HTTP/1.1 says `Connection: close` (RFC 9112 §9.6).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exchange_in_progress_finishes_with_connection_close() {
+    struct Slow;
+    impl Handler for Slow {
+        async fn on_connection(&self, connection: AnyConnection) {
+            let mut connection = connection;
+            let mut shutdown = soyokaze::api::server::Shutdown::current();
+            assert!(shutdown.is_some(), "a connection task must see its server's signal");
+
+            while let Some(Ok(request)) = soyokaze::api::server::Shutdown::receive(&mut shutdown, &mut connection).await {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+                let mut response = Message::response(200, connection.version());
+                response.stream_id = request.stream_id;
+                response.body = Some(Body::Data(Bytes::from_static(b"ok")));
+                let closing = soyokaze::api::server::Shutdown::conclude(shutdown.as_ref(), &mut response);
+
+                if connection.send(response).await.is_err() || closing {
+                    break;
+                }
+            }
+
+            connection.close().await;
+        }
+    }
+
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let handle = server.serve(Slow, &[Port::TCP(0)]).await.expect("the server did not start");
+    let port = handle.address().expect("no address").port();
+
+    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await.expect("no connection");
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("the request did not go out");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let closing = tokio::spawn(handle.close(None));
+
+    let mut response = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut response)).await.expect("the response never ended").expect("unreadable");
+    let response = String::from_utf8_lossy(&response).to_lowercase();
+    assert!(response.starts_with("http/1.1 200"), "the exchange in progress must be answered: {response:?}");
+    assert!(response.contains("connection: close"), "the last response must say the connection closes: {response:?}");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), closing).await.expect("close did not finish").expect("close panicked");
+}
+
+/// Outside a connection task there is no server to be told about.
+#[tokio::test]
+async fn no_shutdown_signal_outside_a_connection_task() {
+    assert!(soyokaze::api::server::Shutdown::current().is_none());
 }

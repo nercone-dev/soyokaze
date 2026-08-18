@@ -49,17 +49,11 @@ pub struct Rate {
 /// # Safety
 ///
 /// `rates` must either be null or point to `rate_count` readable [`Rate`]
-/// values.
+/// values. A null `rates` carries none whatever `rate_count` says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_gate_new(max_connections: u32, max_connections_per_ip: u32, rates: *const Rate, rate_count: usize, max_connection_history: usize) -> *mut GateHandle {
-    let mut limits = Vec::with_capacity(rate_count);
-
-    if !rates.is_null() {
-        for index in 0..rate_count {
-            let rate = unsafe { *rates.add(index) };
-            limits.push((rate.period, rate.count));
-        }
-    }
+    let rates: &[Rate] = if rates.is_null() || rate_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(rates, rate_count) } };
+    let limits = rates.iter().map(|rate| (rate.period, rate.count)).collect();
 
     Box::into_raw(Box::new(GateHandle(Gate::new(max_connections, max_connections_per_ip, limits, max_connection_history))))
 }

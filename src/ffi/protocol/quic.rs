@@ -29,8 +29,15 @@ pub extern "C" fn soyokaze_varint_len(value: u64) -> usize {
 }
 
 /// Encodes a variable-length integer, owned by the caller.
+///
+/// Empty when `value` is past [`soyokaze_varint_maximum`]: the two high bits
+/// carry the length, so a larger value cannot be written out at all.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_varint_encode(value: u64) -> Buffer {
+    if value > Varint::MAXIMUM {
+        return Buffer::EMPTY;
+    }
+
     let mut out = Vec::with_capacity(Varint::len(value));
     Varint::encode(&mut out, value);
     Buffer::new(out)
@@ -150,15 +157,15 @@ pub extern "C" fn soyokaze_quic_stream_first_uni(role: i32) -> u64 {
 /// `versions` must either be null or point to `count` readable versions, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_quic_handshake_negotiated(alpn: *const u8, alpn_len: usize, versions: *const Version, count: usize, out: *mut Version, error: *mut *mut ErrorHandle) -> Status {
-    let Some(versions) = (unsafe { Version::borrow_all(versions, count) }) else {
+pub unsafe extern "C" fn soyokaze_quic_handshake_negotiated(alpn: *const u8, alpn_len: usize, versions: *const i32, count: usize, out: *mut Version, error: *mut *mut ErrorHandle) -> Status {
+    let Some(versions) = (unsafe { Version::read_all(versions, count) }) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
     let alpn = unsafe { Slice::borrow(alpn, alpn_len) }.unwrap_or_default().to_vec();
     let handshake = crate::protocol::quic::Handshake { alpn, version: 0 };
 
-    match handshake.negotiated(versions) {
+    match handshake.negotiated(&versions) {
         Ok(version) => {
             if !out.is_null() {
                 unsafe { *out = version };

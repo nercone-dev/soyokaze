@@ -287,8 +287,11 @@ impl Wire {
     }
 
     /// A whole request head: the request line, the fields, and the empty line.
+    ///
+    /// The `:authority` of [`Section::request`] travels as `Host`, which
+    /// RFC 9112 §3.2 requires of every HTTP/1.1 request.
     pub fn request() -> Vec<u8> {
-        let mut head = format!("{}\r\n", Self::REQUEST_LINE).into_bytes();
+        let mut head = format!("{}\r\nHost: www.example.com\r\n", Self::REQUEST_LINE).into_bytes();
         head.extend_from_slice(&Self::framed(&Section::request()));
         head
     }

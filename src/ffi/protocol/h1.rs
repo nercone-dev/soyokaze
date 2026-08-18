@@ -343,7 +343,8 @@ pub unsafe extern "C" fn soyokaze_h1_field_parse_block(block: *const u8, block_l
 /// section as a whole ends — the blank line included — through `section_end`.
 /// Returns whether the section is complete. `searched` carries how far a
 /// previous call already looked, so feeding it back makes repeated calls
-/// linear rather than quadratic.
+/// linear rather than quadratic. A `searched` past the end of `data` cannot
+/// have come from this data, so the search starts over from the beginning.
 ///
 /// # Safety
 ///
@@ -354,6 +355,10 @@ pub unsafe extern "C" fn soyokaze_h1_field_parse_block(block: *const u8, block_l
 pub unsafe extern "C" fn soyokaze_h1_field_block_end(data: *const u8, data_len: usize, searched: *mut usize, fields_end: *mut usize, section_end: *mut usize) -> bool {
     let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
     let mut looked = if searched.is_null() { 0 } else { unsafe { *searched } };
+
+    if looked > data.len() {
+        looked = 0;
+    }
 
     let found = Field::block_end(data, &mut looked);
 

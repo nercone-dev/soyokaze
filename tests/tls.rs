@@ -744,7 +744,7 @@ fn an_unusable_tls_list_is_refused_when_the_context_is_built() {
 
     for unusable in [&bad_ciphers, &bad_groups, &bad_algorithms] {
         assert!(
-            unusable.server(&identity, &versions, None).is_err(),
+            unusable.server(&identity, &versions, None, None).is_err(),
             "a list naming nothing usable must surface when the context is built, not at some later handshake",
         );
         assert!(unusable.client(&[], &versions).is_err());
@@ -761,7 +761,7 @@ fn a_cipher_list_the_profile_recognises_is_accepted() {
         ..tls::TLSConfig::default()
     };
 
-    assert!(tls.server(&identity, &[Version::V2_0], None).is_ok());
+    assert!(tls.server(&identity, &[Version::V2_0], None, None).is_ok());
     assert!(tls.client(&[], &[Version::V2_0]).is_ok());
 }
 
@@ -849,4 +849,331 @@ fn an_ech_config_names_the_key_it_was_built_around() {
     assert_eq!(parsed.configs.len(), 1);
     assert_eq!(parsed.configs[0].public_name, "public.test");
     assert_eq!(parsed.configs[0].maximum_name_length, tls::ECHKeys::MAXIMUM_NAME_LENGTH);
+}
+
+/// An ECHConfig is published inside an ECHConfigList whose own length is two
+/// octets, so a config too long for it must be refused, not truncated into a
+/// list that every client misreads.
+#[test]
+fn an_ech_config_refuses_a_key_too_long_for_the_list_length() {
+    let huge = vec![0u8; u16::MAX as usize - 16];
+    assert!(matches!(tls::ECHKeys::encode("public.test", 0, &huge), Err(soyokaze::Error::TLS(_))));
+
+    let over = vec![0u8; u16::MAX as usize + 1];
+    assert!(matches!(tls::ECHKeys::encode("public.test", 0, &over), Err(soyokaze::Error::TLS(_))));
+}
+
+/// A TLS server on a kernel-chosen port, serving [`Echo`] over HTTP/1.1 and
+/// HTTP/2, with the certificate it presents.
+fn tls_server() -> (soyokaze::Cluster, u16, Issued) {
+    let issued = issue("localhost");
+    let identity = Identity::new(vec![issued.certificate_pem.clone().into_bytes()], issued.key_pem.clone().into_bytes());
+
+    let server = Server::new(ServerConfig { versions: vec![Version::V2_0, Version::V1_1], identity: Some(identity), ..ServerConfig::default() });
+    let cluster = server.run(Echo, &[Port::TCP(0)], 1).expect("the port did not open");
+    let port = cluster.address().expect("the cluster has no address").port();
+
+    (cluster, port, issued)
+}
+
+/// Runs a handshake against `port` with a bare BoringSSL client set up by
+/// `configure`, and reports the ALPN it settled on.
+fn raw_handshake(port: u16, roots: &[u8], configure: impl FnOnce(&mut boring::ssl::SslConnectorBuilder)) -> Result<Option<Vec<u8>>, String> {
+    let mut builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).expect("no connector");
+    let mut store = boring::x509::store::X509StoreBuilder::new().expect("no store");
+    store.add_cert(boring::x509::X509::from_der(roots).expect("not a certificate")).expect("the root was refused");
+    builder.set_verify_cert_store(store.build()).expect("the store was refused");
+    configure(&mut builder);
+    let connector = builder.build();
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+    runtime.block_on(async move {
+        let transport = tokio::net::TcpStream::connect(("localhost", port)).await.map_err(|error| error.to_string())?;
+        let config = connector.configure().map_err(|error| error.to_string())?;
+        let stream = tokio_boring::connect(config, "localhost", transport).await.map_err(|error| error.to_string())?;
+        Ok(stream.ssl().selected_alpn_protocol().map(<[u8]>::to_vec))
+    })
+}
+
+/// RFC 7301 §3.2: a server that supports none of the protocols a client
+/// offers MUST answer with a fatal `no_application_protocol` alert. Finishing
+/// the handshake without a protocol and serving HTTP anyway is what
+/// cross-protocol attacks such as ALPACA rely on.
+#[test]
+fn a_client_offering_no_protocol_the_server_speaks_is_refused() {
+    let (cluster, port, issued) = tls_server();
+
+    let result = raw_handshake(port, &issued.certificate_der, |builder| {
+        builder.set_alpn_protos(b"\x03ftp").expect("the ALPN list was refused");
+    });
+
+    let error = result.expect_err("a handshake that agreed on no protocol must fail");
+    assert!(error.to_lowercase().contains("no_application_protocol") || error.to_lowercase().contains("no application protocol"), "the failure must be the no_application_protocol alert: {error}");
+
+    cluster.close(Some(1.0));
+}
+
+/// RFC 7301 §3.1: ALPN is optional, so a client that sends no extension at
+/// all is still served — with the HTTP/1.1 it is presumed to speak.
+#[test]
+fn a_client_offering_no_alpn_at_all_is_still_served() {
+    let (cluster, port, issued) = tls_server();
+
+    let alpn = raw_handshake(port, &issued.certificate_der, |_| {}).expect("a client without ALPN must complete the handshake");
+    assert_eq!(alpn, None, "no protocol is selected for a client that offered none");
+
+    cluster.close(Some(1.0));
+}
+
+/// A client offering a protocol the server speaks among others it does not
+/// is served with the one in common.
+#[test]
+fn a_client_offering_one_protocol_in_common_is_served_with_it() {
+    let (cluster, port, issued) = tls_server();
+
+    let alpn = raw_handshake(port, &issued.certificate_der, |builder| {
+        builder.set_alpn_protos(b"\x03ftp\x02h2").expect("the ALPN list was refused");
+    });
+
+    assert_eq!(alpn.expect("the handshake must complete").as_deref(), Some(&b"h2"[..]));
+
+    cluster.close(Some(1.0));
+}
+
+/// RFC 8996: TLS 1.0 and 1.1 MUST NOT be negotiated, so a server refuses a
+/// client that offers nothing newer.
+#[test]
+fn a_server_refuses_tls_older_than_1_2() {
+    let (cluster, port, issued) = tls_server();
+
+    for old in [boring::ssl::SslVersion::TLS1, boring::ssl::SslVersion::TLS1_1] {
+        let result = raw_handshake(port, &issued.certificate_der, |builder| {
+            builder.set_min_proto_version(Some(old)).expect("the minimum was refused");
+            builder.set_max_proto_version(Some(old)).expect("the maximum was refused");
+        });
+        assert!(result.is_err(), "a handshake at {old:?} must be refused");
+    }
+
+    let modern = raw_handshake(port, &issued.certificate_der, |builder| {
+        builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_2)).expect("the maximum was refused");
+    });
+    assert!(modern.is_ok(), "TLS 1.2 must still be served: {modern:?}");
+
+    cluster.close(Some(1.0));
+}
+
+/// RFC 8996 binds the client too: a server that offers nothing newer than
+/// TLS 1.1 is refused.
+#[test]
+fn a_client_refuses_tls_older_than_1_2() {
+    let issued = issue("localhost");
+
+    let mut builder = boring::ssl::SslAcceptor::mozilla_intermediate_v5(boring::ssl::SslMethod::tls()).expect("no acceptor");
+    builder.set_certificate(&boring::x509::X509::from_der(&issued.certificate_der).expect("not a certificate")).expect("the certificate was refused");
+    builder.set_private_key(&boring::pkey::PKey::private_key_from_der(&issued.key_der).expect("not a key")).expect("the key was refused");
+    builder.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1)).expect("the minimum was refused");
+    builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_1)).expect("the maximum was refused");
+    builder.set_cipher_list("ALL").expect("the cipher list was refused");
+    let acceptor = std::sync::Arc::new(builder.build());
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("no listener");
+        let port = listener.local_addr().expect("no address").port();
+
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = tokio_boring::accept(&acceptor, stream).await;
+            }
+        });
+
+        let client = Client::new(ClientConfig { versions: vec![Version::V1_1], roots: Some(vec![issued.certificate_der.clone()]), ..ClientConfig::default() });
+        let result = client.connect("127.0.0.1", Port::TCP(port)).await;
+
+        assert!(matches!(result, Err(soyokaze::Error::TLS(_))), "a server limited to TLS 1.1 must be refused");
+    });
+}
+
+/// The floor every context is built with is TLS 1.2, as RFC 8996 sets it.
+#[test]
+fn the_minimum_tls_version_is_1_2() {
+    assert_eq!(tls::TLSConfig::MINIMUM_VERSION, tls::TLSVersion::V1_2);
+    assert_eq!(tls::TLSVersion::V1_2, tls::TLSVersion(0x0303), "RFC 5246 §A.1 gives TLS 1.2 the code 3,3");
+}
+
+/// Whether a session from a handshake with `first` resumes on `second`.
+///
+/// Each acceptor serves one connection on a listener of its own; the client
+/// reads one octet from the first, which is when a TLS 1.3 ticket arrives,
+/// and offers the session it got to the second.
+fn resumes(first: boring::ssl::SslAcceptor, second: boring::ssl::SslAcceptor, version: boring::ssl::SslVersion, roots: &[u8]) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).expect("no connector");
+    let mut store = boring::x509::store::X509StoreBuilder::new().expect("no store");
+    store.add_cert(boring::x509::X509::from_der(roots).expect("not a certificate")).expect("the root was refused");
+    builder.set_verify_cert_store(store.build()).expect("the store was refused");
+    builder.set_min_proto_version(Some(version)).expect("the minimum was refused");
+    builder.set_max_proto_version(Some(version)).expect("the maximum was refused");
+
+    // A TLS 1.3 client learns resumable sessions only from the tickets that
+    // follow the handshake, which BoringSSL hands to this callback.
+    let issued: std::sync::Arc<std::sync::Mutex<Option<boring::ssl::SslSession>>> = std::sync::Arc::default();
+    let keep = issued.clone();
+    builder.set_session_cache_mode(boring::ssl::SslSessionCacheMode::CLIENT);
+    builder.set_new_session_callback(move |_, session| {
+        *keep.lock().expect("poisoned") = Some(session);
+    });
+    let connector = builder.build();
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+    runtime.block_on(async move {
+        let mut ports = Vec::new();
+        for acceptor in [first, second] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("no listener");
+            ports.push(listener.local_addr().expect("no address").port());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("no connection");
+                let mut stream = tokio_boring::accept(&acceptor, stream).await.expect("the handshake failed");
+                stream.write_all(b"x").await.expect("the octet did not go out");
+                let mut rest = [0u8; 1];
+                let _ = stream.read(&mut rest).await;
+            });
+        }
+
+        let transport = tokio::net::TcpStream::connect(("127.0.0.1", ports[0])).await.expect("no connection");
+        let config = connector.configure().expect("no configuration");
+        let mut stream = tokio_boring::connect(config, "localhost", transport).await.expect("the first handshake failed");
+        let mut octet = [0u8; 1];
+        stream.read_exact(&mut octet).await.expect("the octet did not arrive");
+        let session = issued.lock().expect("poisoned").take().expect("no session was issued");
+        drop(stream);
+
+        let transport = tokio::net::TcpStream::connect(("127.0.0.1", ports[1])).await.expect("no connection");
+        let mut config = connector.configure().expect("no configuration");
+        unsafe { config.set_session(&session) }.expect("the session was refused");
+        let stream = tokio_boring::connect(config, "localhost", transport).await.expect("the second handshake failed");
+        stream.ssl().session_reused()
+    })
+}
+
+/// Two contexts sharing [`tls::TicketKeys`] open each other's tickets — which
+/// is what lets a client resume on whichever worker `SO_REUSEPORT` sends it
+/// to — over TLS 1.3 and TLS 1.2 alike (RFC 8446 §2.2, RFC 5077).
+#[test]
+fn contexts_sharing_ticket_keys_resume_each_others_sessions() {
+    let issued = issue("localhost");
+    let identity = Identity::new(vec![issued.certificate_der.clone()], issued.key_der.clone());
+    let config = tls::TLSConfig::default();
+    let keys = tls::TicketKeys::new(0.0);
+
+    for version in [boring::ssl::SslVersion::TLS1_3, boring::ssl::SslVersion::TLS1_2] {
+        let first = config.server(&identity, &[Version::V1_1], None, Some(&keys)).expect("no context");
+        let second = config.server(&identity, &[Version::V1_1], None, Some(&keys)).expect("no context");
+        assert!(resumes(first, second, version, &issued.certificate_der), "a ticket from one context must resume on another sharing its keys ({version:?})");
+    }
+}
+
+/// The converse, which is the defect shared keys fix: two contexts with keys
+/// of their own cannot open each other's tickets.
+#[test]
+fn contexts_with_keys_of_their_own_do_not_resume_each_others_sessions() {
+    let issued = issue("localhost");
+    let identity = Identity::new(vec![issued.certificate_der.clone()], issued.key_der.clone());
+    let config = tls::TLSConfig::default();
+
+    let first = config.server(&identity, &[Version::V1_1], None, Some(&tls::TicketKeys::new(0.0))).expect("no context");
+    let second = config.server(&identity, &[Version::V1_1], None, Some(&tls::TicketKeys::new(0.0))).expect("no context");
+    assert!(!resumes(first, second, boring::ssl::SslVersion::TLS1_3, &issued.certificate_der), "keys that differ must not open each other's tickets");
+}
+
+/// A key seals new tickets for one rotation period and opens them for one
+/// more, then is gone — BoringSSL's scheme for its own keys.
+#[test]
+fn ticket_keys_rotate_and_expire() {
+    let rotation = std::time::Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    let mut keyring = tls::TicketKeyring::default();
+
+    keyring.rotate(start, rotation);
+    let first = keyring.current.as_ref().expect("no key was made").name;
+    assert!(keyring.previous.is_none());
+
+    keyring.rotate(start + std::time::Duration::from_secs(9), rotation);
+    assert_eq!(keyring.current.as_ref().expect("no key").name, first, "a key is kept for its whole period");
+
+    keyring.rotate(start + rotation, rotation);
+    let second = keyring.current.as_ref().expect("no key").name;
+    assert_ne!(second, first, "a key is replaced once its period is over");
+    assert_eq!(keyring.previous.as_ref().expect("the old key must still open tickets").name, first);
+
+    keyring.rotate(start + rotation * 2, rotation);
+    assert!(keyring.previous.as_ref().is_none_or(|key| key.name != first), "a key is gone after two periods");
+}
+
+/// Zero, negative and non-finite periods take the default, rather than a key
+/// that is never rotated or one replaced on every handshake.
+#[test]
+fn an_unusable_ticket_rotation_takes_the_default() {
+    let default = std::time::Duration::from_secs_f64(tls::TicketKeys::ROTATION);
+    assert_eq!(tls::TicketKeys::ROTATION, 48.0 * 60.0 * 60.0, "BoringSSL rotates its own keys every 48 hours");
+
+    for period in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(tls::TicketKeys::new(period).rotation(), default, "{period}");
+    }
+    assert_eq!(tls::TicketKeys::new(60.0).rotation(), std::time::Duration::from_secs(60));
+}
+
+/// Raising the minimum to TLS 1.3 refuses a client that can only offer
+/// TLS 1.2, and still serves one that offers TLS 1.3.
+#[test]
+fn a_minimum_of_tls_1_3_refuses_tls_1_2() {
+    let issued = issue("localhost");
+    let identity = Identity::new(vec![issued.certificate_der.clone()], issued.key_der.clone());
+    let config = tls::TLSConfig { minimum_version: tls::TLSVersion::V1_3, ..tls::TLSConfig::default() };
+
+    let server = Server::new(ServerConfig { versions: vec![Version::V1_1], identity: Some(identity), tls: config, ..ServerConfig::default() });
+    let cluster = server.run(Echo, &[Port::TCP(0)], 1).expect("the port did not open");
+    let port = cluster.address().expect("no address").port();
+
+    let old = raw_handshake(port, &issued.certificate_der, |builder| {
+        builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_2)).expect("the maximum was refused");
+    });
+    assert!(old.is_err(), "TLS 1.2 must be refused under a TLS 1.3 minimum");
+
+    let new = raw_handshake(port, &issued.certificate_der, |_| {});
+    assert!(new.is_ok(), "TLS 1.3 must still be served: {new:?}");
+
+    cluster.close(Some(1.0));
+}
+
+/// RFC 8996: a minimum below TLS 1.2 is never honoured, and a code that names
+/// no known version is refused rather than taken for some other floor.
+#[test]
+fn a_minimum_below_tls_1_2_or_unknown_is_refused() {
+    let issued = issue("localhost");
+    let identity = Identity::new(vec![issued.certificate_der.clone()], issued.key_der.clone());
+
+    for code in [0x0300, 0x0301, 0x0302, 0x0305, 0x7f1c] {
+        let config = tls::TLSConfig { minimum_version: tls::TLSVersion(code), ..tls::TLSConfig::default() };
+        assert!(config.server(&identity, &[Version::V1_1], None, None).is_err(), "0x{code:04x} must be refused");
+        assert!(config.client(&[], &[Version::V1_1]).is_err(), "0x{code:04x} must be refused");
+    }
+
+    assert_eq!(tls::TLSConfig::default().minimum_version, tls::TLSVersion::V1_2);
+}
+
+/// A trust store is built once and shared by every QUIC context built from
+/// it; each context still verifies against it.
+#[test]
+fn one_trust_store_serves_many_quic_contexts() {
+    let issued = issue("localhost");
+    let store = tls::TLSConfig::trust_store(std::slice::from_ref(&issued.certificate_der)).expect("the store did not build");
+    let config = tls::TLSConfig::default();
+
+    for _ in 0..3 {
+        assert!(config.quic_client(&store).is_ok());
+    }
+
+    assert!(tls::TLSConfig::trust_store(&[b"not a certificate".to_vec()]).is_err());
 }

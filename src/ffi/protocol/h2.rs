@@ -218,6 +218,23 @@ impl Kind {
     }
 }
 
+impl Frame {
+    /// `frame` as a handle, or null when a payload of `payload_len` octets is
+    /// too long for a frame header to state.
+    ///
+    /// A frame header has 24 bits for the payload length. A longer payload
+    /// would have its length cut down to the low 24 bits on the wire, and the
+    /// octets past that point would be read by the peer as the frames that
+    /// follow, so every constructor here refuses one instead.
+    pub fn boxed(payload_len: usize, frame: impl FnOnce() -> Frame) -> *mut Frame {
+        if payload_len > Settings::MAXIMUM_FRAME_SIZE as usize {
+            return std::ptr::null_mut();
+        }
+
+        Box::into_raw(Box::new(frame()))
+    }
+}
+
 /// Whether a wire number names a frame this library knows.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h2_frame_type_known(code: u8) -> bool {
@@ -227,12 +244,15 @@ pub extern "C" fn soyokaze_h2_frame_type_known(code: u8) -> bool {
 /// Whether a frame kind belongs on a stream.
 ///
 /// `1` for a frame that must name one, `0` for one that must not, and `-1` for
-/// the two that may go either way.
+/// the two that may go either way, and for a number that names no kind.
+///
+/// `kind` is taken as its number rather than as a [`Kind`]: a C caller can
+/// pass any number, and a Rust enum holding a value it has no variant for is
+/// undefined behaviour.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_h2_frame_type_streamed(kind: Kind) -> i32 {
-    let kind = match FrameType::from_code(kind as u8) {
-        Some(kind) => kind,
-        None => return -1,
+pub extern "C" fn soyokaze_h2_frame_type_streamed(kind: i32) -> i32 {
+    let Some(kind) = Kind::parse(kind) else {
+        return -1;
     };
 
     match kind.streamed() {
@@ -252,12 +272,24 @@ pub extern "C" fn soyokaze_h2_frame_type_streamed(kind: Kind) -> i32 {
 pub struct Header {
     /// How long the payload is.
     pub length: u32,
-    /// Which frame this is.
-    pub kind: Kind,
+    /// Which frame this is, as a [`Kind`] number.
+    ///
+    /// Held as its number rather than as the enum, so that a value naming no
+    /// kind is a header that will not encode rather than a Rust enum holding
+    /// something it has no variant for, which is undefined behaviour.
+    pub kind: i32,
     /// The flags that go with it.
     pub flags: u8,
     /// The stream it names, or zero for the connection as a whole.
     pub stream_id: u64,
+}
+
+impl Kind {
+    /// The frame type a `soyokaze_h2_frame_type_t` number names, or `None`
+    /// when it names none.
+    pub fn parse(code: i32) -> Option<FrameType> {
+        u8::try_from(code).ok().and_then(FrameType::from_code)
+    }
 }
 
 /// How many octets a frame header is.
@@ -267,14 +299,20 @@ pub extern "C" fn soyokaze_h2_header_size() -> usize {
 }
 
 /// Encodes a frame header, owned by the caller. Always nine octets.
+///
+/// Empty when `kind` names no frame type, or when `length` is past the 24
+/// bits the wire has for it.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h2_header_encode(header: Header) -> Buffer {
-    let header = FrameHeader {
-        length: header.length,
-        kind: FrameType::from_code(header.kind as u8).unwrap_or(FrameType::Data),
-        flags: header.flags,
-        stream_id: StreamID(header.stream_id),
+    let Some(kind) = Kind::parse(header.kind) else {
+        return Buffer::EMPTY;
     };
+
+    if header.length > Settings::MAXIMUM_FRAME_SIZE {
+        return Buffer::EMPTY;
+    }
+
+    let header = FrameHeader { length: header.length, kind, flags: header.flags, stream_id: StreamID(header.stream_id) };
 
     Buffer::new(header.encode().to_vec())
 }
@@ -314,7 +352,7 @@ pub unsafe extern "C" fn soyokaze_h2_header_decode(data: *const u8, data_len: us
         unsafe {
             *out = Header {
                 length: header.length,
-                kind: Kind::build(header.kind),
+                kind: Kind::build(header.kind) as i32,
                 flags: header.flags,
                 stream_id: header.stream_id.0,
             }
@@ -326,24 +364,28 @@ pub unsafe extern "C" fn soyokaze_h2_header_decode(data: *const u8, data_len: us
 
 /// Builds a `DATA` frame.
 ///
+/// Null when `data_len` is past what a frame can carry.
+///
 /// # Safety
 ///
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_data(stream_id: u64, end_stream: bool, data: *const u8, data_len: usize) -> *mut Frame {
-    let data = Bytes::copy_from_slice(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default());
-    Box::into_raw(Box::new(Frame::Data { stream_id: StreamID(stream_id), end_stream, data }))
+    let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
+    Frame::boxed(data.len(), || Frame::Data { stream_id: StreamID(stream_id), end_stream, data: Bytes::copy_from_slice(data) })
 }
 
 /// Builds a `HEADERS` frame.
+///
+/// Null when `block_len` is past what a frame can carry.
 ///
 /// # Safety
 ///
 /// `block` must either be null or point to `block_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_headers(stream_id: u64, end_stream: bool, end_headers: bool, block: *const u8, block_len: usize) -> *mut Frame {
-    let block = Bytes::copy_from_slice(unsafe { Slice::borrow(block, block_len) }.unwrap_or_default());
-    Box::into_raw(Box::new(Frame::Headers { stream_id: StreamID(stream_id), end_stream, end_headers, block }))
+    let block = unsafe { Slice::borrow(block, block_len) }.unwrap_or_default();
+    Frame::boxed(block.len(), || Frame::Headers { stream_id: StreamID(stream_id), end_stream, end_headers, block: Bytes::copy_from_slice(block) })
 }
 
 /// Builds a `PRIORITY` frame.
@@ -361,23 +403,25 @@ pub extern "C" fn soyokaze_h2_frame_rst_stream(stream_id: u64, error_code: u32) 
 /// Builds a `SETTINGS` frame.
 ///
 /// `params` is one identifier and value pair per two words, in the order they
-/// are to be sent. An `ack` frame carries none.
+/// are to be sent. An `ack` frame carries none. A null `params` carries none
+/// whatever `count` says.
+///
+/// Null when `count` pairs are past what a frame can carry.
 ///
 /// # Safety
 ///
 /// `params` must either be null or point to `count` readable pairs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_settings(ack: bool, params: *const Parameter, count: usize) -> *mut Frame {
-    let mut settings = Vec::with_capacity(count);
+    let count = if params.is_null() { 0 } else { count };
 
-    if !params.is_null() {
-        for index in 0..count {
-            let parameter = unsafe { *params.add(index) };
-            settings.push((parameter.id, parameter.value));
-        }
+    if count > Settings::MAXIMUM_FRAME_SIZE as usize / 6 {
+        return std::ptr::null_mut();
     }
 
-    Box::into_raw(Box::new(Frame::Settings { ack, params: settings }))
+    let params: &[Parameter] = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(params, count) } };
+
+    Frame::boxed(params.len() * 6, || Frame::Settings { ack, params: params.iter().map(|parameter| (parameter.id, parameter.value)).collect() })
 }
 
 /// One settings parameter: an identifier and the value it is being set to.
@@ -392,13 +436,15 @@ pub struct Parameter {
 
 /// Builds a `PUSH_PROMISE` frame.
 ///
+/// Null when `block_len` is past what a frame can carry.
+///
 /// # Safety
 ///
 /// `block` must either be null or point to `block_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_push_promise(stream_id: u64, promised_stream_id: u64, block: *const u8, block_len: usize) -> *mut Frame {
-    let block = Bytes::copy_from_slice(unsafe { Slice::borrow(block, block_len) }.unwrap_or_default());
-    Box::into_raw(Box::new(Frame::PushPromise { stream_id: StreamID(stream_id), promised_stream_id: StreamID(promised_stream_id), block }))
+    let block = unsafe { Slice::borrow(block, block_len) }.unwrap_or_default();
+    Frame::boxed(block.len().saturating_add(4), || Frame::PushPromise { stream_id: StreamID(stream_id), promised_stream_id: StreamID(promised_stream_id), block: Bytes::copy_from_slice(block) })
 }
 
 /// Builds a `PING` frame.
@@ -423,14 +469,16 @@ pub unsafe extern "C" fn soyokaze_h2_frame_ping(ack: bool, payload: *const u8) -
 
 /// Builds a `GOAWAY` frame.
 ///
+/// Null when `debug_data_len` is past what a frame can carry.
+///
 /// # Safety
 ///
 /// `debug_data` must either be null or point to `debug_data_len` readable
 /// octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_goaway(last_stream_id: u64, error_code: u32, debug_data: *const u8, debug_data_len: usize) -> *mut Frame {
-    let debug_data = unsafe { Slice::borrow(debug_data, debug_data_len) }.unwrap_or_default().to_vec();
-    Box::into_raw(Box::new(Frame::GoAway { last_stream_id: StreamID(last_stream_id), error_code, debug_data }))
+    let debug_data = unsafe { Slice::borrow(debug_data, debug_data_len) }.unwrap_or_default();
+    Frame::boxed(debug_data.len().saturating_add(8), || Frame::GoAway { last_stream_id: StreamID(last_stream_id), error_code, debug_data: debug_data.to_vec() })
 }
 
 /// Builds a `WINDOW_UPDATE` frame.
@@ -441,13 +489,15 @@ pub extern "C" fn soyokaze_h2_frame_window_update(stream_id: u64, increment: u32
 
 /// Builds a `CONTINUATION` frame.
 ///
+/// Null when `block_len` is past what a frame can carry.
+///
 /// # Safety
 ///
 /// `block` must either be null or point to `block_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_continuation(stream_id: u64, end_headers: bool, block: *const u8, block_len: usize) -> *mut Frame {
-    let block = Bytes::copy_from_slice(unsafe { Slice::borrow(block, block_len) }.unwrap_or_default());
-    Box::into_raw(Box::new(Frame::Continuation { stream_id: StreamID(stream_id), end_headers, block }))
+    let block = unsafe { Slice::borrow(block, block_len) }.unwrap_or_default();
+    Frame::boxed(block.len(), || Frame::Continuation { stream_id: StreamID(stream_id), end_headers, block: Bytes::copy_from_slice(block) })
 }
 
 /// Releases a frame.

@@ -22,6 +22,22 @@
  *    anything, and answers as it would for an absent argument: false, zero,
  *    an absent slice, an empty buffer, NULL, or SOYOKAZE_INVALID, whichever
  *    the return type can say. Nothing is ever taken for a value it is not.
+ *  - A call that takes a handle through a non-const pointer may change it, so
+ *    it must not run alongside any other call on the same handle; calls that
+ *    take it through a const pointer may run together. Freeing a handle while
+ *    a call on it is still running is a use after free. The one exception is
+ *    an `_interrupt` call, which may be made from any thread while another
+ *    call on the same handle is running, to make that call give up.
+ *  - A configuration struct (soyokaze_tls_config_t, soyokaze_client_config_t,
+ *    soyokaze_server_config_t, ...) may grow fields at its end between
+ *    releases, which changes its size: rebuild against the header that
+ *    matches the library. Start from the matching `_default()` call rather
+ *    than a struct literal, so new fields hold their defaults; a field added
+ *    later is chosen so that zero also takes its default.
+ *  - A field may also be widened in place, which moves every field after it:
+ *    `ws_max_fragments` in soyokaze_limits_t and soyokaze_websocket_limits_t
+ *    went from uint16_t to uint32_t, so a message may be allowed more than
+ *    65535 fragments. Code built against an older header must be rebuilt.
  */
 
 #ifndef SOYOKAZE_H
@@ -182,6 +198,8 @@ typedef struct {
 
     uint64_t max_requests_per_connection; /* served per connection lifetime; zero serves forever */
     double qpack_block_timeout;
+    double qpack_feedback_delay;          /* seconds QPACK decoder feedback waits to be batched; zero sends at once */
+    double qpack_feedback_timeout;        /* longest seconds QPACK decoder feedback is held without stream data to carry it */
     uint32_t max_peer_uni_streams;
     uint32_t max_outstanding_sections;
     uint32_t max_blocked_streams;
@@ -189,7 +207,7 @@ typedef struct {
     uint32_t command_backlog;
 
     double ws_linger_timeout;
-    uint16_t ws_max_fragments;
+    uint32_t ws_max_fragments;
 
     uint32_t max_cookies;
     uint16_t max_cookies_per_domain;
@@ -214,6 +232,7 @@ typedef struct soyokaze_websocket soyokaze_websocket_t;
 typedef struct soyokaze_server soyokaze_server_t;
 typedef struct soyokaze_server_handle soyokaze_server_handle_t;
 typedef struct soyokaze_cluster soyokaze_cluster_t;
+typedef struct soyokaze_callback_count soyokaze_callback_count_t;
 typedef struct soyokaze_gate soyokaze_gate_t;
 typedef struct soyokaze_permit soyokaze_permit_t;
 typedef struct soyokaze_raw_socket soyokaze_raw_socket_t;
@@ -277,7 +296,10 @@ soyokaze_error_t *soyokaze_error_on_stream(soyokaze_error_t *error, uint64_t str
 soyokaze_transport_kind_t soyokaze_port_transport(const soyokaze_port_t *port);
 bool soyokaze_port_carries(const soyokaze_port_t *port, soyokaze_version_t version);
 /* Writes at most `count` versions through `out` and returns how many there
- * were; a NULL `out` counts without writing. */
+ * were; a NULL `out` counts without writing. Every array of versions taken
+ * here and below is read entry by entry, and one holding a number that names
+ * no version is refused as a whole: 0 here, empty or absent from the ALPN
+ * calls, SOYOKAZE_INVALID from the negotiations. */
 size_t soyokaze_port_offers(const soyokaze_port_t *port,
                             const soyokaze_version_t *versions, size_t count,
                             soyokaze_version_t *out);
@@ -348,7 +370,8 @@ soyokaze_slice_t soyokaze_headers_get_all(const soyokaze_headers_t *headers,
 bool soyokaze_headers_append(soyokaze_headers_t *headers,
                              const uint8_t *name, size_t name_len,
                              const uint8_t *value, size_t value_len);
-/* The name must already be lowercase, or no lookup will ever find it. */
+/* The name must already be lowercase; one carrying an uppercase ASCII letter
+ * is refused, since no lookup would ever find it. */
 bool soyokaze_headers_append_lowercase(soyokaze_headers_t *headers,
                                        const uint8_t *name, size_t name_len,
                                        const uint8_t *value, size_t value_len);
@@ -575,6 +598,10 @@ bool soyokaze_cookiejar_learn(const soyokaze_cookiejar_t *jar, const soyokaze_ur
                               const soyokaze_slice_t *values, size_t value_count);
 soyokaze_buffer_t soyokaze_cookiejar_cookie(const soyokaze_cookiejar_t *jar, const soyokaze_url_t *url);
 void soyokaze_cookiejar_prune(const soyokaze_cookiejar_t *jar);
+/* Reads a Public Suffix List in its own text format and refuses `Domain`
+ * attributes it names (RFC 6265 §5.3 step 5). No list is bundled. */
+bool soyokaze_cookiejar_set_public_suffixes(const soyokaze_cookiejar_t *jar, const uint8_t *text, size_t text_len);
+bool soyokaze_cookiejar_is_public_suffix(const soyokaze_cookiejar_t *jar, const uint8_t *domain, size_t domain_len);
 
 /* A stored cookie, as a jar holds it. The text points into a buffer handed
  * back through `storage`, which the caller frees once it is done with the
@@ -649,6 +676,10 @@ typedef struct {
     bool session_tickets;
     bool early_data;
     bool certificate_compression;          /* RFC 8879 zlib */
+    /* The oldest TLS version to negotiate, as its wire code: 0x0303 is
+     * TLS 1.2, 0x0304 TLS 1.3. 0 takes the default, TLS 1.2; anything older
+     * or unknown makes building a context fail. Added after 0.6.3. */
+    uint16_t minimum_version;
 } soyokaze_tls_config_t;
 
 soyokaze_tls_config_t soyokaze_tls_config_default(void);
@@ -736,7 +767,8 @@ const soyokaze_version_t *soyokaze_versions(void);
 /* The server's admission control. A server builds its own from its limits, so
  * nothing here needs calling for an ordinary server; it is for a caller that
  * admits connections itself, and for reading what a running gate is doing.
- * An admitted connection holds a permit until it is freed. */
+ * An admitted connection holds a permit until it is freed. A NULL `rates`
+ * carries none, whatever `rate_count` says. */
 soyokaze_gate_t *soyokaze_gate_new(uint32_t max_connections, uint32_t max_connections_per_ip,
                                    const soyokaze_rate_t *rates, size_t rate_count,
                                    size_t max_connection_history);
@@ -791,8 +823,14 @@ typedef struct {
     const soyokaze_tls_config_t *tls; /* NULL takes every default */
     const soyokaze_ech_entry_t *ech;
     size_t ech_count;
+    /* Added after 0.6.3; zero keeps the default unless said otherwise. */
+    uint32_t max_informational_responses; /* 1xx responses read past; 0 takes 8 */
+    double request_timeout;               /* seconds for a whole request; 0 waits forever */
+    double connection_attempt_delay;      /* RFC 8305 seconds before trying the next address; 0 takes 0.25 */
 } soyokaze_client_config_t;
 
+/* What a NULL config stands for; adjust it and pass it back. */
+soyokaze_client_config_t soyokaze_client_config_default(void);
 soyokaze_client_t *soyokaze_client_new(const soyokaze_client_config_t *config);
 void soyokaze_client_free(soyokaze_client_t *client);
 
@@ -887,6 +925,11 @@ soyokaze_status_t soyokaze_connection_open_websocket(soyokaze_runtime_t *runtime
                                                      soyokaze_websocket_t **out,
                                                      soyokaze_error_t **error);
 void soyokaze_connection_close(soyokaze_runtime_t *runtime, soyokaze_connection_t *connection);
+/* The one call that may run alongside another on the same connection, from
+ * any thread. The send, receive, request or WebSocket handshake waiting on it
+ * returns SOYOKAZE_CLOSED, and so does every later one; the connection is then
+ * fit only to be closed and freed — and not freed until that call returns. */
+void soyokaze_connection_interrupt(const soyokaze_connection_t *connection);
 void soyokaze_connection_free(soyokaze_connection_t *connection);
 
 /* --------------------------------------------------------------- websocket */
@@ -894,7 +937,16 @@ void soyokaze_connection_free(soyokaze_connection_t *connection);
 /* Opcodes and close codes cross as their wire numbers: opcodes 0x0
  * continuation, 0x1 text, 0x2 binary, 0x8 close, 0x9 ping, 0xa pong; close
  * codes 1000-1011 as defined. These calls take no runtime — the socket
- * carries its own, so they may be made from a server callback. */
+ * carries its own, so they may be made from a server callback.
+ *
+ * A socket is full duplex: a send (or send_message) may run on one thread
+ * while a receive (or receive_message) waits on another, and the receive
+ * keeps answering pings and echoing a close meanwhile. Two sends, or two
+ * receives, wait for each other; frames never interleave on the wire.
+ * role, closing, id and limits may be read while either runs. close sends
+ * its frame once a send in flight is done and waits up to the linger
+ * timeout for the answer, which a receive running meanwhile returns as
+ * opcode 0x8. Only free must have the socket to itself. */
 void soyokaze_websocket_free(soyokaze_websocket_t *socket);
 soyokaze_role_t soyokaze_websocket_role(const soyokaze_websocket_t *socket);
 bool soyokaze_websocket_closing(const soyokaze_websocket_t *socket);
@@ -917,6 +969,20 @@ soyokaze_status_t soyokaze_websocket_receive_message(soyokaze_websocket_t *socke
                                                      soyokaze_error_t **error);
 bool soyokaze_websocket_close(soyokaze_websocket_t *socket, uint16_t code,
                               const uint8_t *reason, size_t reason_len);
+/* As soyokaze_connection_interrupt, for one direction of a socket, from any
+ * thread: the send (or receive) waiting returns SOYOKAZE_CLOSED, and so does
+ * every later one in that direction, while the other direction carries on.
+ * A frame given up part-way — a send's, or a pong or close echo a receive
+ * owed — is finished ahead of anything else by the next send or close, so the
+ * peer never reads half a frame. soyokaze_websocket_interrupt does both
+ * directions. send refuses (SOYOKAZE_PROTOCOL) a frame RFC 6455 forbids: a
+ * control frame fragmented or over 125 octets, a close payload with a code
+ * that may not be sent or a reason that is not UTF-8, a whole text message
+ * that is not UTF-8. The
+ * handle must still not be freed until the interrupted call has returned. */
+void soyokaze_websocket_interrupt(const soyokaze_websocket_t *socket);
+void soyokaze_websocket_interrupt_send(const soyokaze_websocket_t *socket);
+void soyokaze_websocket_interrupt_receive(const soyokaze_websocket_t *socket);
 
 /* The framing and the handshake underneath a WebSocket connection, for a
  * caller driving one by hand. The head of a frame, with `masked` standing for
@@ -934,7 +1000,7 @@ typedef struct {
  * soyokaze_limits_t when a connection is built. */
 typedef struct {
     uint64_t max_message_size;
-    uint16_t ws_max_fragments;
+    uint32_t ws_max_fragments;
     double ws_linger_timeout;
     double read_timeout;
     double write_timeout;
@@ -991,6 +1057,15 @@ soyokaze_status_t soyokaze_websocket_verify_connect_response(const soyokaze_mess
 bool soyokaze_websocket_requested(const soyokaze_message_t *request);
 soyokaze_status_t soyokaze_websocket_verify(const soyokaze_message_t *request, soyokaze_error_t **error);
 soyokaze_message_t *soyokaze_websocket_refusal(const soyokaze_message_t *request, soyokaze_version_t version);
+/* Whether a handshake's Origin is one of `origins` (RFC 6454 serialisations
+ * such as "https://example.com", compared ignoring ASCII case). `absent`
+ * decides a handshake carrying none; one carrying more than one is refused.
+ * A server answers a refused origin with soyokaze_websocket_forbidden, a
+ * 403 (RFC 6455 §4.2.2, §10.2). False when the arguments are unusable. */
+bool soyokaze_websocket_origin_allowed(const soyokaze_message_t *request,
+                                       const soyokaze_slice_t *origins, size_t origin_count,
+                                       bool absent);
+soyokaze_message_t *soyokaze_websocket_forbidden(const soyokaze_message_t *request, soyokaze_version_t version);
 bool soyokaze_websocket_token_present(const soyokaze_headers_t *headers,
                                       const uint8_t *name, size_t name_len,
                                       const uint8_t *token, size_t token_len);
@@ -1002,7 +1077,8 @@ soyokaze_websocket_limits_t soyokaze_websocket_limits(const soyokaze_websocket_t
 
 /* Takes ownership of `request` — free it, or return it as the response. The
  * response returned is taken over by the library. NULL answers with a bare
- * 500. Runs on a runtime thread and may block. */
+ * 500. Runs on a runtime thread and may block. soyokaze_server_serve and
+ * soyokaze_server_run refuse a NULL `on_request` with SOYOKAZE_INVALID. */
 typedef soyokaze_message_t *(*soyokaze_on_request_t)(void *context, soyokaze_message_t *request);
 
 /* Takes ownership of `socket` — drive it, then free it with
@@ -1040,8 +1116,16 @@ typedef struct {
     const soyokaze_hsts_policy_t *hsts;
     bool reuseport;
     uint32_t uds_mode;                     /* a unix socket's mode; 0 leaves it to the umask */
+    /* Added after 0.6.3; zero keeps the default. */
+    soyokaze_slice_t address;              /* bind address as text; absent binds every interface */
+    uint8_t ipv6_prefix;                   /* bits naming one IPv6 peer, 1-128; 0 takes 64 */
+    double accept_backoff_initial;         /* seconds; 0 takes 0.01 */
+    double accept_backoff_maximum;         /* seconds; 0 takes 1 */
+    double ticket_rotation;                /* session ticket key period, seconds; 0 takes 48 hours */
 } soyokaze_server_config_t;
 
+/* What a NULL config stands for; adjust it and pass it back. */
+soyokaze_server_config_t soyokaze_server_config_default(void);
 soyokaze_server_t *soyokaze_server_new(const soyokaze_server_config_t *config);
 void soyokaze_server_free(soyokaze_server_t *server);
 
@@ -1078,9 +1162,27 @@ soyokaze_buffer_t soyokaze_raw_socket_address(const soyokaze_raw_socket_t *socke
 uint16_t soyokaze_raw_socket_port(const soyokaze_raw_socket_t *socket);
 soyokaze_status_t soyokaze_raw_socket_share(const soyokaze_raw_socket_t *socket,
                                             soyokaze_raw_socket_t **out, soyokaze_error_t **error);
+/* The socket's file descriptor; -1 for NULL and on Windows, whose sockets
+ * are 64-bit handles rather than descriptors. */
 int32_t soyokaze_raw_socket_descriptor(const soyokaze_raw_socket_t *socket);
 
-/* Consumes `handle`. A negative `timeout` waits as long as it takes. */
+/* How many on_request and on_websocket callbacks, across every server in the
+ * process, are queued or running: each is counted from just before it is
+ * queued until it has returned. */
+size_t soyokaze_server_callbacks_in_flight(void);
+/* The same count for one server: a reference that outlives the handle or
+ * cluster it was taken from, freed with soyokaze_callback_count_free. A close
+ * under a deadline can return while a callback of that server is still
+ * running, so a caller whose callbacks are themselves freeable takes this
+ * before closing and frees them once it reads zero. */
+soyokaze_callback_count_t *soyokaze_server_handle_callbacks(const soyokaze_server_handle_t *handle);
+soyokaze_callback_count_t *soyokaze_cluster_callbacks(const soyokaze_cluster_t *cluster);
+size_t soyokaze_callback_count_in_flight(const soyokaze_callback_count_t *count);
+void soyokaze_callback_count_free(soyokaze_callback_count_t *count);
+/* Consumes `handle`. Every connection is told the server is closing: the
+ * callback handler answers the request in progress (HTTP/1.x with
+ * `Connection: close`) and closes. A negative `timeout` waits as long as it
+ * takes. */
 void soyokaze_server_handle_close(soyokaze_runtime_t *runtime,
                                   soyokaze_server_handle_t *handle,
                                   double timeout);
@@ -1192,6 +1294,7 @@ soyokaze_status_t soyokaze_fields_to_message(const soyokaze_fields_t *fields,
 uint64_t soyokaze_varint_maximum(void);
 size_t soyokaze_varint_max_size(void);
 size_t soyokaze_varint_len(uint64_t value);
+/* Empty for a value past soyokaze_varint_maximum(). */
 soyokaze_buffer_t soyokaze_varint_encode(uint64_t value);
 bool soyokaze_varint_decode(const uint8_t *data, size_t data_len, uint64_t *out, size_t *read);
 soyokaze_status_t soyokaze_varint_only(const uint8_t *payload, size_t payload_len,
@@ -1271,7 +1374,7 @@ soyokaze_status_t soyokaze_h1_field_parse_block(const uint8_t *block, size_t blo
 /* `fields_end` is where the field lines stop and `section_end` where the
  * section as a whole ends, the blank line included. `searched` carries how far
  * a previous call already looked; feed it back so repeated calls stay
- * linear. */
+ * linear. A `searched` past `data_len` starts the search over. */
 bool soyokaze_h1_field_block_end(const uint8_t *data, size_t data_len,
                                  size_t *searched, size_t *fields_end, size_t *section_end);
 soyokaze_buffer_t soyokaze_h1_chunk_encode(const uint8_t *data, size_t data_len);
@@ -1375,14 +1478,19 @@ uint8_t soyokaze_h2_flag_end_headers(void);
 uint8_t soyokaze_h2_flag_padded(void);
 uint8_t soyokaze_h2_flag_priority(void);
 bool soyokaze_h2_frame_type_known(uint8_t code);
-/* 1 for a frame that must name a stream, 0 for one that must not, -1 either. */
+/* 1 for a frame that must name a stream, 0 for one that must not, -1 either,
+ * and -1 for a number that names no kind. */
 int32_t soyokaze_h2_frame_type_streamed(soyokaze_h2_frame_kind_t kind);
 size_t soyokaze_h2_header_size(void);
+/* Empty when `kind` names no frame type or `length` does not fit 24 bits. */
 soyokaze_buffer_t soyokaze_h2_header_encode(soyokaze_h2_frame_header_t header);
 /* `length` is written even for a frame kind this library does not know, so a
  * caller can skip past one it cannot read. */
 bool soyokaze_h2_header_decode(const uint8_t *data, size_t data_len,
                                soyokaze_h2_frame_header_t *out, uint32_t *length);
+/* Each constructor returns NULL for a payload longer than the 24-bit frame
+ * length can state (16777215 octets): it would be cut short on the wire and
+ * the rest read as further frames. A NULL `params` carries no settings. */
 soyokaze_h2_frame_t *soyokaze_h2_frame_data(uint64_t stream_id, bool end_stream,
                                             const uint8_t *data, size_t data_len);
 soyokaze_h2_frame_t *soyokaze_h2_frame_headers(uint64_t stream_id, bool end_stream, bool end_headers,
@@ -1453,6 +1561,8 @@ typedef struct {
     uint64_t max_requests_per_connection;
     uint64_t max_encoder_table_size;
     double qpack_block_timeout;
+    double qpack_feedback_delay;
+    double qpack_feedback_timeout;
     uint32_t max_peer_uni_streams;
     uint32_t max_outstanding_sections;
     uint32_t max_blocked_streams;
@@ -1496,7 +1606,8 @@ typedef struct {
 
 soyokaze_h3_limits_t soyokaze_h3_limits_default(void);
 soyokaze_h3_limits_t soyokaze_h3_limits_of(const soyokaze_limits_t *limits);
-/* -1 for a request stream, which is bidirectional and announces nothing. */
+/* -1 for a request stream, which is bidirectional and announces nothing, and
+ * for a number that names no kind. */
 int64_t soyokaze_h3_stream_kind_code(soyokaze_h3_stream_kind_t kind);
 int32_t soyokaze_h3_stream_kind_from_code(uint64_t code);
 bool soyokaze_h3_frame_type_known(uint64_t code);
@@ -1504,6 +1615,9 @@ size_t soyokaze_h3_reserved_frame_count(void);
 int64_t soyokaze_h3_reserved_frame(size_t index);
 soyokaze_h3_frame_t *soyokaze_h3_frame_data(const uint8_t *data, size_t data_len);
 soyokaze_h3_frame_t *soyokaze_h3_frame_headers(const uint8_t *block, size_t block_len);
+/* The constructors that carry numbers return NULL for one past
+ * soyokaze_varint_maximum(), which no variable-length integer holds. A NULL
+ * `params` carries no settings. */
 soyokaze_h3_frame_t *soyokaze_h3_frame_cancel_push(uint64_t push_id);
 soyokaze_h3_frame_t *soyokaze_h3_frame_settings(const soyokaze_h3_parameter_t *params, size_t count);
 soyokaze_h3_frame_t *soyokaze_h3_frame_push_promise(uint64_t push_id, const uint8_t *block, size_t block_len);
@@ -1567,6 +1681,7 @@ size_t soyokaze_scan_lanes(void);
 uint64_t soyokaze_scan_low(void);
 uint64_t soyokaze_scan_high(void);
 uint64_t soyokaze_scan_holds_zero(uint64_t word);
+/* `bound` must be at most 0x80; above that nothing is marked. */
 uint64_t soyokaze_scan_holds_less(uint64_t word, uint64_t bound);
 uint64_t soyokaze_scan_marks_zero(uint64_t word);
 uint64_t soyokaze_scan_word_at(const uint8_t *data, size_t data_len, size_t offset);
@@ -1767,6 +1882,10 @@ void soyokaze_fields_free(soyokaze_fields_t *fields);
 size_t soyokaze_fields_count(const soyokaze_fields_t *fields);
 soyokaze_slice_t soyokaze_fields_name(const soyokaze_fields_t *fields, size_t index);
 soyokaze_slice_t soyokaze_fields_value(const soyokaze_fields_t *fields, size_t index);
+/* Whether a field arrived, or is to leave, in a never-indexed representation
+ * (RFC 7541 §6.2.3, RFC 9204 §4.5.4). The *_encode_fields calls honour it. */
+bool soyokaze_fields_never_indexed(const soyokaze_fields_t *fields, size_t index);
+bool soyokaze_fields_set_never_indexed(soyokaze_fields_t *fields, size_t index, bool never_indexed);
 
 /* The prefixed integer and the string literal both formats are built out of. */
 uint64_t soyokaze_integer_limit(uint8_t prefix_bits);
@@ -1830,6 +1949,9 @@ bool soyokaze_hpack_encoder_reference(const soyokaze_hpack_encoder_t *encoder,
                                       size_t *out, bool *exact);
 soyokaze_buffer_t soyokaze_hpack_encode(soyokaze_hpack_encoder_t *encoder,
                                         const soyokaze_field_t *fields, size_t field_count);
+/* As soyokaze_hpack_encode, over a fields handle that keeps never-indexed marks. */
+soyokaze_buffer_t soyokaze_hpack_encode_fields(soyokaze_hpack_encoder_t *encoder,
+                                               const soyokaze_fields_t *fields);
 soyokaze_buffer_t soyokaze_hpack_encode_field(soyokaze_hpack_encoder_t *encoder,
                                               const uint8_t *name, size_t name_len,
                                               const uint8_t *value, size_t value_len);
@@ -1958,7 +2080,9 @@ bool soyokaze_qpack_encoder_reference(const soyokaze_qpack_encoder_t *encoder,
                                       const uint8_t *name, size_t name_len,
                                       const uint8_t *value, size_t value_len,
                                       bool *from_static, uint64_t *out, bool *exact);
-/* Consumes every instruction in `instructions`. */
+/* Consumes every instruction in `instructions` when it returns true. A NULL
+ * entry anywhere refuses the call before anything is consumed, so on false
+ * every instruction still belongs to the caller. */
 bool soyokaze_qpack_encoder_queue(soyokaze_qpack_encoder_t *encoder,
                                   soyokaze_qpack_encoder_instruction_t **instructions, size_t count);
 soyokaze_slice_t soyokaze_qpack_encoder_stream(const soyokaze_qpack_encoder_t *encoder);
@@ -1968,10 +2092,15 @@ bool soyokaze_qpack_encoder_reclaim_stream(soyokaze_qpack_encoder_t *encoder, so
 bool soyokaze_qpack_encode(soyokaze_qpack_encoder_t *encoder, uint64_t stream_id,
                            const soyokaze_field_t *fields, size_t field_count,
                            soyokaze_buffer_t *block, soyokaze_buffer_t *instructions);
+/* As soyokaze_qpack_encode, over a fields handle that keeps never-indexed marks. */
+bool soyokaze_qpack_encode_fields(soyokaze_qpack_encoder_t *encoder, uint64_t stream_id,
+                                  const soyokaze_fields_t *fields,
+                                  soyokaze_buffer_t *block, soyokaze_buffer_t *instructions);
 soyokaze_status_t soyokaze_qpack_encoder_on_decoder_instructions(soyokaze_qpack_encoder_t *encoder,
                                                                  const uint8_t *data, size_t data_len,
                                                                  soyokaze_error_t **error);
 /* Consumes `instruction`. */
+/* false also when the instruction breaks RFC 9204 §4.4 (a QPACK_DECODER_STREAM_ERROR). */
 bool soyokaze_qpack_encoder_on_decoder_instruction(soyokaze_qpack_encoder_t *encoder,
                                                    soyokaze_qpack_decoder_instruction_t *instruction);
 bool soyokaze_qpack_encoder_cancel(soyokaze_qpack_encoder_t *encoder, uint64_t stream_id);
@@ -1993,7 +2122,9 @@ bool soyokaze_qpack_decoder_resolve(const soyokaze_qpack_decoder_t *decoder, boo
                                     soyokaze_buffer_t *name, soyokaze_buffer_t *value);
 soyokaze_buffer_t soyokaze_qpack_decoder_resolve_name(const soyokaze_qpack_decoder_t *decoder, bool from_static,
                                                       uint64_t base, uint64_t index);
-/* Consumes every instruction in `instructions`. */
+/* Consumes every instruction in `instructions` when it returns true. A NULL
+ * entry anywhere refuses the call before anything is consumed, so on false
+ * every instruction still belongs to the caller. */
 bool soyokaze_qpack_decoder_queue(soyokaze_qpack_decoder_t *decoder,
                                   soyokaze_qpack_decoder_instruction_t **instructions, size_t count);
 soyokaze_slice_t soyokaze_qpack_decoder_stream(const soyokaze_qpack_decoder_t *decoder);

@@ -3,28 +3,23 @@ HTTP/1/2/3 Library Crate
 
 ## Overview
 
-An HTTP/1/2/3 implementation written in Rust.
+An HTTP/1.1, HTTP/2 and HTTP/3 implementation written in Rust, usable from Rust,
+C and Python.
 
-It uses [`boring`](https://github.com/cloudflare/boring/) for TLS processing and [`quiche`](https://github.com/cloudflare/quiche/) for QUIC processing.
+- One `Message` type and one `Connection` trait across every version, so code
+  written once works over HTTP/1.1, HTTP/2 and HTTP/3.
+- Client and server, WebSocket over all three versions, cookies, HSTS, and
+  zstd/Brotli/gzip/deflate content codings.
+- TLS through [`boring`](https://github.com/cloudflare/boring/) (BoringSSL),
+  with ECH, and QUIC through [`quiche`](https://github.com/cloudflare/quiche/).
+- Hardened against request smuggling, HTTP/2 and HTTP/3 flood attacks and
+  other known attack classes; passes h2spec and the Autobahn WebSocket suite.
 
 ## Requirements
 
-### soyokaze.rs
-
 - Linux / macOS (x86_64, AArch64)
-- Rust 1.88+ (including dependencies, The crate itself is 1.85+)
-- CMake and C/C++ Toolchain (for building BoringSSL)
-
-### soyokaze.h (libsoyokaze)
-
-- Linux / macOS (x86_64, AArch64)
-- Rust 1.88+ (including dependencies, The crate itself is 1.85+)
-- CMake and C/C++ Toolchain
-
-### soyokaze.py
-
-- Linux / macOS (x86_64, AArch64)
-- Python 3.10+
+- Rust crate and C library: Rust 1.88+, CMake and a C/C++ toolchain (for building BoringSSL)
+- Python package: Python 3.10+
 
 ## Installation
 
@@ -36,48 +31,28 @@ cargo add soyokaze
 uv add soyokaze
 ```
 
-## Development
+## Usage
 
-### soyokaze.rs
-
-```bash
-cargo test
+```rust
+let client = soyokaze::Client::default();
+let response = client.get("https://example.com/").await?;
 ```
 
-```bash
-cargo bench
+```rust
+struct Hello;
+impl soyokaze::Handler for Hello {}
+
+let server = soyokaze::Server::default();
+let handle = server.serve(Hello, &[soyokaze::Port::TCP(8080)]).await?;
 ```
 
-```bash
-cargo +nightly fuzz run everything
-```
-
-### soyokaze.h
-
-```bash
-cargo build --lib
-cc -std=c11 -Iinclude tests/ffi.c -Ltarget/debug -lsoyokaze -o ffi-test
-LD_LIBRARY_PATH=target/debug ./ffi-test  # DYLD_LIBRARY_PATH=target/debug on macOS
-```
-
-Against the static library, which is how the release profile is exercised:
-
-```bash
-cargo build --release --lib
-cc -std=c11 -Iinclude tests/ffi.c target/release/libsoyokaze.a \
-    $(cargo rustc --release --lib --crate-type staticlib -- --print native-static-libs 2>&1 | sed -n 's/^note: native-static-libs: //p' | tail -n1) -o ffi-test
-./ffi-test
-```
-
-### soyokaze.py
-
-```bash
-cd python
-uv run pytest
-```
+See [Getting started](docs/getting-started.md) for complete programs in Rust, C
+and Python.
 
 ## Links
+- [`docs/`](docs/README.md): Documentation for Users
+- [`.docs/`](.docs/README.md): Documentation for Developers/Contributors
 - [crates.io](https://crates.io/crates/soyokaze/) - Rust crate
 - [pypi.org](https://pypi.org/project/soyokaze/) - Python package
-- [docs.rs](https://docs.rs/soyokaze/) - Documentation
+- [docs.rs](https://docs.rs/soyokaze/) - API reference
 - [deepwiki.com](https://deepwiki.com/nercone-dev/soyokaze/) - Documentation; Automatically generated.

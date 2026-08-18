@@ -1020,6 +1020,10 @@ pub struct Limits {
     pub max_requests_per_connection: u64,
     /// In seconds, how long to wait for a blocking QPACK reference.
     pub qpack_block_timeout: f64,
+    /// In seconds, how long QPACK decoder feedback waits to be batched (0 sends it at once).
+    pub qpack_feedback_delay: f64,
+    /// In seconds, the longest QPACK decoder feedback is held without stream data to carry it.
+    pub qpack_feedback_timeout: f64,
     /// The number of unidirectional streams a peer may open at once.
     pub max_peer_uni_streams: u32,
     /// The number of unacknowledged QPACK field sections the encoder may track.
@@ -1033,7 +1037,7 @@ pub struct Limits {
     /// In seconds, how long a WebSocket close waits for the peer's echo.
     pub ws_linger_timeout: f64,
     /// The number of continuation frames allowed in one WebSocket message.
-    pub ws_max_fragments: u16,
+    pub ws_max_fragments: u32,
 
     /// The number of cookies one jar may hold across all origins.
     pub max_cookies: u32,
@@ -1073,6 +1077,8 @@ impl Limits {
             output_high_water: self.output_high_water,
             max_requests_per_connection: self.max_requests_per_connection,
             qpack_block_timeout: self.qpack_block_timeout,
+            qpack_feedback_delay: self.qpack_feedback_delay,
+            qpack_feedback_timeout: self.qpack_feedback_timeout,
             max_peer_uni_streams: self.max_peer_uni_streams,
             max_outstanding_sections: self.max_outstanding_sections,
             max_blocked_streams: self.max_blocked_streams,
@@ -1113,6 +1119,8 @@ impl Limits {
             output_high_water: limits.output_high_water,
             max_requests_per_connection: limits.max_requests_per_connection,
             qpack_block_timeout: limits.qpack_block_timeout,
+            qpack_feedback_delay: limits.qpack_feedback_delay,
+            qpack_feedback_timeout: limits.qpack_feedback_timeout,
             max_peer_uni_streams: limits.max_peer_uni_streams,
             max_outstanding_sections: limits.max_outstanding_sections,
             max_blocked_streams: limits.max_blocked_streams,
@@ -1164,19 +1172,7 @@ impl Version {
             return Some(Vec::new());
         }
 
-        let mut parsed = Vec::with_capacity(count);
-
-        for index in 0..count {
-            parsed.push(match unsafe { *versions.add(index) } {
-                0 => Version::V1_0,
-                1 => Version::V1_1,
-                2 => Version::V2_0,
-                3 => Version::V3_0,
-                _ => return None,
-            });
-        }
-
-        Some(parsed)
+        unsafe { Version::read_all(versions, count) }
     }
 }
 
@@ -1265,12 +1261,12 @@ pub unsafe extern "C" fn soyokaze_port_carries(port: *const Port, version: i32) 
 /// As [`soyokaze_port_transport`], `versions` must point to `count` readable
 /// versions, and `out` must either be null or be writable for `count` of them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_port_offers(port: *const Port, versions: *const Version, count: usize, out: *mut Version) -> usize {
-    let (Some(port), Some(versions)) = (unsafe { port.as_ref() }.and_then(|port| unsafe { port.parse() }), unsafe { Version::borrow_all(versions, count) }) else {
+pub unsafe extern "C" fn soyokaze_port_offers(port: *const Port, versions: *const i32, count: usize, out: *mut Version) -> usize {
+    let (Some(port), Some(versions)) = (unsafe { port.as_ref() }.and_then(|port| unsafe { port.parse() }), unsafe { Version::read_all(versions, count) }) else {
         return 0;
     };
 
-    let offered = port.offers(versions);
+    let offered = port.offers(&versions);
 
     if !out.is_null() {
         for (index, version) in offered.iter().take(count).enumerate() {
@@ -1282,20 +1278,33 @@ pub unsafe extern "C" fn soyokaze_port_offers(port: *const Port, versions: *cons
 }
 
 impl Version {
-    /// Borrows `count` versions from a C array.
+    /// Reads `count` versions out of a C array of `soyokaze_version_t`
+    /// numbers.
     ///
-    /// A null array borrows nothing, which is how an absent argument is
-    /// passed.
+    /// A null array reads as no versions when `count` is zero, which is how an
+    /// absent argument is passed, and as nothing at all otherwise. `None` when
+    /// an entry names no version.
+    ///
+    /// The array is read number by number through [`Version::from_code`]
+    /// rather than borrowed as a `[Version]`: a C caller can put any number in
+    /// it, and a Rust enum holding a value it has no variant for is undefined
+    /// behaviour.
     ///
     /// # Safety
     ///
-    /// `versions` must either be null or point to `count` readable versions.
-    pub unsafe fn borrow_all<'a>(versions: *const Version, count: usize) -> Option<&'a [Version]> {
+    /// `versions` must either be null or point to `count` readable numbers.
+    pub unsafe fn read_all(versions: *const i32, count: usize) -> Option<Vec<Version>> {
         if versions.is_null() {
-            return (count == 0).then_some(&[][..]);
+            return (count == 0).then(Vec::new);
         }
 
-        Some(unsafe { std::slice::from_raw_parts(versions, count) })
+        let mut read = Vec::new();
+
+        for index in 0..count {
+            read.push(Version::from_code(unsafe { *versions.add(index) })?);
+        }
+
+        Some(read)
     }
 }
 
@@ -1393,9 +1402,9 @@ pub unsafe extern "C" fn soyokaze_version_parse(name: *const u8, name_len: usize
 ///
 /// `versions` must either be null or point to `count` readable versions.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_alpn_wire(versions: *const Version, count: usize) -> Buffer {
-    match unsafe { Version::borrow_all(versions, count) } {
-        Some(versions) => Buffer::new(crate::models::ALPN::wire(versions)),
+pub unsafe extern "C" fn soyokaze_alpn_wire(versions: *const i32, count: usize) -> Buffer {
+    match unsafe { Version::read_all(versions, count) } {
+        Some(versions) => Buffer::new(crate::models::ALPN::wire(&versions)),
         None => Buffer::EMPTY,
     }
 }
@@ -1411,12 +1420,12 @@ pub unsafe extern "C" fn soyokaze_alpn_wire(versions: *const Version, count: usi
 /// `client` must either be null or point to `client_len` readable octets that
 /// outlive the returned slice.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_alpn_select(versions: *const Version, count: usize, client: *const u8, client_len: usize) -> Slice {
-    let (Some(versions), Some(client)) = (unsafe { Version::borrow_all(versions, count) }, unsafe { Slice::borrow(client, client_len) }) else {
+pub unsafe extern "C" fn soyokaze_alpn_select(versions: *const i32, count: usize, client: *const u8, client_len: usize) -> Slice {
+    let (Some(versions), Some(client)) = (unsafe { Version::read_all(versions, count) }, unsafe { Slice::borrow(client, client_len) }) else {
         return Slice::ABSENT;
     };
 
-    match crate::models::ALPN::select(&crate::models::ALPN::list(versions), client) {
+    match crate::models::ALPN::select(&crate::models::ALPN::list(&versions), client) {
         Some(chosen) => Slice::new(chosen),
         None => Slice::ABSENT,
     }
@@ -1431,12 +1440,12 @@ pub unsafe extern "C" fn soyokaze_alpn_select(versions: *const Version, count: u
 ///
 /// As [`soyokaze_alpn_select`], and `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_alpn_negotiated(alpn: *const u8, alpn_len: usize, versions: *const Version, count: usize, out: *mut Version, error: *mut *mut ErrorHandle) -> Status {
-    let Some(versions) = (unsafe { Version::borrow_all(versions, count) }) else {
+pub unsafe extern "C" fn soyokaze_alpn_negotiated(alpn: *const u8, alpn_len: usize, versions: *const i32, count: usize, out: *mut Version, error: *mut *mut ErrorHandle) -> Status {
+    let Some(versions) = (unsafe { Version::read_all(versions, count) }) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
-    match crate::models::ALPN::negotiated(unsafe { Slice::borrow(alpn, alpn_len) }, versions) {
+    match crate::models::ALPN::negotiated(unsafe { Slice::borrow(alpn, alpn_len) }, &versions) {
         Ok(version) => {
             if !out.is_null() {
                 unsafe { *out = version };
@@ -1777,8 +1786,9 @@ pub unsafe extern "C" fn soyokaze_headers_append(headers: *mut Headers, name: *c
 
 /// Appends a field whose name is already lowercase.
 ///
-/// Skips the lowercasing [`soyokaze_headers_append`] does. A name that is not
-/// already lowercase will never be found by a lookup.
+/// Skips the lowercasing [`soyokaze_headers_append`] does. A name that
+/// carries an uppercase ASCII letter is refused, so that a caller relying on
+/// the name being stored exactly as given finds out it was not lowercase.
 ///
 /// # Safety
 ///
@@ -1788,6 +1798,10 @@ pub unsafe extern "C" fn soyokaze_headers_append_lowercase(headers: *mut Headers
     let (Some(headers), Some(name), Some(value)) = (unsafe { headers.as_mut() }, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
+
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return false;
+    }
 
     headers.append_lowercase(name, value);
     true

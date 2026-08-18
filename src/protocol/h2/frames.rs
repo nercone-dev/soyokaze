@@ -167,8 +167,14 @@ impl FrameHeader {
     ///
     /// This is the path body and field block writes take, where the payload is
     /// already sitting in a buffer and a [`Frame`] would only copy it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the payload is longer than [`FrameHeader::MAX_LENGTH`].
+    /// The length field is 24 bits wide, so writing it anyway would cut the
+    /// length short and let the rest of the payload read as frames of its own.
     pub fn write(out: &mut BytesMut, kind: FrameType, flags: u8, stream_id: StreamID, payload: &[u8]) {
-        let header = FrameHeader { length: payload.len() as u32, kind, flags, stream_id };
+        let header = FrameHeader { length: Self::length_of(payload.len()), kind, flags, stream_id };
 
         out.reserve(FrameHeader::SIZE + payload.len());
         out.extend_from_slice(&header.encode());
@@ -177,6 +183,20 @@ impl FrameHeader {
 
     /// The fixed size of a frame header on the wire.
     pub const SIZE: usize = 9;
+
+    /// The longest payload the 24-bit length field can state (RFC 9113 §4.1).
+    pub const MAX_LENGTH: usize = (1 << 24) - 1;
+
+    /// A payload length as the header states it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `length` exceeds [`FrameHeader::MAX_LENGTH`]: truncating it
+    /// would frame the excess as further frames.
+    pub fn length_of(length: usize) -> u32 {
+        assert!(length <= Self::MAX_LENGTH, "an HTTP/2 frame payload of {length} octets does not fit a 24-bit length");
+        length as u32
+    }
 
     /// Encodes the header.
     pub fn encode(&self) -> [u8; FrameHeader::SIZE] {
@@ -215,6 +235,11 @@ impl FrameHeader {
         (length, header)
     }
 }
+
+/// What [`Frame::take_measured`] takes off a buffer: the frame, or the type
+/// code of a frame of unknown type, and the payload length the frame occupied
+/// on the wire, padding included, which is what flow control counts.
+pub type Measured = (Result<Frame, u8>, u32);
 
 /// One decoded HTTP/2 frame.
 ///
@@ -416,12 +441,16 @@ impl Frame {
     ///
     /// The header is reserved first and filled in once the payload length is
     /// known, so the payload need not be sized in advance.
+    ///
+    /// # Panics
+    ///
+    /// As [`FrameHeader::length_of`], for a payload that does not fit.
     pub fn encode_into(&self, out: &mut BytesMut) {
         let start = out.len();
         out.extend_from_slice(&[0u8; FrameHeader::SIZE]);
         self.write_payload(out);
 
-        let length = (out.len() - start - FrameHeader::SIZE) as u32;
+        let length = FrameHeader::length_of(out.len() - start - FrameHeader::SIZE);
         let header = FrameHeader { length, kind: self.kind(), flags: self.flags(), stream_id: self.stream_id() };
         out[start..start + FrameHeader::SIZE].copy_from_slice(&header.encode());
     }
@@ -473,6 +502,47 @@ impl Frame {
     ///
     /// As [`Frame::parse`].
     pub fn take(buffer: &mut BytesMut, max_frame_size: u32) -> Result<Option<Result<Frame, u8>>, Error> {
+        Ok(Self::take_measured(buffer, max_frame_size)?.map(|(frame, _)| frame))
+    }
+
+    /// The stream a whole HEADERS frame at the front of `octets` says it
+    /// depends on, when it carries the `PRIORITY` flag.
+    ///
+    /// [`Frame::Headers`] drops the priority fields, since nothing here
+    /// schedules by them; but RFC 9113 §5.3.1 still makes a stream that
+    /// depends on itself a stream error, so a receiver asks this of the raw
+    /// frame before taking it. `None` for any other frame, for one without
+    /// priority, and for one not yet whole or too short to carry the field
+    /// (which [`Frame::take`] then refuses on its own).
+    pub fn dependency(octets: &[u8]) -> Option<StreamID> {
+        let head = <[u8; FrameHeader::SIZE]>::try_from(octets.get(..FrameHeader::SIZE)?).ok()?;
+        let (length, header) = FrameHeader::decode(&head);
+        let header = header?;
+
+        if header.kind != FrameType::Headers || header.flags & Flag::PRIORITY == 0 {
+            return None;
+        }
+
+        let payload = octets.get(FrameHeader::SIZE..FrameHeader::SIZE + length as usize)?;
+        let skip = usize::from(header.flags & Flag::PADDED != 0);
+        let field: [u8; 4] = payload.get(skip..skip + 4)?.try_into().ok()?;
+
+        Some(StreamID((u32::from_be_bytes(field) & Settings::MAXIMUM_WINDOW_SIZE) as u64))
+    }
+
+    /// [`Frame::take`], also reporting the payload length the frame occupied
+    /// on the wire.
+    ///
+    /// That length is what a DATA frame is charged against flow control by:
+    /// RFC 9113 §6.1 counts the entire payload, the Pad Length octet and the
+    /// padding included, while [`Frame::Data`] carries only the data once
+    /// padding is stripped. A receiver that charged the data alone would let a
+    /// peer send unbounded padding outside every window.
+    ///
+    /// # Errors
+    ///
+    /// As [`Frame::take`].
+    pub fn take_measured(buffer: &mut BytesMut, max_frame_size: u32) -> Result<Option<Measured>, Error> {
         let Some(octets) = buffer.get(..FrameHeader::SIZE) else {
             return Ok(None);
         };
@@ -493,8 +563,8 @@ impl Frame {
         let payload = frame.split_off(FrameHeader::SIZE);
 
         match header {
-            Some(header) => Frame::decode_shared(header, &payload).map(|frame| Some(Ok(frame))),
-            None => Ok(Some(Err(octets[3]))),
+            Some(header) => Frame::decode_shared(header, &payload).map(|frame| Some((Ok(frame), length))),
+            None => Ok(Some((Err(octets[3]), length))),
         }
     }
 
@@ -812,6 +882,12 @@ impl Settings {
             Settings::ENABLE_CONNECT_PROTOCOL => {
                 if value > 1 {
                     return Err(Error::Protocol("SETTINGS_ENABLE_CONNECT_PROTOCOL is not a flag".into()));
+                }
+                // RFC 8441 §3: a sender that has allowed extended CONNECT may
+                // not take it back, since requests relying on it may already
+                // be on their way.
+                if self.enable_connect_protocol && value == 0 {
+                    return Err(Error::Protocol("SETTINGS_ENABLE_CONNECT_PROTOCOL went from 1 back to 0".into()));
                 }
                 self.enable_connect_protocol = value == 1;
             }

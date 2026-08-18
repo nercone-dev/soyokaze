@@ -568,3 +568,920 @@ fn a_close_reason_is_cut_on_a_character_boundary() {
         "RFC 6455 5.5.1: a close reason is valid UTF-8, and half a character is not"
     );
 }
+
+#[test]
+fn registered_close_codes_1012_to_1014_are_permitted() {
+    // IANA WebSocket Close Code Number Registry: Service Restart, Try Again Later, Bad Gateway.
+    for code in [1012u16, 1013, 1014] {
+        assert!(CloseCode::permitted(code), "{code} is registered");
+    }
+    assert!(!CloseCode::permitted(1015), "1015 must not appear on the wire");
+}
+
+#[test]
+fn a_handshake_answer_selecting_an_unoffered_extension_fails() {
+    // RFC 6455 §4.1 step 5.
+    let key = websocket::Upgrade::nonce().expect("no randomness was available");
+    let mut response = websocket::Upgrade::response(&key, Version::V1_1);
+    response.headers.as_mut().expect("the response has fields").append("sec-websocket-extensions", "permessage-deflate");
+    assert!(websocket::Upgrade::verify_response(&response, &key).is_err());
+
+    let mut connect = websocket::Connect::response(Version::V2_0);
+    connect.headers.as_mut().expect("the response has fields").append("sec-websocket-extensions", "permessage-deflate");
+    assert!(websocket::Connect::verify_response(&connect).is_err());
+}
+
+#[test]
+fn a_handshake_request_without_host_is_refused() {
+    // RFC 6455 §4.2.1 item 2.
+    let key = websocket::Upgrade::nonce().expect("no randomness was available");
+    let mut request = websocket::Upgrade::request("example.test", "/chat", &key, Version::V1_1);
+    request.headers.as_mut().expect("the request has fields").remove("host");
+    assert!(websocket::Upgrade::verify_request(&request).is_err());
+}
+
+#[test]
+fn an_extended_connect_must_offer_version_13() {
+    // RFC 8441 §5 keeps Sec-WebSocket-Version from RFC 6455.
+    let mut request = websocket::Connect::request("example.test", "/chat", Version::V2_0);
+    request.headers.as_mut().expect("the request has fields").remove("sec-websocket-version");
+    assert!(websocket::Connect::verify_request(&request).is_err());
+}
+
+#[tokio::test]
+async fn an_oversized_frame_is_refused_from_its_header_alone() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, transport) = tokio::io::duplex(256 * 1024);
+    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { max_message_size: 16, ..limits() });
+
+    // A header declaring a 1 MiB payload, followed by nothing: the limit has to
+    // be enforced without waiting for (or buffering) the payload.
+    peer.write_all(&[0x82, 0xff, 0, 0, 0, 0, 0, 0x10, 0, 0, 1, 2, 3, 4]).await.expect("the fixture did not write");
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), connection.receive_message()).await;
+    assert!(matches!(received, Ok(Err(Error::Limit(_)))), "{received:?}");
+}
+
+#[tokio::test]
+async fn a_ping_between_fragments_near_the_limit_is_answered() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut peer, transport) = tokio::io::duplex(256 * 1024);
+    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { max_message_size: 16, ..limits() });
+
+    // 15 of 16 allowed octets pending, then a 4-octet ping, then the last octet.
+    let mut first = Frame::new(Opcode::Binary, vec![1u8; 15]);
+    first.fin = false;
+    first.mask = Some([1, 2, 3, 4]);
+    let mut last = Frame::new(Opcode::Continuation, vec![2u8]);
+    last.mask = Some([1, 2, 3, 4]);
+
+    peer.write_all(&first.encode()).await.expect("the fixture did not write");
+    peer.write_all(&masked(Opcode::Ping, b"ping")).await.expect("the fixture did not write");
+    peer.write_all(&last.encode()).await.expect("the fixture did not write");
+
+    let (opcode, payload) = connection.receive_message().await.expect("a message within the limit was refused");
+    assert_eq!((opcode, payload.len()), (Opcode::Binary, 16));
+
+    let mut pong = [0u8; 6];
+    peer.read_exact(&mut pong).await.expect("no pong came back");
+    assert_eq!(pong[0] & 0x0f, Opcode::Pong.code());
+}
+
+// ------------------------------------------------------------- full duplex
+
+/// Reads one whole frame off the peer's end, as it went out on the wire.
+async fn next_frame(peer: &mut tokio::io::DuplexStream, buffer: &mut bytes::BytesMut) -> Option<Frame> {
+    use tokio::io::AsyncReadExt;
+
+    loop {
+        if let Some(frame) = Frame::take(buffer).expect("what went out must be well-formed frames") {
+            return Some(frame);
+        }
+
+        if peer.read_buf(buffer).await.expect("the peer's end failed") == 0 {
+            return None;
+        }
+    }
+}
+
+fn split_connection(capacity: usize, limits: Limits) -> (tokio::io::DuplexStream, websocket::WebSocketReader<tokio::io::DuplexStream>, websocket::WebSocketWriter<tokio::io::DuplexStream>) {
+    let (peer, transport) = tokio::io::duplex(capacity);
+    let (reader, writer) = WebSocketConnection::new(transport, Role::Origin, id(), limits).split();
+    (peer, reader, writer)
+}
+
+#[tokio::test]
+async fn a_writer_sends_while_the_reader_is_waiting() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut reader, writer) = split_connection(64 * 1024, limits());
+
+    let waiting = tokio::spawn(async move { (reader.receive_message().await, reader) });
+
+    // Nothing has arrived, so the reader is still waiting while these go out.
+    for text in ["one", "two"] {
+        tokio::time::timeout(std::time::Duration::from_secs(2), writer.send_message(Opcode::Text, text))
+            .await
+            .expect("a send must not wait for a receive in progress")
+            .expect("the send failed");
+    }
+
+    let mut buffer = bytes::BytesMut::new();
+    for text in ["one", "two"] {
+        let frame = next_frame(&mut peer, &mut buffer).await.expect("the frame did not arrive");
+        assert_eq!((frame.opcode, frame.payload.as_ref()), (Opcode::Text, text.as_bytes()));
+        assert_eq!(frame.mask, None, "RFC 6455 §5.1: a server never masks");
+    }
+
+    assert!(!waiting.is_finished(), "the reader is still waiting for a message");
+
+    peer.write_all(&masked(Opcode::Binary, b"in")).await.expect("the fixture did not write");
+    let (received, _reader) = waiting.await.expect("the reader panicked");
+    assert_eq!(received.expect("no message arrived"), (Opcode::Binary, bytes::Bytes::from_static(b"in")));
+}
+
+#[tokio::test]
+async fn a_ping_is_answered_while_the_writer_is_busy_without_interleaving_frames() {
+    use tokio::io::AsyncWriteExt;
+    // A pipe far smaller than the message, so the send stays part-way
+    // through its frame until the peer reads.
+    let (mut peer, mut reader, writer) = split_connection(1024, limits());
+
+    let message = vec![0x5a; 256 * 1024];
+    let sending = {
+        let writer = writer.clone();
+        let message = message.clone();
+        tokio::spawn(async move { writer.send_message(Opcode::Binary, message).await })
+    };
+    tokio::task::yield_now().await;
+
+    let reading = tokio::spawn(async move { (reader.receive_message().await, reader) });
+    peer.write_all(&masked(Opcode::Ping, b"still there?")).await.expect("the fixture did not write");
+
+    // Both frames arrive whole, one after the other: whichever got the lock
+    // first finished its frame before the other began (RFC 6455 §5.4).
+    let mut buffer = bytes::BytesMut::new();
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let frame = next_frame(&mut peer, &mut buffer).await.expect("a frame went missing");
+        seen.push((frame.opcode, frame.payload));
+    }
+    seen.sort_by_key(|(opcode, _)| opcode.code());
+
+    assert_eq!(seen[0].0, Opcode::Binary);
+    assert_eq!(seen[0].1.as_ref(), message.as_slice(), "the data frame arrived whole");
+    assert_eq!(seen[1], (Opcode::Pong, bytes::Bytes::from_static(b"still there?")), "RFC 6455 §5.5.3: a pong echoes the ping's payload");
+
+    sending.await.expect("the sender panicked").expect("the send failed");
+
+    peer.write_all(&masked(Opcode::Text, b"done")).await.expect("the fixture did not write");
+    let (received, _reader) = reading.await.expect("the reader panicked");
+    assert_eq!(received.expect("no message arrived"), (Opcode::Text, bytes::Bytes::from_static(b"done")));
+}
+
+#[tokio::test]
+async fn a_close_from_the_writer_is_answered_through_the_waiting_reader() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut peer, mut reader, writer) = split_connection(64 * 1024, limits());
+
+    let waiting = tokio::spawn(async move { (reader.receive_message().await, reader) });
+
+    assert!(writer.send_close(CloseCode::Normal, "bye").await.expect("the close failed"), "this call sent the close");
+    assert!(writer.closing());
+    assert!(!writer.send_close(CloseCode::Normal, "again").await.expect("a second close failed"), "RFC 6455 §5.5.1: only one close frame is sent");
+
+    let mut buffer = bytes::BytesMut::new();
+    let close = next_frame(&mut peer, &mut buffer).await.expect("the close did not arrive");
+    assert_eq!(close.opcode, Opcode::Close);
+    assert_eq!(close.payload.as_ref(), [&1000u16.to_be_bytes()[..], b"bye"].concat().as_slice());
+
+    // RFC 6455 §5.5.1: after sending a close, no more data frames.
+    assert!(matches!(writer.send_message(Opcode::Text, "late").await, Err(Error::Closed)));
+
+    // A ping that crosses the close is not answered, and does not fail the reader.
+    peer.write_all(&masked(Opcode::Ping, b"crossing")).await.expect("the fixture did not write");
+    peer.write_all(&masked(Opcode::Close, &1000u16.to_be_bytes())).await.expect("the fixture did not write");
+
+    let (received, reader) = waiting.await.expect("the reader panicked");
+    let (opcode, payload) = received.expect("the answer to the close did not arrive");
+    assert_eq!((opcode, payload.as_ref()), (Opcode::Close, &1000u16.to_be_bytes()[..]));
+    assert!(reader.writer().close_state().sent() && reader.writer().close_state().received());
+
+    // The answer is not echoed: this end's close already went out.
+    writer.shutdown().await;
+    let mut rest = Vec::new();
+    peer.read_to_end(&mut rest).await.expect("the peer's end failed");
+    assert!(rest.is_empty(), "nothing follows the close but the end of the stream, got {rest:?}");
+}
+
+#[tokio::test]
+async fn a_close_from_the_peer_is_echoed_once_and_ends_sending() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut reader, writer) = split_connection(64 * 1024, limits());
+
+    let mut payload = 1001u16.to_be_bytes().to_vec();
+    payload.extend_from_slice(b"leaving");
+    peer.write_all(&masked(Opcode::Close, &payload)).await.expect("the fixture did not write");
+
+    let (opcode, received) = reader.receive_message().await.expect("the close did not arrive");
+    assert_eq!((opcode, received.as_ref()), (Opcode::Close, payload.as_slice()));
+    assert!(writer.closing(), "the writer sees the close the reader took");
+
+    let mut buffer = bytes::BytesMut::new();
+    let echo = next_frame(&mut peer, &mut buffer).await.expect("the echo did not arrive");
+    assert_eq!((echo.opcode, echo.payload.as_ref()), (Opcode::Close, payload.as_slice()), "RFC 6455 §5.5.1: the close is echoed");
+
+    assert!(matches!(writer.send_message(Opcode::Text, "late").await, Err(Error::Closed)));
+    assert!(!writer.send_close(CloseCode::Normal, "").await.expect("the close failed"), "the echo was the one close this end sends");
+}
+
+#[tokio::test]
+async fn the_reader_closes_through_its_own_writer() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut reader, _writer) = split_connection(64 * 1024, Limits { ws_linger_timeout: 5.0, ..limits() });
+
+    let answering = tokio::spawn(async move {
+        let mut buffer = bytes::BytesMut::new();
+        let close = next_frame(&mut peer, &mut buffer).await.expect("the close did not arrive");
+        assert_eq!(close.opcode, Opcode::Close);
+        peer.write_all(&masked(Opcode::Close, &close.payload)).await.expect("the fixture did not write");
+        assert!(next_frame(&mut peer, &mut buffer).await.is_none(), "the stream ends after the handshake");
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(4), reader.close(CloseCode::Normal, "done"))
+        .await
+        .expect("the close waited past the peer's answer");
+    answering.await.expect("the peer panicked");
+}
+
+/// Reads frames off the peer's end until `count` have arrived.
+async fn frames_from(peer: &mut tokio::io::DuplexStream, count: usize) -> Vec<Frame> {
+    let mut buffer = bytes::BytesMut::new();
+    let mut frames = Vec::new();
+    while frames.len() < count {
+        frames.push(next_frame(peer, &mut buffer).await.expect("a frame went missing"));
+    }
+    assert!(buffer.is_empty(), "octets were left over after the frames: {buffer:?}");
+    frames
+}
+
+#[tokio::test]
+async fn a_send_cut_off_part_way_is_finished_before_the_next_frame() {
+    // The peer does not read at first, so a large frame cannot go out whole.
+    let (mut peer, _reader, writer) = split_connection(1024, limits());
+    let message = vec![0x42u8; 64 * 1024];
+
+    let cut = tokio::time::timeout(std::time::Duration::from_millis(50), writer.send_message(Opcode::Binary, message.clone())).await;
+    assert!(cut.is_err(), "the send was expected to be still waiting");
+
+    // RFC 6455 §5.4: frames are never interleaved, so the rest of the cut
+    // frame goes out before the next one begins.
+    let reading = tokio::spawn(async move { frames_from(&mut peer, 2).await });
+    writer.send_message(Opcode::Text, "next").await.expect("the next send failed");
+
+    let frames = reading.await.expect("the peer panicked");
+    assert_eq!((frames[0].opcode, frames[0].payload.as_ref()), (Opcode::Binary, message.as_slice()));
+    assert_eq!((frames[1].opcode, frames[1].payload.as_ref()), (Opcode::Text, b"next".as_slice()));
+}
+
+#[tokio::test]
+async fn a_send_is_held_to_the_write_timeout() {
+    let (mut peer, _reader, writer) = split_connection(1024, Limits { write_timeout: 0.05, ..limits() });
+    let message = vec![0x42u8; 64 * 1024];
+
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(2), writer.send_message(Opcode::Binary, message.clone()))
+        .await
+        .expect("the write timeout did not bound the send");
+    assert!(matches!(sent, Err(Error::Timeout(_))), "{sent:?}");
+
+    // Still nobody reading: the next send is held to the timeout too, while
+    // finishing the frame before it.
+    assert!(matches!(writer.send_message(Opcode::Text, "next").await, Err(Error::Timeout(_))));
+
+    let reading = tokio::spawn(async move { frames_from(&mut peer, 2).await });
+    writer.send_message(Opcode::Text, "again").await.expect("the send failed once the peer read");
+    let frames = reading.await.expect("the peer panicked");
+    assert_eq!(frames[0].payload.as_ref(), message.as_slice(), "the timed-out frame went out whole");
+    assert_eq!(frames[1].payload.as_ref(), b"again");
+}
+
+#[tokio::test]
+async fn frames_the_protocol_forbids_are_refused_on_the_way_out() {
+    use tokio::io::AsyncReadExt;
+    let (mut peer, _reader, writer) = split_connection(64 * 1024, limits());
+
+    let mut fragmented_pong = Frame::new(Opcode::Pong, b"x".to_vec());
+    fragmented_pong.fin = false;
+
+    let forbidden = [
+        ("a control frame over 125 octets (§5.5)", Frame::new(Opcode::Ping, vec![0u8; 200])),
+        ("a fragmented control frame (§5.5)", fragmented_pong),
+        ("close code 1005, which is never sent (§7.4.1)", Frame::new(Opcode::Close, 1005u16.to_be_bytes().to_vec())),
+        ("a one-octet close payload (§5.5.1)", Frame::new(Opcode::Close, vec![0x03])),
+        ("a close reason that is not UTF-8 (§5.5.1)", Frame::new(Opcode::Close, close_payload(1000, &[0xff]))),
+        ("a text message that is not UTF-8 (§5.6)", Frame::new(Opcode::Text, vec![0xff, 0xfe])),
+    ];
+
+    for (name, frame) in forbidden {
+        assert!(matches!(writer.send(frame).await, Err(Error::Protocol(_))), "{name} was sent");
+    }
+    assert!(!writer.closing(), "a refused close frame does not begin the closing handshake");
+
+    // Nothing reached the wire, and the writer still works.
+    writer.send_message(Opcode::Text, "fine").await.expect("a valid frame was refused");
+    let mut first = [0u8; 2];
+    peer.read_exact(&mut first).await.expect("the peer could not read");
+    assert_eq!(first, [0x81, 4], "the first octets on the wire are the valid frame's");
+
+    // A text frame that is one fragment of a message may end inside a code point.
+    let mut fragment = Frame::new(Opcode::Text, vec![0xe2, 0x82]);
+    fragment.fin = false;
+    writer.send(fragment).await.expect("a text fragment ending inside a code point was refused");
+}
+
+/// The reviewer's repro for a pong cut off by a cancelled receive: a pipe of
+/// 64 octets cannot take the 122-octet pong, the receive is cancelled while
+/// writing it, and the next send must still go out — after the rest of the
+/// pong, so the peer reads two whole frames.
+#[tokio::test]
+async fn a_pong_cut_off_by_a_cancelled_receive_is_finished_by_the_next_send() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut reader, writer) = split_connection(64, limits());
+
+    let ping = vec![0x70u8; 120];
+    let frame = masked(Opcode::Ping, &ping);
+
+    // The ping itself does not fit the pipe either, so it is written while
+    // the receive reads it.
+    let (written, cut) = tokio::join!(peer.write_all(&frame), tokio::time::timeout(std::time::Duration::from_millis(200), reader.receive_message()));
+    written.expect("the fixture did not write");
+    assert!(cut.is_err(), "the receive was expected to be stuck writing the pong");
+
+    let reading = tokio::spawn(async move { frames_from(&mut peer, 2).await });
+    writer.send_message(Opcode::Text, "after").await.expect("a send after a cancelled receive failed");
+
+    let frames = reading.await.expect("the peer panicked");
+    assert_eq!((frames[0].opcode, frames[0].payload.as_ref()), (Opcode::Pong, ping.as_slice()), "RFC 6455 §5.5.3");
+    assert_eq!((frames[1].opcode, frames[1].payload.as_ref()), (Opcode::Text, b"after".as_slice()));
+    assert!(!writer.closing());
+}
+
+/// While a send holds the writer — stuck on a peer that is not reading — a
+/// ping and a close arriving are not lost: the receive returns at once,
+/// owing the pong and the echo, and the sender pays them as soon as its own
+/// frame is out (RFC 6455 §5.5.2, §5.5.1).
+#[tokio::test]
+async fn replies_owed_while_another_task_sends_go_out_after_its_frame() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut reader, writer) = split_connection(1024, limits());
+    let message = vec![0x42u8; 64 * 1024];
+
+    let sending = {
+        let writer = writer.clone();
+        let message = message.clone();
+        tokio::spawn(async move { writer.send_message(Opcode::Binary, message).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    peer.write_all(&masked(Opcode::Ping, b"owed")).await.expect("the fixture did not write");
+    peer.write_all(&masked(Opcode::Close, &close_payload(1000, b"bye"))).await.expect("the fixture did not write");
+
+    let (opcode, payload) = tokio::time::timeout(std::time::Duration::from_secs(2), reader.receive_message())
+        .await
+        .expect("the receive waited behind the stuck send")
+        .expect("the close did not arrive");
+    assert_eq!((opcode, payload.as_ref()), (Opcode::Close, close_payload(1000, b"bye").as_slice()));
+
+    let frames = frames_from(&mut peer, 3).await;
+    sending.await.expect("the sender panicked").expect("the send failed");
+
+    assert_eq!((frames[0].opcode, frames[0].payload.as_ref()), (Opcode::Binary, message.as_slice()), "the frame in progress finishes first");
+    assert_eq!((frames[1].opcode, frames[1].payload.as_ref()), (Opcode::Pong, b"owed".as_slice()));
+    assert_eq!((frames[2].opcode, frames[2].payload.as_ref()), (Opcode::Close, close_payload(1000, b"bye").as_slice()), "the close is echoed");
+    assert!(writer.close_state().sent());
+}
+
+/// A receive cancelled while it waits to send its answer loses nothing: the
+/// answer stays owed and goes out with the next send or close.
+#[tokio::test]
+async fn a_close_echo_survives_a_cancelled_receive() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut reader, writer) = split_connection(1024, Limits { ws_linger_timeout: 5.0, ..limits() });
+
+    // Hold the writer so the echo cannot be sent while the receive runs.
+    let sending = {
+        let writer = writer.clone();
+        tokio::spawn(async move { writer.send_message(Opcode::Binary, vec![0x42u8; 64 * 1024]).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    peer.write_all(&masked(Opcode::Close, &close_payload(1001, b""))).await.expect("the fixture did not write");
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), reader.receive_message()).await.expect("the receive waited");
+    assert_eq!(received.expect("the close did not arrive").0, Opcode::Close);
+
+    // The sender is cancelled before it could pay what is owed.
+    sending.abort();
+    let _ = sending.await;
+    assert!(writer.owes() || writer.close_state().sent());
+
+    // The caller's close sends the echo — not a close of its own — and
+    // finishes the handshake at once, the peer's close having arrived.
+    let reading = tokio::spawn(async move { frames_from(&mut peer, 2).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), reader.close(CloseCode::Normal, "")).await.expect("the close waited");
+
+    let frames = reading.await.expect("the peer panicked");
+    assert_eq!(frames[0].opcode, Opcode::Binary, "the cut frame went out whole first");
+    assert_eq!((frames[1].opcode, frames[1].payload.as_ref()), (Opcode::Close, close_payload(1001, b"").as_slice()), "RFC 6455 §5.5.1: the echo carries the peer's code");
+}
+
+/// The reviewer's repro for a pong that cannot go out: a cut-off send leaves
+/// a frame unfinished on a peer that is not reading; a ping then arrives,
+/// and the message after it must still be received.
+#[tokio::test]
+async fn receiving_carries_on_when_a_pong_cannot_go_out() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut reader, writer) = split_connection(1024, Limits { write_timeout: 0.1, ..limits() });
+    let message = vec![0x42u8; 64 * 1024];
+
+    let cut = tokio::time::timeout(std::time::Duration::from_millis(50), writer.send_message(Opcode::Binary, message.clone())).await;
+    assert!(cut.is_err(), "the send was expected to be still waiting");
+
+    peer.write_all(&masked(Opcode::Ping, b"p")).await.expect("the fixture did not write");
+    peer.write_all(&masked(Opcode::Text, b"still here")).await.expect("the fixture did not write");
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), reader.receive_message()).await.expect("the receive stalled");
+    assert_eq!(received.expect("the ping failed the receive"), (Opcode::Text, bytes::Bytes::from_static(b"still here")));
+
+    peer.write_all(&masked(Opcode::Close, &close_payload(1000, b""))).await.expect("the fixture did not write");
+    let (opcode, _) = reader.receive_message().await.expect("the close came back as an error");
+    assert_eq!(opcode, Opcode::Close);
+
+    // Once the peer reads, everything owed goes out whole and in order.
+    let reading = tokio::spawn(async move { frames_from(&mut peer, 3).await });
+    writer.flush_replies().await.expect("the owed replies did not go out");
+    let frames = reading.await.expect("the peer panicked");
+    assert_eq!(frames.iter().map(|frame| frame.opcode).collect::<Vec<_>>(), vec![Opcode::Binary, Opcode::Pong, Opcode::Close]);
+    assert_eq!(frames[0].payload.as_ref(), message.as_slice());
+}
+
+#[tokio::test]
+async fn an_unsplit_connection_still_runs_both_ways_and_closes() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut connection) = connection();
+
+    connection.send_message(Opcode::Text, "out").await.expect("the send failed");
+    let mut buffer = bytes::BytesMut::new();
+    let frame = next_frame(&mut peer, &mut buffer).await.expect("the frame did not arrive");
+    assert_eq!((frame.opcode, frame.payload.as_ref()), (Opcode::Text, b"out".as_slice()));
+
+    peer.write_all(&masked(Opcode::Text, b"in")).await.expect("the fixture did not write");
+    assert_eq!(connection.receive_message().await.expect("no message arrived"), (Opcode::Text, bytes::Bytes::from_static(b"in")));
+
+    connection.close(CloseCode::Normal, "").await;
+    assert!(connection.closing());
+    let close = next_frame(&mut peer, &mut buffer).await.expect("the close did not arrive");
+    assert_eq!(close.opcode, Opcode::Close);
+    assert!(matches!(connection.send_message(Opcode::Text, "late").await, Err(Error::Closed)));
+}
+
+#[test]
+fn a_close_payload_carries_the_code_then_the_reason_cut_to_fit() {
+    let payload = Frame::close_payload(CloseCode::GoingAway, "bye");
+    assert_eq!(payload.as_ref(), [&1001u16.to_be_bytes()[..], b"bye"].concat().as_slice());
+
+    let long = Frame::close_payload(CloseCode::Normal, &"x".repeat(500));
+    assert_eq!(long.len(), websocket::MAXIMUM_CONTROL_PAYLOAD, "RFC 6455 §5.5: a control payload is at most 125 octets");
+    assert!(Frame::verify_close(&long).is_ok());
+}
+
+// ------------------------------------------------------------------ origin
+
+fn handshake_from(origins: &[&str]) -> Message {
+    let key = websocket::Upgrade::nonce().expect("no randomness was available");
+    let mut request = websocket::Upgrade::request("example.test", "/chat", &key, Version::V1_1);
+    for origin in origins {
+        request.headers.as_mut().expect("the request has fields").append("origin", *origin);
+    }
+    request
+}
+
+#[test]
+fn an_origin_is_matched_against_the_allowed_list() {
+    let allowed = ["https://app.example", "http://localhost:8080"];
+
+    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example"]), &allowed, false));
+    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["HTTPS://APP.EXAMPLE"]), &allowed, false), "RFC 6454 §4: scheme and host compare without case");
+    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["http://localhost:8080"]), &allowed, false));
+
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://evil.example"]), &allowed, true));
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["http://app.example"]), &allowed, true), "a different scheme is a different origin");
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example:8443"]), &allowed, true), "a different port is a different origin");
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example.evil"]), &allowed, true), "a prefix is not a match");
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["null"]), &allowed, true), "the opaque origin is refused unless listed");
+    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["null"]), &["null"], false));
+}
+
+#[test]
+fn a_missing_or_repeated_origin_follows_the_policy() {
+    let allowed = ["https://app.example"];
+
+    assert!(websocket::Handshake::origin_allowed(&handshake_from(&[]), &allowed, true));
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&[]), &allowed, false));
+
+    // RFC 6454 §7.3: a user agent sends at most one Origin.
+    let repeated = handshake_from(&["https://app.example", "https://evil.example"]);
+    assert!(!websocket::Handshake::origin_allowed(&repeated, &allowed, true));
+    let doubled = handshake_from(&["https://app.example", "https://app.example"]);
+    assert!(!websocket::Handshake::origin_allowed(&doubled, &allowed, true));
+}
+
+#[test]
+fn origins_default_to_no_restriction() {
+    assert_eq!(websocket::WebSocketLimits::default().origins, None);
+
+    let origins = websocket::Origins::new(&["https://app.example"]);
+    assert!(origins.absent, "a policy built from a list accepts non-browser clients");
+    assert!(origins.permits(&handshake_from(&["https://app.example"])));
+    assert!(!origins.permits(&handshake_from(&["https://evil.example"])));
+}
+
+#[test]
+fn a_forbidden_origin_is_answered_with_403_on_the_request_stream() {
+    let mut request = websocket::Connect::request("example.test", "/chat", Version::V2_0);
+    request.stream_id = Some(soyokaze::models::StreamID(7));
+
+    let response = websocket::Handshake::forbidden(&request, Version::V2_0);
+    assert_eq!(response.status_code, Some(403), "RFC 6455 §4.2.2: a server refusing the origin answers 403");
+    assert_eq!(response.stream_id, Some(soyokaze::models::StreamID(7)));
+}
+
+const UPGRADE_FROM: &str = "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: ";
+
+/// A server connection that has read an upgrade request from `origin`, and
+/// the peer's end of it.
+async fn upgrade_from(origin: &str) -> (tokio::io::DuplexStream, soyokaze::protocol::base::AnyConnection, Message) {
+    use soyokaze::protocol::base::{AnyConnection, Connection, Transport};
+    use soyokaze::protocol::h1::H1Connection;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut peer, transport) = tokio::io::duplex(64 * 1024);
+    let transport: Box<dyn Transport> = Box::new(transport);
+    let mut connection = AnyConnection::H1(H1Connection::new(transport, Role::Origin, id(), limits()));
+
+    peer.write_all(format!("{UPGRADE_FROM}{origin}\r\n\r\n").as_bytes()).await.expect("the fixture did not write");
+    let request = connection.receive().await.expect("the upgrade request did not arrive");
+    (peer, connection, request)
+}
+
+async fn status_line(peer: &mut tokio::io::DuplexStream) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n") {
+        let mut octet = [0u8; 1];
+        peer.read_exact(&mut octet).await.expect("no answer came back");
+        head.push(octet[0]);
+    }
+    String::from_utf8(head).expect("the status line is text")
+}
+
+fn guarded() -> websocket::WebSocketLimits {
+    websocket::WebSocketLimits { origins: Some(websocket::Origins::new(&["https://app.example"])), ..limits().into() }
+}
+
+#[tokio::test]
+async fn a_server_answers_a_foreign_origin_with_403_and_keeps_serving() {
+    let (mut peer, connection, request) = upgrade_from("https://evil.example").await;
+
+    let answer = websocket::Handshake::answer(connection, &request, guarded()).await;
+    assert!(matches!(answer, websocket::Answer::Refused(_)), "the connection is handed back to keep serving");
+    assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 403"));
+}
+
+#[tokio::test]
+async fn a_server_accepts_an_allowed_origin() {
+    let (mut peer, connection, request) = upgrade_from("https://app.example").await;
+
+    let answer = websocket::Handshake::answer(connection, &request, guarded()).await;
+    assert!(matches!(answer, websocket::Answer::Accepted(_)));
+    assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 101"));
+}
+
+#[tokio::test]
+async fn accept_websocket_refuses_a_foreign_origin_with_403() {
+    let (mut peer, connection, request) = upgrade_from("https://evil.example").await;
+
+    let accepted = connection.accept_websocket(&request, guarded()).await;
+    assert!(matches!(accepted, Err(Error::Protocol(_))));
+    assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 403"));
+}
+
+#[tokio::test]
+async fn without_an_allowlist_any_origin_is_accepted() {
+    let (mut peer, connection, request) = upgrade_from("https://anywhere.example").await;
+
+    let accepted = connection.accept_websocket(&request, limits()).await;
+    assert!(accepted.is_ok());
+    assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 101"));
+}
+
+// ------------------------------------------- failing the connection (§7.1.7)
+
+fn masked_frame(fin: bool, opcode: Opcode, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Frame::new(opcode, payload.to_vec());
+    frame.fin = fin;
+    frame.mask = Some([0x37, 0xfa, 0x21, 0x3d]);
+    frame.encode()
+}
+
+fn close_payload(code: u16, reason: &[u8]) -> Vec<u8> {
+    [&code.to_be_bytes()[..], reason].concat()
+}
+
+/// Feeds `octets` to a server connection, and checks that receiving fails
+/// with an error matching `expected`, that exactly one close frame carrying
+/// `code` went out, and that the stream then ended — also after the caller
+/// closes again, which must do nothing.
+async fn fails_with(octets: Vec<u8>, limits: Limits, code: CloseCode, expected: fn(&Error) -> bool) {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, transport) = tokio::io::duplex(256 * 1024);
+    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { ws_linger_timeout: 5.0, ..limits });
+
+    peer.write_all(&octets).await.expect("the fixture did not write");
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), connection.receive_message()).await.expect("the violation was not noticed");
+    let error = received.expect_err("the violation was accepted");
+    assert!(expected(&error), "unexpected error {error:?}");
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), connection.close(CloseCode::Normal, "")).await.expect("a close after failing must not wait for anything");
+
+    let mut buffer = bytes::BytesMut::new();
+    let close = next_frame(&mut peer, &mut buffer).await.expect("no close frame was sent");
+    assert_eq!(close.opcode, Opcode::Close);
+    assert_eq!(close.payload.get(..2), Some(&code.code().to_be_bytes()[..]), "RFC 6455 §7.4.1: the close names the fault");
+    assert!(next_frame(&mut peer, &mut buffer).await.is_none(), "one close, then the end of the stream");
+}
+
+fn protocol(error: &Error) -> bool {
+    matches!(error, Error::Protocol(_))
+}
+
+fn limit(error: &Error) -> bool {
+    matches!(error, Error::Limit(_))
+}
+
+#[tokio::test]
+async fn broken_framing_fails_the_connection_with_1002() {
+    let mut reserved_bit = masked_frame(true, Opcode::Text, b"x");
+    reserved_bit[0] |= 0x40;
+
+    let violations: Vec<(&str, Vec<u8>)> = vec![
+        ("a reserved bit (§5.2)", reserved_bit),
+        ("a reserved opcode (§5.2)", vec![0x83, 0x80, 1, 2, 3, 4]),
+        ("a control frame over 125 octets (§5.5)", masked_frame(true, Opcode::Ping, &[0u8; 126])),
+        ("a fragmented control frame (§5.5)", masked_frame(false, Opcode::Ping, b"x")),
+        ("a continuation with no message (§5.4)", masked_frame(true, Opcode::Continuation, b"x")),
+        ("a message inside a message (§5.4)", [masked_frame(false, Opcode::Text, b"a"), masked_frame(true, Opcode::Text, b"b")].concat()),
+        ("an unmasked frame from a client (§5.1)", Frame::new(Opcode::Text, b"bare".to_vec()).encode()),
+        ("a one-octet close payload (§5.5.1)", masked_frame(true, Opcode::Close, &[0x03])),
+    ];
+
+    for (name, octets) in violations {
+        eprintln!("{name}");
+        fails_with(octets, limits(), CloseCode::ProtocolError, protocol).await;
+    }
+}
+
+#[tokio::test]
+async fn a_close_code_that_may_not_be_sent_fails_with_1002() {
+    // RFC 6455 §7.4.1 and §7.4.2.
+    for code in [0u16, 999, 1004, 1005, 1006, 1016, 1100, 2000, 2999, 5000, 65535] {
+        eprintln!("close code {code}");
+        fails_with(masked_frame(true, Opcode::Close, &close_payload(code, b"")), limits(), CloseCode::ProtocolError, protocol).await;
+    }
+}
+
+#[tokio::test]
+async fn text_that_is_not_utf8_fails_with_1007() {
+    let violations: Vec<(&str, Vec<u8>)> = vec![
+        ("a text message", masked_frame(true, Opcode::Text, &[0xce, 0xba, 0xff])),
+        ("a fragmented text message", [masked_frame(false, Opcode::Text, b"ok"), masked_frame(true, Opcode::Continuation, &[0xed, 0xa0, 0x80])].concat()),
+        ("text ending part-way through a code point", [masked_frame(false, Opcode::Text, b"ok"), masked_frame(true, Opcode::Continuation, &[0xe2, 0x82])].concat()),
+        ("a close reason (§5.5.1)", masked_frame(true, Opcode::Close, &close_payload(1000, &[0xff]))),
+    ];
+
+    for (name, octets) in violations {
+        eprintln!("{name}");
+        fails_with(octets, limits(), CloseCode::InvalidPayload, protocol).await;
+    }
+}
+
+#[tokio::test]
+async fn a_message_past_the_limits_fails_with_1009() {
+    fails_with(masked_frame(true, Opcode::Binary, &[0u8; 64]), Limits { max_message_size: 16, ..limits() }, CloseCode::MessageTooBig, limit).await;
+
+    let fragments = [masked_frame(false, Opcode::Binary, b"a"), masked_frame(false, Opcode::Continuation, b"b"), masked_frame(true, Opcode::Continuation, b"c")].concat();
+    fails_with(fragments, Limits { ws_max_fragments: 2, ..limits() }, CloseCode::MessageTooBig, limit).await;
+}
+
+#[tokio::test]
+async fn a_close_reason_of_123_octets_is_accepted_and_echoed() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut connection) = connection();
+
+    let payload = close_payload(1000, &[b'a'; 123]);
+    peer.write_all(&masked_frame(true, Opcode::Close, &payload)).await.expect("the fixture did not write");
+
+    let (opcode, received) = connection.receive_message().await.expect("a close of 125 octets is within the limit");
+    assert_eq!((opcode, received.as_ref()), (Opcode::Close, payload.as_slice()));
+}
+
+// --------------------------------------------- UTF-8, checked as it arrives
+
+#[tokio::test]
+async fn invalid_text_fails_at_the_fragment_that_breaks_it() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut connection) = connection();
+
+    // κόσμε, then the start of an invalid sequence in the second fragment;
+    // the third fragment is never sent, so only a check per fragment sees it.
+    peer.write_all(&masked_frame(false, Opcode::Text, "κόσμε".as_bytes())).await.expect("the fixture did not write");
+    peer.write_all(&masked_frame(false, Opcode::Continuation, &[0xf4, 0x90, 0x80])).await.expect("the fixture did not write");
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), connection.receive_message()).await.expect("RFC 6455 §8.1: invalid text must fail at once");
+    assert!(matches!(received, Err(Error::Protocol(_))));
+}
+
+#[tokio::test]
+async fn invalid_text_fails_while_its_frame_is_still_arriving() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut connection) = connection();
+
+    // One frame declaring 20 octets, of which only the first, broken, few
+    // are sent.
+    let mut payload = "κόσμε".as_bytes().to_vec();
+    payload.extend_from_slice(&[0xed, 0xa0, 0x80]);
+    payload.resize(20, b'a');
+    let frame = masked_frame(true, Opcode::Text, &payload);
+    let head = 6;
+    peer.write_all(&frame[..head + "κόσμε".len() + 2]).await.expect("the fixture did not write");
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), connection.receive_message()).await.expect("invalid text must fail before the frame is whole");
+    assert!(matches!(received, Err(Error::Protocol(_))));
+}
+
+#[tokio::test]
+async fn a_code_point_split_across_fragments_and_reads_is_accepted() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut connection) = connection();
+
+    let text = "aé€𝄞z".as_bytes();
+    // Every boundary, including inside each multi-octet code point.
+    let pieces: Vec<&[u8]> = vec![&text[..2], &text[2..4], &text[4..6], &text[6..9], &text[9..]];
+    let reader = tokio::spawn(async move { connection.receive_message().await });
+
+    for (index, piece) in pieces.iter().enumerate() {
+        let opcode = if index == 0 { Opcode::Text } else { Opcode::Continuation };
+        let frame = masked_frame(index == pieces.len() - 1, opcode, piece);
+        // A byte at a time, so each part of a frame is checked as it comes.
+        for octet in frame {
+            peer.write_all(&[octet]).await.expect("the fixture did not write");
+            peer.flush().await.expect("the fixture did not flush");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let (opcode, payload) = reader.await.expect("the reader panicked").expect("valid text was refused");
+    assert_eq!((opcode, payload.as_ref()), (Opcode::Text, text));
+}
+
+#[test]
+fn the_utf8_validator_carries_partial_code_points() {
+    let text = "aé€𝄞".as_bytes();
+    for cut in 0..=text.len() {
+        let mut validator = websocket::Utf8Validator::new();
+        validator.feed(&text[..cut]).expect("a prefix of valid text is not invalid");
+        validator.feed(&text[cut..]).expect("the rest completes it");
+        validator.finish().expect("the text ended on a whole code point");
+    }
+
+    let mut validator = websocket::Utf8Validator::new();
+    for octet in text {
+        validator.feed(&[*octet]).expect("valid text fed an octet at a time");
+    }
+    validator.finish().expect("the text ended on a whole code point");
+
+    let mut validator = websocket::Utf8Validator::new();
+    validator.feed(&[0xe2, 0x82]).expect("an incomplete code point is not yet an error");
+    assert!(validator.finish().is_err(), "but text may not end with one");
+}
+
+#[test]
+fn the_utf8_validator_fails_at_the_first_impossible_octet() {
+    let cases: [&[u8]; 6] = [
+        &[0xff],             // never in UTF-8
+        &[0xc0, 0x80],       // overlong
+        &[0xed, 0xa0],       // a surrogate, known from its second octet
+        &[0xf4, 0x90],       // past U+10FFFF, known from its second octet
+        &[0xe2, 0x28],       // not a continuation
+        &[0x80],             // a continuation with nothing to continue
+    ];
+
+    for case in cases {
+        let mut whole = websocket::Utf8Validator::new();
+        assert!(whole.feed(case).is_err(), "{case:x?} in one piece");
+
+        let mut split = websocket::Utf8Validator::new();
+        let failed = case.iter().any(|octet| split.feed(&[*octet]).is_err());
+        assert!(failed, "{case:x?} an octet at a time");
+    }
+}
+
+#[test]
+fn a_mask_applied_part_way_matches_the_whole() {
+    let mask = [0x11, 0x22, 0x33, 0x44];
+    let payload: Vec<u8> = (0..23).collect();
+
+    let mut whole = payload.clone();
+    Frame::apply_mask(mask, &mut whole);
+
+    for offset in 0..payload.len() {
+        let mut part = payload[offset..].to_vec();
+        Frame::apply_mask_at(mask, offset, &mut part);
+        assert_eq!(part, whole[offset..], "offset {offset}");
+    }
+}
+
+#[test]
+fn a_frame_head_can_be_read_before_its_payload_arrives() {
+    let frame = masked_frame(true, Opcode::Text, &[b'a'; 300]);
+
+    assert_eq!(websocket::FrameHead::decode(&frame[..10]).expect("a partial frame is not an error"), None);
+    let head = websocket::FrameHead::peek(&frame[..10]).expect("the header is valid").expect("the header has arrived");
+    assert_eq!((head.opcode, head.start, head.length), (Opcode::Text, 8, 300));
+    assert_eq!(websocket::FrameHead::peek(&frame[..7]).expect("a partial header is not an error"), None);
+}
+
+#[tokio::test]
+async fn a_message_in_more_than_65535_fragments_is_reassembled_when_allowed() {
+    // RFC 6455 §5.4 sets no limit on the number of fragments; the ceiling is
+    // this end's own, and must reach past 16 bits (Autobahn 9.3.1 and 9.4.1
+    // send 4 MiB in 65 536 fragments of 64 octets).
+    use tokio::io::AsyncWriteExt;
+
+    const FRAGMENTS: usize = 65_536;
+    const SIZE: usize = 64;
+
+    let (mut peer, transport) = tokio::io::duplex(1 << 20);
+    let limits = Limits { max_message_size: (FRAGMENTS * SIZE) as u64, ws_max_fragments: FRAGMENTS as u32, ..limits() };
+    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), limits);
+
+    let writer = tokio::spawn(async move {
+        let mut wire = Vec::with_capacity(FRAGMENTS * (SIZE + 14));
+        for index in 0..FRAGMENTS {
+            let opcode = if index == 0 { Opcode::Binary } else { Opcode::Continuation };
+            let mut frame = Frame::new(opcode, vec![(index % 251) as u8; SIZE]);
+            frame.fin = index + 1 == FRAGMENTS;
+            frame.mask = Some([1, 2, 3, 4]);
+            wire.extend_from_slice(&frame.encode());
+        }
+        peer.write_all(&wire).await.expect("the fixture did not write");
+        peer
+    });
+
+    let (opcode, payload) = connection.receive_message().await.expect("a message within both limits was refused");
+    assert_eq!(opcode, Opcode::Binary);
+    assert_eq!(payload.len(), FRAGMENTS * SIZE);
+    assert!(payload.chunks(SIZE).enumerate().all(|(index, chunk)| chunk.iter().all(|octet| *octet == (index % 251) as u8)));
+
+    drop(writer.await);
+}
+
+#[tokio::test]
+async fn one_fragment_past_a_wide_limit_is_refused_with_1009() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const LIMIT: u32 = 70_000;
+
+    let (mut peer, transport) = tokio::io::duplex(1 << 20);
+    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { ws_max_fragments: LIMIT, ..limits() });
+
+    let writer = tokio::spawn(async move {
+        let mut wire = Vec::new();
+        for index in 0..=LIMIT {
+            let opcode = if index == 0 { Opcode::Binary } else { Opcode::Continuation };
+            let mut frame = Frame::new(opcode, vec![0u8; 1]);
+            frame.fin = false;
+            frame.mask = Some([1, 2, 3, 4]);
+            wire.extend_from_slice(&frame.encode());
+        }
+        let _ = peer.write_all(&wire).await;
+        let mut close = [0u8; 4];
+        let _ = peer.read_exact(&mut close).await;
+        close
+    });
+
+    assert!(matches!(connection.receive_message().await, Err(Error::Limit(_))));
+    let close = writer.await.expect("the fixture task failed");
+    assert_eq!(close[0] & 0x0f, Opcode::Close.code());
+    assert_eq!(u16::from_be_bytes([close[2], close[3]]), 1009);
+}

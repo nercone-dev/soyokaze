@@ -18,8 +18,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use boring::ssl::SslConnector;
+use boring::x509::store::X509Store;
 use bytes::Bytes;
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 
 use crate::api::common::VERSIONS;
 use crate::cookies::CookieJar;
@@ -81,6 +84,50 @@ pub struct ClientConfig {
 
     /// Whether to keep an [`HSTSStore`] across requests.
     pub hsts: bool,
+
+    /// How many interim responses [`Client::request`] reads past before it
+    /// gives up on a final one.
+    ///
+    /// Informational (1xx) responses are counted, and so is anything that
+    /// arrives for a stream other than the request's. Each one restarts the
+    /// connection's receive timeout, so without a ceiling a server that keeps
+    /// sending `100 Continue` holds the request open forever.
+    pub max_informational_responses: u32,
+
+    /// In seconds, how long [`Client::request`] may take as a whole, from
+    /// sending the request to the final response's head. Zero waits forever.
+    ///
+    /// The per-read timeouts in [`ClientLimits::message`] bound each step;
+    /// this bounds their sum.
+    pub request_timeout: f64,
+
+    /// In seconds, how long a dial waits on one address before it also tries
+    /// the next — RFC 8305's "Connection Attempt Delay".
+    ///
+    /// A host that resolves to several addresses is dialled the Happy
+    /// Eyeballs way ([`Client::race`]): the addresses are interleaved by
+    /// family, one attempt starts, and each further one starts once this
+    /// passes or the attempt before it fails, whichever comes first; the
+    /// first to succeed wins and the rest are abandoned. Without it an
+    /// address that never answers — an IPv6 address the server does not
+    /// listen on, over QUIC above all, where nothing refuses the packet —
+    /// holds the dial for the whole handshake timeout before the next one is
+    /// tried. [`ClientConfig::CONNECTION_ATTEMPT_DELAY`] (250 ms, RFC 8305
+    /// §8's recommendation) by default. Zero starts every attempt at once.
+    pub connection_attempt_delay: f64,
+}
+
+impl ClientConfig {
+    /// The default for [`ClientConfig::connection_attempt_delay`], in
+    /// seconds: RFC 8305 §8 recommends 250 ms.
+    pub const CONNECTION_ATTEMPT_DELAY: f64 = 0.25;
+
+    /// The default for [`ClientConfig::max_informational_responses`].
+    ///
+    /// RFC 9110 §15.2 lets a server send any number of 1xx responses, but in
+    /// practice a request sees at most a `100 Continue` and a `103 Early
+    /// Hints` or two; eight leaves room for that and little else.
+    pub const MAX_INFORMATIONAL_RESPONSES: u32 = 8;
 }
 
 impl Default for ClientConfig {
@@ -94,6 +141,9 @@ impl Default for ClientConfig {
             ech: std::collections::HashMap::new(),
             cookies: true,
             hsts: true,
+            max_informational_responses: Self::MAX_INFORMATIONAL_RESPONSES,
+            request_timeout: 0.0,
+            connection_attempt_delay: Self::CONNECTION_ATTEMPT_DELAY,
         }
     }
 }
@@ -130,6 +180,10 @@ pub struct Client {
     /// The TLS configuration dials go out with, built by [`Client::connector`]
     /// on the first secure dial and reused for every one after it.
     pub connector: std::sync::OnceLock<SslConnector>,
+    /// The certificates QUIC dials verify against, built by
+    /// [`Client::trust_store`] on the first QUIC dial and shared by every one
+    /// after it.
+    pub trusted: std::sync::OnceLock<Arc<X509Store>>,
 }
 
 impl Default for Client {
@@ -144,7 +198,7 @@ impl Client {
         let jar = config.cookies.then(|| Arc::new(CookieJar::new().with_limits(config.limits.message)));
         let store = config.hsts.then(|| Arc::new(HSTSStore::new().with_limits(config.limits.message)));
 
-        Self { config, jar, store, connector: std::sync::OnceLock::new() }
+        Self { config, jar, store, connector: std::sync::OnceLock::new(), trusted: std::sync::OnceLock::new() }
     }
 
     /// The TLS configuration this client dials with.
@@ -174,6 +228,30 @@ impl Client {
 
         let connector = self.config.tls.client(self.config.roots.as_deref().unwrap_or(&[]), &versions)?;
         Ok(self.connector.get_or_init(|| connector))
+    }
+
+    /// The certificates a QUIC dial verifies the server against.
+    ///
+    /// Built from [`ClientConfig::roots`] — or the platform store — on the
+    /// first call and shared by every QUIC dial after it, the way
+    /// [`Client::connector`] is for TCP. The QUIC stack needs a fresh TLS
+    /// context for every connection, so the context itself cannot be kept,
+    /// but loading the roots is most of its cost, and a store can be shared.
+    /// Changing the configuration after the first QUIC dial does not rebuild
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// As [`TLSConfig::trust_store`].
+    ///
+    /// [`TLSConfig::trust_store`]: crate::tls::TLSConfig::trust_store
+    pub fn trust_store(&self) -> Result<&Arc<X509Store>, Error> {
+        if let Some(store) = self.trusted.get() {
+            return Ok(store);
+        }
+
+        let store = Arc::new(crate::tls::TLSConfig::trust_store(self.config.roots.as_deref().unwrap_or(&[]))?);
+        Ok(self.trusted.get_or_init(|| store))
     }
 
     /// The ECH configuration list to use for a host, if one was configured.
@@ -236,15 +314,18 @@ impl Client {
                 Port::QUIC(port) => self.connect_quic(host, port, id, &authority).await,
 
                 Port::TCP(port) => {
-                    let transport = TcpStream::connect((host, port)).await?;
-                    let _ = transport.set_nodelay(true);
+                    let transport = self.dial_tcp(host, port).await?;
                     self.connect_stream(host, Box::new(transport), id, &authority).await
                 }
 
+                #[cfg(unix)]
                 Port::UDS(ref path) => {
                     let transport = UnixStream::connect(path).await?;
                     self.assemble(self.prior_version()?, Box::new(transport), id, &authority).await
                 }
+
+                #[cfg(not(unix))]
+                Port::UDS(_) => Err(Error::IO(std::io::Error::new(std::io::ErrorKind::Unsupported, "unix domain sockets need a unix platform"))),
             }
         })
         .await?
@@ -298,24 +379,194 @@ impl Client {
 
     /// Opens a connection over QUIC.
     ///
-    /// The local socket is bound to match the address family the host resolved
-    /// to. The version is settled before the handshake rather than after it —
-    /// the QUIC driver fixes the application first — so a QUIC port offers the
-    /// one version it will run, per [`Port::offers`], and the match below is
-    /// over every version rather than assuming the one that runs over QUIC
-    /// today.
+    /// The addresses the host resolves to are raced the Happy Eyeballs way
+    /// ([`Client::race`]), each attempt held to [`Limits::handshake_timeout`],
+    /// so an address that never answers costs
+    /// [`ClientConfig::connection_attempt_delay`] rather than the whole
+    /// handshake timeout. The version is settled before the handshake
+    /// rather than after it — the QUIC driver fixes the application first — so
+    /// a QUIC port offers the one version it will run, per [`Port::offers`],
+    /// and [`Client::dial_quic`] matches over every version rather than
+    /// assuming the one that runs over QUIC today.
     ///
     /// # Errors
     ///
     /// Returns [`Error::IO`] when the host resolves to nothing or the socket
     /// cannot be set up, [`Error::Version`] when no configured version runs
-    /// over QUIC, and [`Error::TLS`] when the QUIC handshake fails.
+    /// over QUIC, and [`Error::TLS`] when the QUIC handshake fails, or when an
+    /// ECH configuration applies to `host` — the QUIC stack offers no way to
+    /// encrypt the ClientHello, and dialling anyway would send in the clear
+    /// the very name the caller asked to hide. When every address fails, the
+    /// last failure is returned.
     pub async fn connect_quic(&self, host: &str, port: u16, id: ConnectionID, authority: &str) -> Result<AnyConnection, Error> {
-        let address = tokio::net::lookup_host((host, port))
-            .await?
-            .next()
-            .ok_or_else(|| Error::IO(std::io::Error::other(format!("{host} resolved to no address"))))?;
+        let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+        self.connect_quic_to(host, &addresses, id, authority).await
+    }
 
+    /// [`Client::connect_quic`], over addresses already resolved.
+    ///
+    /// `host` is still what the certificate is checked against and what is
+    /// sent as SNI; `addresses` are raced in the order [`Client::interleave`]
+    /// puts them in.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::connect_quic`].
+    pub async fn connect_quic_to(&self, host: &str, addresses: &[std::net::SocketAddr], id: ConnectionID, authority: &str) -> Result<AnyConnection, Error> {
+        if self.ech(host).is_some() {
+            return Err(Error::TLS(format!("ECH is configured for {host}, and HTTP/3 cannot offer it, so the name would be sent in the clear")));
+        }
+
+        let port = addresses.first().map_or(0, |address| address.port());
+        let versions = Port::QUIC(port).offers(&self.config.versions);
+        let Some(version) = versions.first().copied() else {
+            return Err(Error::Version("no configured version runs over QUIC".into()));
+        };
+
+        let failure = || Error::IO(std::io::Error::other(format!("{host} resolved to no address")));
+        let attempt = |address| self.dial_quic(host, address, version, &versions, id.clone(), authority);
+
+        Self::race(&Self::interleave(addresses), self.config.connection_attempt_delay, attempt, failure).await
+    }
+
+    /// Opens a TCP connection to `host`, racing the addresses it resolves to
+    /// the Happy Eyeballs way ([`Client::race`]), with `TCP_NODELAY` set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IO`] when the host resolves to nothing or no address
+    /// accepts the connection; the last failure is returned.
+    pub async fn dial_tcp(&self, host: &str, port: u16) -> Result<TcpStream, Error> {
+        let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+        self.dial_tcp_to(host, &addresses).await
+    }
+
+    /// [`Client::dial_tcp`], over addresses already resolved.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::dial_tcp`].
+    pub async fn dial_tcp_to(&self, host: &str, addresses: &[std::net::SocketAddr]) -> Result<TcpStream, Error> {
+        let failure = || Error::IO(std::io::Error::other(format!("{host} resolved to no address")));
+        let attempt = |address| async move {
+            let transport = TcpStream::connect(address).await?;
+            let _ = transport.set_nodelay(true);
+            Ok(transport)
+        };
+
+        Self::race(&Self::interleave(addresses), self.config.connection_attempt_delay, attempt, failure).await
+    }
+
+    /// Orders addresses for [`Client::race`], as RFC 8305 §4 asks.
+    ///
+    /// The families alternate, starting with the family of the first address
+    /// — the resolver's preference — and each family keeps its own order. So
+    /// an unreachable family costs one attempt delay at a time rather than
+    /// one per address in it.
+    pub fn interleave(addresses: &[std::net::SocketAddr]) -> Vec<std::net::SocketAddr> {
+        let Some(first) = addresses.first() else {
+            return Vec::new();
+        };
+
+        let preferred = first.is_ipv6();
+        let (mut ours, mut others): (std::collections::VecDeque<_>, std::collections::VecDeque<_>) = addresses.iter().copied().partition(|address| address.is_ipv6() == preferred);
+
+        let mut ordered = Vec::with_capacity(addresses.len());
+        while !ours.is_empty() || !others.is_empty() {
+            ordered.extend(ours.pop_front());
+            ordered.extend(others.pop_front());
+        }
+
+        ordered
+    }
+
+    /// Races connection attempts, as RFC 8305 §5 describes.
+    ///
+    /// One attempt starts with the first address. Each further address is
+    /// tried once `delay` seconds pass with no attempt succeeding, or at once
+    /// when an attempt fails, so a fast failure (a refused TCP port) loses no
+    /// time and a silent address (a blackholed one, or a UDP port nobody
+    /// listens on) loses `delay`. The first attempt to succeed wins and every
+    /// other one still running is dropped, which abandons it. A `delay` of
+    /// zero starts every attempt at once.
+    ///
+    /// # Errors
+    ///
+    /// When every attempt fails, the last failure; with no address at all,
+    /// what `empty` makes.
+    pub async fn race<T, F, A, E>(addresses: &[std::net::SocketAddr], delay: f64, attempt: A, empty: E) -> Result<T, Error>
+    where
+        A: Fn(std::net::SocketAddr) -> F,
+        F: std::future::Future<Output = Result<T, Error>>,
+        E: FnOnce() -> Error,
+    {
+        use std::task::Poll;
+
+        if addresses.is_empty() {
+            return Err(empty());
+        }
+
+        let delay = sync::Timeout::duration(delay);
+        let mut pending: Vec<std::pin::Pin<Box<F>>> = Vec::with_capacity(addresses.len());
+        let mut next = 0;
+        let mut timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut failed = false;
+        let mut failure: Option<Error> = None;
+
+        std::future::poll_fn(|context| {
+            loop {
+                if next < addresses.len() {
+                    let due = failed || pending.is_empty() || timer.as_mut().is_none_or(|timer| timer.as_mut().poll(context).is_ready());
+
+                    if due {
+                        pending.push(Box::pin(attempt(addresses[next])));
+                        next += 1;
+                        failed = false;
+                        timer = delay.map(|delay| Box::pin(tokio::time::sleep(delay)));
+                        continue;
+                    }
+                }
+
+                let mut index = 0;
+                while index < pending.len() {
+                    match pending[index].as_mut().poll(context) {
+                        Poll::Ready(Ok(value)) => return Poll::Ready(Ok(value)),
+                        Poll::Ready(Err(error)) => {
+                            drop(pending.swap_remove(index));
+                            failure = Some(error);
+                            failed = true;
+                        }
+                        Poll::Pending => index += 1,
+                    }
+                }
+
+                if failed && next < addresses.len() {
+                    continue;
+                }
+
+                if pending.is_empty() && next >= addresses.len() {
+                    // Every address was tried and every attempt failed, so
+                    // a failure is always recorded by now.
+                    return Poll::Ready(Err(failure.take().unwrap_or(Error::Closed)));
+                }
+
+                return Poll::Pending;
+            }
+        })
+        .await
+    }
+
+    /// Opens a QUIC connection to one address of `host`, speaking `version`.
+    ///
+    /// The host is sent as SNI and the certificate is checked against it,
+    /// unless the host is an IP literal: RFC 6066 §3 forbids an address in
+    /// SNI, so none is sent, and the certificate is checked against the
+    /// address instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::connect_quic`].
+    pub async fn dial_quic(&self, host: &str, address: std::net::SocketAddr, version: Version, versions: &[Version], id: ConnectionID, authority: &str) -> Result<AnyConnection, Error> {
         let bind = match address {
             std::net::SocketAddr::V4(_) => std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
             std::net::SocketAddr::V6(_) => std::net::SocketAddr::from(([0u16; 8], 0)),
@@ -324,30 +575,32 @@ impl Client {
         let udp = tokio::net::UdpSocket::bind(bind).await?;
         udp.connect(address).await?;
 
-        let versions = Port::QUIC(port).offers(&self.config.versions);
-        let Some(version) = versions.first().copied() else {
-            return Err(Error::Version("no configured version runs over QUIC".into()));
-        };
+        let literal = host.parse::<std::net::IpAddr>().ok();
+        let server_name = if literal.is_some() { None } else { Some(host) };
 
         match version {
             Version::V3_0 => {
                 let config = quic::QUICConfig {
-                    versions: versions.clone(),
+                    versions: versions.to_vec(),
                     idle_timeout: self.config.limits.message.read_timeout,
-                    max_streams_bidi: None,
+                    handshake_timeout: self.config.limits.message.handshake_timeout,
+                    // RFC 9114 §6.1: a server never opens a bidirectional
+                    // stream, so a client has none to allow it.
+                    max_streams_bidi: Some(0),
                     enable_dgram: false,
                 };
                 let hook = std::sync::Arc::new(quic::QUICClientTLS {
-                    roots: self.config.roots.clone().unwrap_or_default(),
+                    store: self.trust_store()?.clone(),
                     tls: self.config.tls.clone(),
+                    ip: literal,
                 });
 
                 let session = H3Session::new(crate::models::Role::UserAgent, id, self.config.limits.message);
                 let (connection, worker) = H3Connection::pair(session);
                 let connection = connection.with_request_finalizer(self.request_finalizer(authority));
-                let application = QUICApplication::new(versions, version, worker);
+                let application = QUICApplication::new(versions.to_vec(), version, worker);
 
-                let guard = quic::QUICDialer::connect(host, udp, &config, hook, application).await?;
+                let guard = quic::QUICDialer::connect(server_name, udp, &config, hook, application).await?;
                 Ok(AnyConnection::H3(connection.with_guard(std::sync::Arc::new(guard))))
             }
 
@@ -415,21 +668,64 @@ impl Client {
     /// Sends a request and waits for the response.
     ///
     /// Informational (1xx) responses are read past, so what comes back is the
-    /// real one.
+    /// real one — but no more than
+    /// [`ClientConfig::max_informational_responses`] of them, and the whole
+    /// exchange is held to [`ClientConfig::request_timeout`].
+    ///
+    /// When the request names its [`Message::stream_id`], only what arrives
+    /// for that stream is taken as its answer: a response or a stream error
+    /// for another stream is read past, counted like an informational
+    /// response, and dropped — so do not mix this with other requests in
+    /// flight on the same connection whose answers are still wanted. A request
+    /// that leaves the stream to the connection is given one first, through
+    /// [`AnyConnection::open`], wherever the version lets a stream be opened
+    /// ahead of sending (HTTP/3); otherwise (HTTP/1.x, which has no streams,
+    /// and HTTP/2 for now) it takes the first final response that comes.
     ///
     /// # Errors
     ///
-    /// Any [`Error`] the connection raises.
+    /// Returns [`Error::Limit`] when the server sends more interim responses
+    /// than allowed, [`Error::Timeout`] when the exchange runs past
+    /// [`ClientConfig::request_timeout`], and otherwise any [`Error`] the
+    /// connection raises. After any error the exchange is left unfinished,
+    /// and what the connection reads next may belong to it; close the
+    /// connection rather than send another request over it.
     pub async fn request(&self, connection: &mut AnyConnection, request: Message) -> Result<Message, Error> {
-        connection.send(request).await?;
+        let allowed = self.config.max_informational_responses;
 
-        loop {
-            let response = connection.receive().await?;
-
-            if !response.is_informational() {
-                return Ok(response);
+        sync::Timeout::within(self.config.request_timeout, async move {
+            let mut request = request;
+            if request.stream_id.is_none() {
+                request.stream_id = connection.open().await?;
             }
-        }
+            let stream = request.stream_id;
+
+            connection.send(request).await?;
+
+            let mut interim: u32 = 0;
+
+            loop {
+                let received = match connection.receive().await {
+                    Ok(response) => Some(response),
+                    Err(Error::Stream { id, .. }) if stream.is_some_and(|ours| ours != id) => None,
+                    Err(error) => return Err(error),
+                };
+
+                let ours = received.filter(|response| stream.is_none() || response.stream_id.is_none() || response.stream_id == stream);
+
+                if let Some(response) = ours
+                    && !response.is_informational()
+                {
+                    return Ok(response);
+                }
+
+                interim += 1;
+                if interim > allowed {
+                    return Err(Error::Limit(format!("the server sent more than {allowed} interim responses without a final one")));
+                }
+            }
+        })
+        .await?
     }
 
     /// Whether every version on offer runs over QUIC, and so QUIC is the
@@ -453,8 +749,7 @@ impl Client {
 
         sync::Timeout::within(self.config.limits.connection_timeout, async move {
             if !url.secure() {
-                let transport = TcpStream::connect((url.host.as_str(), url.port)).await?;
-                let _ = transport.set_nodelay(true);
+                let transport = self.dial_tcp(&url.host, url.port).await?;
                 return self.assemble(self.prior_version()?, Box::new(transport), id, &authority).await;
             }
 
@@ -462,8 +757,7 @@ impl Client {
                 return self.connect_quic(&url.host, url.port, id, &authority).await;
             }
 
-            let transport = TcpStream::connect((url.host.as_str(), url.port)).await?;
-            let _ = transport.set_nodelay(true);
+            let transport = self.dial_tcp(&url.host, url.port).await?;
             self.connect_stream_tls(&url.host, Box::new(transport), id, &authority).await
         })
         .await?

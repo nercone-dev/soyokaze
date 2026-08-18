@@ -222,12 +222,71 @@ impl Text {
     /// Copies octets, replacing anything that is not valid UTF-8.
     ///
     /// This is the constructor to reach for when nothing is known about the
-    /// input; it never fails.
+    /// input; it never fails. Each maximal invalid sequence becomes one
+    /// U+FFFD, exactly as [`String::from_utf8_lossy`] does.
+    ///
+    /// Valid input is checked once and copied once. Invalid input is not
+    /// checked again from the start: the prefix the first check found valid
+    /// is taken as it is, and only the rest is walked, once, writing as it
+    /// goes — inline while the result fits, so a short invalid value never
+    /// touches the heap.
     #[inline]
     pub fn from_utf8_lossy(octets: &[u8]) -> Self {
         match std::str::from_utf8(octets) {
             Ok(text) => Self::from_str(text),
-            Err(_) => Self::from_string(String::from_utf8_lossy(octets).into_owned()),
+            Err(error) => Self::from_utf8_lossy_after(octets, error.valid_up_to()),
+        }
+    }
+
+    /// [`Text::from_utf8_lossy`] for octets known to be valid UTF-8 up to
+    /// `valid` and invalid just after it, as [`std::str::Utf8Error::valid_up_to`]
+    /// reports.
+    ///
+    /// A `valid` that overstates the valid prefix is caught rather than
+    /// trusted: the prefix is checked again in that case, so this cannot
+    /// produce a [`Text`] that is not UTF-8.
+    pub fn from_utf8_lossy_after(octets: &[u8], valid: usize) -> Self {
+        const REPLACEMENT: &str = "\u{FFFD}";
+
+        let valid = valid.min(octets.len());
+        let (head, tail) = octets.split_at(valid);
+        let Ok(head) = std::str::from_utf8(head) else {
+            return Self::from_utf8_lossy_after(octets, 0);
+        };
+
+        let mut inline = [0u8; INLINE];
+        let mut len = 0usize;
+        let mut heap: Option<String> = None;
+
+        let mut put = |piece: &str| {
+            if let Some(text) = heap.as_mut() {
+                text.push_str(piece);
+            } else if len + piece.len() <= INLINE {
+                inline[len..len + piece.len()].copy_from_slice(piece.as_bytes());
+                len += piece.len();
+            } else {
+                // One replacement is certain, so the input's own length plus
+                // one replacement is the least the result can need; more
+                // replacements grow it as a `String` grows.
+                let mut text = String::with_capacity(octets.len() + REPLACEMENT.len());
+                // The inline octets so far are whole pieces of `str`.
+                text.push_str(std::str::from_utf8(&inline[..len]).unwrap_or_default());
+                text.push_str(piece);
+                heap = Some(text);
+            }
+        };
+
+        put(head);
+        for chunk in tail.utf8_chunks() {
+            put(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                put(REPLACEMENT);
+            }
+        }
+
+        match heap {
+            Some(text) => Self(Repr::Heap(text.into())),
+            None => Self(Repr::Inline { len: len as u8, octets: inline }),
         }
     }
 

@@ -157,6 +157,33 @@ impl AnyConnection {
         }
     }
 
+    /// Opens a stream for the next request ahead of sending it, where the
+    /// version lets one be opened that way, and says which.
+    ///
+    /// A request sent with the returned [`Message::stream_id`] goes out on
+    /// that stream, so its caller knows which responses and stream errors are
+    /// its own — which is what lets a client match an answer to its request
+    /// on a multiplexed connection. HTTP/2 and HTTP/3 open one; HTTP/1.x has
+    /// no streams and answers `None`, and a caller handed `None` sends
+    /// without a stream, as before.
+    ///
+    /// A stream opened here and never sent on stays allocated until the
+    /// connection ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] when an HTTP/3 connection's worker is gone,
+    /// and otherwise as [`H2Connection::open`].
+    ///
+    /// [`H2Connection::open`]: crate::protocol::h2::H2Connection::open
+    pub async fn open(&mut self) -> Result<Option<StreamID>, Error> {
+        match self {
+            Self::H1(_) => Ok(None),
+            Self::H2(connection) => Ok(Some(connection.open()?)),
+            Self::H3(connection) => Ok(Some(connection.open().await?)),
+        }
+    }
+
     /// Attaches what the TLS handshake settled, for a caller holding a
     /// connection that has already been negotiated.
     ///

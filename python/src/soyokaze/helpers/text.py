@@ -60,18 +60,27 @@ class Text:
         return cls(library.soyokaze_text_from_ascii_lowercase(octets, len(octets)))
 
     @classmethod
+    def verified(cls, octets):
+        """``octets``, once they are known to be ASCII, or :class:`InvalidError`."""
+        if not octets.isascii():
+            raise InvalidError("the octets are not ASCII")
+        return octets
+
+    @classmethod
     def from_verified_ascii(cls, octets):
         """As :meth:`from_ascii`, skipping the check.
 
-        Passing octets that are not ASCII is undefined behaviour.
+        The library does not check, and octets that are not ASCII would make
+        a text that is not valid UTF-8 — undefined behaviour in the library —
+        so these bindings check here instead and raise :class:`InvalidError`.
         """
-        octets = ffi.Library.encoded(octets)
+        octets = cls.verified(ffi.Library.encoded(octets))
         return cls(library.soyokaze_text_from_verified_ascii(octets, len(octets)))
 
     @classmethod
     def from_verified_ascii_lowercase(cls, octets):
         """As :meth:`from_verified_ascii`, lowercasing as it goes."""
-        octets = ffi.Library.encoded(octets)
+        octets = cls.verified(ffi.Library.encoded(octets))
         return cls(library.soyokaze_text_from_verified_ascii_lowercase(octets, len(octets)))
 
     @classmethod

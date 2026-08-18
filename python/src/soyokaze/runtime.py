@@ -12,6 +12,14 @@ nothing else awaiting is held up. That is sound because ctypes releases the
 GIL for the length of a foreign call, so a thread waiting on the library
 holds nothing Python needs.
 
+:class:`Handle` is what makes that safe for a call that works on a native
+handle. The library frees a handle the moment it is asked to, and a call that
+changes one must have it to itself, so a handle that a worker thread is still
+using cannot simply be freed by a garbage collector on another, nor used by a
+second call at the same time. :meth:`Handle.offload` counts every call in
+flight on the handles it uses, lines the calls that change a handle up one
+behind another, and leaves the free to whichever call finishes last.
+
 :func:`resolved` is the same seam the other way round, for a handler the
 library calls rather than a call the caller makes: the library hands a
 request to a callback on one of its own threads, and a handler written as a
@@ -20,18 +28,27 @@ coroutine has to be run on the caller's event loop and waited for there.
 One default runtime and one default pool serve the whole process unless a
 call is handed another, so most code never touches this module.
 
-Cancelling the task that awaits a call does not cancel the call: the worker
-thread runs on until the library returns, and only the waiting stops. Close
-the connection to make a call that is waiting give up.
+Cancelling the task that awaits a call on a connection or a WebSocket
+interrupts the call: it gives up, and the connection is left fit only to be
+closed, since it may have stopped partway through a message. A call that
+works on no connection — a :meth:`Client.fetch <soyokaze.api.client.Client.fetch>`
+or a body being read — runs on until the library returns, and only the
+waiting stops; the objects it uses are kept alive until then.
 """
 
 import asyncio
+import builtins
 import concurrent.futures
+import contextlib
 import inspect
 import threading
 
-from .errors import RuntimeError
+from typing import Any, Callable, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar
+
+from .errors import InvalidError, RuntimeError
 from .ffi import library
+
+T = TypeVar("T")
 
 GUARD = threading.Lock()
 """Guards building the shared runtime and the shared pool.
@@ -42,33 +59,344 @@ would be built and one thrown away: a whole tokio runtime, or a thread pool,
 started and then left to a garbage collector.
 """
 
+class Handle:
+    """A native handle, shared between the caller's thread and the worker threads.
+
+    Holds the pointer and the call that frees it, and keeps three promises
+    the C ABI asks of its caller:
+
+    - A handle is never freed while a call on it is in flight.
+      :meth:`release` — what an owner calls when it lets go — frees at once
+      when nothing is using the handle, and otherwise leaves the free to the
+      last call to finish.
+    - A call that changes a handle has it to itself. Each such call is given
+      a ticket when it is asked for and waits in :meth:`turn` until every
+      ticket before it has finished, so they run one after another in the
+      order they were asked for; an ordinary synchronous use through
+      :meth:`peek` is refused while one is queued or running rather than
+      racing it.
+    - A handle that has been handed to a consuming call is never used again:
+      :meth:`take` and :meth:`consume` detach the pointer, after which every
+      use is refused with :class:`InvalidError`.
+
+    ``free`` is called with the pointer, on whichever thread lets go last.
+    """
+
+    def __init__(self, pointer: Optional[int], free: Optional[Callable[[int], Any]] = None, name: str = "handle") -> None:
+        self.pointer: Optional[int] = pointer if pointer else None
+        self.free: Optional[Callable[[int], Any]] = free
+        self.name: str = name
+        self.guard: threading.Lock = threading.Lock()
+        """Guards the fields below. Held only for as long as it takes to read or change them."""
+        self.served: threading.Condition = threading.Condition(threading.Lock())
+        """Guards the tickets below, and wakes the calls waiting their turn."""
+        self.issued: int = 0
+        """The ticket the next call that changes the handle is given."""
+        self.serving: int = 0
+        """The ticket whose turn it is."""
+        self.finished: Set[int] = set()
+        """Tickets past :attr:`serving` that are already done with, and are skipped."""
+        self.uses: int = 0
+        """How many calls hold the handle, queued or running."""
+        self.writers: int = 0
+        """How many of those change it."""
+        self.dropped: bool = False
+        """Whether the owner has let go, so the last use frees it."""
+
+    def __bool__(self) -> bool:
+        return self.pointer is not None and not self.dropped
+
+    def reserve(self, exclusive: bool) -> Optional[int]:
+        """Counts one more call on the handle, which :meth:`settle` uncounts.
+
+        Made on the caller's thread before the call is queued, so the handle
+        is held from the moment a call is asked for, not from the moment a
+        worker gets round to it. A call that changes the handle is given its
+        ticket for :meth:`turn` here, which every such call must then hand to
+        :meth:`finish` exactly once, whether or not it ever ran.
+        """
+        with self.guard:
+            if self.pointer is None or self.dropped:
+                raise InvalidError(f"the {self.name} was already consumed or closed")
+            self.uses += 1
+            if not exclusive:
+                return None
+            self.writers += 1
+
+        with self.served:
+            ticket, self.issued = self.issued, self.issued + 1
+        return ticket
+
+    @contextlib.contextmanager
+    def turn(self, ticket: int) -> Iterator[None]:
+        """Waits until every ticket before ``ticket`` is finished, then holds the handle.
+
+        The ticket is finished on the way out.
+        """
+        try:
+            with self.served:
+                while self.serving != ticket:
+                    self.served.wait()
+            yield
+        finally:
+            self.finish(ticket)
+
+    def finish(self, ticket: int) -> None:
+        """Marks ``ticket`` done with, letting the next waiting call take its turn."""
+        with self.served:
+            self.finished.add(ticket)
+            while self.serving in self.finished:
+                self.finished.remove(self.serving)
+                self.serving += 1
+            self.served.notify_all()
+
+    def settle(self, exclusive: bool) -> None:
+        """Uncounts a call :meth:`reserve` counted, freeing the handle if it was the last."""
+        with self.guard:
+            self.uses -= 1
+            if exclusive:
+                self.writers -= 1
+            pointer = self.detach_idle()
+        self.dispose(pointer)
+
+    def current(self) -> int:
+        """The pointer, for a call that holds the handle through :meth:`reserve`.
+
+        Raises :class:`InvalidError` when a call queued ahead of this one
+        consumed the handle.
+        """
+        pointer = self.pointer
+        if pointer is None:
+            raise InvalidError(f"the {self.name} was already consumed")
+        return pointer
+
+    def consume(self) -> int:
+        """The pointer, detached, for a call that holds the handle and consumes it."""
+        with self.guard:
+            pointer, self.pointer = self.pointer, None
+        if pointer is None:
+            raise InvalidError(f"the {self.name} was already consumed")
+        return pointer
+
+    def peek(self) -> int:
+        """The pointer, for a synchronous call made on the caller's own thread.
+
+        Refused with :class:`InvalidError` while a call that changes the
+        handle is queued or running, since the two would race.
+        """
+        with self.guard:
+            if self.pointer is None or self.dropped:
+                raise InvalidError(f"the {self.name} was already consumed or closed")
+            if self.writers:
+                raise InvalidError(f"the {self.name} is in use by a call still running")
+            return self.pointer
+
+    def take(self) -> int:
+        """Detaches the pointer for a consuming call made by the caller.
+
+        Refused while any call on the handle is queued or running.
+        """
+        with self.guard:
+            if self.pointer is None or self.dropped:
+                raise InvalidError(f"the {self.name} was already consumed")
+            if self.uses:
+                raise InvalidError(f"the {self.name} is in use by a call still running")
+            pointer, self.pointer = self.pointer, None
+            return pointer
+
+    def release(self) -> Any:
+        """Lets go of the handle: frees it now if nothing is using it, or once the last call finishes.
+
+        Returns what ``free`` returned when the free was made here, and
+        ``None`` otherwise.
+        """
+        with self.guard:
+            self.dropped = True
+            pointer = self.detach_idle()
+        return self.dispose(pointer)
+
+    def interrupt(self, call: Callable[[int], Any]) -> None:
+        """Makes ``call`` on the pointer even while another call holds the handle.
+
+        For the one kind of call the C ABI lets run alongside another, an
+        ``_interrupt``. The pointer is read and used under :attr:`guard`, so
+        it cannot be freed in between.
+        """
+        with self.guard:
+            if self.pointer is not None:
+                call(self.pointer)
+
+    def detach_idle(self) -> Optional[int]:
+        """The pointer, detached, when the owner has let go and nothing uses it.
+
+        Called with :attr:`guard` held.
+        """
+        if self.dropped and self.uses == 0 and self.pointer is not None:
+            pointer, self.pointer = self.pointer, None
+            return pointer
+        return None
+
+    def dispose(self, pointer: Optional[int]) -> Any:
+        """Frees a pointer :meth:`detach_idle` detached, if it detached one."""
+        if pointer is None or self.free is None:
+            return None
+        return self.free(pointer)
+
+    @classmethod
+    async def offload(cls, call: Callable[[], T], exclusive: Optional["Handle"] = None, shared: Sequence["Handle"] = (), owned: Sequence["Handle"] = (), interrupt: Optional[Callable[[int], Any]] = None) -> T:
+        """Awaits ``call`` on a worker thread, holding the handles it uses.
+
+        ``exclusive`` is the handle the call changes, which it has to itself;
+        ``shared`` are the ones it only reads, or that the library lets many
+        calls use at once, a runtime most of all. Every one is held from now
+        until the call has returned, so none can be freed under it. ``call``
+        reads each pointer with :meth:`current` (or :meth:`consume`) once it
+        runs, since a call queued ahead of it may have consumed one.
+
+        ``owned`` are handles that belong to this call alone, such as a
+        message it is to consume; each is released once the call is over,
+        which frees it unless the call consumed it.
+
+        When the awaiting task is cancelled, a call that has not started yet
+        never starts, and one that is running is made to give up through
+        ``interrupt`` on ``exclusive`` when one was given.
+        """
+        uses: List[Tuple[Handle, bool]] = [(handle, False) for handle in shared]
+        if exclusive is not None:
+            uses.append((exclusive, True))
+
+        reserved: List[Tuple[Handle, bool]] = []
+        ticket: Optional[int] = None
+
+        def settle() -> None:
+            for handle, writes in reserved:
+                handle.settle(writes)
+            for handle in owned:
+                handle.release()
+
+        try:
+            for handle, writes in uses:
+                issued = handle.reserve(writes)
+                reserved.append((handle, writes))
+                if issued is not None:
+                    ticket = issued
+        except BaseException:
+            if exclusive is not None and ticket is not None:
+                exclusive.finish(ticket)
+            settle()
+            raise
+
+        state = threading.Lock()
+        progress: List[str] = ["queued"]
+
+        def work() -> Optional[T]:
+            try:
+                with exclusive.turn(ticket) if exclusive is not None and ticket is not None else contextlib.nullcontext():
+                    with state:
+                        if progress[0] == "abandoned":
+                            return None
+                        progress[0] = "running"
+                    try:
+                        return call()
+                    finally:
+                        with state:
+                            progress[0] = "done"
+            finally:
+                settle()
+
+        try:
+            future = Threads.default().submit(work)
+        except BaseException:
+            if exclusive is not None and ticket is not None:
+                exclusive.finish(ticket)
+            settle()
+            raise
+
+        waited = asyncio.wrap_future(future)
+        waited.add_done_callback(Handle.retrieved)
+
+        try:
+            return await asyncio.shield(waited)
+        except asyncio.CancelledError:
+            with state:
+                if progress[0] == "queued":
+                    progress[0] = "abandoned"
+                elif progress[0] == "running" and exclusive is not None and interrupt is not None:
+                    exclusive.interrupt(interrupt)
+            raise
+
+    @classmethod
+    def retrieved(cls, future: "asyncio.Future[Any]") -> None:
+        """Reads a finished future's outcome, so one nobody awaits any more is not reported as lost."""
+        if not future.cancelled():
+            future.exception()
+
 class Runtime:
     """A multi-threaded runtime, the crate's half of an awaited call.
 
     Work a call leaves running — a server's accept loops, most of all —
     keeps running on it after the call returns, so a runtime must outlive
-    whatever it was used to start.
+    whatever it was used to start. Every object that runs calls on it holds
+    it, so it is not released while any of them is still alive.
     """
 
-    def __init__(self, workers=0):
+    def __init__(self, workers: int = 0) -> None:
         """Builds a runtime with ``workers`` threads, or one per core when zero."""
-        self.handle = library.soyokaze_runtime_new(workers)
-        if not self.handle:
+        pointer = library.soyokaze_runtime_new(workers)
+        if not pointer:
             raise RuntimeError("the runtime could not be built")
+        self.native: Handle = Handle(pointer, Runtime.dispose, "runtime")
 
-    def close(self):
-        """Releases the runtime, waiting for the work still on it to finish."""
-        if self.handle:
-            library.soyokaze_runtime_free(self.handle)
-            self.handle = None
-
-    def __del__(self):
-        self.close()
-
-    shared = None
+    @property
+    def handle(self) -> Optional[int]:
+        """The native pointer, or ``None`` once the runtime is released."""
+        return self.native.pointer
 
     @classmethod
-    def default(cls):
+    def dispose(cls, pointer: int) -> Optional[threading.Thread]:
+        """Frees a native runtime on a thread of its own, and returns that thread.
+
+        Freeing a runtime waits for the work still on it, and that work can be
+        a server callback waiting for the event loop — so freeing it on the
+        loop's thread, which is where a garbage collector is most likely to
+        let go of one, would wait forever. A thread of its own waits for
+        nothing anybody else needs. During interpreter shutdown, when no new
+        thread can be started, it is freed where it stands.
+        """
+        try:
+            thread = threading.Thread(target=library.soyokaze_runtime_free, args=(pointer,), name="soyokaze-runtime-free", daemon=True)
+            thread.start()
+        except BaseException:
+            library.soyokaze_runtime_free(pointer)
+            return None
+        return thread
+
+    def close(self) -> None:
+        """Releases the runtime, waiting for the work still on it to finish.
+
+        A call still running on it holds it, and the release is then left to
+        the last such call. The wait is skipped on a thread that is running
+        an event loop, since the work being waited for may be a handler that
+        needs that very loop.
+        """
+        thread = self.native.release()
+        if thread is None:
+            return
+
+        try:
+            asyncio.get_running_loop()
+        except builtins.RuntimeError:
+            thread.join()
+
+    def __del__(self) -> None:
+        native = getattr(self, "native", None)
+        if native is not None:
+            native.release()
+
+    shared: Optional["Runtime"] = None
+
+    @classmethod
+    def default(cls) -> "Runtime":
         """The runtime used when a call is not handed one, built on first use."""
         if cls.shared is None:
             with GUARD:
@@ -97,10 +425,10 @@ class Threads:
     WORKERS = 1024
     """How many calls may be waiting at once before further ones queue."""
 
-    shared = None
+    shared: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
     @classmethod
-    def default(cls):
+    def default(cls) -> concurrent.futures.ThreadPoolExecutor:
         """The pool used when a call is not handed one, built on first use."""
         if cls.shared is None:
             with GUARD:
@@ -109,7 +437,7 @@ class Threads:
         return cls.shared
 
     @classmethod
-    def configure(cls, workers):
+    def configure(cls, workers: int) -> concurrent.futures.ThreadPoolExecutor:
         """Builds the shared pool with ``workers`` threads instead of :data:`WORKERS`.
 
         Call this before the first awaited call; a pool that is already
@@ -122,7 +450,7 @@ class Threads:
             return cls.shared
 
     @classmethod
-    def close(cls, wait=True):
+    def close(cls, wait: bool = True) -> None:
         """Releases the shared pool, waiting for the calls on it by default."""
         with GUARD:
             pool, cls.shared = cls.shared, None
@@ -130,16 +458,20 @@ class Threads:
         if pool is not None:
             pool.shutdown(wait=wait)
 
-async def offload(call, *arguments):
+async def offload(call: Callable[..., T], *arguments: Any) -> T:
     """Awaits a blocking library call, made on a worker thread.
 
     The event loop is handed back for as long as the call waits, so the rest
     of the program runs while a request is in flight. Whatever the call
     raises is raised here, and whatever it returns is returned here.
+
+    This holds no handle: a call on a native handle goes through
+    :meth:`Handle.offload` instead, which keeps the handle alive and to
+    itself until the call returns.
     """
     return await asyncio.get_running_loop().run_in_executor(Threads.default(), call, *arguments)
 
-def resolved(value, loop):
+def resolved(value: Any, loop: asyncio.AbstractEventLoop) -> Any:
     """What a handler produced, waiting for it on ``loop`` when it is awaitable.
 
     The mirror of :func:`offload`, for the calls the library makes rather than
@@ -152,7 +484,7 @@ def resolved(value, loop):
     if not inspect.isawaitable(value):
         return value
 
-    async def awaited():
+    async def awaited() -> Any:
         return await value
 
     return asyncio.run_coroutine_threadsafe(awaited(), loop).result()

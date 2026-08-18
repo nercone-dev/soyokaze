@@ -295,14 +295,61 @@ impl Fields {
     /// connection itself is read.
     pub const CONNECTION_SPECIFIC: &[&str] = &["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"];
 
-    /// Fields that must never appear in a trailer section.
+    /// Fields that must never appear in a trailer section, beside the
+    /// [`Fields::CONNECTION_SPECIFIC`] ones.
     ///
-    /// RFC 9110 §6.5.1: a trailer arrives after the body, so a recipient has
-    /// already framed and routed the message by the time it is read. One that
-    /// changed either would let the two ends disagree about where the message
-    /// ended or where it was going, which is what a receiver merging trailers
-    /// into the field section would hand on.
-    pub const FORBIDDEN_TRAILERS: &[&str] = &["content-length", "expect", "host", "te", "trailer"];
+    /// RFC 9110 §6.5.1: "Many fields cannot be processed outside the header
+    /// section because their evaluation is necessary prior to receiving the
+    /// content, such as those that describe message framing, routing,
+    /// authentication, request modifiers, response controls, or content
+    /// format", and a sender must not generate one unless the field's
+    /// definition allows it in trailers. None of these does. By category:
+    ///
+    /// - framing: `content-length`, `trailer` (`transfer-encoding` is
+    ///   connection-specific);
+    /// - routing: `host`;
+    /// - request modifiers — controls (RFC 9110 §7.6.2, §10.1) and
+    ///   conditionals (§13): `expect`, `max-forwards`, `te`, `range`,
+    ///   `if-match`, `if-none-match`, `if-modified-since`,
+    ///   `if-unmodified-since`, `if-range`;
+    /// - authentication (RFC 9110 §11, RFC 6265): `authorization`,
+    ///   `proxy-authorization`, `www-authenticate`, `proxy-authenticate`,
+    ///   `cookie`, `set-cookie`;
+    /// - response controls (RFC 9110 §10.2, RFC 9111 §5): `age`,
+    ///   `cache-control`, `expires`, `location`, `retry-after`, `vary`;
+    /// - content format: `content-encoding`, `content-type`, `content-range`.
+    ///
+    /// A message carrying one is refused, on receipt as well as on sending,
+    /// rather than having the field dropped: see `.docs/security/messages.md`.
+    pub const FORBIDDEN_TRAILERS: &[&str] = &[
+        "content-length",
+        "trailer",
+        "host",
+        "expect",
+        "max-forwards",
+        "te",
+        "range",
+        "if-match",
+        "if-none-match",
+        "if-modified-since",
+        "if-unmodified-since",
+        "if-range",
+        "authorization",
+        "proxy-authorization",
+        "www-authenticate",
+        "proxy-authenticate",
+        "cookie",
+        "set-cookie",
+        "age",
+        "cache-control",
+        "expires",
+        "location",
+        "retry-after",
+        "vary",
+        "content-encoding",
+        "content-type",
+        "content-range",
+    ];
 
     /// Whether a field name is a pseudo-header's.
     ///
@@ -337,24 +384,14 @@ impl Fields {
     ///
     /// The [`Fields::FORBIDDEN_TRAILERS`] and the
     /// [`Fields::CONNECTION_SPECIFIC`] ones alike, since neither belongs after
-    /// a body.
+    /// a body. `name` is compared as given, so it must already be lowercase,
+    /// as every received name is by the time this is asked.
+    ///
+    /// The list is searched rather than mirrored in a hand-written match: it
+    /// is asked only of trailer fields, which are few and rare, and one list
+    /// cannot drift from a copy of itself.
     pub fn forbidden_trailer(name: &str) -> bool {
-        if Self::connection_specific(name) {
-            return true;
-        }
-
-        let Some(first) = name.as_bytes().first() else {
-            return false;
-        };
-
-        match (name.len(), first) {
-            (2, b't') => name == "te",
-            (4, b'h') => name == "host",
-            (6, b'e') => name == "expect",
-            (7, b't') => name == "trailer",
-            (14, b'c') => name == "content-length",
-            _ => false,
-        }
+        Self::connection_specific(name) || Self::FORBIDDEN_TRAILERS.contains(&name)
     }
 
     /// Checks one field of a section HTTP/2 or HTTP/3 delivered.
@@ -380,6 +417,136 @@ impl Fields {
         Ok(())
     }
 
+    /// Whether a `:scheme` value is a scheme at all.
+    ///
+    /// `scheme` of RFC 3986 §3.1: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+    /// RFC 9113 §8.3.1 and RFC 9114 §4.3.1 carry the target URI's scheme here,
+    /// and anything else would be rebuilt into a URI that means something the
+    /// peer did not send.
+    pub fn is_scheme(scheme: &str) -> bool {
+        let mut octets = scheme.bytes();
+
+        octets.next().is_some_and(|first| first.is_ascii_alphabetic())
+            && octets.all(|octet| octet.is_ascii_alphanumeric() || matches!(octet, b'+' | b'-' | b'.'))
+    }
+
+    /// Whether an `:authority` value is a host and an optional port.
+    ///
+    /// RFC 9113 §8.3.1 and RFC 9114 §4.3.1: the authority of an `http` or
+    /// `https` URI, which "MUST NOT include the deprecated userinfo
+    /// subcomponent". So this is RFC 3986 §3.2's `host [ ":" port ]` with no
+    /// `userinfo "@"` in front: an IP literal in brackets, or a non-empty
+    /// registered name or IPv4 address, then digits after a colon. Anything
+    /// carrying `@`, `/`, `?` or `#` is refused, since each of those makes the
+    /// authority read differently to a recipient that rebuilds a URI from it.
+    pub fn is_authority(authority: &str) -> bool {
+        let octets = authority.as_bytes();
+
+        let (host_ok, rest) = match octets.split_first() {
+            Some((b'[', inner)) => match inner.iter().position(|octet| *octet == b']') {
+                Some(close) => (Self::is_ip_literal(&inner[..close]), &inner[close + 1..]),
+                None => return false,
+            },
+            _ => {
+                let end = octets.iter().position(|octet| *octet == b':').unwrap_or(octets.len());
+                (end > 0 && Self::is_reg_name(&octets[..end]), &octets[end..])
+            }
+        };
+
+        let port_ok = match rest.split_first() {
+            None => true,
+            Some((b':', port)) => port.iter().all(u8::is_ascii_digit),
+            Some(_) => false,
+        };
+
+        host_ok && port_ok
+    }
+
+    /// Whether octets are a `reg-name` of RFC 3986 §3.2.2, which takes in an
+    /// IPv4 address as well: unreserved octets, sub-delimiters, and
+    /// percent-encodings.
+    pub fn is_reg_name(octets: &[u8]) -> bool {
+        let mut index = 0;
+
+        while let Some(octet) = octets.get(index) {
+            if *octet == b'%' {
+                let encoded = octets.get(index + 1..index + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
+                if !encoded {
+                    return false;
+                }
+                index += 3;
+                continue;
+            }
+
+            if !Self::unreserved_or_sub_delim(*octet) {
+                return false;
+            }
+            index += 1;
+        }
+
+        true
+    }
+
+    /// Whether octets are what RFC 3986 §3.2.2 and RFC 6874 put inside the
+    /// brackets of an `IP-literal`: an IPv6 address, possibly with a zone, or
+    /// an `IPvFuture`.
+    ///
+    /// The exact address grammar is not walked; what matters here is that no
+    /// delimiter that would end or redirect the authority can hide inside.
+    pub fn is_ip_literal(octets: &[u8]) -> bool {
+        !octets.is_empty() && octets.iter().all(|octet| *octet == b':' || *octet == b'%' || Self::unreserved_or_sub_delim(*octet))
+    }
+
+    /// `unreserved / sub-delims` of RFC 3986 §2.
+    pub fn unreserved_or_sub_delim(octet: u8) -> bool {
+        octet.is_ascii_alphanumeric()
+            || matches!(octet, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=')
+    }
+
+    /// Whether a `:path` value is one `method` may carry.
+    ///
+    /// RFC 9113 §8.3.1 and RFC 9114 §4.3.1: an `http` or `https` target's
+    /// path begins with `/`, and the one exception is the `*` an `OPTIONS`
+    /// request for the server as a whole carries. Forwarded over HTTP/1.1, a
+    /// path that began with anything else would become an absolute-form or
+    /// authority-form target, naming a different resource than the one this
+    /// end checked.
+    pub fn is_path(path: &str, method: Method) -> bool {
+        path.starts_with('/') || (path == "*" && method == Method::OPTIONS)
+    }
+
+    /// The length a message's `Content-Length` declares, if it declares one.
+    ///
+    /// RFC 9110 §8.6: the value is `1*DIGIT`. A section may repeat the field,
+    /// and a recipient may take identical repeats as one, but values that
+    /// differ — or one that is not a number, or that will not fit in 64 bits —
+    /// leave the length unknown, and RFC 9113 §8.1.1 and RFC 9114 §4.1.2 make
+    /// such a message malformed. A comma-separated list is refused rather than
+    /// folded, since folding is exactly where two parsers come to disagree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] for a value that is not a number, or for
+    /// repeats that disagree.
+    pub fn content_length(headers: &Headers) -> Result<Option<u64>, Error> {
+        let mut length: Option<u64> = None;
+
+        for value in headers.get_all("content-length") {
+            if value.is_empty() || !value.bytes().all(|octet| octet.is_ascii_digit()) {
+                return Err(Error::Protocol(format!("content-length {value:?} is not a number")));
+            }
+
+            let parsed = value.parse::<u64>().map_err(|_| Error::Protocol(format!("content-length {value:?} is too large")))?;
+
+            if length.is_some_and(|seen| seen != parsed) {
+                return Err(Error::Protocol("content-length is repeated with different values".into()));
+            }
+            length = Some(parsed);
+        }
+
+        Ok(length)
+    }
+
     /// Turns a decoded trailer section into the [`Headers`] a message carries.
     ///
     /// The counterpart of [`Fields::into_message`] for the fields that follow
@@ -395,20 +562,35 @@ impl Fields {
         let mut present = 0u32;
 
         for field in &fields {
-            if Self::pseudo(&field.name) {
-                return Err(Error::Protocol("trailer section carries a pseudo-header".into()));
-            }
-
-            Self::check(field)?;
-
-            if Self::forbidden_trailer(&field.name) {
-                return Err(Error::Protocol(format!("field {:?} cannot appear in a trailer section", field.name)));
-            }
-
+            Self::check_trailer(field)?;
             present |= Headers::well_known(&field.name);
         }
 
         Ok(Headers::adopt(fields, present))
+    }
+
+    /// Checks one field of a trailer section, received or about to be sent.
+    ///
+    /// No pseudo-header (RFC 9113 §8.1, RFC 9114 §4.1), the octet rules of
+    /// [`Fields::check`], and no [`Fields::forbidden_trailer`]. A sender is
+    /// held to the same list a receiver is, since RFC 9110 §6.5.1 forbids
+    /// generating such a trailer in the first place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] naming the rule broken.
+    pub fn check_trailer(field: &HeaderField) -> Result<(), Error> {
+        if Self::pseudo(&field.name) {
+            return Err(Error::Protocol("trailer section carries a pseudo-header".into()));
+        }
+
+        Self::check(field)?;
+
+        if Self::forbidden_trailer(&field.name) {
+            return Err(Error::Protocol(format!("field {:?} cannot appear in a trailer section", field.name)));
+        }
+
+        Ok(())
     }
 
     /// A status code as the three digits `:status` carries.
@@ -545,10 +727,16 @@ impl Fields {
     /// [`Fields::CONNECTION_SPECIFIC`] field; a `TE` asking for anything but
     /// trailers; a pseudo-header after a regular field, undefined, repeated, or
     /// belonging to the other kind of message; a `:method` that is not
-    /// recognised; a `:status` that is not three digits; a `:path` or
-    /// `:authority` that is malformed; neither `:method` nor `:status`; a
-    /// request without both a scheme and a non-empty path; or a `CONNECT`
-    /// carrying more than an authority.
+    /// recognised; a `:status` that is not three digits; a `:scheme`,
+    /// `:path` or `:authority` that is malformed (see [`Fields::is_scheme`],
+    /// [`Fields::is_path`] and [`Fields::is_authority`]); neither `:method`
+    /// nor `:status`; a request without both a scheme and a non-empty path; a
+    /// `CONNECT` carrying more than an authority; or a `:protocol` on anything
+    /// but a `CONNECT`.
+    ///
+    /// Whether this end allowed extended `CONNECT` at all is a setting of the
+    /// connection, not something the section can say, so a version checks
+    /// that for itself.
     pub fn into_message(fields: Vec<HeaderField>, version: Version) -> Result<Message, Error> {
         // Seen-bits for each pseudo-header, so a repeat can be caught.
         const PSEUDO_METHOD: u8 = 1 << 0;
@@ -627,9 +815,14 @@ impl Fields {
                     let status_code = field.value.parse().map_err(|_| Error::Protocol(format!("status {:?} is not three digits", field.value)))?;
                     message.status_code = Some(status_code);
                 }
-                PSEUDO_SCHEME => message.security.secure = field.value == "https",
+                PSEUDO_SCHEME => {
+                    if !Self::is_scheme(&field.value) {
+                        return Err(Error::Protocol(format!("scheme {:?} is malformed", field.value)));
+                    }
+                    message.security.secure = field.value == "https";
+                }
                 PSEUDO_AUTHORITY => {
-                    if !URL::is_authority(&field.value) {
+                    if !Self::is_authority(&field.value) {
                         return Err(Error::Protocol(format!("authority {:?} is malformed", field.value)));
                     }
                     authority = Some(field.value.clone());
@@ -672,6 +865,12 @@ impl Fields {
         let mut headers = Headers::adopt(fields, present);
 
         if let Some(method) = message.method {
+            // RFC 8441 §4 and RFC 9220 §3: `:protocol` turns a CONNECT into an
+            // extended one, and means nothing on any other method.
+            if seen & PSEUDO_PROTOCOL != 0 && method != Method::CONNECT {
+                return Err(Error::Protocol(format!("pseudo-header \":protocol\" rides on {} rather than CONNECT", method.as_str())));
+            }
+
             if method == Method::CONNECT && seen & PSEUDO_PROTOCOL == 0 {
                 message.target = authority.clone();
                 if message.target.is_none() || seen & (PSEUDO_SCHEME | PSEUDO_PATH) != 0 {
@@ -681,6 +880,9 @@ impl Fields {
                 let path = path.unwrap_or_default();
                 if path.is_empty() || seen & PSEUDO_SCHEME == 0 {
                     return Err(Error::Protocol("request needs both a scheme and a non-empty path".into()));
+                }
+                if !Self::is_path(&path, method) {
+                    return Err(Error::Protocol(format!("path {path:?} is not one {} may carry", method.as_str())));
                 }
                 message.target = Some(path);
             }

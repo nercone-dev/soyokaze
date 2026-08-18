@@ -43,7 +43,11 @@ pub struct H1Limits {
     pub max_message_size: u64,
     /// In bytes, the message body size allowed for reception.
     pub max_message_body_size: u64,
-    /// In bytes, the size a received body may reach once its content coding is undone.
+    /// In bytes, the size a received response body may reach once its content
+    /// coding is undone.
+    ///
+    /// Only a client decodes what it receives; a server hands a request body
+    /// over still coded, and a handler that decodes it chooses its own ceiling.
     pub max_decompressed_body_size: u64,
     /// In bytes, the request/status line ceiling.
     pub max_startline_size: u32,
@@ -201,6 +205,9 @@ impl Expectation {
     /// The interim status that answers it.
     pub const STATUS: u16 = 100;
 
+    /// The final status that answers an expectation this end cannot meet.
+    pub const FAILED: u16 = 417;
+
     /// Whether a request asks to be told to go ahead before it sends content.
     ///
     /// HTTP/1.0 has no interim responses to build on, so an `Expect` there is
@@ -219,6 +226,27 @@ impl Expectation {
                 .any(|token| token.trim().eq_ignore_ascii_case(Self::CONTINUE))
         })
     }
+
+    /// Whether a request names an expectation other than
+    /// [`Expectation::CONTINUE`], which is the only one this end can meet.
+    ///
+    /// RFC 9110 §10.1.1 lets a server answer such a request with
+    /// [`Expectation::FAILED`]. HTTP/1.0 is left alone for the same reason
+    /// [`Expectation::requested`] leaves it alone, and empty list elements are
+    /// skipped, as RFC 9110 §5.6.1 asks of every list.
+    pub fn unmet(headers: Option<&Headers>, version: Version) -> bool {
+        if version == Version::V1_0 {
+            return false;
+        }
+
+        headers.is_some_and(|headers| {
+            headers
+                .get_all("expect")
+                .flat_map(|value| value.split(','))
+                .map(str::trim)
+                .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case(Self::CONTINUE))
+        })
+    }
 }
 
 /// The start line: a request line or a status line.
@@ -228,13 +256,21 @@ impl Expectation {
 pub struct StartLine;
 
 impl StartLine {
+    /// The status codes a status line may carry.
+    ///
+    /// RFC 9110 §15: every valid status code is within 100 to 599 inclusive.
+    /// Three digits alone would admit 000 to 099 and 600 to 999, which no
+    /// recipient knows how to frame or classify.
+    pub const STATUS_CODES: std::ops::RangeInclusive<u16> = 100..=599;
+
     /// Appends the start line, without its terminating CRLF.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Version`] for a message that is not HTTP/1.x, and
     /// [`Error::Protocol`] for one that is neither a request nor a response,
-    /// or whose target [`URL::is_target`] refuses — a target carrying a space
+    /// whose status code is outside [`StartLine::STATUS_CODES`], or whose
+    /// target [`URL::is_target`] refuses — a target carrying a space
     /// or a CRLF would otherwise write a second request line, which is what
     /// request smuggling is built out of.
     ///
@@ -275,25 +311,20 @@ impl StartLine {
                 b'0' + (status_code % 10) as u8,
             ];
 
-            if (100..1000).contains(&status_code) {
-                let start = out.len();
-                out.resize(start + version.len() + reason.len() + 5, 0);
-
-                let line = &mut out[start..];
-                scan::copy(line, version.as_bytes());
-                line[version.len()] = b' ';
-                line[version.len() + 1..version.len() + 4].copy_from_slice(&digits);
-                line[version.len() + 4] = b' ';
-                scan::copy(&mut line[version.len() + 5..], reason.as_bytes());
-
-                return Ok(());
+            if !Self::STATUS_CODES.contains(&status_code) {
+                return Err(Error::Protocol(format!("status code {status_code} is outside 100 to 599")));
             }
 
-            out.extend_from_slice(version.as_bytes());
-            out.extend_from_slice(b" ");
-            Number::write_decimal(status_code as u64, out);
-            out.extend_from_slice(b" ");
-            out.extend_from_slice(reason.as_bytes());
+            let start = out.len();
+            out.resize(start + version.len() + reason.len() + 5, 0);
+
+            let line = &mut out[start..];
+            scan::copy(line, version.as_bytes());
+            line[version.len()] = b' ';
+            line[version.len() + 1..version.len() + 4].copy_from_slice(&digits);
+            line[version.len() + 4] = b' ';
+            scan::copy(&mut line[version.len() + 5..], reason.as_bytes());
+
             return Ok(());
         }
 
@@ -333,7 +364,8 @@ impl StartLine {
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] for a malformed line — a missing field, a
-    /// status code that is not three digits, a control octet other than a tab
+    /// status code that is not three digits or is outside
+    /// [`StartLine::STATUS_CODES`], a control octet other than a tab
     /// in the reason phrase, an unrecognised method, or a request target that
     /// is empty, is not UTF-8, or carries a space or a control octet — and
     /// [`Error::Version`] for a version that is not HTTP/1.x.
@@ -358,6 +390,10 @@ impl StartLine {
             }
 
             let status_code = u16::from(status_code[0] - b'0') * 100 + u16::from(status_code[1] - b'0') * 10 + u16::from(status_code[2] - b'0');
+
+            if !Self::STATUS_CODES.contains(&status_code) {
+                return Err(Error::Protocol(format!("status code {status_code} is outside 100 to 599")));
+            }
 
             return Ok(Message::response(status_code, Self::version_bytes(version)?));
         }
@@ -550,6 +586,259 @@ impl Octets {
     #[inline]
     pub fn is_reason_bytes(text: &[u8]) -> bool {
         scan::all_in_class(text, Self::TABLE, Self::FIELD)
+    }
+
+    /// How many octets of optional whitespace — spaces and tabs, RFC 9110
+    /// §5.6.3 — `text` begins with.
+    pub fn whitespace_length(text: &[u8]) -> usize {
+        text.iter().position(|octet| !matches!(octet, b' ' | b'\t')).unwrap_or(text.len())
+    }
+
+    /// How many octets of a token `text` begins with, zero when it begins
+    /// with none.
+    pub fn token_length(text: &[u8]) -> usize {
+        text.iter().position(|octet| Self::TABLE[*octet as usize] & Self::TOKEN == 0).unwrap_or(text.len())
+    }
+
+    /// How many octets of a `quoted-string` `text` begins with, both quotes
+    /// included, or zero when it does not begin with a whole one.
+    ///
+    /// RFC 9110 §5.6.4: `qdtext` and the octet after a backslash are each a
+    /// tab, a space, a visible character or `obs-text` — the octets
+    /// [`Octets::FIELD`] admits — so neither a CR, an LF nor any other control
+    /// octet can sit inside one.
+    pub fn quoted_length(text: &[u8]) -> usize {
+        if text.first() != Some(&b'"') {
+            return 0;
+        }
+
+        let mut index = 1;
+        while let Some(&octet) = text.get(index) {
+            match octet {
+                b'"' => return index + 1,
+                b'\\' if text.get(index + 1).is_some_and(|&escaped| Self::TABLE[escaped as usize] & Self::FIELD != 0) => index += 2,
+                b'\\' => return 0,
+                _ if Self::TABLE[octet as usize] & Self::FIELD != 0 => index += 1,
+                _ => return 0,
+            }
+        }
+
+        0
+    }
+}
+
+/// The authority of a URI: a host and, where there is one, a port.
+///
+/// RFC 3986 §3.2 is the grammar. It is what a `Host` field carries and what
+/// an authority-form or absolute-form request target names, and all three are
+/// read the same way so that none of them can be taken for another host by a
+/// laxer reader further along.
+pub struct Authority;
+
+impl Authority {
+    /// Splits `uri-host [ ":" port ]` into the host and the port, or `None`
+    /// when `text` is not one.
+    ///
+    /// The host is a bracketed IPv6 literal, brackets kept, or a non-empty
+    /// `reg-name` — which an IPv4 address is too. The port is `*DIGIT`, so it
+    /// may be present and empty. `IPvFuture` is refused, since nothing here
+    /// could reach one.
+    pub fn split(text: &str) -> Option<(&str, Option<&str>)> {
+        let (host, port) = match text.strip_prefix('[') {
+            Some(rest) => {
+                let close = rest.find(']')?;
+                let literal = &rest[..close];
+
+                if literal.is_empty() || !literal.bytes().all(|octet| octet.is_ascii_hexdigit() || octet == b':' || octet == b'.') {
+                    return None;
+                }
+
+                let after = &rest[close + 1..];
+                let port = match after.is_empty() {
+                    true => None,
+                    false => Some(after.strip_prefix(':')?),
+                };
+
+                (&text[..close + 2], port)
+            }
+
+            None => {
+                let (host, port) = match text.rsplit_once(':') {
+                    Some((host, port)) => (host, Some(port)),
+                    None => (text, None),
+                };
+
+                if !Self::is_reg_name(host) {
+                    return None;
+                }
+
+                (host, port)
+            }
+        };
+
+        if port.is_some_and(|port| !port.bytes().all(|octet| octet.is_ascii_digit())) {
+            return None;
+        }
+
+        Some((host, port))
+    }
+
+    /// Whether `text` is a non-empty `reg-name`: unreserved characters,
+    /// sub-delimiters and percent-encoded octets, RFC 3986 §3.2.2.
+    ///
+    /// Everything that delimits an authority — `/`, `?`, `#`, `@`, `[`, `]`
+    /// and `:` — is outside it, and so is every space and control octet.
+    pub fn is_reg_name(text: &str) -> bool {
+        let octets = text.as_bytes();
+        let mut index = 0;
+
+        while let Some(&octet) = octets.get(index) {
+            match octet {
+                b'%' if octets.get(index + 1).is_some_and(u8::is_ascii_hexdigit) && octets.get(index + 2).is_some_and(u8::is_ascii_hexdigit) => index += 3,
+                _ if octet.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&octet) => index += 1,
+                _ => return false,
+            }
+        }
+
+        !octets.is_empty()
+    }
+}
+
+/// The four forms a request target takes — RFC 9112 §3.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetForm {
+    /// An absolute path and query, `/where?what`.
+    Origin,
+    /// A whole URI, `http://host/where`.
+    Absolute,
+    /// A host and a port, `host:443`, which only `CONNECT` uses.
+    Authority,
+    /// A lone `*`, which only `OPTIONS` uses.
+    Asterisk,
+}
+
+impl TargetForm {
+    /// Which form `target` is written in, or `None` when it is none of them.
+    ///
+    /// An absolute-form target is told apart from an authority-form one by
+    /// the `://` after its scheme: `host:443` is a valid scheme followed by a
+    /// colon, and only the method could otherwise say which was meant.
+    pub fn of(target: &str) -> Option<Self> {
+        if target == "*" {
+            return Some(Self::Asterisk);
+        }
+
+        if target.starts_with('/') {
+            return Some(Self::Origin);
+        }
+
+        if Self::authority(target).is_some() {
+            return Some(Self::Absolute);
+        }
+
+        match Authority::split(target) {
+            Some((_, Some(port))) if !port.is_empty() => Some(Self::Authority),
+            _ => None,
+        }
+    }
+
+    /// The authority an absolute-form target names, or `None` when `target`
+    /// is not one or names none [`Authority::split`] accepts.
+    ///
+    /// A target carrying userinfo is refused here: RFC 9110 §4.2.4 deprecates
+    /// it and asks a recipient to treat it as an error, since it is how a
+    /// link names one host while appearing to name another.
+    pub fn authority(target: &str) -> Option<&str> {
+        let (scheme, rest) = target.split_once("://")?;
+
+        let mut octets = scheme.bytes();
+        let first = octets.next().is_some_and(|octet| octet.is_ascii_alphabetic());
+        if !first || !octets.all(|octet| octet.is_ascii_alphanumeric() || matches!(octet, b'+' | b'-' | b'.')) {
+            return None;
+        }
+
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+
+        Authority::split(authority)?;
+        Some(authority)
+    }
+
+    /// Whether a request with `method` may carry a target in this form.
+    ///
+    /// RFC 9112 §3.2.3 and §3.2.4: the authority form is only for `CONNECT`
+    /// and the asterisk form only for `OPTIONS`; and RFC 9110 §9.3.6:
+    /// `CONNECT` takes nothing but the authority form.
+    pub fn allows(self, method: Method) -> bool {
+        match self {
+            Self::Origin | Self::Absolute => method != Method::CONNECT,
+            Self::Authority => method == Method::CONNECT,
+            Self::Asterisk => method == Method::OPTIONS,
+        }
+    }
+}
+
+/// Where a received request is going: its target and its `Host` field, held
+/// to each other.
+///
+/// Two readers that settled on different hosts for one request are how a
+/// request reaches something it was never routed to, so a server settles the
+/// host once, as RFC 9112 §3.2 says, before anything else reads the request.
+pub struct Routing;
+
+impl Routing {
+    /// Checks a received request's target and `Host`, and settles the host it
+    /// is for.
+    ///
+    /// RFC 9112 §3.2: an HTTP/1.1 request carries exactly one `Host`, any
+    /// request carries at most one, and its value is empty or an authority.
+    /// The target must be in a form its method allows, and when it is in the
+    /// absolute form its authority replaces whatever `Host` said (RFC 9112
+    /// §3.2.2), so the rest of the server reads one host whichever it looks
+    /// at.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] for each of those broken, which a server
+    /// answers with 400.
+    pub fn settle(message: &mut Message) -> Result<(), Error> {
+        let (Some(method), Some(target)) = (message.method, message.target.as_deref()) else {
+            return Err(Error::Protocol("a message without a method and a target is not a request".into()));
+        };
+
+        let Some(form) = TargetForm::of(target) else {
+            return Err(Error::Protocol(format!("request target {target:?} is in none of the forms RFC 9112 defines")));
+        };
+
+        if !form.allows(method) {
+            return Err(Error::Protocol(format!("{method} cannot be sent with a target in {form:?} form")));
+        }
+
+        let authority = match form {
+            TargetForm::Absolute => TargetForm::authority(target),
+            _ => None,
+        };
+
+        let headers = message.headers.get_or_insert_with(Headers::new);
+
+        {
+            let mut hosts = headers.get_all("host");
+
+            match (hosts.next(), hosts.next()) {
+                (Some(_), Some(_)) => return Err(Error::Protocol("request carries more than one Host".into())),
+                (None, _) if message.version != Version::V1_0 => return Err(Error::Protocol("an HTTP/1.1 request carries no Host".into())),
+                (Some(host), None) if !host.is_empty() && Authority::split(host).is_none() => {
+                    return Err(Error::Protocol(format!("Host {host:?} is not an authority")));
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(authority) = authority {
+            headers.insert("host", authority);
+        }
+
+        Ok(())
     }
 }
 
@@ -917,14 +1206,64 @@ impl Chunk {
     /// A zero-length chunk written this way would end the body, so callers
     /// filter empty data out rather than framing it.
     pub fn write(data: &[u8], out: &mut BytesMut) {
-        let mut digits = [0u8; 16];
-        let index = Number::hexadecimal(data.len() as u64, &mut digits);
-
-        out.reserve(digits.len() - index + data.len() + 4);
-        out.extend_from_slice(&digits[index..]);
-        out.extend_from_slice(b"\r\n");
+        out.reserve(data.len() + 20);
+        Self::write_size(data.len() as u64, out);
         out.extend_from_slice(data);
         out.extend_from_slice(b"\r\n");
+    }
+
+    /// Appends the size line of a chunk of `size` octets, CRLF included.
+    ///
+    /// What [`Chunk::write`] puts before the data, for a caller that hands the
+    /// data to the transport on its own rather than copying it in.
+    pub fn write_size(size: u64, out: &mut BytesMut) {
+        let mut digits = [0u8; 16];
+        let index = Number::hexadecimal(size, &mut digits);
+
+        out.extend_from_slice(&digits[index..]);
+        out.extend_from_slice(b"\r\n");
+    }
+
+    /// Whether `text` is a run of chunk extensions, and nothing else.
+    ///
+    /// RFC 9112 §7.1.1:
+    /// `chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`,
+    /// a name being a token and a value a token or a quoted string. Read to
+    /// the grammar rather than skipped up to the CRLF, since what a lax reader
+    /// skips — a bare CR, a control octet — is what a stricter one splits a
+    /// line on, and that is one stream read as two messages.
+    pub fn is_extension(text: &[u8]) -> bool {
+        let mut rest = text;
+
+        while !rest.is_empty() {
+            rest = &rest[Octets::whitespace_length(rest)..];
+            let Some(after) = rest.strip_prefix(b";") else {
+                return false;
+            };
+
+            rest = &after[Octets::whitespace_length(after)..];
+            let name = Octets::token_length(rest);
+            if name == 0 {
+                return false;
+            }
+            rest = &rest[name..];
+
+            let spaced = &rest[Octets::whitespace_length(rest)..];
+            if let Some(after) = spaced.strip_prefix(b"=") {
+                let value = &after[Octets::whitespace_length(after)..];
+                let length = match value.first() {
+                    Some(b'"') => Octets::quoted_length(value),
+                    _ => Octets::token_length(value),
+                };
+
+                if length == 0 {
+                    return false;
+                }
+                rest = &value[length..];
+            }
+        }
+
+        true
     }
 
     /// [`Chunk::write`], returning the chunk on its own.
@@ -978,13 +1317,15 @@ impl Chunk {
     /// Reads a chunk size line, returning where the data starts and how long it
     /// is.
     ///
-    /// `None` when the line has not fully arrived yet. Any chunk extensions
-    /// after a `;` are read past and discarded.
+    /// `None` when the line has not fully arrived yet. Chunk extensions are
+    /// checked against [`Chunk::is_extension`] and then discarded, as RFC 9112
+    /// §7.1.1 lets a recipient that understands none of them do.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the line is not terminated by CRLF, and
-    /// otherwise as [`Chunk::size`].
+    /// Returns [`Error::Protocol`] when the line is not terminated by CRLF or
+    /// what follows the size is not a run of chunk extensions, and otherwise
+    /// as [`Chunk::size`].
     pub fn parse_size(data: &[u8]) -> Result<Option<(usize, usize)>, Error> {
         let Some(end) = scan::find(data, b'\n') else {
             return Ok(None);
@@ -995,12 +1336,14 @@ impl Chunk {
         }
 
         let line = &data[..end - 1];
-        let digits = match scan::find(line, b';') {
-            Some(at) => &line[..at],
-            None => line,
-        };
+        let digits = line.iter().position(|octet| !octet.is_ascii_hexdigit()).unwrap_or(line.len());
+        let size = Self::size(&line[..digits])?;
 
-        Ok(Some((end + 1, Self::size(digits)?)))
+        if !Self::is_extension(&line[digits..]) {
+            return Err(Error::Protocol("chunk extension is malformed".into()));
+        }
+
+        Ok(Some((end + 1, size)))
     }
 
     /// Reads one whole chunk.
@@ -1067,40 +1410,44 @@ impl BodyLength {
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when `Transfer-Encoding` and
-    /// `Content-Length` are both present, when a request's `Transfer-Encoding`
-    /// does not end in `chunked`, and when two `Content-Length` values
-    /// disagree. Each of these is a way of making one byte stream read as two
-    /// different messages. Otherwise as [`BodyLength::content_length`].
+    /// `Content-Length` are both present, when an HTTP/1.0 message carries
+    /// `Transfer-Encoding` at all, when a request's `Transfer-Encoding` does
+    /// not end in `chunked`, and when two `Content-Length` values disagree.
+    /// Each of these is a way of making one byte stream read as two different
+    /// messages. Otherwise as [`BodyLength::content_length`].
     pub fn of(message: &Message, method: Option<Method>) -> Result<Self, Error> {
-        let headers = message.headers.as_ref();
-
-        if let Some(status_code) = message.status_code {
-            if message.bodyless(method) {
-                return Ok(Self::None);
-            }
-
-            if method == Some(Method::CONNECT) && (200..300).contains(&status_code) {
-                return Ok(Self::None);
-            }
+        if message.is_response() && (message.bodyless(method) || message.tunneling(method)) {
+            return Ok(Self::None);
         }
 
-        let encoded = headers.is_some_and(|headers| headers.contains("transfer-encoding"));
-        let measured = headers.is_some_and(|headers| headers.contains("content-length"));
+        let Some(headers) = message.headers.as_ref() else {
+            return if message.is_request() { Ok(Self::None) } else { Ok(Self::Close) };
+        };
 
-        if encoded && measured {
+        let encoded = headers.contains("transfer-encoding");
+
+        // RFC 9112 §6.1: Transfer-Encoding arrived in HTTP/1.1, so an HTTP/1.0
+        // message carrying it has most likely passed through something that
+        // did not remove the coding it named, and its framing — whatever a
+        // Content-Length beside it says — cannot be trusted.
+        if encoded && message.version == Version::V1_0 {
+            return Err(Error::Protocol("an HTTP/1.0 message carries Transfer-Encoding".into()));
+        }
+
+        let declared = Self::declared(headers)?;
+
+        if encoded && declared.is_some() {
             return Err(Error::Protocol("Transfer-Encoding and Content-Length are both present".into()));
         }
 
         if encoded {
-            let codings = headers.into_iter().flat_map(|headers| headers.get_all("transfer-encoding")).flat_map(|value| value.split(','));
-            let applied = codings.filter(|coding| coding.trim().eq_ignore_ascii_case(Self::CHUNKED)).count();
+            let applied = Self::codings(headers).filter(|coding| coding.eq_ignore_ascii_case(Self::CHUNKED)).count();
 
             if applied > 1 {
                 return Err(Error::Protocol("the chunked transfer coding is applied more than once".into()));
             }
 
-            let last = headers.and_then(|headers| headers.get_all("transfer-encoding").last()).unwrap_or_default();
-            let last = last.rsplit(',').next().unwrap_or_default().trim();
+            let last = Self::codings(headers).last().unwrap_or_default();
 
             if !last.eq_ignore_ascii_case(Self::CHUNKED) {
                 // A coding applied before chunked would leave the body framed
@@ -1116,26 +1463,65 @@ impl BodyLength {
             return Ok(Self::Chunked);
         }
 
-        if measured {
-            let mut values = headers
-                .into_iter()
-                .flat_map(|headers| headers.get_all("content-length"))
-                .flat_map(|value| value.split(','))
-                .map(str::trim);
-
-            let first = values.next().unwrap_or_default();
-            let length = Self::content_length(first)?;
-
-            for value in values {
-                if Self::content_length(value)? != length {
-                    return Err(Error::Protocol("Content-Length values disagree".into()));
-                }
-            }
-
+        if let Some(length) = declared {
             return Ok(Self::Fixed(length));
         }
 
         if message.is_request() { Ok(Self::None) } else { Ok(Self::Close) }
+    }
+
+    /// The transfer codings a field section names, in the order they were
+    /// applied.
+    ///
+    /// Every `Transfer-Encoding` line is read as one list, each member
+    /// trimmed, and empty members skipped — RFC 9110 §5.6.1.
+    pub fn codings(headers: &Headers) -> impl Iterator<Item = &str> {
+        headers
+            .get_all("transfer-encoding")
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|coding| !coding.is_empty())
+    }
+
+    /// Whether every transfer coding a field section names is one this end
+    /// can remove, which is exactly one `chunked` and nothing else.
+    ///
+    /// [`BodyLength::of`] only needs the last coding to be `chunked` to find
+    /// where a body ends; this is the stricter question of whether the body
+    /// inside can be read. A body `gzip, chunked` would otherwise be handed on
+    /// still gzipped with nothing saying so. RFC 9112 §6.1 has a server answer
+    /// a coding it does not understand with 501.
+    pub fn understood(headers: &Headers) -> bool {
+        let mut codings = Self::codings(headers);
+        codings.next().is_some_and(|coding| coding.eq_ignore_ascii_case(Self::CHUNKED)) && codings.next().is_none()
+    }
+
+    /// The length the `Content-Length` lines of a field section declare, or
+    /// `None` when there are none.
+    ///
+    /// Several lines, or a list in one, are accepted only when every member is
+    /// the same number — RFC 9112 §6.3.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when two values disagree, and otherwise as
+    /// [`BodyLength::content_length`].
+    pub fn declared(headers: &Headers) -> Result<Option<u64>, Error> {
+        let mut values = headers.get_all("content-length").flat_map(|value| value.split(',')).map(str::trim);
+
+        let Some(first) = values.next() else {
+            return Ok(None);
+        };
+
+        let length = Self::content_length(first)?;
+
+        for value in values {
+            if Self::content_length(value)? != length {
+                return Err(Error::Protocol("Content-Length values disagree".into()));
+            }
+        }
+
+        Ok(Some(length))
     }
 
     /// Reads a `Content-Length` value.
@@ -1161,25 +1547,32 @@ impl BodyLength {
 ///
 /// A client remembers one as it sends a request and takes it back as the
 /// answer arrives; a server does the reverse. What is kept is what a response
-/// cannot be framed or coded without: the method that asked for it, and the
-/// best coding the request said it would take.
+/// cannot be framed or coded without: the method that asked for it, the best
+/// coding the request said it would take, and the version it was sent in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Exchange {
     /// The method of the request.
     pub method: Method,
     /// The best coding the request's `Accept-Encoding` permits.
     pub accepted: Option<Compression>,
+    /// The version the request was sent in.
+    ///
+    /// An HTTP/1.0 request is owed an answer it can read: no
+    /// `Transfer-Encoding` (RFC 9112 §6.1), and an explicit `keep-alive` when
+    /// the connection is to stay up (RFC 9112 §9.3).
+    pub version: Version,
 }
 
 impl Exchange {
-    /// An exchange for a request with `method`, permitting `accepted`.
-    pub fn new(method: Method, accepted: Option<Compression>) -> Self {
-        Self { method, accepted }
+    /// An exchange for a request with `method` in `version`, permitting
+    /// `accepted`.
+    pub fn new(method: Method, accepted: Option<Compression>, version: Version) -> Self {
+        Self { method, accepted, version }
     }
 
     /// The exchange a received request opens, or `None` for a response.
     pub fn of(message: &Message) -> Option<Self> {
-        Some(Self::new(message.method?, message.accepted()))
+        Some(Self::new(message.method?, message.accepted(), message.version))
     }
 }
 
@@ -1377,6 +1770,22 @@ where
         self.send_message(Message::response(status_code, self.version)).await
     }
 
+    /// The status a server answers a request that failed with `error`, or
+    /// `None` when there is no one left to answer.
+    ///
+    /// A malformed request is the client's fault and is answered with 400,
+    /// and one past a ceiling with `limit` — whichever of 413 or 431 names
+    /// the part that was too large. A transport that closed, timed out or
+    /// failed has nobody listening.
+    pub fn refusal(error: &Error, limit: u16) -> Option<u16> {
+        match error {
+            Error::Protocol(_) => Some(400),
+            Error::Limit(_) => Some(limit),
+            Error::Version(_) => Some(505),
+            _ => None,
+        }
+    }
+
     /// How many requests may be in flight at once.
     ///
     /// It bounds the pipeline in both directions: what a client may send
@@ -1418,14 +1827,29 @@ where
     ///
     /// The body is framed as the fields already say, and `Content-Length` is
     /// added when neither `Transfer-Encoding` nor an existing `Content-Length`
-    /// says otherwise and the status admits a body. Bodies up to
-    /// [`Limits::inline_body_size`] go out together with the head.
+    /// says otherwise and the message admits one: never on a 1xx, a 204, a
+    /// 304 or a 2xx to `CONNECT`, and on a response to `HEAD` only when it
+    /// carries the body a `GET` would have been sent. Bodies up to
+    /// [`Limits::inline_body_size`] go out together with the head; a larger
+    /// one is handed to the transport on its own rather than copied, chunked
+    /// or not.
+    ///
+    /// A message that carries `Connection: close` marks the connection for
+    /// closing, as RFC 9112 §9.6 asks of both ends. A response to an HTTP/1.0
+    /// request on a connection that is staying up says `keep-alive`, without
+    /// which the HTTP/1.0 client would close it — RFC 9112 §9.3.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Limit`] when more than [`H1Connection::pipeline_depth`]
     /// requests are already awaiting a response, [`Error::IO`] when a
-    /// [`Body::File`] cannot be read, and otherwise as [`StartLine::write`],
+    /// [`Body::File`] cannot be read, and [`Error::Protocol`] for a message
+    /// framed in a way its peer could read as something else:
+    /// `Transfer-Encoding` beside `Content-Length`, a transfer coding other
+    /// than `chunked` alone, `Transfer-Encoding` in or to HTTP/1.0, either
+    /// field on a 1xx, a 204 or a 2xx to `CONNECT` (RFC 9112 §6.1, RFC 9110
+    /// §8.6), a `Content-Length` that is not the length of the body, and a
+    /// trailer RFC 9110 §6.5.1 forbids. Otherwise as [`StartLine::write`],
     /// [`Field::write`] and [`H1Connection::write_flushed`].
     pub async fn send_message(&mut self, message: Message) -> Result<(), Error> {
         if message.method.is_some() && self.pending.len() >= self.pipeline_depth() {
@@ -1448,25 +1872,58 @@ where
 
         let case = HeaderCase::from_version(message.version);
         let headers = message.headers.as_ref();
+        let answering = self.answering(&message);
+        let request_version = message.is_response().then(|| self.pending.front().map(|exchange| exchange.version)).flatten();
 
-        let chunked = headers.is_some_and(|headers| {
-            headers
-                .get_all("transfer-encoding")
-                .any(|value| value.rsplit(',').next().unwrap_or_default().trim().eq_ignore_ascii_case("chunked"))
-        });
+        let encoded = headers.is_some_and(|headers| headers.contains("transfer-encoding"));
+        let declared = headers.map(BodyLength::declared).transpose()?.flatten();
+        let length = body.as_ref().map_or(0, |body| body.len() as u64);
 
+        // A 1xx and a 204 are defined to carry no content, so neither framing
+        // field may appear on one; a 304 may carry the Content-Length the
+        // representation would have had, and so is left out of this.
+        let unframed = matches!(message.status_code, Some(100..=199 | 204));
         let bodyless = matches!(message.status_code, Some(100..=199 | 204 | 304));
+        let tunnel = message.is_response() && message.tunneling(answering);
 
         // Whether anything at all may follow the blank line. A 1xx, a 204 and
         // a 304 are terminated by it, and so is every response to HEAD however
-        // it is labelled — RFC 9112 §6.3. A body written past it would frame
-        // nothing, and the peer would read it as the start of the next
-        // response. HEAD still carries the fields GET would have carried, so
-        // only the octets after the head are dropped, not the length that
+        // it is labelled — RFC 9112 §6.3 — and a 2xx to CONNECT, after which
+        // the connection carries tunnelled octets. A body written past it
+        // would frame nothing, and the peer would read it as the start of the
+        // next response. HEAD still carries the fields GET would have carried,
+        // so only the octets after the head are dropped, not the length that
         // describes them.
-        let framed = !message.bodyless(self.answering(&message));
+        let framed = !message.bodyless(answering) && !tunnel;
 
-        let has_length = headers.is_some_and(|headers| headers.contains("content-length"));
+        let forbidden = message.trailers.as_ref().and_then(|trailers| trailers.iter().find(|(name, _)| common::Fields::forbidden_trailer(name)));
+
+        let refused = if encoded && declared.is_some() {
+            Some("Transfer-Encoding and Content-Length are both present".to_owned())
+        } else if encoded && !headers.is_some_and(BodyLength::understood) {
+            Some("Transfer-Encoding names a coding other than chunked alone".to_owned())
+        } else if encoded && (message.version == Version::V1_0 || request_version == Some(Version::V1_0)) {
+            Some("Transfer-Encoding cannot be sent in or to HTTP/1.0".to_owned())
+        } else if (encoded || declared.is_some()) && (unframed || tunnel) {
+            Some("a 1xx, a 204 and a 2xx to CONNECT carry neither Transfer-Encoding nor Content-Length".to_owned())
+        } else if declared.is_some_and(|declared| declared != length) && !bodyless && (framed || body.is_some()) {
+            Some(format!("Content-Length says {} octets but the body is {length}", declared.unwrap_or_default()))
+        } else {
+            forbidden.map(|(name, _)| format!("field {name:?} cannot appear in a trailer section"))
+        };
+
+        if let Some(reason) = refused {
+            return Err(Error::Protocol(reason));
+        }
+
+        let measured = !encoded && declared.is_none() && !bodyless && !tunnel && (framed || body.is_some());
+
+        self.closing = self.closing || !Persistence::keep_alive(headers, Version::V1_1);
+        let closing = self.closing;
+        let persisting = !closing
+            && message.is_response()
+            && !message.is_informational()
+            && (message.version == Version::V1_0 || request_version == Some(Version::V1_0));
 
         let inline = body.as_ref().is_some_and(|body| body.len() <= self.limits.inline_body_size as usize);
 
@@ -1478,8 +1935,11 @@ where
         out.clear();
         out.reserve(estimate);
 
-        let closing = self.closing;
-        let head = (|| -> Result<(), Error> {
+        // What follows the body when it is handed over on its own: the CRLF
+        // ending its chunk, the last chunk and the trailers.
+        let mut tail = BytesMut::new();
+
+        let assembled = (|| -> Result<Option<Bytes>, Error> {
             StartLine::write(&message, &mut out)?;
             out.extend_from_slice(b"\r\n");
 
@@ -1487,7 +1947,7 @@ where
                 Field::write_all(headers, case, &mut out)?;
             }
 
-            if !chunked && !has_length && !bodyless {
+            if measured {
                 match &body {
                     Some(body) => Field::write_content_length(body.len() as u64, case, &mut out),
                     None if message.is_response() => Field::write_content_length(0, case, &mut out),
@@ -1495,51 +1955,74 @@ where
                 }
             }
 
-            if closing && !headers.is_some_and(|headers| headers.contains("connection")) {
-                Field::write("connection", "close", case, &mut out)?;
+            if !headers.is_some_and(|headers| headers.contains("connection")) {
+                if closing {
+                    Field::write("connection", "close", case, &mut out)?;
+                } else if persisting {
+                    Field::write("connection", "keep-alive", case, &mut out)?;
+                }
             }
 
             out.extend_from_slice(b"\r\n");
-            Ok(())
+
+            Ok(match (encoded && framed, body.filter(|_| framed)) {
+                (true, body) => {
+                    let separate = match body.filter(|body| !body.is_empty()) {
+                        Some(body) if !inline => {
+                            Chunk::write_size(body.len() as u64, &mut out);
+                            tail.extend_from_slice(b"\r\n");
+                            Some(body)
+                        }
+                        Some(body) => {
+                            Chunk::write(&body, &mut out);
+                            None
+                        }
+                        None => None,
+                    };
+
+                    let end = if separate.is_some() { &mut tail } else { &mut out };
+                    end.extend_from_slice(b"0\r\n");
+                    if let Some(trailers) = &message.trailers {
+                        Field::write_all(trailers, case, end)?;
+                    }
+                    end.extend_from_slice(b"\r\n");
+
+                    separate
+                }
+
+                (false, Some(body)) if inline => {
+                    out.extend_from_slice(&body);
+                    None
+                }
+
+                (false, body) => body,
+            })
         })();
 
-        if let Err(error) = head {
-            self.scratch = out;
-            return Err(error);
-        }
-
-        let trailing = match (chunked && framed, body.filter(|_| framed)) {
-            (true, body) => {
-                if let Some(body) = body.filter(|body| !body.is_empty()) {
-                    Chunk::write(&body, &mut out);
-                }
-
-                out.extend_from_slice(b"0\r\n");
-                if let Some(trailers) = &message.trailers {
-                    Field::write_all(trailers, case, &mut out)?;
-                }
-                out.extend_from_slice(b"\r\n");
-
-                None
+        let trailing = match assembled {
+            Ok(trailing) => trailing,
+            Err(error) => {
+                self.scratch = out;
+                return Err(error);
             }
-
-            (false, Some(body)) if inline => {
-                out.extend_from_slice(&body);
-                None
-            }
-
-            (false, body) => body,
         };
 
         let method = message.method;
+        let version = message.version;
         let informational = message.is_informational();
         drop(message);
 
-        if let Some(body) = trailing {
-            self.write(&out).await?;
-            self.write_flushed(&body).await?;
-        } else {
-            self.write_flushed(&out).await?;
+        match trailing {
+            Some(body) if !tail.is_empty() => {
+                self.write(&out).await?;
+                self.write(&body).await?;
+                self.write_flushed(&tail).await?;
+            }
+            Some(body) => {
+                self.write(&out).await?;
+                self.write_flushed(&body).await?;
+            }
+            None => self.write_flushed(&out).await?,
         }
 
         out.clear();
@@ -1547,7 +2030,7 @@ where
         self.scratch = out;
 
         match method {
-            Some(method) => self.pending.push_back(Exchange::new(method, None)),
+            Some(method) => self.pending.push_back(Exchange::new(method, None, version)),
             None if self.role.is_server() && !informational => drop(self.pending.pop_front()),
             None => {}
         }
@@ -1557,100 +2040,210 @@ where
 
     /// Reads one whole message.
     ///
-    /// A server that cannot parse the request line answers with the status
-    /// [`StartLine::error_status`] picks before reporting the failure, since
-    /// a client that sent something malformed is owed an explanation.
+    /// A server answers a request it refuses before reporting the failure,
+    /// since a client that sent something malformed is owed an explanation:
+    /// the status [`StartLine::error_status`] picks for a request line it
+    /// cannot parse, 400 for a field section, target or `Host` it cannot use
+    /// (RFC 9112 §3.2), 501 for a transfer coding it does not implement (RFC
+    /// 9112 §6.1), 413 for content past [`H1Limits::max_message_body_size`] —
+    /// before any `100 Continue` invites it — and 417 for an expectation it
+    /// cannot meet. It does so only when no earlier request is still awaiting
+    /// its answer, since anything sent then would be read as that answer.
+    ///
+    /// A client takes each response as the answer to the oldest request still
+    /// outstanding, a 1xx other than 101 leaving that request outstanding for
+    /// the final response — RFC 9112 §9.3. A response with no request
+    /// outstanding is refused.
+    ///
+    /// A request body arrives as it was sent, `Content-Encoding` and all: a
+    /// server does not decode what any client can send it, since a few
+    /// kilobytes of coded content can decode into gigabytes. A handler that
+    /// wants the decoded body calls [`Message::decompress`] with a ceiling of
+    /// its choosing. A response body, which only arrives because this end
+    /// asked for it, is decoded up to
+    /// [`H1Limits::max_decompressed_body_size`].
+    ///
+    /// Whatever the failure, the connection is marked for closing: what is
+    /// left in the buffer may be part of the message that failed, and reading
+    /// it as the start of the next one is how one stream is read as two.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Closed`] when the peer is done, [`Error::Limit`] when
     /// the message goes past [`Limits::max_message_size`] or one of the other
-    /// ceilings, and otherwise as the parsers above.
+    /// ceilings, [`Error::Protocol`] for the refusals above, and otherwise as
+    /// the parsers above.
     pub async fn receive_message(&mut self) -> Result<Message, Error> {
-        let max = self.limits.max_startline_size as usize;
-        let mut length = Line::end(&mut self.buffer, &mut self.transport, max, self.limits.read_timeout).await?;
+        let mut refusal: Option<u16> = None;
 
-        // RFC 9112 §2.2: a server reading a request line ignores at least one
-        // empty line before it, which is what an older client leaves behind
-        // after a body. Exactly one, so a peer cannot spend the connection
-        // sending them.
-        if length == 0 && self.role.is_server() {
-            self.buffer.consume(2);
-            length = Line::end(&mut self.buffer, &mut self.transport, max, self.limits.read_timeout).await?;
-        }
+        let received = async {
+            let max = self.limits.max_startline_size as usize;
+            let mut length = Line::end(&mut self.buffer, &mut self.transport, max, self.limits.read_timeout).await?;
 
-        let mut message = match StartLine::parse_bytes(&self.buffer.as_slice()[..length]) {
-            Ok(message) => {
-                self.buffer.consume(length + 2);
-                message
+            // RFC 9112 §2.2: a server reading a request line ignores at least
+            // one empty line before it, which is what an older client leaves
+            // behind after a body. Exactly one, so a peer cannot spend the
+            // connection sending them.
+            if length == 0 && self.role.is_server() {
+                self.buffer.consume(2);
+                length = Line::end(&mut self.buffer, &mut self.transport, max, self.limits.read_timeout).await?;
             }
-            Err(error) => {
-                let status = self
-                    .role
-                    .is_server()
-                    .then(|| StartLine::error_status_bytes(&self.buffer.as_slice()[..length]));
 
-                self.buffer.consume(length + 2);
+            let mut message = match StartLine::parse_bytes(&self.buffer.as_slice()[..length]) {
+                Ok(message) => {
+                    self.buffer.consume(length + 2);
+                    message
+                }
+                Err(error) => {
+                    refusal = Some(StartLine::error_status_bytes(&self.buffer.as_slice()[..length]));
+                    self.buffer.consume(length + 2);
+                    return Err(error);
+                }
+            };
 
-                if let Some(status) = status {
-                    let _ = Box::pin(self.reject(status)).await;
+            if self.role.is_server() && !message.is_request() {
+                refusal = Some(400);
+                return Err(Error::Protocol("a server was sent a response".into()));
+            }
+
+            if self.role.is_client() && message.is_request() {
+                return Err(Error::Protocol("a client was sent a request".into()));
+            }
+
+            // RFC 9112 §9.3: a response answers the oldest request that has
+            // not had its final response yet, so a 1xx leaves that request
+            // where it is. A 101 is final for this protocol, which ends here.
+            let method = match message.is_response() {
+                true => {
+                    let Some(exchange) = self.pending.front().copied() else {
+                        return Err(Error::Protocol("a response arrived with no request outstanding".into()));
+                    };
+
+                    if !message.is_informational() || message.status_code == Some(101) {
+                        self.pending.pop_front();
+                    }
+
+                    Some(exchange.method)
+                }
+                false => None,
+            };
+
+            let (headers, block) = self.read_header_block().await.inspect_err(|error| refusal = Self::refusal(error, 431))?;
+            let head = length as u64 + 4 + block as u64;
+
+            message.headers = Some(headers);
+            message.connection_id = Some(self.id.clone());
+            message.client = self.client;
+            self.security.apply(&mut message);
+
+            self.closing = self.closing || !Persistence::keep_alive(message.headers.as_ref(), message.version);
+
+            let limit = self.limits.max_message_size;
+            let Some(mut budget) = limit.checked_sub(head) else {
+                refusal = Some(431);
+                return Err(Error::Limit(format!("message head of {head} octets exceeds {limit}")));
+            };
+
+            if self.role.is_server() {
+                Routing::settle(&mut message).inspect_err(|_| refusal = Some(400))?;
+            }
+
+            let length = BodyLength::of(&message, method).inspect_err(|_| refusal = Some(400))?;
+
+            // BodyLength::of only needs chunked to come last to find the end;
+            // whatever came before it would be handed on still applied, with
+            // nothing saying so. RFC 9112 §6.1 answers that with 501.
+            let encoded = message.headers.as_ref().is_some_and(|headers| headers.contains("transfer-encoding"));
+            if encoded && length != BodyLength::None && !message.headers.as_ref().is_some_and(BodyLength::understood) {
+                refusal = Some(501);
+                return Err(Error::Protocol("Transfer-Encoding names a coding other than chunked alone".into()));
+            }
+
+            // RFC 9112 §6.3: a response that runs until the connection closes
+            // leaves nothing behind it to read.
+            if length == BodyLength::Close {
+                self.closing = true;
+            }
+
+            if self.role.is_server() {
+                let ceiling = self.limits.max_message_body_size.min(budget);
+
+                if let BodyLength::Fixed(size) = length
+                    && size > ceiling
+                {
+                    refusal = Some(413);
+                    return Err(Error::Limit(format!("body of {size} octets exceeds {ceiling}")));
                 }
 
-                return Err(error);
-            }
-        };
+                if Expectation::unmet(message.headers.as_ref(), message.version) {
+                    refusal = Some(Expectation::FAILED);
+                    return Err(Error::Protocol("the request carries an expectation this server cannot meet".into()));
+                }
 
-        let (headers, block) = self.read_header_block().await?;
-        let head = length as u64 + 4 + block as u64;
+                if self.pending.len() >= self.pipeline_depth() {
+                    let reason = format!("more than {} requests are awaiting an answer", self.pipeline_depth());
+                    return Err(Error::Limit(reason));
+                }
 
-        message.headers = Some(headers);
-        message.connection_id = Some(self.id.clone());
-        message.client = self.client;
-        self.security.apply(&mut message);
-
-        self.closing = self.closing || !Persistence::keep_alive(message.headers.as_ref(), message.version);
-
-        let limit = self.limits.max_message_size;
-        let Some(budget) = limit.checked_sub(head) else {
-            return Err(Error::Limit(format!("message head of {head} octets exceeds {limit}")));
-        };
-
-        if let Some(exchange) = self.role.is_server().then(|| Exchange::of(&message)).flatten() {
-            if self.pending.len() >= self.pipeline_depth() {
-                let reason = format!("more than {} requests are awaiting an answer", self.pipeline_depth());
-                return Err(Error::Limit(reason));
+                // RFC 9110 §10.1.1: a server that reads a 100-continue
+                // expectation must answer it, with either the interim status
+                // or a final one, before the client will send what follows.
+                // Answering it here rather than leaving it to a handler is
+                // what keeps a client that waits for permission from waiting
+                // out its own deadline — and it is only sent once every check
+                // that could refuse the content has passed.
+                if length != BodyLength::None && Expectation::requested(message.headers.as_ref(), message.version) {
+                    let interim = Message::response(Expectation::STATUS, self.version);
+                    Box::pin(self.send_message(interim)).await?;
+                }
             }
 
-            self.pending.push_back(exchange);
+            message.body = match length {
+                BodyLength::None => None,
+                _ => self.receive_body(length, &mut budget).await.inspect_err(|error| refusal = Self::refusal(error, 413))?.map(Body::Data),
+            };
+
+            if length == BodyLength::Chunked {
+                let (trailers, block) = self.read_header_block().await.inspect_err(|error| refusal = Self::refusal(error, 431))?;
+
+                if block as u64 > budget {
+                    refusal = Some(413);
+                    return Err(Error::Limit(format!("message exceeds {limit} octets")));
+                }
+
+                // RFC 9110 §6.5.1: a trailer arrives after the message was
+                // framed and routed, so one that would have changed either
+                // is refused rather than handed on beside the fields.
+                if let Some((name, _)) = trailers.iter().find(|(name, _)| common::Fields::forbidden_trailer(name)) {
+                    refusal = Some(400);
+                    return Err(Error::Protocol(format!("field {name:?} cannot appear in a trailer section")));
+                }
+
+                message.trailers = Some(trailers);
+            }
+
+            if self.role.is_client() {
+                message.decompress(self.limits.max_decompressed_body_size)?;
+            }
+
+            if let Some(exchange) = self.role.is_server().then(|| Exchange::of(&message)).flatten() {
+                self.pending.push_back(exchange);
+            }
+
+            self.buffer.reclaim(self.limits.idle_capacity as usize);
+            Ok::<Message, Error>(message)
+        }
+        .await;
+
+        if received.is_err() {
+            self.closing = true;
+
+            if let Some(status) = refusal.filter(|_| self.role.is_server() && self.pending.is_empty()) {
+                let _ = Box::pin(self.reject(status)).await;
+            }
         }
 
-        let method = if message.is_response() { self.pending.pop_front().map(|exchange| exchange.method) } else { None };
-
-        let length = BodyLength::of(&message, method)?;
-
-        // RFC 9110 §10.1.1: a server that reads a 100-continue expectation
-        // must answer it, with either the interim status or a final one,
-        // before the client will send what follows. Answering it here rather
-        // than leaving it to a handler is what keeps a client that waits for
-        // permission from waiting out its own deadline.
-        if self.role.is_server() && length != BodyLength::None && Expectation::requested(message.headers.as_ref(), message.version) {
-            let interim = Message::response(Expectation::STATUS, self.version);
-            Box::pin(self.send_message(interim)).await?;
-        }
-
-        message.body = match length {
-            BodyLength::None => None,
-            _ => self.receive_body(length, budget).await?.map(Body::Data),
-        };
-
-        if length == BodyLength::Chunked {
-            message.trailers = Some(self.read_header_block().await?.0);
-        }
-
-        message.decompress(self.limits.max_decompressed_body_size)?;
-
-        self.buffer.reclaim(self.limits.idle_capacity as usize);
-        Ok(message)
+        received
     }
 
     /// Reads a field section on its own, such as a trailer section.
@@ -1702,25 +2295,30 @@ where
     /// # Errors
     ///
     /// As [`H1Connection::read_body`].
-    pub async fn receive_body(&mut self, length: BodyLength, budget: u64) -> Result<Option<Bytes>, Error> {
+    pub async fn receive_body(&mut self, length: BodyLength, budget: &mut u64) -> Result<Option<Bytes>, Error> {
         Ok(self.read_body(length, budget).await?.filter(|body| !body.is_empty()))
     }
 
     /// Reads a message body framed as `length` says.
     ///
     /// `budget` is what remains of [`Limits::max_message_size`] once the head
-    /// has been counted; the body is held to the lesser of that and
-    /// [`Limits::max_message_body_size`].
+    /// has been counted, and every octet the body takes off the wire is spent
+    /// from it — chunk size lines, extensions and the CRLF after each chunk
+    /// included, so that a body of empty chunks or long extensions costs what
+    /// it occupies (CVE-2024-22019 was the absence of exactly this). The
+    /// content itself is further held to [`Limits::max_message_body_size`],
+    /// and each chunk size line, read whole however it arrived, to
+    /// [`Limits::max_chunk_header_size`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Limit`] when the body goes past that ceiling or a
+    /// Returns [`Error::Limit`] when the body goes past either ceiling or a
     /// chunk size line past [`Limits::max_chunk_header_size`],
-    /// [`Error::Closed`] when the transport ends mid-body, and otherwise as
-    /// [`Buffer::require`], [`Chunk::parse_size`], [`Chunk::decode`] and
-    /// [`Buffer::fill`].
-    pub async fn read_body(&mut self, length: BodyLength, budget: u64) -> Result<Option<Bytes>, Error> {
-        let limit = self.limits.max_message_body_size.min(budget);
+    /// [`Error::Closed`] when the transport ends mid-body,
+    /// [`Error::Protocol`] for chunk data not followed by CRLF, and otherwise
+    /// as [`Buffer::require`], [`Chunk::parse_size`] and [`Buffer::fill`].
+    pub async fn read_body(&mut self, length: BodyLength, budget: &mut u64) -> Result<Option<Bytes>, Error> {
+        let limit = self.limits.max_message_body_size.min(*budget);
 
         match length {
             BodyLength::None => Ok(None),
@@ -1730,41 +2328,72 @@ where
                     return Err(Error::Limit(format!("body of {size} octets exceeds {limit}")));
                 }
 
-                let size = usize::try_from(size).map_err(|_| Error::Limit(format!("body of {size} octets exceeds what this platform can address")))?;
+                let octets = usize::try_from(size).map_err(|_| Error::Limit(format!("body of {size} octets exceeds what this platform can address")))?;
 
-                self.buffer.require(&mut self.transport, size, self.limits.read_timeout).await?;
-                Ok(Some(self.buffer.take(size).freeze()))
+                self.buffer.require(&mut self.transport, octets, self.limits.read_timeout).await?;
+                *budget -= size;
+                Ok(Some(self.buffer.take(octets).freeze()))
             }
 
             BodyLength::Chunked => {
+                let line = self.limits.max_chunk_header_size as usize;
                 let mut body = BytesMut::new();
 
                 loop {
-                    match Chunk::parse_size(self.buffer.as_slice())? {
-                        Some((_, size)) if (body.len() as u64).saturating_add(size as u64) > limit => {
-                            return Err(Error::Limit(format!("chunked body exceeds {limit} octets")));
+                    let Some((start, size)) = Chunk::parse_size(self.buffer.as_slice())? else {
+                        if self.buffer.len() > line {
+                            return Err(Error::Limit(format!("chunk size line exceeds {line} octets")));
                         }
-                        None if self.buffer.len() > self.limits.max_chunk_header_size as usize => {
-                            return Err(Error::Limit(format!("chunk size line exceeds {} octets", self.limits.max_chunk_header_size)));
-                        }
-                        _ => {}
-                    }
 
-                    let (consumed, chunk) = Chunk::decode(self.buffer.as_slice())?;
-                    if consumed == 0 {
                         if !self.buffer.fill(&mut self.transport, self.limits.read_timeout).await? {
                             return Err(Error::Closed);
                         }
                         continue;
+                    };
+
+                    if start - 2 > line {
+                        return Err(Error::Limit(format!("chunk size line exceeds {line} octets")));
                     }
 
-                    if chunk.is_empty() {
-                        self.buffer.consume(consumed);
+                    if (body.len() as u64).saturating_add(size as u64) > limit {
+                        return Err(Error::Limit(format!("chunked body exceeds {limit} octets")));
+                    }
+
+                    // The size line, the data and the CRLF after it.
+                    let occupied = match size {
+                        0 => start,
+                        _ => start.checked_add(size).and_then(|end| end.checked_add(2)).ok_or_else(|| Error::Limit("chunk size is too large to address".into()))?,
+                    };
+
+                    if occupied as u64 > *budget {
+                        return Err(Error::Limit(format!("chunked body exceeds the {} octets left of the message", *budget)));
+                    }
+
+                    if size == 0 {
+                        self.buffer.consume(start);
+                        *budget -= occupied as u64;
                         return Ok(Some(body.freeze()));
                     }
 
-                    body.extend_from_slice(&self.buffer.as_slice()[chunk]);
-                    self.buffer.consume(consumed);
+                    self.buffer.require(&mut self.transport, occupied, self.limits.read_timeout).await?;
+
+                    if &self.buffer.as_slice()[occupied - 2..occupied] != b"\r\n" {
+                        return Err(Error::Protocol("chunk data is not terminated by CRLF".into()));
+                    }
+
+                    self.buffer.consume(start);
+
+                    // The first chunk is split off the buffer rather than
+                    // copied, which is the whole body when it came as one.
+                    if body.is_empty() {
+                        body = self.buffer.take(size);
+                    } else {
+                        body.extend_from_slice(&self.buffer.as_slice()[..size]);
+                        self.buffer.consume(size);
+                    }
+
+                    self.buffer.consume(2);
+                    *budget -= occupied as u64;
                 }
             }
 
@@ -1776,6 +2405,7 @@ where
                 }
 
                 let size = self.buffer.len();
+                *budget -= size as u64;
                 Ok(Some(self.buffer.take(size).freeze()))
             }
         }
@@ -1818,8 +2448,18 @@ where
 
     async fn receive(&mut self) -> Result<Message, Error> {
         let timeout = self.limits.receive_timeout;
-        let receiving = std::pin::pin!(self.receive_message());
-        sync::Timeout::within(timeout, receiving).await?
+        let received = {
+            let receiving = std::pin::pin!(self.receive_message());
+            sync::Timeout::within(timeout, receiving).await
+        };
+
+        // A message the deadline cut off leaves the buffer partway through
+        // it, which is no place to start reading the next one.
+        if received.is_err() {
+            self.closing = true;
+        }
+
+        received?
     }
 
     async fn close(&mut self) {

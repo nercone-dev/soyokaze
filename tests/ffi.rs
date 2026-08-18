@@ -502,7 +502,7 @@ extern "C" fn refuse(_context: *mut c_void, request: *mut Message) -> *mut Messa
 
 /// Serves `handler` on a kernel-chosen TCP port and hands back what to reach it
 /// by, so a round trip can be written without naming a port.
-fn serve(runtime: *mut Runtime, handler: soyokaze::ffi::api::server::OnRequest, context: *mut c_void) -> (*mut soyokaze::api::server::Server, *mut soyokaze::api::server::ServerHandle, String) {
+fn serve(runtime: *mut Runtime, handler: soyokaze::ffi::api::server::OnRequest, context: *mut c_void) -> (*mut soyokaze::api::server::Server, *mut soyokaze::ffi::api::server::CountedServerHandle, String) {
     let server = unsafe { soyokaze_server_new(ptr::null()) };
     assert!(!server.is_null());
 
@@ -510,7 +510,7 @@ fn serve(runtime: *mut Runtime, handler: soyokaze::ffi::api::server::OnRequest, 
     let mut handle = ptr::null_mut();
     let mut error: *mut ErrorHandle = ptr::null_mut();
 
-    let status = unsafe { soyokaze_server_serve(runtime, server, handler, None, context, &port, 1, &mut handle, &mut error) };
+    let status = unsafe { soyokaze_server_serve(runtime, server, Some(handler), None, context, &port, 1, &mut handle, &mut error) };
     assert_eq!(status, Status::Ok, "the server did not bind");
     assert!(!handle.is_null());
 
@@ -622,7 +622,7 @@ fn a_port_that_names_nothing_usable_is_refused() {
     let port = Port { kind: PortKind::UDS as i32, number: 0, path: ptr::null(), path_len: 0 };
     let mut handle = ptr::null_mut();
 
-    let status = unsafe { soyokaze_server_serve(runtime, server, echo, None, ptr::null_mut(), &port, 1, &mut handle, ptr::null_mut()) };
+    let status = unsafe { soyokaze_server_serve(runtime, server, Some(echo), None, ptr::null_mut(), &port, 1, &mut handle, ptr::null_mut()) };
 
     assert_eq!(status, Status::Invalid, "a Unix port with no path names nothing");
     assert!(handle.is_null());
@@ -1195,7 +1195,7 @@ fn a_cluster_answers_and_reports_its_workers() {
 
     let mut cluster = ptr::null_mut();
     let status = unsafe {
-        soyokaze_server_run(server, echo, None, &seen as *const _ as *mut c_void, &port, 1, 2, &mut cluster, ptr::null_mut())
+        soyokaze_server_run(server, Some(echo), None, &seen as *const _ as *mut c_void, &port, 1, 2, &mut cluster, ptr::null_mut())
     };
     assert_eq!(status, Status::Ok, "the cluster did not start");
     assert_eq!(unsafe { soyokaze_cluster_workers(cluster) }, 2);
@@ -1254,7 +1254,7 @@ fn a_websocket_crosses_from_the_client_to_the_server_callback_and_back() {
 
     let mut handle = ptr::null_mut();
     let status = unsafe {
-        soyokaze_server_serve(runtime, server, echo, Some(uppercase), ptr::null_mut(), &port, 1, &mut handle, ptr::null_mut())
+        soyokaze_server_serve(runtime, server, Some(echo), Some(uppercase), ptr::null_mut(), &port, 1, &mut handle, ptr::null_mut())
     };
     assert_eq!(status, Status::Ok);
 
@@ -1602,4 +1602,413 @@ fn a_word_read_past_the_end_reads_nothing() {
         0,
         "an offset that would wrap past the length must not read through"
     );
+}
+
+#[test]
+fn a_version_array_holding_a_number_that_names_no_version_is_refused_whole() {
+    use soyokaze::ffi::models::{soyokaze_alpn_negotiated, soyokaze_alpn_select, soyokaze_alpn_wire, soyokaze_port_offers};
+    use soyokaze::ffi::protocol::quic::soyokaze_quic_handshake_negotiated;
+
+    // The header promises that an enumeration value it does not name is
+    // refused rather than acted on, and that holds for every entry of an
+    // array as much as for a lone argument.
+    let mixed: [i32; 3] = [1, 99, -1];
+    let valid: [i32; 2] = [2, 1];
+
+    assert!(take(unsafe { soyokaze_alpn_wire(mixed.as_ptr(), mixed.len()) }).is_empty());
+    assert!(!take(unsafe { soyokaze_alpn_wire(valid.as_ptr(), valid.len()) }).is_empty(), "a valid list must still go out");
+
+    let (client, client_len) = text("\x08http/1.1");
+    assert!(unsafe { soyokaze_alpn_select(mixed.as_ptr(), mixed.len(), client, client_len) }.is_absent());
+
+    let port = Port { kind: PortKind::TCP as i32, number: 80, path: ptr::null(), path_len: 0 };
+    let mut out = [Version::V1_0; 3];
+    assert_eq!(unsafe { soyokaze_port_offers(&port, mixed.as_ptr(), mixed.len(), out.as_mut_ptr()) }, 0);
+
+    let (alpn, alpn_len) = text("http/1.1");
+    let mut version = Version::V1_0;
+    assert_eq!(unsafe { soyokaze_alpn_negotiated(alpn, alpn_len, mixed.as_ptr(), mixed.len(), &mut version, ptr::null_mut()) }, Status::Invalid);
+    assert_eq!(unsafe { soyokaze_alpn_negotiated(alpn, alpn_len, valid.as_ptr(), valid.len(), &mut version, ptr::null_mut()) }, Status::Ok);
+    assert_eq!(version, Version::V1_1);
+
+    let (h3, h3_len) = text("h3");
+    assert_eq!(unsafe { soyokaze_quic_handshake_negotiated(h3, h3_len, mixed.as_ptr(), mixed.len(), &mut version, ptr::null_mut()) }, Status::Invalid);
+}
+
+#[test]
+fn a_frame_kind_that_names_no_kind_is_refused_rather_than_taken_for_one() {
+    use soyokaze::ffi::protocol::h2::{soyokaze_h2_frame_type_streamed, soyokaze_h2_header_encode, Header};
+    use soyokaze::ffi::protocol::h3::soyokaze_h3_stream_kind_code;
+
+    assert_eq!(soyokaze_h2_frame_type_streamed(0x0), 1, "DATA must name a stream (RFC 9113 §6.1)");
+    assert_eq!(soyokaze_h2_frame_type_streamed(0x4), 0, "SETTINGS must not (RFC 9113 §6.5)");
+    assert_eq!(soyokaze_h2_frame_type_streamed(0x2a), -1);
+    assert_eq!(soyokaze_h2_frame_type_streamed(-1), -1);
+    assert_eq!(soyokaze_h2_frame_type_streamed(0x100), -1, "a number past a wire octet must not wrap onto a kind");
+
+    let header = Header { length: 0, kind: 0x2a, flags: 0, stream_id: 1 };
+    assert!(take(soyokaze_h2_header_encode(header)).is_empty());
+
+    assert_eq!(soyokaze_h3_stream_kind_code(0x00), 0x00, "the control stream is type 0x00 (RFC 9114 §6.2.1)");
+    assert_eq!(soyokaze_h3_stream_kind_code(0x04), -1, "a request stream announces nothing");
+    assert_eq!(soyokaze_h3_stream_kind_code(0x2a), -1);
+}
+
+#[test]
+fn an_http2_frame_longer_than_its_length_field_is_refused() {
+    use soyokaze::ffi::protocol::h2::{
+        soyokaze_h2_frame_continuation, soyokaze_h2_frame_data, soyokaze_h2_frame_encode, soyokaze_h2_frame_free, soyokaze_h2_frame_goaway,
+        soyokaze_h2_frame_headers, soyokaze_h2_frame_push_promise, soyokaze_h2_header_encode, Header,
+    };
+
+    // RFC 9113 §4.1: the length is a 24-bit unsigned integer. A longer
+    // payload would have its length cut short and the rest read as frames.
+    const MAXIMUM: usize = (1 << 24) - 1;
+    let payload = vec![0u8; MAXIMUM + 1];
+
+    let fits = unsafe { soyokaze_h2_frame_data(1, false, payload.as_ptr(), MAXIMUM) };
+    assert!(!fits.is_null(), "a payload of exactly 2^24-1 octets fits");
+    let encoded = take(unsafe { soyokaze_h2_frame_encode(fits) });
+    assert_eq!(&encoded[..3], &[0xff, 0xff, 0xff]);
+    assert_eq!(encoded.len(), 9 + MAXIMUM);
+    unsafe { soyokaze_h2_frame_free(fits) };
+
+    assert!(unsafe { soyokaze_h2_frame_data(1, false, payload.as_ptr(), MAXIMUM + 1) }.is_null());
+    assert!(unsafe { soyokaze_h2_frame_headers(1, false, true, payload.as_ptr(), MAXIMUM + 1) }.is_null());
+    assert!(unsafe { soyokaze_h2_frame_continuation(1, true, payload.as_ptr(), MAXIMUM + 1) }.is_null());
+    assert!(unsafe { soyokaze_h2_frame_push_promise(1, 2, payload.as_ptr(), MAXIMUM - 3) }.is_null(), "the promised stream's four octets count");
+    assert!(unsafe { soyokaze_h2_frame_goaway(0, 0, payload.as_ptr(), MAXIMUM - 7) }.is_null(), "the last stream and error code's eight octets count");
+
+    let header = Header { length: MAXIMUM as u32 + 1, kind: 0, flags: 0, stream_id: 1 };
+    assert!(take(soyokaze_h2_header_encode(header)).is_empty());
+    let header = Header { length: MAXIMUM as u32, kind: 0, flags: 0, stream_id: 1 };
+    assert_eq!(take(soyokaze_h2_header_encode(header)).len(), 9);
+}
+
+#[test]
+fn a_settings_array_that_is_null_carries_nothing_whatever_its_count() {
+    use soyokaze::ffi::api::gate::{soyokaze_gate_free, soyokaze_gate_new};
+    use soyokaze::ffi::protocol::h2::{soyokaze_h2_frame_free, soyokaze_h2_frame_parameter_count, soyokaze_h2_frame_settings};
+    use soyokaze::ffi::protocol::h3::{soyokaze_h3_frame_free, soyokaze_h3_frame_parameter_count, soyokaze_h3_frame_settings};
+
+    let h2 = unsafe { soyokaze_h2_frame_settings(false, ptr::null(), usize::MAX) };
+    assert!(!h2.is_null());
+    assert_eq!(unsafe { soyokaze_h2_frame_parameter_count(h2) }, 0);
+    unsafe { soyokaze_h2_frame_free(h2) };
+
+    let h3 = unsafe { soyokaze_h3_frame_settings(ptr::null(), usize::MAX) };
+    assert!(!h3.is_null());
+    assert_eq!(unsafe { soyokaze_h3_frame_parameter_count(h3) }, 0);
+    unsafe { soyokaze_h3_frame_free(h3) };
+
+    let gate = unsafe { soyokaze_gate_new(0, 0, ptr::null(), usize::MAX, 16) };
+    assert!(!gate.is_null());
+    unsafe { soyokaze_gate_free(gate) };
+}
+
+#[test]
+fn an_http3_number_past_the_variable_length_integer_is_refused() {
+    use soyokaze::ffi::protocol::h3::{
+        soyokaze_h3_frame_cancel_push, soyokaze_h3_frame_free, soyokaze_h3_frame_goaway, soyokaze_h3_frame_max_push_id,
+        soyokaze_h3_frame_push_promise, soyokaze_h3_frame_settings, Parameter,
+    };
+    use soyokaze::ffi::protocol::quic::soyokaze_varint_encode;
+
+    // RFC 9000 §16: a variable-length integer holds at most 2^62-1.
+    const MAXIMUM: u64 = (1 << 62) - 1;
+
+    assert_eq!(take(soyokaze_varint_encode(MAXIMUM)), vec![0xff; 8]);
+    assert!(take(soyokaze_varint_encode(MAXIMUM + 1)).is_empty());
+    assert!(take(soyokaze_varint_encode(u64::MAX)).is_empty());
+
+    let fits = soyokaze_h3_frame_goaway(MAXIMUM);
+    assert!(!fits.is_null());
+    unsafe { soyokaze_h3_frame_free(fits) };
+
+    assert!(soyokaze_h3_frame_goaway(MAXIMUM + 1).is_null());
+    assert!(soyokaze_h3_frame_cancel_push(u64::MAX).is_null());
+    assert!(soyokaze_h3_frame_max_push_id(u64::MAX).is_null());
+    assert!(unsafe { soyokaze_h3_frame_push_promise(u64::MAX, ptr::null(), 0) }.is_null());
+
+    let params = [Parameter { id: 0x6, value: 100 }, Parameter { id: 0x1, value: u64::MAX }];
+    assert!(unsafe { soyokaze_h3_frame_settings(params.as_ptr(), params.len()) }.is_null());
+    let params = [Parameter { id: u64::MAX, value: 0 }];
+    assert!(unsafe { soyokaze_h3_frame_settings(params.as_ptr(), params.len()) }.is_null());
+}
+
+#[test]
+fn a_queue_refused_for_a_null_entry_consumes_nothing() {
+    use soyokaze::ffi::helpers::qpack::{
+        soyokaze_qpack_decoder_free, soyokaze_qpack_decoder_instruction_encode, soyokaze_qpack_decoder_instruction_free,
+        soyokaze_qpack_decoder_instruction_insert_count_increment, soyokaze_qpack_decoder_new, soyokaze_qpack_decoder_queue,
+        soyokaze_qpack_encoder_free, soyokaze_qpack_encoder_instruction_duplicate, soyokaze_qpack_encoder_instruction_encode,
+        soyokaze_qpack_encoder_instruction_free, soyokaze_qpack_encoder_new, soyokaze_qpack_encoder_queue,
+    };
+
+    // "Refused outright when any handle is null, and nothing is consumed
+    // then": the handles before the null still belong to the caller, who
+    // reads and frees them. Were any taken, both would touch freed memory.
+    let encoder = soyokaze_qpack_encoder_new();
+    let mut instructions = [soyokaze_qpack_encoder_instruction_duplicate(0), soyokaze_qpack_encoder_instruction_duplicate(1), ptr::null_mut()];
+    assert!(!unsafe { soyokaze_qpack_encoder_queue(encoder, instructions.as_mut_ptr(), instructions.len()) });
+    for &instruction in &instructions[..2] {
+        assert!(!take(unsafe { soyokaze_qpack_encoder_instruction_encode(instruction) }).is_empty());
+        unsafe { soyokaze_qpack_encoder_instruction_free(instruction) };
+    }
+    unsafe { soyokaze_qpack_encoder_free(encoder) };
+
+    let decoder = soyokaze_qpack_decoder_new();
+    let mut instructions = [soyokaze_qpack_decoder_instruction_insert_count_increment(1), ptr::null_mut()];
+    assert!(!unsafe { soyokaze_qpack_decoder_queue(decoder, instructions.as_mut_ptr(), instructions.len()) });
+    assert!(!take(unsafe { soyokaze_qpack_decoder_instruction_encode(instructions[0]) }).is_empty());
+    unsafe { soyokaze_qpack_decoder_instruction_free(instructions[0]) };
+    unsafe { soyokaze_qpack_decoder_free(decoder) };
+}
+
+#[test]
+fn a_search_offset_past_the_data_starts_the_search_over() {
+    use soyokaze::ffi::protocol::h1::soyokaze_h1_field_block_end;
+
+    let data = b"host: a\r\n\r\n";
+    let (mut searched, mut fields_end, mut section_end) = (usize::MAX, 0, 0);
+    assert!(unsafe { soyokaze_h1_field_block_end(data.as_ptr(), data.len(), &mut searched, &mut fields_end, &mut section_end) });
+    assert_eq!((fields_end, section_end), (9, data.len()));
+
+    let mut searched = data.len() + 1;
+    assert!(unsafe { soyokaze_h1_field_block_end(data.as_ptr(), data.len(), &mut searched, &mut fields_end, &mut section_end) });
+}
+
+#[test]
+fn a_server_without_a_request_callback_is_refused() {
+    use soyokaze::ffi::api::server::soyokaze_server_run;
+
+    let runtime = soyokaze_runtime_new(1);
+    let server = unsafe { soyokaze_server_new(ptr::null()) };
+    let port = Port { kind: PortKind::TCP as i32, number: 0, path: ptr::null(), path_len: 0 };
+
+    let mut handle = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_server_serve(runtime, server, None, None, ptr::null_mut(), &port, 1, &mut handle, ptr::null_mut()) }, Status::Invalid);
+    assert!(handle.is_null());
+
+    let mut cluster = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_server_run(server, None, None, ptr::null_mut(), &port, 1, 1, &mut cluster, ptr::null_mut()) }, Status::Invalid);
+    assert!(cluster.is_null());
+
+    unsafe { soyokaze_server_free(server) };
+    unsafe { soyokaze_runtime_free(runtime) };
+}
+
+#[test]
+fn a_lowercase_append_refuses_a_name_with_uppercase_in_it() {
+    use soyokaze::ffi::models::{soyokaze_headers_append_lowercase, soyokaze_headers_free, soyokaze_headers_len, soyokaze_headers_new};
+    use soyokaze::ffi::helpers::scan::soyokaze_scan_holds_less;
+
+    let headers = soyokaze_headers_new();
+    let (value, value_len) = text("1");
+    let (lower, lower_len) = text("x-count");
+    let (upper, upper_len) = text("X-Count");
+    assert!(unsafe { soyokaze_headers_append_lowercase(headers, lower, lower_len, value, value_len) });
+    assert!(!unsafe { soyokaze_headers_append_lowercase(headers, upper, upper_len, value, value_len) });
+    assert_eq!(unsafe { soyokaze_headers_len(headers) }, 1);
+    unsafe { soyokaze_headers_free(headers) };
+
+    assert_eq!(soyokaze_scan_holds_less(0, 0x81), 0, "a bound the trick cannot answer marks nothing");
+    assert_ne!(soyokaze_scan_holds_less(0, 0x80), 0);
+}
+
+#[test]
+fn an_interrupt_makes_a_waiting_receive_give_up() {
+    use soyokaze::ffi::api::client::{
+        soyokaze_client_connect, soyokaze_connection_close, soyokaze_connection_free, soyokaze_connection_interrupt,
+        soyokaze_connection_receive, ConnectionHandle,
+    };
+
+    // A peer that accepts and then says nothing, so a receive waits.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bound = listener.local_addr().unwrap().port();
+    let peer = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+
+    let runtime = soyokaze_runtime_new(1);
+    let config = ClientConfig { secure: false, ..ClientConfig::DEFAULT };
+    let client = unsafe { soyokaze_client_new(&config) };
+
+    let (host, host_len) = text("127.0.0.1");
+    let port = Port { kind: PortKind::TCP as i32, number: bound, path: ptr::null(), path_len: 0 };
+    let mut connection: *mut ConnectionHandle = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_client_connect(runtime, client, host, host_len, &port, &mut connection, ptr::null_mut()) }, Status::Ok);
+    let _held = peer.join().unwrap().unwrap();
+
+    struct Shared(*mut Runtime, *mut ConnectionHandle);
+    unsafe impl Send for Shared {}
+    let shared = Shared(runtime, connection);
+
+    let receiving = std::thread::spawn(move || {
+        let shared = shared;
+        let mut out = ptr::null_mut();
+        let began = std::time::Instant::now();
+        let status = unsafe { soyokaze_connection_receive(shared.0, shared.1, &mut out, ptr::null_mut()) };
+        (status, began.elapsed())
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    unsafe { soyokaze_connection_interrupt(connection) };
+
+    let (status, waited) = receiving.join().unwrap();
+    assert_eq!(status, Status::Closed, "an interrupted receive reports the connection closed");
+    assert!(waited < std::time::Duration::from_secs(5), "the receive must give up when interrupted, not when it times out");
+
+    let mut out = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_connection_receive(runtime, connection, &mut out, ptr::null_mut()) }, Status::Closed, "an interrupt stays raised");
+
+    unsafe { soyokaze_connection_interrupt(ptr::null()) };
+    unsafe { soyokaze_connection_close(runtime, connection) };
+    unsafe { soyokaze_connection_free(connection) };
+    unsafe { soyokaze_client_free(client) };
+    unsafe { soyokaze_runtime_free(runtime) };
+}
+
+#[test]
+fn no_callback_is_counted_once_its_server_has_closed() {
+    use soyokaze::ffi::api::server::soyokaze_server_callbacks_in_flight;
+
+    let runtime = soyokaze_runtime_new(0);
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let (server, handle, origin) = serve(runtime, echo, &seen as *const _ as *mut c_void);
+
+    let client = unsafe { soyokaze_client_new(&ClientConfig { secure: false, ..ClientConfig::DEFAULT }) };
+    let url = format!("{origin}/count");
+    let mut response = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_client_get(runtime, client, url.as_ptr(), url.len(), &mut response, ptr::null_mut()) }, Status::Ok);
+    unsafe { soyokaze_message_free(response) };
+
+    unsafe { soyokaze_client_free(client) };
+    unsafe { soyokaze_server_handle_close(runtime, handle, -1.0) };
+    unsafe { soyokaze_server_free(server) };
+
+    // Other tests run servers alongside this one, so the count is only
+    // known to settle, not to be zero at any given instant.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while soyokaze_server_callbacks_in_flight() != 0 {
+        assert!(std::time::Instant::now() < deadline, "a callback stayed counted after every server closed");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    unsafe { soyokaze_runtime_free(runtime) };
+}
+
+/// Answers once `context`, an `AtomicBool`, is raised.
+extern "C" fn held(context: *mut c_void, request: *mut Message) -> *mut Message {
+    let release = unsafe { &*(context as *const std::sync::atomic::AtomicBool) };
+    while !release.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let version = unsafe { soyokaze_message_version(request) };
+    unsafe { soyokaze_message_free(request) };
+    unsafe { soyokaze_response_with_body(200, version as i32, ptr::null(), 0) }
+}
+
+/// Each server counts its own callbacks, and the count outlives the handle:
+/// a server closed under a deadline while its callback still runs reads one
+/// until the callback returns, while a second, idle server reads zero the
+/// whole time — so its callbacks could be let go at once.
+#[test]
+fn callbacks_are_counted_per_server_past_the_close() {
+    use soyokaze::ffi::api::server::{soyokaze_callback_count_free, soyokaze_callback_count_in_flight, soyokaze_server_handle_callbacks};
+
+    let runtime = soyokaze_runtime_new(0);
+    let release = Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+    let (busy_server, busy, origin) = serve(runtime, held, release as *const _ as *mut c_void);
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let (idle_server, idle, _) = serve(runtime, echo, &seen as *const _ as *mut c_void);
+
+    let busy_count = unsafe { soyokaze_server_handle_callbacks(busy) };
+    let idle_count = unsafe { soyokaze_server_handle_callbacks(idle) };
+    assert!(!busy_count.is_null() && !idle_count.is_null());
+
+    let address = origin.trim_start_matches("http://").to_owned();
+    let request = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(address).expect("no connection");
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("the request did not go out");
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while unsafe { soyokaze_callback_count_in_flight(busy_count) } == 0 {
+        assert!(std::time::Instant::now() < deadline, "the callback was never counted");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    unsafe { soyokaze_server_handle_close(runtime, busy, 0.1) };
+    assert_eq!(unsafe { soyokaze_callback_count_in_flight(busy_count) }, 1, "a callback still running after a close under a deadline is still counted");
+    assert_eq!(unsafe { soyokaze_callback_count_in_flight(idle_count) }, 0, "another server's callbacks are not this one's");
+
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while unsafe { soyokaze_callback_count_in_flight(busy_count) } != 0 {
+        assert!(std::time::Instant::now() < deadline, "the callback stayed counted after it returned");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let _ = request.join();
+    unsafe { soyokaze_callback_count_free(busy_count) };
+    unsafe { soyokaze_callback_count_free(idle_count) };
+    unsafe { soyokaze_callback_count_in_flight(ptr::null()) };
+    unsafe { soyokaze_server_handle_close(runtime, idle, 1.0) };
+    unsafe { soyokaze_server_free(busy_server) };
+    unsafe { soyokaze_server_free(idle_server) };
+    unsafe { soyokaze_runtime_free(runtime) };
+}
+
+/// The configuration defaults the C side starts from are the core's, and the
+/// fields added later read zero as their default, so a zeroed struct still
+/// builds the default server and client.
+#[test]
+fn newer_config_fields_read_zero_as_their_default() {
+    use soyokaze::ffi::api::server::{soyokaze_server_config_default, ServerConfig};
+
+    let server = soyokaze_server_config_default();
+    assert_eq!(server.uds_mode, soyokaze::ServerConfig::UDS_MODE);
+    let built = unsafe { server.build() }.expect("the default must build");
+    let core = soyokaze::ServerConfig::default();
+    assert_eq!(built.config.address, core.address);
+    assert_eq!(built.config.ipv6_prefix, core.ipv6_prefix);
+    assert_eq!(built.config.accept_backoff, core.accept_backoff);
+    assert_eq!(built.config.ticket_rotation, core.ticket_rotation);
+
+    let address = "127.0.0.1";
+    let tuned = ServerConfig {
+        address: soyokaze::ffi::Slice { data: address.as_ptr(), len: address.len() },
+        ipv6_prefix: 48,
+        accept_backoff_initial: 0.5,
+        accept_backoff_maximum: 2.0,
+        ticket_rotation: 60.0,
+        ..ServerConfig::DEFAULT
+    };
+    let built = unsafe { tuned.build() }.expect("a tuned config must build");
+    assert_eq!(built.config.address, std::net::IpAddr::from([127, 0, 0, 1]));
+    assert_eq!(built.config.ipv6_prefix, 48);
+    assert_eq!(built.config.accept_backoff, soyokaze::api::server::AcceptBackoff { initial: 0.5, maximum: 2.0 });
+    assert_eq!(built.tickets.rotation(), std::time::Duration::from_secs(60));
+
+    let bad = "not an address";
+    assert!(unsafe { ServerConfig { address: soyokaze::ffi::Slice { data: bad.as_ptr(), len: bad.len() }, ..ServerConfig::DEFAULT }.build() }.is_none());
+    assert!(unsafe { ServerConfig { ipv6_prefix: 129, ..ServerConfig::DEFAULT }.build() }.is_none());
+
+    let client = soyokaze::ffi::api::client::soyokaze_client_config_default();
+    assert_eq!(client.max_informational_responses, soyokaze::ClientConfig::MAX_INFORMATIONAL_RESPONSES);
+    let zeroed = ClientConfig { max_informational_responses: 0, connection_attempt_delay: 0.0, request_timeout: 2.5, ..ClientConfig::DEFAULT };
+    let built = unsafe { zeroed.build() }.expect("a zeroed config must build");
+    assert_eq!(built.config.max_informational_responses, soyokaze::ClientConfig::MAX_INFORMATIONAL_RESPONSES);
+    assert_eq!(built.config.connection_attempt_delay, soyokaze::ClientConfig::CONNECTION_ATTEMPT_DELAY);
+    assert_eq!(built.config.request_timeout, 2.5);
+
+    let mut tls = soyokaze_tls_config_default();
+    assert_eq!(tls.minimum_version, 0x0303);
+    tls.minimum_version = 0;
+    assert_eq!(unsafe { tls.parse() }.expect("parses").minimum_version, soyokaze::tls::TLSVersion::V1_2);
+    tls.minimum_version = 0x0304;
+    assert_eq!(unsafe { tls.parse() }.expect("parses").minimum_version, soyokaze::tls::TLSVersion::V1_3);
 }

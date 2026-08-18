@@ -18,13 +18,30 @@ use crate::helpers::huffman;
 use crate::helpers::scan;
 use crate::helpers::text::Text;
 
-/// One field: a name and a value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One field: a name and a value, and whether it must never be indexed.
+///
+/// Build one with [`HeaderField::new`], or with a struct literal ending in
+/// `..Default::default()`, so that code keeps compiling if the model gains
+/// another field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeaderField {
     /// The field name, lowercase.
     pub name: Text,
     /// The field value.
     pub value: Text,
+    /// Whether the field arrived, or must leave, in a never-indexed
+    /// representation: HPACK's "Literal Header Field Never Indexed" (RFC 7541
+    /// §6.2.3) or a QPACK literal with the `N` bit (RFC 9204 §4.5.4).
+    ///
+    /// A decoder sets it exactly when the representation said so, and an
+    /// encoder honours it by never inserting the field into a dynamic table
+    /// and never referring to it by a full index. An intermediary that
+    /// forwards decoded fields therefore re-encodes them as RFC 7541 §6.2.3
+    /// and RFC 9204 §7.1.3 require without doing anything itself.
+    ///
+    /// [`HeaderField::SENSITIVE`] names are treated as never-indexed whatever
+    /// this says; see [`HeaderField::indexable`].
+    pub never_indexed: bool,
 }
 
 impl HeaderField {
@@ -56,9 +73,28 @@ impl HeaderField {
     /// does not leave every later one sized for it.
     pub const SECTION_CEILING: usize = 128;
 
-    /// A field with this name and value.
+    /// A field with this name and value, which an encoder may index unless
+    /// its name is [`HeaderField::SENSITIVE`].
     pub fn new(name: impl Into<Text>, value: impl Into<Text>) -> Self {
-        Self { name: name.into(), value: value.into() }
+        Self { name: name.into(), value: value.into(), never_indexed: false }
+    }
+
+    /// The same field, with [`HeaderField::never_indexed`] set as given.
+    pub fn with_never_indexed(mut self, never_indexed: bool) -> Self {
+        self.never_indexed = never_indexed;
+        self
+    }
+
+    /// Whether an encoder may put this field in a dynamic table, or refer to
+    /// it by an index that names its value as well as its name.
+    ///
+    /// Not when [`HeaderField::never_indexed`] says so, and not for a
+    /// [`HeaderField::sensitive`] name, which this crate always sends
+    /// never-indexed (RFC 7541 §7.1.3, RFC 9204 §7.1.3). A never-indexed field
+    /// may still name itself by a name-only reference: what is protected is
+    /// the value.
+    pub fn indexable(&self) -> bool {
+        !self.never_indexed && !self.sensitive()
     }
 
     /// How many fields to make room for, given what the last section carried.
@@ -485,6 +521,11 @@ impl Integer {
     /// Returns [`Error::Incomplete`] when the continuation runs off the end of
     /// the input, and [`Error::IntegerOverflow`] when the value will not fit in
     /// 64 bits — which is how an encoding that continues forever is stopped.
+    ///
+    /// A continuation octet whose bits would be shifted out past the 64th is
+    /// an overflow too, not a smaller number: RFC 7541 §5.1 requires that an
+    /// integer too large to represent be refused, and one read with its high
+    /// bits dropped would decode to a different value than the peer sent.
     pub fn decode(input: &[u8], prefix_bits: u8) -> Result<(usize, u64), Error> {
         let limit = Self::limit(prefix_bits);
 
@@ -500,8 +541,10 @@ impl Integer {
             let octet = *input.get(consumed).ok_or(Error::Incomplete)?;
             consumed += 1;
 
-            value = (octet as u64 & 0x7f)
+            let bits = octet as u64 & 0x7f;
+            value = bits
                 .checked_shl(shift)
+                .filter(|part| part >> shift == bits)
                 .and_then(|part| value.checked_add(part))
                 .ok_or(Error::IntegerOverflow)?;
 
@@ -621,7 +664,9 @@ impl StringLiteral {
         let huffman = input.first().ok_or(Error::Incomplete)? & Self::huffman_mark(prefix_bits) != 0;
         let (prefix, length) = Integer::decode(input, prefix_bits)?;
 
-        let length = length as usize;
+        // A length past what the address space can hold cannot be in the
+        // input either; truncating it to fit would read a different string.
+        let length = usize::try_from(length).map_err(|_| Error::Incomplete)?;
         let end = prefix.checked_add(length).ok_or(Error::Incomplete)?;
         let octets = input.get(prefix..end).ok_or(Error::Incomplete)?;
 

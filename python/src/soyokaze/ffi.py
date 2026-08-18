@@ -101,13 +101,15 @@ class Limits(Structure):
         ("output_high_water", c_uint64),
         ("max_requests_per_connection", c_uint64),
         ("qpack_block_timeout", c_double),
+        ("qpack_feedback_delay", c_double),
+        ("qpack_feedback_timeout", c_double),
         ("max_peer_uni_streams", c_uint32),
         ("max_outstanding_sections", c_uint32),
         ("max_blocked_streams", c_uint32),
         ("tunnel_backlog", c_uint32),
         ("command_backlog", c_uint32),
         ("ws_linger_timeout", c_double),
-        ("ws_max_fragments", c_uint16),
+        ("ws_max_fragments", c_uint32),
         ("max_cookies", c_uint32),
         ("max_cookies_per_domain", c_uint16),
         ("max_hsts_entries", c_uint32),
@@ -148,6 +150,7 @@ class TLSConfig(Structure):
         ("session_tickets", c_bool),
         ("early_data", c_bool),
         ("certificate_compression", c_bool),
+        ("minimum_version", c_uint16),
     ]
 
 class ECHEntry(Structure):
@@ -170,6 +173,9 @@ class ClientConfig(Structure):
         ("tls", POINTER(TLSConfig)),
         ("ech", POINTER(ECHEntry)),
         ("ech_count", c_size_t),
+        ("max_informational_responses", c_uint32),
+        ("request_timeout", c_double),
+        ("connection_attempt_delay", c_double),
     ]
 
 class StoredCookie(Structure):
@@ -216,7 +222,7 @@ class WebSocketLimits(Structure):
 
     _fields_ = [
         ("max_message_size", c_uint64),
-        ("ws_max_fragments", c_uint16),
+        ("ws_max_fragments", c_uint32),
         ("ws_linger_timeout", c_double),
         ("read_timeout", c_double),
         ("write_timeout", c_double),
@@ -244,6 +250,11 @@ class ServerConfig(Structure):
         ("hsts", POINTER(HSTSPolicy)),
         ("reuseport", c_bool),
         ("uds_mode", c_uint32),
+        ("address", Slice),
+        ("ipv6_prefix", c_uint8),
+        ("accept_backoff_initial", c_double),
+        ("accept_backoff_maximum", c_double),
+        ("ticket_rotation", c_double),
     ]
 
 class Field(Structure):
@@ -320,6 +331,8 @@ class H3Limits(Structure):
         ("max_requests_per_connection", c_uint64),
         ("max_encoder_table_size", c_uint64),
         ("qpack_block_timeout", c_double),
+        ("qpack_feedback_delay", c_double),
+        ("qpack_feedback_timeout", c_double),
         ("max_peer_uni_streams", c_uint32),
         ("max_outstanding_sections", c_uint32),
         ("max_blocked_streams", c_uint32),
@@ -669,6 +682,8 @@ Library.declare("soyokaze_cookiejar_count", c_size_t, c_void_p)
 Library.declare("soyokaze_cookiejar_max_cookies", c_uint32, c_void_p)
 Library.declare("soyokaze_cookiejar_max_cookies_per_domain", c_uint16, c_void_p)
 Library.declare("soyokaze_cookiejar_entry", c_bool, c_void_p, c_size_t, POINTER(StoredCookie), POINTER(Buffer))
+Library.declare("soyokaze_cookiejar_set_public_suffixes", c_bool, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_cookiejar_is_public_suffix", c_bool, c_void_p, c_char_p, c_size_t)
 
 # --------------------------------------------------------------------- hsts
 Library.declare("soyokaze_hsts_policy_parse", c_bool, c_char_p, c_size_t, POINTER(HSTSPolicy))
@@ -753,6 +768,7 @@ Library.declare("soyokaze_client_jar", c_void_p, c_void_p)
 Library.declare("soyokaze_client_store", c_void_p, c_void_p)
 Library.declare("soyokaze_client_apply_hsts", c_bool, c_void_p, c_void_p)
 Library.declare("soyokaze_client_request_finalizer", c_void_p, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_client_config_default", ClientConfig)
 Library.declare("soyokaze_client_new", c_void_p, POINTER(ClientConfig))
 Library.declare("soyokaze_client_free", None, c_void_p)
 Library.declare("soyokaze_client_fetch", c_int32, c_void_p, c_void_p, c_int32, c_char_p, c_size_t, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
@@ -774,6 +790,7 @@ Library.declare("soyokaze_connection_send", c_int32, c_void_p, c_void_p, c_void_
 Library.declare("soyokaze_connection_receive", c_int32, c_void_p, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_connection_open_websocket", c_int32, c_void_p, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_connection_close", None, c_void_p, c_void_p)
+Library.declare("soyokaze_connection_interrupt", None, c_void_p)
 Library.declare("soyokaze_connection_free", None, c_void_p)
 
 # ---------------------------------------------------------------- websocket
@@ -786,6 +803,11 @@ Library.declare("soyokaze_websocket_receive", c_int32, c_void_p, POINTER(c_bool)
 Library.declare("soyokaze_websocket_send_message", c_int32, c_void_p, c_uint8, c_char_p, c_size_t, POINTER(c_void_p))
 Library.declare("soyokaze_websocket_receive_message", c_int32, c_void_p, POINTER(c_uint8), POINTER(Buffer), POINTER(c_void_p))
 Library.declare("soyokaze_websocket_close", c_bool, c_void_p, c_uint16, c_char_p, c_size_t)
+Library.declare("soyokaze_websocket_interrupt", None, c_void_p)
+Library.declare("soyokaze_websocket_interrupt_send", None, c_void_p)
+Library.declare("soyokaze_websocket_interrupt_receive", None, c_void_p)
+Library.declare("soyokaze_websocket_origin_allowed", c_bool, c_void_p, POINTER(Slice), c_size_t, c_bool)
+Library.declare("soyokaze_websocket_forbidden", c_void_p, c_void_p, c_int32)
 Library.declare("soyokaze_websocket_guid", Slice)
 Library.declare("soyokaze_websocket_version", Slice)
 Library.declare("soyokaze_websocket_protocol", Slice)
@@ -828,6 +850,12 @@ Library.declare("soyokaze_server_handle_port", c_uint16, c_void_p)
 Library.declare("soyokaze_server_handle_address_count", c_size_t, c_void_p)
 Library.declare("soyokaze_server_handle_port_at", c_uint16, c_void_p, c_size_t)
 Library.declare("soyokaze_server_handle_close", None, c_void_p, c_void_p, c_double)
+Library.declare("soyokaze_server_callbacks_in_flight", c_size_t)
+Library.declare("soyokaze_server_handle_callbacks", c_void_p, c_void_p)
+Library.declare("soyokaze_cluster_callbacks", c_void_p, c_void_p)
+Library.declare("soyokaze_callback_count_in_flight", c_size_t, c_void_p)
+Library.declare("soyokaze_callback_count_free", None, c_void_p)
+Library.declare("soyokaze_server_config_default", ServerConfig)
 Library.declare("soyokaze_server_run", c_int32, c_void_p, ON_REQUEST, ON_WEBSOCKET, c_void_p, POINTER(Port), c_size_t, c_uint32, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_cluster_port", c_uint16, c_void_p)
 Library.declare("soyokaze_cluster_address_count", c_size_t, c_void_p)
@@ -1125,6 +1153,8 @@ Library.declare("soyokaze_fields_free", None, c_void_p)
 Library.declare("soyokaze_fields_count", c_size_t, c_void_p)
 Library.declare("soyokaze_fields_name", Slice, c_void_p, c_size_t)
 Library.declare("soyokaze_fields_value", Slice, c_void_p, c_size_t)
+Library.declare("soyokaze_fields_never_indexed", c_bool, c_void_p, c_size_t)
+Library.declare("soyokaze_fields_set_never_indexed", c_bool, c_void_p, c_size_t, c_bool)
 
 Library.declare("soyokaze_integer_limit", c_uint64, c_uint8)
 Library.declare("soyokaze_integer_encode", Buffer, c_uint64, c_uint8, c_uint8)
@@ -1169,6 +1199,7 @@ Library.declare("soyokaze_hpack_decoder_set_max_capacity", c_bool, c_void_p, c_s
 Library.declare("soyokaze_hpack_decoder_table", c_void_p, c_void_p)
 Library.declare("soyokaze_hpack_decoder_resolve", c_bool, c_void_p, c_uint64, POINTER(Slice), POINTER(Slice))
 Library.declare("soyokaze_hpack_decode", c_int32, c_void_p, c_char_p, c_size_t, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_hpack_encode_fields", Buffer, c_void_p, c_void_p)
 
 Library.declare("soyokaze_qpack_default_capacity", c_size_t)
 Library.declare("soyokaze_qpack_default_capacity_limit", c_size_t)
@@ -1244,6 +1275,7 @@ Library.declare("soyokaze_qpack_encode", c_bool, c_void_p, c_uint64, POINTER(Fie
 Library.declare("soyokaze_qpack_encoder_on_decoder_instructions", c_int32, c_void_p, c_char_p, c_size_t, POINTER(c_void_p))
 Library.declare("soyokaze_qpack_encoder_on_decoder_instruction", c_bool, c_void_p, c_void_p)
 Library.declare("soyokaze_qpack_encoder_cancel", c_bool, c_void_p, c_uint64)
+Library.declare("soyokaze_qpack_encode_fields", c_bool, c_void_p, c_uint64, c_void_p, POINTER(Buffer), POINTER(Buffer))
 Library.declare("soyokaze_qpack_decoder_new", c_void_p)
 Library.declare("soyokaze_qpack_decoder_free", None, c_void_p)
 Library.declare("soyokaze_qpack_decoder_set_max_decoded_size", c_bool, c_void_p, c_size_t)

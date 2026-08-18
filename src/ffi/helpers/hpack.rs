@@ -261,6 +261,27 @@ pub unsafe extern "C" fn soyokaze_hpack_encode(encoder: *mut Encoder, fields: *c
     Buffer::new(encoder.encode(&fields))
 }
 
+/// [`soyokaze_hpack_encode`] over a [`Fields`] handle, which carries each
+/// field's never-indexed mark as well as its name and value.
+///
+/// This is what an intermediary forwards a decoded section through: a field
+/// that arrived never-indexed goes out never-indexed (RFC 7541 §6.2.3). The
+/// handle is only read. An empty buffer with a null pointer means an argument
+/// was unusable.
+///
+/// # Safety
+///
+/// `encoder` must be a handle that has not been freed, and `fields` must
+/// either be null or be a handle that has not been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_hpack_encode_fields(encoder: *mut Encoder, fields: *const Fields) -> Buffer {
+    let (Some(encoder), Some(fields)) = (unsafe { encoder.as_mut() }, unsafe { fields.as_ref() }) else {
+        return Buffer::EMPTY;
+    };
+
+    Buffer::new(encoder.encode(&fields.0))
+}
+
 /// What the encoder bounds its own table to, whatever the peer permits.
 ///
 /// # Safety

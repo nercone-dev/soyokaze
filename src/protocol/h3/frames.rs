@@ -65,6 +65,59 @@ impl Code {
     pub const QPACK_ENCODER_STREAM_ERROR: u64 = 0x0201;
     /// The decoder stream is unusable.
     pub const QPACK_DECODER_STREAM_ERROR: u64 = 0x0202;
+
+    /// The code to close a connection with over `error`, when nothing more
+    /// specific was recorded for it.
+    ///
+    /// A ceiling passed is excessive load, a stream's failure carries its own
+    /// code, and anything else this end cannot pin on a named violation is a
+    /// general protocol error, or an internal one when it was this end that
+    /// failed.
+    pub fn of(error: &Error) -> u64 {
+        match error {
+            Error::Closed => Self::NO_ERROR,
+            Error::Protocol(_) | Error::Version(_) => Self::GENERAL_PROTOCOL_ERROR,
+            Error::Limit(_) | Error::Timeout(_) => Self::EXCESSIVE_LOAD,
+            Error::Stream { code, .. } => *code,
+            Error::TLS(_) | Error::IO(_) => Self::INTERNAL_ERROR,
+        }
+    }
+}
+
+/// A frame or setting that breaks RFC 9114, with the error code the
+/// connection is to be closed with.
+///
+/// Every failure the frame layer reports is a connection error, and RFC 9114
+/// names a different code for each kind — a malformed payload, a frame
+/// reserved by HTTP/2, a bad setting — so the code travels with the failure
+/// rather than being guessed at further up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameError {
+    /// The HTTP/3 error code from [`Code`].
+    pub code: u64,
+    /// Why the frame was refused.
+    pub reason: String,
+}
+
+impl FrameError {
+    /// A failure closing the connection with `code`.
+    pub fn new(code: u64, reason: impl Into<String>) -> Self {
+        Self { code, reason: reason.into() }
+    }
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({:#x})", self.reason, self.code)
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+impl From<FrameError> for Error {
+    fn from(error: FrameError) -> Self {
+        Error::Protocol(error.reason)
+    }
 }
 
 /// The kind of an HTTP/3 frame.
@@ -165,15 +218,28 @@ pub enum Frame {
 impl Frame {
     /// Takes one whole frame off the front of a buffer.
     ///
+    /// [`Frame::take`], for a caller that needs only to know the frame was
+    /// refused and not the code to close the connection with.
+    ///
+    /// # Errors
+    ///
+    /// As [`Frame::take`], as an [`Error::Protocol`].
+    pub fn parse(buffer: &mut BytesMut) -> Result<Option<Frame>, Error> {
+        Ok(Self::take(buffer)?)
+    }
+
+    /// Takes one whole frame off the front of a buffer.
+    ///
     /// `None` when the frame has not fully arrived; the buffer is left untouched
     /// so the call can be repeated as more octets come in. Frames of unknown type
     /// are consumed and skipped over rather than returned.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] for a [`FrameType::RESERVED`] frame, which
-    /// means the peer is speaking HTTP/2, and otherwise as [`Frame::assemble`].
-    pub fn parse(buffer: &mut BytesMut) -> Result<Option<Frame>, Error> {
+    /// Returns a [`FrameError`] of `FRAME_UNEXPECTED` for a
+    /// [`FrameType::RESERVED`] frame, which means the peer is speaking HTTP/2
+    /// (RFC 9114 §7.2.8), and otherwise as [`Frame::build`].
+    pub fn take(buffer: &mut BytesMut) -> Result<Option<Frame>, FrameError> {
         loop {
             let (consumed, code, length) = {
                 let data = &buffer[..];
@@ -192,14 +258,14 @@ impl Frame {
             }
 
             if FrameType::RESERVED.contains(&code) {
-                return Err(Error::Protocol(format!("frame type {code:#x} is reserved")));
+                return Err(FrameError::new(Code::FRAME_UNEXPECTED, format!("frame type {code:#x} is reserved")));
             }
 
             let mut frame = buffer.split_to(consumed + length as usize).freeze();
             let payload = frame.split_off(consumed);
 
             match FrameType::from_code(code) {
-                Some(kind) => return Frame::decode_shared(kind, &payload).map(Some),
+                Some(kind) => return Frame::build(kind, &payload, Some(&payload)).map(Some),
                 None => continue,
             }
         }
@@ -327,24 +393,40 @@ impl Frame {
 
     /// Decodes a frame payload, referencing `shared` where one is given.
     ///
+    /// [`Frame::build`], for a caller that needs only to know the payload was
+    /// refused and not the code to close the connection with.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when a payload that must be a single
-    /// variable-length integer is not, when SETTINGS ends inside a parameter
-    /// or repeats one, or when PUSH_PROMISE carries no push identifier.
+    /// As [`Frame::build`], as an [`Error::Protocol`].
     pub fn assemble(kind: FrameType, payload: &[u8], shared: Option<&Bytes>) -> Result<Self, Error> {
+        Ok(Self::build(kind, payload, shared)?)
+    }
+
+    /// Decodes a frame payload, referencing `shared` where one is given.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FrameError`] of `FRAME_ERROR` when a payload that must be
+    /// a single variable-length integer is not, when SETTINGS ends inside a
+    /// parameter, or when PUSH_PROMISE carries no push identifier (RFC 9114
+    /// §7.1), and one of `SETTINGS_ERROR` when SETTINGS repeats a parameter
+    /// (§7.2.4).
+    pub fn build(kind: FrameType, payload: &[u8], shared: Option<&Bytes>) -> Result<Self, FrameError> {
         let borrow = |slice: &[u8]| match shared {
             Some(whole) => whole.slice_ref(slice),
             None => Bytes::copy_from_slice(slice),
         };
 
+        let only = |name: &str| Varint::only(payload, name).map_err(|error| FrameError::new(Code::FRAME_ERROR, error.to_string()));
+
         match kind {
             FrameType::Data => Ok(Self::Data(borrow(payload))),
             FrameType::Headers => Ok(Self::Headers(borrow(payload))),
 
-            FrameType::CancelPush => Ok(Self::CancelPush { push_id: Varint::only(payload, "CANCEL_PUSH")? }),
-            FrameType::MaxPushID => Ok(Self::MaxPushID { push_id: Varint::only(payload, "MAX_PUSH_ID")? }),
-            FrameType::GoAway => Ok(Self::GoAway { id: Varint::only(payload, "GOAWAY")? }),
+            FrameType::CancelPush => Ok(Self::CancelPush { push_id: only("CANCEL_PUSH")? }),
+            FrameType::MaxPushID => Ok(Self::MaxPushID { push_id: only("MAX_PUSH_ID")? }),
+            FrameType::GoAway => Ok(Self::GoAway { id: only("GOAWAY")? }),
 
             FrameType::Settings => {
                 let mut rest = payload;
@@ -355,15 +437,21 @@ impl Frame {
                     let (taken, value) = Varint::decode(&rest[consumed..]);
 
                     if consumed == 0 || taken == 0 {
-                        return Err(Error::Protocol("SETTINGS ends inside a parameter".into()));
-                    }
-
-                    if params.iter().any(|(other, _)| *other == id) {
-                        return Err(Error::Protocol(format!("setting {id:#x} is repeated")));
+                        return Err(FrameError::new(Code::FRAME_ERROR, "SETTINGS ends inside a parameter"));
                     }
 
                     params.push((id, value));
                     rest = &rest[consumed + taken..];
+                }
+
+                // Sorted rather than compared pairwise: a frame can carry
+                // thousands of parameters, and a pairwise search would cost
+                // the square of that.
+                let mut ids: Vec<u64> = params.iter().map(|(id, _)| *id).collect();
+                ids.sort_unstable();
+
+                if let Some(pair) = ids.windows(2).find(|pair| pair[0] == pair[1]) {
+                    return Err(FrameError::new(Code::SETTINGS_ERROR, format!("setting {:#x} is repeated", pair[0])));
                 }
 
                 Ok(Self::Settings(params))
@@ -372,7 +460,7 @@ impl Frame {
             FrameType::PushPromise => {
                 let (consumed, push_id) = Varint::decode(payload);
                 if consumed == 0 {
-                    return Err(Error::Protocol("PUSH_PROMISE has no push identifier".into()));
+                    return Err(FrameError::new(Code::FRAME_ERROR, "PUSH_PROMISE has no push identifier"));
                 }
 
                 Ok(Self::PushPromise { push_id, block: borrow(&payload[consumed..]) })
@@ -410,6 +498,15 @@ impl StreamKind {
             Self::QPACKDecoder => Some(0x03),
             Self::Request => None,
         }
+    }
+
+    /// Whether the connection depends on the stream for its whole life.
+    ///
+    /// Each end opens exactly one control stream and one of each QPACK
+    /// stream; a second, or one that ends, is a connection error (RFC 9114
+    /// §6.2.1, RFC 9204 §4.2).
+    pub fn critical(&self) -> bool {
+        matches!(self, Self::Control | Self::QPACKEncoder | Self::QPACKDecoder)
     }
 
     /// The stream kind a code names, or `None` for an unknown one.
@@ -489,12 +586,22 @@ impl Settings {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] for a [`Settings::RESERVED`] identifier,
-    /// which means the peer is speaking HTTP/2, and for a flag that is
-    /// neither zero nor one.
+    /// As [`Settings::set`], as an [`Error::Protocol`].
     pub fn apply(&mut self, id: u64, value: u64) -> Result<(), Error> {
+        Ok(self.set(id, value)?)
+    }
+
+    /// Applies one parameter, as [`Settings::apply`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FrameError`] of `SETTINGS_ERROR` for a
+    /// [`Settings::RESERVED`] identifier, which means the peer is speaking
+    /// HTTP/2 (RFC 9114 §7.2.4.1), and for a flag that is neither zero nor
+    /// one.
+    pub fn set(&mut self, id: u64, value: u64) -> Result<(), FrameError> {
         if Settings::RESERVED.contains(&id) {
-            return Err(Error::Protocol(format!("setting {id:#x} is reserved")));
+            return Err(FrameError::new(Code::SETTINGS_ERROR, format!("setting {id:#x} is reserved")));
         }
 
         match id {
@@ -504,7 +611,7 @@ impl Settings {
 
             Settings::ENABLE_CONNECT_PROTOCOL => {
                 if value > 1 {
-                    return Err(Error::Protocol("SETTINGS_ENABLE_CONNECT_PROTOCOL is not a flag".into()));
+                    return Err(FrameError::new(Code::SETTINGS_ERROR, "SETTINGS_ENABLE_CONNECT_PROTOCOL is not a flag"));
                 }
                 self.enable_connect_protocol = value == 1;
             }

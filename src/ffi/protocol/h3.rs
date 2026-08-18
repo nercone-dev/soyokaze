@@ -41,6 +41,10 @@ pub struct H3Limits {
     pub max_encoder_table_size: u64,
     /// How long a stream may wait QPACK-blocked.
     pub qpack_block_timeout: f64,
+    /// How long QPACK decoder feedback waits to be batched.
+    pub qpack_feedback_delay: f64,
+    /// The longest QPACK decoder feedback is held without stream data to carry it.
+    pub qpack_feedback_timeout: f64,
     /// How many unidirectional streams the peer may open.
     pub max_peer_uni_streams: u32,
     /// How many unacknowledged field sections the encoder tracks.
@@ -74,6 +78,8 @@ impl H3Limits {
             max_requests_per_connection: limits.max_requests_per_connection,
             max_encoder_table_size: limits.max_encoder_table_size,
             qpack_block_timeout: limits.qpack_block_timeout,
+            qpack_feedback_delay: limits.qpack_feedback_delay,
+            qpack_feedback_timeout: limits.qpack_feedback_timeout,
             max_peer_uni_streams: limits.max_peer_uni_streams,
             max_outstanding_sections: limits.max_outstanding_sections,
             max_blocked_streams: limits.max_blocked_streams,
@@ -138,25 +144,32 @@ impl Kind {
         }
     }
 
-    /// The [`StreamKind`] this stands for.
+    /// The [`StreamKind`] a `soyokaze_h3_stream_kind_t` number names, or
+    /// `None` when it names none.
+    ///
+    /// A kind from C is always taken as its number and read here: a Rust enum
+    /// holding a value it has no variant for is undefined behaviour rather
+    /// than a value to be matched.
     ///
     /// [`StreamKind`]: crate::protocol::h3::frames::StreamKind
-    pub fn parse(self) -> StreamKind {
-        match self {
-            Self::Control => StreamKind::Control,
-            Self::Push => StreamKind::Push,
-            Self::QPACKEncoder => StreamKind::QPACKEncoder,
-            Self::QPACKDecoder => StreamKind::QPACKDecoder,
-            Self::Request => StreamKind::Request,
-        }
+    pub fn parse(code: i32) -> Option<StreamKind> {
+        Some(match code {
+            0x00 => StreamKind::Control,
+            0x01 => StreamKind::Push,
+            0x02 => StreamKind::QPACKEncoder,
+            0x03 => StreamKind::QPACKDecoder,
+            0x04 => StreamKind::Request,
+            _ => return None,
+        })
     }
 }
 
 /// The code a unidirectional stream announces itself with, or `-1` for a
-/// request stream, which announces nothing.
+/// request stream, which announces nothing, and for a number that names no
+/// kind.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_h3_stream_kind_code(kind: Kind) -> i64 {
-    match kind.parse().code() {
+pub extern "C" fn soyokaze_h3_stream_kind_code(kind: i32) -> i64 {
+    match Kind::parse(kind).and_then(|kind| kind.code()) {
         Some(code) => code as i64,
         None => -1,
     }
@@ -256,29 +269,48 @@ pub unsafe extern "C" fn soyokaze_h3_frame_headers(block: *const u8, block_len: 
     Box::into_raw(Box::new(Frame::Headers(block)))
 }
 
+impl Frame {
+    /// `frame` as a handle, or null when one of `numbers` is past
+    /// [`Varint::MAXIMUM`] and so cannot be written out.
+    ///
+    /// Every number a frame carries goes on the wire as a variable-length
+    /// integer, which has 62 bits. A larger one would have its top bits
+    /// overwritten by the length marker and reach the peer as a different
+    /// number, so the constructors here refuse it rather than build a frame
+    /// that cannot be encoded faithfully.
+    ///
+    /// [`Varint::MAXIMUM`]: crate::protocol::quic::Varint::MAXIMUM
+    pub fn boxed(numbers: &[u64], frame: impl FnOnce() -> Frame) -> *mut Frame {
+        if numbers.iter().any(|&number| number > crate::protocol::quic::Varint::MAXIMUM) {
+            return std::ptr::null_mut();
+        }
+
+        Box::into_raw(Box::new(frame()))
+    }
+}
+
 /// Builds a `CANCEL_PUSH` frame.
+///
+/// Null when `push_id` is past what a variable-length integer holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_cancel_push(push_id: u64) -> *mut Frame {
-    Box::into_raw(Box::new(Frame::CancelPush { push_id }))
+    Frame::boxed(&[push_id], || Frame::CancelPush { push_id })
 }
 
 /// Builds a `SETTINGS` frame.
+///
+/// A null `params` carries none whatever `count` says. Null when an
+/// identifier or value is past what a variable-length integer holds.
 ///
 /// # Safety
 ///
 /// `params` must either be null or point to `count` readable pairs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h3_frame_settings(params: *const Parameter, count: usize) -> *mut Frame {
-    let mut settings = Vec::with_capacity(count);
+    let params: &[Parameter] = if params.is_null() || count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(params, count) } };
+    let numbers: Vec<u64> = params.iter().flat_map(|parameter| [parameter.id, parameter.value]).collect();
 
-    if !params.is_null() {
-        for index in 0..count {
-            let parameter = unsafe { *params.add(index) };
-            settings.push((parameter.id, parameter.value));
-        }
-    }
-
-    Box::into_raw(Box::new(Frame::Settings(settings)))
+    Frame::boxed(&numbers, || Frame::Settings(params.iter().map(|parameter| (parameter.id, parameter.value)).collect()))
 }
 
 /// One settings parameter: an identifier and the value it is being set to.
@@ -293,25 +325,31 @@ pub struct Parameter {
 
 /// Builds a `PUSH_PROMISE` frame.
 ///
+/// Null when `push_id` is past what a variable-length integer holds.
+///
 /// # Safety
 ///
 /// `block` must either be null or point to `block_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h3_frame_push_promise(push_id: u64, block: *const u8, block_len: usize) -> *mut Frame {
-    let block = Bytes::copy_from_slice(unsafe { Slice::borrow(block, block_len) }.unwrap_or_default());
-    Box::into_raw(Box::new(Frame::PushPromise { push_id, block }))
+    let block = unsafe { Slice::borrow(block, block_len) }.unwrap_or_default();
+    Frame::boxed(&[push_id], || Frame::PushPromise { push_id, block: Bytes::copy_from_slice(block) })
 }
 
 /// Builds a `GOAWAY` frame.
+///
+/// Null when `id` is past what a variable-length integer holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_goaway(id: u64) -> *mut Frame {
-    Box::into_raw(Box::new(Frame::GoAway { id }))
+    Frame::boxed(&[id], || Frame::GoAway { id })
 }
 
 /// Builds a `MAX_PUSH_ID` frame.
+///
+/// Null when `push_id` is past what a variable-length integer holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_max_push_id(push_id: u64) -> *mut Frame {
-    Box::into_raw(Box::new(Frame::MaxPushID { push_id }))
+    Frame::boxed(&[push_id], || Frame::MaxPushID { push_id })
 }
 
 /// Releases a frame.

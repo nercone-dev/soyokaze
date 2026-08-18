@@ -248,6 +248,41 @@ pub unsafe extern "C" fn soyokaze_fields_value(fields: *const Fields, index: usi
     Slice::maybe(unsafe { fields.as_ref() }.and_then(|fields| fields.0.get(index)).map(|field| field.value.as_str()))
 }
 
+/// Whether the field at `index` is never-indexed: it arrived in a
+/// never-indexed representation, or was marked so to leave in one (RFC 7541
+/// §6.2.3, RFC 9204 §4.5.4).
+///
+/// False for an index past the end.
+///
+/// # Safety
+///
+/// As [`soyokaze_fields_count`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_fields_never_indexed(fields: *const Fields, index: usize) -> bool {
+    unsafe { fields.as_ref() }.and_then(|fields| fields.0.get(index)).is_some_and(|field| field.never_indexed)
+}
+
+/// Marks the field at `index` never-indexed or not, returning whether there
+/// was such a field.
+///
+/// An encoder handed the section through `soyokaze_hpack_encode_fields` or
+/// `soyokaze_qpack_encode_fields` then sends it in a never-indexed
+/// representation. Credentials (`soyokaze_field_is_sensitive`) are sent that
+/// way whatever this says.
+///
+/// # Safety
+///
+/// `fields` must either be null or be a handle that has not been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_fields_set_never_indexed(fields: *mut Fields, index: usize, never_indexed: bool) -> bool {
+    let Some(field) = unsafe { fields.as_mut() }.and_then(|fields| fields.0.get_mut(index)) else {
+        return false;
+    };
+
+    field.never_indexed = never_indexed;
+    true
+}
+
 /// The largest value a prefix of `prefix_bits` can hold on its own.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_integer_limit(prefix_bits: u8) -> u64 {

@@ -296,8 +296,8 @@ async def serve_uds(name, config=None):
 async def test_a_unix_socket_is_bound_at_the_default_mode():
     server, handle, path = await serve_uds("default")
     try:
-        assert server.uds_mode == 0o666, "a server must report the mode it binds a unix socket at"
-        assert stat.S_IMODE(path.stat().st_mode) == 0o666, "connecting asks for write permission, which every peer must have by default"
+        assert server.uds_mode == 0o660, "a server must report the mode it binds a unix socket at"
+        assert stat.S_IMODE(path.stat().st_mode) == 0o660, "connecting asks for write permission, which only the owner and its group get by default"
 
         reader, writer = await asyncio.open_unix_connection(str(path))
         writer.write(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")

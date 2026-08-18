@@ -36,6 +36,11 @@ pub struct TLSConfig {
     pub early_data: bool,
     /// Whether certificates are compressed with zlib, as RFC 8879 describes.
     pub certificate_compression: bool,
+    /// The oldest TLS version to negotiate, as its wire code: `0x0303` for
+    /// TLS 1.2, `0x0304` for TLS 1.3. Zero takes the default, TLS 1.2, so a
+    /// zero-initialised struct keeps working; anything older than TLS 1.2,
+    /// or unknown, makes building a context fail.
+    pub minimum_version: u16,
 }
 
 impl TLSConfig {
@@ -63,6 +68,10 @@ impl TLSConfig {
             session_tickets: self.session_tickets,
             early_data: self.early_data,
             certificate_compression: self.certificate_compression,
+            minimum_version: match self.minimum_version {
+                0 => crate::tls::TLSConfig::MINIMUM_VERSION,
+                code => crate::tls::TLSVersion(code),
+            },
         })
     }
 }
@@ -82,6 +91,7 @@ pub extern "C" fn soyokaze_tls_config_default() -> TLSConfig {
         session_tickets: config.session_tickets,
         early_data: config.early_data,
         certificate_compression: config.certificate_compression,
+        minimum_version: config.minimum_version.0,
     }
 }
 

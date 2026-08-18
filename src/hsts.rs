@@ -7,7 +7,7 @@
 //!
 //! [`Client`]: crate::api::client::Client
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -28,6 +28,11 @@ pub struct HSTSPolicy {
 }
 
 impl HSTSPolicy {
+    /// The longest lifetime, in seconds, a stored policy is given: 2^31,
+    /// the ceiling RFC 9111 §1.2.2 gives delta-seconds. A larger `max-age` is
+    /// clamped to it rather than refused.
+    pub const MAX_AGE: i64 = 1 << 31;
+
     /// Appends as much of `part` to `out` as fits, advancing `written`.
     ///
     /// Truncates rather than growing or failing, which is what lets
@@ -97,7 +102,7 @@ impl HSTSPolicy {
     /// be trusted must not be acted on at all.
     pub fn parse(value: &str) -> Option<Self> {
         let mut policy = Self { max_age: -1, include_subdomains: false, preload: false };
-        let mut seen = HashSet::new();
+        let (mut seen_max_age, mut seen_include_subdomains, mut seen_preload) = (false, false, false);
 
         for directive in value.split(';') {
             let directive = directive.trim();
@@ -110,22 +115,27 @@ impl HSTSPolicy {
                 None => (directive, None),
             };
 
-            let name = name.to_ascii_lowercase();
-            if !seen.insert(name.clone()) {
-                return None;
-            }
-
-            match name.as_str() {
-                "max-age" => {
-                    let digits = rest?.trim_matches('"');
-                    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                        return None;
-                    }
-                    policy.max_age = digits.parse().unwrap_or(i64::MAX);
+            // RFC 6797 §6.1: every directive appears at most once; a field
+            // that repeats a known one is invalid as a whole.
+            if name.eq_ignore_ascii_case("max-age") {
+                if std::mem::replace(&mut seen_max_age, true) {
+                    return None;
                 }
-                "includesubdomains" => policy.include_subdomains = true,
-                "preload" => policy.preload = true,
-                _ => {}
+                let digits = rest?.trim_matches('"');
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                policy.max_age = digits.parse().unwrap_or(i64::MAX);
+            } else if name.eq_ignore_ascii_case("includesubdomains") {
+                if std::mem::replace(&mut seen_include_subdomains, true) {
+                    return None;
+                }
+                policy.include_subdomains = true;
+            } else if name.eq_ignore_ascii_case("preload") {
+                if std::mem::replace(&mut seen_preload, true) {
+                    return None;
+                }
+                policy.preload = true;
             }
         }
 
@@ -224,20 +234,66 @@ impl HSTSStore {
             return;
         }
 
-        let Some(expiry) = now.checked_add(Duration::from_secs(policy.max_age as u64)) else {
+        // A max-age too large to add to the clock must still be honoured, not
+        // dropped: failing open here would leave the host unprotected.
+        let age = Duration::from_secs(policy.max_age.min(HSTSPolicy::MAX_AGE) as u64);
+        let Some(expiry) = now.checked_add(age) else {
             return;
         };
 
-        entries.retain(|_, (expiry, _)| *expiry > now);
+        if !entries.contains_key(&name) && entries.len() >= self.limits.max_hsts_entries as usize {
+            entries.retain(|_, (expiry, _)| *expiry > now);
 
-        if entries.len() >= self.limits.max_hsts_entries as usize && !entries.contains_key(&name) {
-            let soonest = entries.iter().min_by_key(|(_, (expiry, _))| *expiry).map(|(host, _)| host.clone());
-            if let Some(soonest) = soonest {
-                entries.remove(&soonest);
+            if entries.len() >= self.limits.max_hsts_entries as usize {
+                if self.limits.max_hsts_entries == 0 {
+                    return;
+                }
+                Self::evict(&mut entries);
             }
         }
 
         entries.insert(name, (expiry, policy.include_subdomains));
+    }
+
+    /// The group a host is counted in for eviction: its last two labels.
+    ///
+    /// An approximation of the registrable domain that needs no public suffix
+    /// list. It only decides who is evicted first, so grouping `co.uk` sites
+    /// together costs those sites among themselves and no one else.
+    pub fn group(host: &str) -> &str {
+        match host.rmatch_indices('.').nth(1) {
+            Some((index, _)) => &host[index + 1..],
+            None => host,
+        }
+    }
+
+    /// Makes room for one more entry.
+    ///
+    /// Evicts the soonest-expiring entry of whichever group holds the most
+    /// entries. Evicting the globally soonest-expiring entry instead would
+    /// let one party holding a wildcard certificate push out every other
+    /// host's policy by registering thousands of its own subdomains with long
+    /// lifetimes, and leave those hosts open to SSL stripping; this way it
+    /// can only ever crowd out itself.
+    pub fn evict(entries: &mut HashMap<String, (Instant, bool)>) {
+        let mut sizes: HashMap<&str, usize> = HashMap::new();
+        for host in entries.keys() {
+            *sizes.entry(Self::group(host)).or_insert(0) += 1;
+        }
+
+        let Some(largest) = sizes.into_iter().max_by_key(|(_, size)| *size).map(|(group, _)| group.to_owned()) else {
+            return;
+        };
+
+        let victim = entries
+            .iter()
+            .filter(|(host, _)| Self::group(host) == largest)
+            .min_by_key(|(_, (expiry, _))| *expiry)
+            .map(|(host, _)| host.clone());
+
+        if let Some(victim) = victim {
+            entries.remove(&victim);
+        }
     }
 
     /// Whether `host` must be reached over TLS.

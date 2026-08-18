@@ -155,6 +155,39 @@ pub unsafe extern "C" fn soyokaze_qpack_encode(encoder: *mut Encoder, stream_id:
     true
 }
 
+/// [`soyokaze_qpack_encode`] over a [`Fields`] handle, which carries each
+/// field's never-indexed mark as well as its name and value.
+///
+/// This is what an intermediary forwards a decoded section through: a field
+/// that arrived with the `N` bit goes out with it (RFC 9204 §4.5.4). The
+/// handle is only read. Returns false when an argument was unusable.
+///
+/// # Safety
+///
+/// `encoder` must be a handle that has not been freed, `fields` must either be
+/// null or be a handle that has not been freed, and `block` and
+/// `instructions` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_qpack_encode_fields(encoder: *mut Encoder, stream_id: u64, fields: *const Fields, block: *mut Buffer, instructions: *mut Buffer) -> bool {
+    let (Some(encoder), Some(fields)) = (unsafe { encoder.as_mut() }, unsafe { fields.as_ref() }) else {
+        return false;
+    };
+
+    if block.is_null() || instructions.is_null() {
+        return false;
+    }
+
+    let encoded = encoder.encode(stream_id, &fields.0);
+    let stream = encoder.take_encoder_stream();
+
+    unsafe {
+        *block = Buffer::new(encoded);
+        *instructions = if stream.is_empty() { Buffer::EMPTY } else { Buffer::new(stream) };
+    }
+
+    true
+}
+
 /// Feeds the encoder what arrived on the decoder stream.
 ///
 /// Partial instructions are buffered until the rest arrives, so pass along
@@ -1039,21 +1072,20 @@ pub unsafe extern "C" fn soyokaze_qpack_encoder_queue(encoder: *mut Encoder, ins
         return false;
     };
 
-    if instructions.is_null() {
+    if instructions.is_null() || count == 0 {
         return count == 0;
     }
 
-    let mut queued = Vec::with_capacity(count);
+    let handles = unsafe { std::slice::from_raw_parts(instructions, count) };
 
-    for index in 0..count {
-        let handle = unsafe { *instructions.add(index) };
-
-        if handle.is_null() {
-            return false;
-        }
-
-        queued.push(*unsafe { Box::from_raw(handle) });
+    // Every handle is checked before any is taken: a null found partway
+    // through must leave the ones before it with the caller, who still owns
+    // them and will free them.
+    if handles.iter().any(|handle| handle.is_null()) {
+        return false;
     }
+
+    let queued: Vec<_> = handles.iter().map(|&handle| *unsafe { Box::from_raw(handle) }).collect();
 
     encoder.queue(&queued);
     true
@@ -1215,9 +1247,12 @@ pub unsafe extern "C" fn soyokaze_qpack_encoder_reference(encoder: *const Encode
     true
 }
 
-/// Takes in one decoder-stream instruction.
+/// Takes in one decoder-stream instruction, returning whether it was valid.
 ///
-/// Consumes `instruction`, which must not be freed afterwards.
+/// Consumes `instruction`, which must not be freed afterwards. `false` also
+/// means the instruction broke RFC 9204 §4.4 — an acknowledgment with nothing
+/// outstanding, or an increment of zero or past the insertions made — which a
+/// caller must treat as a QPACK_DECODER_STREAM_ERROR.
 ///
 /// # Safety
 ///
@@ -1232,10 +1267,7 @@ pub unsafe extern "C" fn soyokaze_qpack_encoder_on_decoder_instruction(encoder: 
     let instruction = *unsafe { Box::from_raw(instruction) };
 
     match unsafe { encoder.as_mut() } {
-        Some(encoder) => {
-            encoder.on_decoder_instruction(instruction);
-            true
-        }
+        Some(encoder) => encoder.on_decoder_instruction(instruction).is_ok(),
         None => false,
     }
 }
@@ -1254,21 +1286,20 @@ pub unsafe extern "C" fn soyokaze_qpack_decoder_queue(decoder: *mut Decoder, ins
         return false;
     };
 
-    if instructions.is_null() {
+    if instructions.is_null() || count == 0 {
         return count == 0;
     }
 
-    let mut queued = Vec::with_capacity(count);
+    let handles = unsafe { std::slice::from_raw_parts(instructions, count) };
 
-    for index in 0..count {
-        let handle = unsafe { *instructions.add(index) };
-
-        if handle.is_null() {
-            return false;
-        }
-
-        queued.push(*unsafe { Box::from_raw(handle) });
+    // Every handle is checked before any is taken: a null found partway
+    // through must leave the ones before it with the caller, who still owns
+    // them and will free them.
+    if handles.iter().any(|handle| handle.is_null()) {
+        return false;
     }
+
+    let queued: Vec<_> = handles.iter().map(|&handle| *unsafe { Box::from_raw(handle) }).collect();
 
     decoder.queue(&queued);
     true

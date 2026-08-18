@@ -1,0 +1,375 @@
+# Security and stability decisions in the API, TLS and QUIC layers
+
+This note records what the server, client, gate, TLS and QUIC code does about
+a set of audited defects, why it does it that way, and what was considered and
+rejected. It covers `src/api/server.rs`, `src/api/client.rs`,
+`src/api/gate.rs`, `src/tls.rs`, `src/protocol/quic.rs` and
+`src/protocol/handler.rs`.
+
+## Accept failures never end a port (server.rs)
+
+**Before:** any error from `accept()` broke the accept loop, which dropped the
+listener for good. `EMFILE` (out of descriptors) is the classic trigger: a
+burst of connections that exhausts the descriptor table killed the port
+permanently, even though the condition clears as soon as connections close.
+
+**Now:** `Listener::accept` classifies each failure with `AcceptFailure::of`:
+
+- `Retry` — failures that belong to one connection (`ConnectionAborted`,
+  `ConnectionReset`, `ConnectionRefused`, `Interrupted`, `WouldBlock`,
+  `TimedOut`). The next accept runs at once.
+- `Pause` — everything else, most importantly `EMFILE`, `ENFILE`, `ENOBUFS`
+  and `ENOMEM`. Accepting pauses for `ServerConfig::accept_backoff`
+  (10 ms, doubling, capped at 1 s by default), and a successful accept resets
+  the pause. While paused, handshakes already under way are still handed out.
+- `Closed` — only `Error::Closed`, i.e. the QUIC endpoint has shut down. This
+  is the only failure `Listener::accept` returns.
+
+Rejected alternatives:
+
+- Matching raw errno values (`EMFILE` = 24, ...). The crate has no direct
+  `libc` dependency and the values differ between platforms (`ENOBUFS` is 105
+  on Linux, 55 on macOS). Classifying the few *known transient* kinds and
+  pausing on everything else needs no errno table and errs on the safe side:
+  an unknown error costs at most a short pause, never the port.
+- Treating unknown errors as fatal. A listener whose descriptor is genuinely
+  broken would then still end, but so would one hitting any errno we did not
+  anticipate; the audit's requirement was that only a closed endpoint ends the
+  loop.
+
+## Dropping a handle keeps the server running (server.rs, cluster.rs)
+
+`ServerHandle` and `Cluster` were documented as "dropping this leaves the
+server running", but the accept loops waited on `watch::Receiver::changed()`,
+which returns an error as soon as the sender is dropped — so dropping the
+handle shut the server down. The behaviour was changed to match the
+documentation rather than the other way round: an accept loop now stops
+watching once the sender is gone and keeps serving, and a `Server::run` worker
+whose cluster was dropped parks forever. Only an explicit `close` (a `true`
+sent to the accept loops, or a timeout sent to the workers) winds them down.
+
+Changing the documentation instead was considered. It was rejected because
+"serve in the background, never close" is a legitimate use (a process that
+runs until killed), and because silently shutting down when a value goes out
+of scope is surprising behaviour that a caller has to work around ("don't let
+the handle drop"), which the project rules ask us not to impose.
+
+## Handshake tasks belong to the listener (server.rs)
+
+Negotiation tasks used to be detached `tokio::spawn`s. They are now kept in a
+`JoinSet` inside the `Listener`, so dropping the listener — which `close` does
+— aborts every handshake still in flight instead of leaving it running until
+its own deadline. Finished tasks are reaped on each accept, so the set does
+not grow.
+
+## Graceful shutdown (server.rs)
+
+`ServerHandle::close(None)` used to wait for handlers indefinitely, since
+handlers were never told the server was closing: one idle keep-alive
+connection held the close forever.
+
+**Now:** `launch` runs every connection task inside `Shutdown::scope`, a tokio
+task-local holding a clone of the accept loops' `watch::Receiver<bool>`.
+`close` already sends `true` on that channel, so every connection can see it
+through `Shutdown::current()`. The default `Handler::on_connection` (and the
+FFI `CallbackHandler`) receive through `Shutdown::receive`, which races the
+receive against the signal: a connection waiting for its next request is
+closed at once (HTTP/2 sends `GOAWAY` in `close`), and one in the middle of an
+exchange answers it — HTTP/1.x with `Connection: close` added by
+`Shutdown::conclude` (RFC 9112 §9.6) — and then closes.
+
+Rejected alternatives:
+
+- A new argument to `Handler::on_connection`, or a second trait method taking
+  the signal. Either breaks every existing handler, or needs a default method
+  that cannot reach the default loop without the signal. A task-local is
+  documented tokio behaviour and costs handlers nothing; the price is that a
+  task the handler spawns itself does not inherit it, which is documented on
+  `Shutdown::current` (take a clone before spawning).
+- Signalling through the connection (a flag in `AnyConnection`). That needs
+  the protocol files, and the connection is the wrong owner: the server is
+  what closes.
+
+Cancelling `receive` mid-message (a request half read when the signal comes)
+may leave the connection unusable; it is closed straight after, so nothing
+reads it again. A handler that ignores the signal still keeps `close(None)`
+waiting, as before; pass a timeout unless every handler looks at it.
+
+## Session tickets shared across workers (server.rs, tls.rs, quic.rs)
+
+Each BoringSSL context seals session tickets with keys of its own. A server
+that builds one context per worker — which every QUIC port does, because
+`tokio-quiche` calls `ConnectionHook::create_custom_ssl_context_builder` once
+per `listen`, i.e. per worker endpoint — therefore cannot resume a client that
+`SO_REUSEPORT` sends to another worker.
+
+`Server::run` already builds the TCP acceptor once per port and shares it
+(`Server::acceptor`, `Server::attach_with`). For everything else there is now
+`tls::TicketKeys`: a key set held by `Server::tickets` (an `Arc` that every
+clone of the `Server`, hence every worker, shares) and installed on every
+context the server builds — the TCP acceptor and every QUIC context — through
+`SSL_CTX_set_tlsext_ticket_key_cb`. The callback finds the keys in an
+`SSL_CTX` ex-data slot (`TicketKeys::index`) and seals tickets as BoringSSL
+seals its own (16-octet name, 16-octet IV, AES-CBC, HMAC-SHA256), with 256-bit
+keys. Keys rotate every `ServerConfig::ticket_rotation` (48 h by default,
+BoringSSL's `SSL_DEFAULT_TICKET_KEY_ROTATION_INTERVAL`): a key seals for one
+period and opens for one more, and a ticket under the previous key is renewed
+(callback returns 2). Keys are made with `RAND_bytes` on first use, never
+written anywhere, and wiped with `OPENSSL_cleanse` on drop. `tests/tls.rs`
+checks that two separately built contexts sharing keys resume each other's
+TLS 1.3 and TLS 1.2 sessions, and that contexts with their own keys do not.
+
+Rejected alternatives:
+
+- One `SSL_CTX` shared by every worker's QUIC endpoint (up-ref it and hand
+  each hook a builder over it). `quiche::Config::with_boring_ssl_ctx_builder`
+  goes on mutating the context it is given (`set_session_callback`,
+  `set_alpn`, ...) while other workers may be handshaking on it, which is a
+  data race on BoringSSL state that is not documented as thread-safe to
+  change.
+- A fixed shared key through `SSL_CTX_set_tlsext_ticket_keys`. Simple, but it
+  disables rotation (BoringSSL documents that manually set keys are never
+  rotated), so one leaked key opens every ticket the server ever issued and,
+  before TLS 1.3, decrypts every resumed session.
+- `SSL_CTX_set_ticket_aead_method`. Equivalent, more code, and no gain over
+  the callback BoringSSL itself tests with.
+- Keeping TCP on BoringSSL's built-in keys and using `TicketKeys` for QUIC
+  only. TCP already resumed across workers through the shared acceptor, but a
+  QUIC resumption cannot be tested here (the QUIC client keeps no sessions),
+  so installing the same mechanism on TCP is what gives it end-to-end
+  coverage, and it makes `ticket_rotation` mean the same for every port.
+
+The callback uses `SSL_get_SSL_CTX`, whereas BoringSSL calls the callback of
+`session_ctx`; the two differ only after `SSL_set_SSL_CTX`, which nothing here
+calls. Not tested end to end: QUIC resumption across workers (no QUIC client
+here stores sessions).
+
+## ALPN mismatch is fatal (tls.rs)
+
+The server's ALPN callback returned `NOACK` when nothing overlapped, which
+completes the handshake without a protocol, after which the connection was
+served as HTTP/1.1. That is the ALPACA cross-protocol pattern
+(CVE-2021-3618): a client that asked only for, say, `ftp` would be answered by
+the HTTP server holding the same certificate. RFC 7301 §3.2 requires a fatal
+`no_application_protocol` alert. The callback now returns `ALERT_FATAL`, which
+BoringSSL maps to exactly that alert.
+
+A client that sends **no** ALPN extension never reaches the callback, so it is
+still served HTTP/1.x through `ALPN::negotiated`'s fallback (RFC 7301 §3.1
+makes ALPN optional).
+
+## TLS 1.2 floor (tls.rs)
+
+`TLSConfig::install` sets the minimum protocol version to
+`TLSConfig::MINIMUM_VERSION` (TLS 1.2) on every context — client, server and
+both QUIC contexts. RFC 8996 says TLS 1.0 and 1.1 MUST NOT be negotiated.
+The server profile (`mozilla_intermediate_v5`) already had this floor; the
+client did not set one explicitly and relied on BoringSSL's default.
+
+The floor is now `TLSConfig::minimum_version` (default
+`TLSConfig::MINIMUM_VERSION`, TLS 1.2), so a caller can raise it to TLS 1.3.
+`TLSConfig::minimum` refuses, when a context is built, anything older than
+TLS 1.2 and any code that is not TLS 1.2 or 1.3: an unknown code is not
+guessed at (a future `0x0305` silently becoming "no floor" or "1.2" would be
+wrong either way). Exposed over FFI as `soyokaze_tls_config_t.minimum_version`
+(zero takes the default) and in Python as `TLSConfig(minimum_version=...)`.
+
+## 0-RTT is off for QUIC (tls.rs, quic.rs)
+
+The QUIC server context inherited `TLSConfig::early_data`, but `Security::quic`
+can never report `early_data`: the QUIC stack does not hand out its TLS
+session. Accepted 0-RTT requests would therefore look like ordinary requests to
+a handler, and every replay would look legitimate (RFC 8470, RFC 9114 §10.9).
+`TLSConfig::quic_server` and `quic_client` now turn early data off after
+applying the rest of the configuration, and `QUICConfig::settings` keeps
+`tokio-quiche`'s `enable_early_data` false. It can be re-enabled once the
+HTTP/3 layer can stamp `Security::early_data` from the connection.
+
+Honouring `TLSConfig::early_data` for QUIC "only when the caller asked" was
+rejected: the caller who asked would still get requests that misreport
+themselves, which is the defect.
+
+## QUIC client: ECH, IP literals, fallback, deadlines (client.rs, quic.rs)
+
+- **ECH.** BoringSSL takes an ECH config list per `SSL`, and `tokio-quiche`
+  only lets us build the `SSL_CTX`. With no way to pass ECH in, a QUIC dial to
+  a host with an ECH configuration now fails with `Error::TLS` instead of
+  silently sending the real name in the clear. Falling back to TCP+TLS (which
+  can carry ECH) was considered, but silently changing the transport is its
+  own surprise; the caller can configure versions to reach TCP.
+- **IP literals.** RFC 6066 §3 forbids an address in SNI. When the host parses
+  as an IP address the dialer passes no server name, and `QUICClientTLS::ip`
+  sets the expected address on the context's verify parameters
+  (`SSL_CTX_get0_param` → `X509_VERIFY_PARAM_set1_ip`), which every connection
+  made from it inherits. A certificate without that IP SAN is refused.
+- **Address fallback.** `connect_quic` tries every resolved address in turn
+  (`Client::dial_quic`), returning the last failure if none works.
+- **Handshake deadline.** `QUICConfig::handshake_timeout` feeds
+  `tokio-quiche`'s `handshake_timeout`, on both sides, from
+  `Limits::handshake_timeout`. Without it a peer that sent an Initial and went
+  quiet held its connection until the idle timeout. `Negotiation::accept` for
+  QUIC is synchronous (the handshake runs inside the driver), so this is the
+  deadline that bounds it.
+- **Bidirectional streams.** The client now advertises
+  `initial_max_streams_bidi = 0`: RFC 9114 §6.1 forbids a server from opening
+  bidirectional streams, so there is nothing to allow.
+- **Context caching.** The TCP connector is built once per client. The QUIC
+  context must still be built per dial — the hook returns a fresh
+  `SslContextBuilder`, and quiche mutates the context after taking it, so one
+  context cannot serve concurrent dials — but its expensive part, the trust
+  store, is now built once (`Client::trust_store`, `TLSConfig::trust_store`)
+  and shared through `SslContextBuilder::set_cert_store_ref`, which up-refs an
+  immutable `X509Store`. (The earlier note that a store cannot be shared
+  through the safe API was wrong for boring 4.22.) An `X509_STORE` is
+  internally locked in BoringSSL and documented as shareable between contexts.
+- **Happy Eyeballs.** Addresses used to be tried one after another, each for
+  the whole handshake timeout, so `https://localhost/` against an IPv4-only
+  QUIC listener stalled 10 s on `::1` (no ICMP comes back for UDP the way a
+  TCP RST does). `Client::race` now follows RFC 8305: addresses are
+  interleaved by family starting with the resolver's first (§4,
+  `Client::interleave`), one attempt starts, and the next starts once
+  `ClientConfig::connection_attempt_delay` (250 ms, §8) passes or the previous
+  attempt fails, whichever is first; the first success wins and the other
+  attempt futures are dropped. TCP dials (`Client::dial_tcp`) use the same
+  race, since a blackholed address stalls TCP too; the TLS handshake then runs
+  on the winner only. The race polls boxed futures in a `poll_fn` rather than
+  spawning, because the attempts borrow the client; no `futures` dependency
+  was added for `FuturesUnordered`. A dropped QUIC attempt may leave
+  `tokio-quiche`'s connection worker running until its own handshake timeout;
+  it holds a UDP socket and nothing else. Not done: RFC 8305 §3's
+  wait-for-AAAA resolution delay (tokio's `lookup_host` resolves both families
+  in one call) and §4's history-based ordering.
+
+## Bounded informational responses (client.rs)
+
+`Client::request` looped over 1xx responses with no bound, and each one reset
+the receive timeout, so a server that streamed `100 Continue` held the request
+forever (compare golang/go#65035). `ClientConfig::max_informational_responses`
+(default 8) bounds them, failing with `Error::Limit`, and
+`ClientConfig::request_timeout` (default 0, i.e. off) bounds the whole exchange.
+
+When the request carries `Message::stream_id`, responses and stream errors for
+other streams are skipped (and counted against the same ceiling). A request
+that leaves the stream to the connection is first given one by
+`AnyConnection::open` (base.rs): HTTP/3 already had `H3Connection::open`, which
+allocates a bidirectional stream ahead of sending, so the request goes out on a
+known stream and its answer can be matched. HTTP/1.x has no streams. HTTP/2
+still cannot be matched: `H2Connection` allocates the stream inside
+`transmit` and keeps `next_stream_id` private, so `AnyConnection::open`
+answers `None` for it. The fix belongs in `h2.rs`: factor the `None` arm of
+`transmit` (GOAWAY check, `local_stream_ceiling` check, allocate
+`next_stream_id`, insert `H2Stream`) into a public
+`H2Connection::open(&mut self) -> Result<StreamID, Error>` mirroring
+`H3Connection::open`, call it from that arm, and make `AnyConnection::open`'s
+H2 arm `Ok(Some(connection.open()?))`. Changing the `Connection` trait so that
+`send` returns the stream was rejected: it changes every implementation and
+every caller for the sake of one.
+
+The two settings live on `ClientConfig`, not `ClientLimits`, only because
+`src/ffi/api/client.rs` builds `ClientLimits` with an exhaustive struct literal
+while it builds `ClientConfig` from its default. They are now exposed over FFI
+on `soyokaze_client_config_t` (and in Python on `ClientConfig`); moving them
+into `ClientLimits` would now be an ABI change on top, so they stay.
+
+The default `request_timeout` stays off because long polls and slow uploads
+are legitimate and the per-read timeouts plus the informational ceiling already
+bound a hostile server.
+
+## Gate: IPv6 grouping and eviction (gate.rs)
+
+- **Grouping.** Per-address limits were keyed by the full /128, giving a peer
+  with a /64 2^64 allowances. `Gate::key` now groups IPv6 by
+  `Gate::ipv6_prefix` (default 64, configurable through
+  `ServerConfig::ipv6_prefix` / `Gate::with_prefix`; 128 restores per-address
+  counting), and counts an IPv4-mapped address as the IPv4 address it carries,
+  so a dual-stack socket does not give an IPv4 peer a second identity.
+- **Eviction.** `bound_history` evicted the address with the oldest *first*
+  attempt, which is the heaviest, longest-running abuser. It now evicts the
+  least recently *seen* address (`record.back()`).
+- **Cost.** Eviction clears an eighth of the bound in one pass (via
+  `select_nth_unstable`) instead of scanning the whole map for every new
+  address once full. A gate with no per-address limit no longer takes the lock
+  or records history at all; its permits carry `ip: None`.
+
+The prefix is on `ServerConfig` rather than `ServerLimits` for the same FFI
+reason as above (`ServerLimits` is built exhaustively in
+`src/ffi/api/server.rs`). `ServerLimits::gate` still exists and groups by the
+default prefix; the server itself uses `ServerConfig::gate`.
+
+## Binding (server.rs)
+
+- **Bind address.** `ServerConfig::address` (default `::`) chooses the address
+  TCP and QUIC ports bind to; previously every port bound all interfaces.
+  `Port` lives in `models.rs`, so the address was added to the configuration
+  rather than to `Port::TCP`/`Port::QUIC`.
+- **Dual stack.** For the unspecified IPv6 address `IPV6_V6ONLY` is now cleared
+  explicitly, instead of depending on the system default (which is `1` on some
+  BSDs and configurable on Linux).
+- **SO_REUSEPORT.** It was set on every socket. A lone socket gains nothing from
+  it, and on Linux it lets another process of the same user bind the same port
+  and receive a share of its connections. `Server::bind`/`serve` and
+  `run` with one worker now never set it; `run` with several workers and
+  `Server::open` (whose purpose is opening the same port repeatedly) still
+  honour `ServerConfig::reuseport`, which keeps its default of `true`.
+
+## Unix sockets (server.rs)
+
+- **Default mode** is now `0o660` (`ServerConfig::UDS_MODE`) instead of
+  `0o666`: owner and group may connect, other local users may not. A proxy
+  running as another user is admitted by putting it in the group. The FFI
+  default (`ServerConfig::DEFAULT.uds_mode`) now reads the same constant.
+- **Stale sockets.** On `EADDRINUSE` the path is replaced only when `lstat`
+  says it is a socket (not a link) and connecting to it is refused. A live
+  socket, a regular file, or a link is never removed.
+- **Mode setting.** `chmod` by path follows symlinks, and the earlier
+  `lstat`-then-`chmod` only narrowed the window: a link swapped in between
+  turned the `chmod` onto any file the server could change (as root, any
+  file). Now (`Server::unix_socket`, `PrivateDirectory`):
+  1. `mkdir` a fresh directory `.uds-<12 hex>` beside the target, mode
+     `0o700` (`mkdir` never follows a link at the name it creates and fails
+     if anything is there);
+  2. open it with `O_DIRECTORY | O_NOFOLLOW` and `fstat` the descriptor:
+     it must be a directory owned by the effective user with mode `0o700`.
+     From here only this user (and root) can add, rename or remove entries
+     in it, and everything goes through the descriptor;
+  3. `bind` the socket at `<dir>/s` (by path — if the directory's *name* was
+     swapped meanwhile, the socket lands elsewhere and step 4 finds nothing
+     and fails);
+  4. `fchmodat(dirfd, "s", mode, 0)` — no `AT_SYMLINK_NOFOLLOW`, which Linux
+     refused before 6.6; nothing in the directory can be a link anyway;
+  5. `linkat(dirfd, "s", AT_FDCWD, target, 0)`: a hard link never replaces
+     an existing target (`EEXIST`) and never follows a link at the target,
+     so a live socket, a regular file or a link at the path is left alone;
+     a provably stale socket is removed and the link retried once;
+  6. on drop, `unlinkat(dirfd, "s")` and `rmdir` the directory.
+  Nobody can connect before the mode is set (the directory is private), and
+  the mode change cannot be redirected. Tested on macOS (hard links to
+  sockets work there as on Linux). Cost: the temporary path is
+  `PrivateDirectory::OVERHEAD` (20) octets longer than the target, which must
+  still fit `sun_path` (104 on macOS, 108 on Linux). `uds_mode == 0` binds at
+  the path directly as before.
+  This adds a direct `libc` dependency (already in the lock file through
+  tokio and socket2). Rejected:
+  - `fchmod` on the socket before `bind`: works on Linux (the node takes the
+    socket inode's mode masked by the umask) but is ignored on macOS/BSD.
+  - A temporary `umask`: process-wide, races with file creation on every
+    other thread, and can widen their permissions.
+  - `rename(2)` from the private directory into place: atomic, but it
+    replaces whatever is at the target, including a live server's socket.
+    `renameat2(RENAME_NOREPLACE)` / `renamex_np(RENAME_EXCL)` exist but differ
+    per platform; `linkat` is POSIX.
+  - Binding via `/proc/self/fd/N/s`: Linux only.
+
+## Default handler and stream errors (server.rs)
+
+The default `Handler::on_connection` broke out of its loop on any receive
+error, so one peer `RST_STREAM`/`STOP_SENDING` (`Error::Stream`) tore down the
+whole HTTP/2 or HTTP/3 connection. It now continues on `Error::Stream` and
+stops on everything else.
+
+## ECH config length (tls.rs)
+
+`ECHKeys::encode` wrote `contents.len() as u16`, silently truncating a config
+near 64 KiB. It now refuses any config whose contents plus the four-octet
+header would not fit the two-octet length of the `ECHConfigList` it is
+published in.

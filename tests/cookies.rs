@@ -378,3 +378,350 @@ fn a_jar_that_may_hold_nothing_holds_nothing() {
 
     assert_eq!(jar.cookie(&url("https://example.test/"), now), None, "a ceiling of zero turns the jar off");
 }
+
+#[test]
+fn a_non_secure_origin_cannot_set_a_secure_cookie() {
+    // RFC 6265bis §5.7 step 10.
+    let jar = CookieJar::new();
+    let now = Instant::now();
+
+    jar.learn(&url("http://example.test/"), &["sid=x; Secure"], now);
+    assert_eq!(jar.cookie(&url("https://example.test/"), now), None);
+}
+
+#[test]
+fn a_non_secure_origin_cannot_overwrite_or_delete_a_secure_cookie() {
+    // RFC 6265bis §5.7 step 16 ("Leave Secure Cookies Alone").
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let secure = url("https://example.test/");
+    let plain = url("http://example.test/");
+
+    jar.learn(&secure, &["sid=good; Secure; Path=/"], now);
+    jar.learn(&plain, &["sid=attacker; Path=/"], now);
+    jar.learn(&plain, &["sid=; Path=/; Max-Age=0"], now);
+    jar.learn(&plain, &["sid=shadow; Path=/app"], now);
+
+    assert_eq!(jar.cookie(&url("https://example.test/app/x"), now).as_deref(), Some("sid=good"));
+}
+
+#[test]
+fn a_past_expires_deletes_a_cookie_and_a_future_one_keeps_it() {
+    // RFC 6265 §5.3 step 3.
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    jar.learn(&target, &["sid=secret"], now);
+    jar.learn(&target, &["sid=; Expires=Thu, 01 Jan 1970 00:00:00 GMT"], now);
+    assert_eq!(jar.cookie(&target, now), None);
+
+    jar.learn(&target, &["kept=1; Expires=Wed, 01 Jan 2200 00:00:00 GMT"], now);
+    assert_eq!(jar.cookie(&target, now).as_deref(), Some("kept=1"));
+}
+
+#[test]
+fn max_age_wins_over_expires() {
+    // RFC 6265 §5.3 step 3: Max-Age has precedence.
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    jar.learn(&target, &["a=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=60"], now);
+    assert_eq!(jar.cookie(&target, now).as_deref(), Some("a=1"));
+}
+
+#[test]
+fn lifetimes_are_capped_at_four_hundred_days() {
+    // RFC 6265bis §5.6.1 and §5.6.2.
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    jar.learn(&target, &["a=1; Max-Age=99999999999999999999999"], now);
+    assert!(jar.cookie(&target, now + Duration::from_secs(399 * 86_400)).is_some());
+    assert_eq!(jar.cookie(&target, now + Duration::from_secs(401 * 86_400)), None);
+}
+
+#[test]
+fn cookie_dates_are_read_by_the_rfc_6265_algorithm() {
+    // RFC 6265 §5.1.1, against values computed independently.
+    assert_eq!(SetCookie::date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+    assert_eq!(SetCookie::date("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1_445_412_480));
+    assert_eq!(SetCookie::date("Sunday, 06-Nov-94 08:49:37 GMT"), Some(784_111_777), "RFC 850 form, two-digit year");
+    assert_eq!(SetCookie::date("Sun Nov  6 08:49:37 1994"), Some(784_111_777), "asctime form");
+    assert_eq!(SetCookie::date("Tue, 29 Feb 2000 00:00:00 GMT"), Some(951_782_400), "2000 is a leap year");
+
+    assert_eq!(SetCookie::date("Fri, 30 Feb 2001 00:00:00 GMT"), None, "February 30 does not exist");
+    assert_eq!(SetCookie::date("Thu, 01 Jan 1600 00:00:00 GMT"), None, "years before 1601 are refused");
+    assert_eq!(SetCookie::date("Thu, 01 Jan 2000 24:00:00 GMT"), None, "hour 24 is refused");
+    assert_eq!(SetCookie::date("Thu, 01 Jan 2000"), None, "a time is required");
+    assert_eq!(SetCookie::date("not a date"), None);
+}
+
+#[test]
+fn cookie_prefixes_are_enforced() {
+    // RFC 6265bis §4.1.3.
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let secure = url("https://a.example.test/");
+
+    for refused in [
+        "__Secure-a=1",
+        "__Host-a=1; Secure",
+        "__Host-a=1; Secure; Path=/; Domain=example.test",
+        "__Host-a=1; Secure; Path=/app",
+        "__host-a=1; Path=/",
+    ] {
+        jar.learn(&secure, &[refused], now);
+        assert_eq!(jar.cookie(&secure, now), None, "{refused:?} should be refused");
+    }
+
+    jar.learn(&url("http://a.example.test/"), &["__Secure-b=1; Secure"], now);
+    assert_eq!(jar.cookie(&secure, now), None, "a __Secure- cookie needs a secure origin");
+
+    jar.learn(&secure, &["__Host-c=1; Secure; Path=/", "__Secure-d=1; Secure"], now);
+    assert_eq!(jar.cookie(&secure, now).as_deref(), Some("__Host-c=1; __Secure-d=1"));
+}
+
+#[test]
+fn oversized_and_control_carrying_cookies_are_ignored() {
+    // RFC 6265bis §5.6 steps 1-4.
+    assert!(SetCookie::parse(&format!("a={}", "x".repeat(4096))).is_err(), "name and value together over 4096 octets");
+    assert!(SetCookie::parse(&format!("a={}", "x".repeat(4095))).is_ok());
+    assert!(SetCookie::parse("a=b\u{0}c").is_err());
+    assert!(SetCookie::parse("a=b\rc").is_err());
+    assert!(SetCookie::parse("a=b\tc").is_ok(), "horizontal tab is allowed");
+
+    let long_path = SetCookie::parse(&format!("a=1; Path=/{}", "p".repeat(1024))).expect("an over-long attribute is ignored, not the cookie");
+    assert_eq!(long_path.path, None);
+}
+
+#[test]
+fn building_refuses_attributes_that_would_inject_more_attributes() {
+    let mut cookie = SetCookie::new("sid", "v");
+    cookie.path = Some("/; Domain=evil.example; SameSite=None".into());
+    assert!(cookie.build().is_err());
+
+    let mut cookie = SetCookie::new("sid", "v");
+    cookie.domain = Some("example.test; Secure".into());
+    assert!(cookie.build().is_err());
+
+    let mut cookie = SetCookie::new("sid", "v");
+    cookie.expires = Some("Thu, 01 Jan 1970 00:00:00 GMT\r\nX: y".into());
+    assert!(cookie.build().is_err());
+}
+
+#[test]
+fn longer_paths_are_sent_first() {
+    // RFC 6265 §5.4 step 2.
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let target = url("https://example.test/app/page");
+
+    jar.learn(&target, &["root=1; Path=/", "deep=1; Path=/app"], now);
+    assert_eq!(jar.cookie(&target, now).as_deref(), Some("deep=1; root=1"));
+}
+
+// ------------------------------------------------------ public suffixes
+
+/// A fragment in the Public Suffix List text format, covering what the
+/// format allows: comments, blank lines, trailing text after whitespace,
+/// wildcards, exceptions and Unicode labels.
+const LIST: &str = "\
+// ===BEGIN ICANN DOMAINS===
+com
+uk
+co.uk
+
+// wildcard with exceptions, as the list's own examples
+ck
+*.ck
+!www.ck
+jp
+*.kawasaki.jp
+!city.kawasaki.jp
+cn
+公司.cn
+github.io   trailing text is not part of the rule
+";
+
+fn list() -> std::sync::Arc<cookies::PublicSuffixList> {
+    std::sync::Arc::new(cookies::PublicSuffixList::parse(LIST))
+}
+
+/// The list's matching algorithm, with the examples of its test data
+/// (publicsuffix/list `tests/test_psl.txt`): an exception rule prevails, a
+/// wildcard covers exactly one more label, the rule with most labels wins,
+/// and with nothing matching the default rule `*` covers the last label.
+#[test]
+fn the_public_suffix_algorithm_follows_the_list_specification() {
+    let list = cookies::PublicSuffixList::parse(LIST);
+
+    for (domain, suffix) in [
+        ("com", "com"),
+        ("example.com", "com"),
+        ("b.example.com", "com"),
+        ("example.uk", "uk"),
+        ("example.co.uk", "co.uk"),
+        ("b.example.co.uk", "co.uk"),
+        ("ck", "ck"),
+        ("test.ck", "test.ck"),
+        ("b.test.ck", "test.ck"),
+        ("www.ck", "ck"),
+        ("www.www.ck", "ck"),
+        ("kawasaki.jp", "jp"),
+        ("c.kawasaki.jp", "c.kawasaki.jp"),
+        ("b.c.kawasaki.jp", "c.kawasaki.jp"),
+        ("city.kawasaki.jp", "kawasaki.jp"),
+        ("b.city.kawasaki.jp", "kawasaki.jp"),
+        ("example", "example"),
+        ("example.example", "example"),
+        ("xn--55qx5d.cn", "xn--55qx5d.cn"),
+        ("a.xn--55qx5d.cn", "xn--55qx5d.cn"),
+        ("user.github.io", "github.io"),
+    ] {
+        assert_eq!(list.public_suffix(domain), suffix, "{domain}");
+    }
+
+    assert!(!list.rules.iter().any(|rule| rule.contains(' ') || rule.contains("//")), "{:?}", list.rules);
+}
+
+/// RFC 3492 §7.1 sample strings, and the label the list writes `公司`.
+#[test]
+fn punycode_encodes_the_specification_samples() {
+    for (unicode, encoded) in [
+        ("\u{4ed6}\u{4eec}\u{4e3a}\u{4ec0}\u{4e48}\u{4e0d}\u{8bf4}\u{4e2d}\u{6587}", "ihqwcrb4cv8a8dqg056pqjye"),
+        ("3\u{5e74}B\u{7d44}\u{91d1}\u{516b}\u{5148}\u{751f}", "3B-ww4c5e180e575a65lsy2b"),
+        ("\u{305d}\u{306e}\u{30b9}\u{30d4}\u{30fc}\u{30c9}\u{3067}", "d9juau41awczczp"),
+        ("-> $1.00 <-", "-> $1.00 <--"),
+        ("公司", "55qx5d"),
+        ("bücher", "bcher-kva"),
+    ] {
+        assert_eq!(soyokaze::helpers::punycode::Punycode::encode(unicode).as_deref(), Some(encoded), "{unicode}");
+    }
+}
+
+/// RFC 6265 §5.3 step 5: a `Domain` that is a public suffix is ignored unless
+/// it is the request host, which then gets a host-only cookie.
+#[test]
+fn a_cookie_scoped_to_a_public_suffix_is_refused() {
+    let now = Instant::now();
+
+    for (origin, attribute) in [
+        ("https://evil.example.co.uk/", "co.uk"),
+        ("https://evil.github.io/", "github.io"),
+        ("https://a.b.kawasaki.jp/", "b.kawasaki.jp"),
+        ("https://evil.example.com/", ".COM"),
+    ] {
+        let jar = CookieJar::new().with_suffixes(list());
+        jar.learn(&url(origin), &[&format!("tossed=1; Domain={attribute}")], now);
+        assert_eq!(jar.entries.lock().unwrap().len(), 0, "Domain={attribute} from {origin} was stored");
+    }
+
+    // An exception rule takes the name out of the public suffixes again.
+    let jar = CookieJar::new().with_suffixes(list());
+    jar.learn(&url("https://shop.city.kawasaki.jp/"), &["a=1; Domain=city.kawasaki.jp"], now);
+    assert_eq!(jar.cookie(&url("https://other.city.kawasaki.jp/"), now).as_deref(), Some("a=1"));
+
+    // The registrable domain itself is fine, and is shared with its subdomains.
+    let jar = CookieJar::new().with_suffixes(list());
+    jar.learn(&url("https://www.example.co.uk/"), &["a=1; Domain=example.co.uk"], now);
+    assert_eq!(jar.cookie(&url("https://shop.example.co.uk/"), now).as_deref(), Some("a=1"));
+    assert_eq!(jar.cookie(&url("https://other.co.uk/"), now), None);
+}
+
+/// RFC 6265 §5.3 step 5: "If the domain-attribute is identical to the
+/// canonicalized request-host: Let the domain-attribute be the empty string",
+/// which makes the cookie host-only.
+#[test]
+fn a_public_suffix_that_is_the_request_host_becomes_host_only() {
+    let now = Instant::now();
+    let jar = CookieJar::new().with_suffixes(list());
+
+    jar.learn(&url("https://github.io/"), &["a=1; Domain=github.io"], now);
+
+    let entries = jar.entries.lock().unwrap().clone();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].host_only, "a public suffix host's own cookie must be host-only");
+    drop(entries);
+
+    assert_eq!(jar.cookie(&url("https://github.io/"), now).as_deref(), Some("a=1"));
+    assert_eq!(jar.cookie(&url("https://user.github.io/"), now), None, "a host-only cookie reached a subdomain");
+}
+
+/// Without a list, the default rule `*` alone still applies: a single label is
+/// a public suffix.
+#[test]
+fn without_a_list_only_a_single_label_is_a_public_suffix() {
+    let now = Instant::now();
+
+    let jar = CookieJar::new();
+    jar.learn(&url("https://evil.example.com/"), &["a=1; Domain=com"], now);
+    assert!(jar.entries.lock().unwrap().is_empty());
+
+    let jar = CookieJar::new();
+    jar.learn(&url("https://localhost/"), &["a=1; Domain=localhost"], now);
+    assert!(jar.entries.lock().unwrap()[0].host_only);
+
+    use soyokaze::cookies::PublicSuffixes;
+    assert!(cookies::SingleLabel.is_public_suffix("com"));
+    assert!(!cookies::SingleLabel.is_public_suffix("co.uk"));
+}
+
+/// A jar already shared — as a client's is — can be given a list afterwards.
+#[test]
+fn a_shared_jar_takes_a_list_later() {
+    let now = Instant::now();
+    let jar = std::sync::Arc::new(CookieJar::new());
+
+    jar.learn(&url("https://evil.example.co.uk/"), &["before=1; Domain=co.uk"], now);
+    jar.set_suffixes(list());
+    jar.learn(&url("https://evil.example.co.uk/"), &["after=1; Domain=co.uk"], now);
+
+    let names: Vec<String> = jar.entries.lock().unwrap().iter().map(|cookie| cookie.name.clone()).collect();
+    assert_eq!(names, ["before"], "cookies stored before are kept, later ones are judged by the list");
+}
+
+/// Lines the format does not describe as rules are skipped, not failed on.
+#[test]
+fn a_list_skips_what_is_not_a_rule() {
+    let list = cookies::PublicSuffixList::parse("// comment\n\n   \na.*.b\n*\n..\nexample\n");
+    assert_eq!(list.rules.len(), 1, "{list:?}");
+    assert!(list.wildcards.is_empty() && list.exceptions.is_empty());
+}
+
+/// The C entry points: a list read from text refuses a public suffix, on a
+/// jar handle as on a client's.
+#[test]
+fn a_list_reaches_a_jar_through_the_c_interface() {
+    use soyokaze::ffi::cookies::{soyokaze_cookiejar_free, soyokaze_cookiejar_is_public_suffix, soyokaze_cookiejar_new, soyokaze_cookiejar_set_public_suffixes};
+
+    let jar = unsafe { soyokaze_cookiejar_new(std::ptr::null()) };
+    let domain = |text: &str| unsafe { soyokaze_cookiejar_is_public_suffix(jar, text.as_ptr(), text.len()) };
+
+    assert!(domain("com") && !domain("co.uk"), "with no list, only a single label is a public suffix");
+
+    assert!(unsafe { soyokaze_cookiejar_set_public_suffixes(jar, LIST.as_ptr(), LIST.len()) });
+    assert!(domain("co.uk") && domain("github.io") && !domain("example.co.uk"));
+
+    let invalid = [0xffu8];
+    assert!(!unsafe { soyokaze_cookiejar_set_public_suffixes(jar, invalid.as_ptr(), invalid.len()) });
+    assert!(domain("co.uk"), "a refused list left the jar's list in place");
+    assert!(!unsafe { soyokaze_cookiejar_set_public_suffixes(std::ptr::null(), LIST.as_ptr(), LIST.len()) });
+
+    unsafe { soyokaze_cookiejar_free(jar) };
+}
+
+#[test]
+fn a_domain_with_a_root_dot_is_refused() {
+    // `com.` is the zone `com`: it must not get past the public suffix check.
+    let jar = CookieJar::new();
+    let now = Instant::now();
+
+    jar.learn(&url("http://evil.com./"), &["a=b; Domain=com."], now);
+    assert_eq!(jar.cookie(&url("http://victim.com./"), now), None);
+
+    jar.learn(&url("http://www.example.com./"), &["c=d; Domain=example.com."], now);
+    assert_eq!(jar.cookie(&url("http://other.example.com./"), now), None);
+}

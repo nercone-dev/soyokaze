@@ -11,10 +11,14 @@ static table is looked up through.
 
 import ctypes
 import enum
+from typing import Iterable, List, Union
 
 from .. import ffi
 from ..errors import ProtocolError
 from ..ffi import library
+
+# Declared here rather than in ``ffi.py`` beside the other ``soyokaze_fields_*``
+# calls only because this change was confined to the helpers.
 
 class Error(enum.IntEnum):
     """Why a wire primitive would not decode."""
@@ -31,7 +35,12 @@ class Error(enum.IntEnum):
         return library.soyokaze_fields_error_message(int(self)).text()
 
 class HeaderField:
-    """One field: a name and a value."""
+    """One field: a name and a value, and whether it must never be indexed.
+
+    ``never_indexed`` is set on a field that arrived in a never-indexed
+    representation (RFC 7541 §6.2.3, RFC 9204 §4.5.4), and an encoder handed
+    the field through ``encode_fields`` sends it that way again.
+    """
 
     OVERHEAD = library.soyokaze_field_overhead()
     """How many octets a field is charged beyond its name and value."""
@@ -42,9 +51,10 @@ class HeaderField:
     )
     """The field names that carry a credential and must never be indexed."""
 
-    def __init__(self, name, value):
-        self.name = name
-        self.value = value
+    def __init__(self, name: Union[str, bytes], value: Union[str, bytes], never_indexed: bool = False) -> None:
+        self.name: Union[str, bytes] = name
+        self.value: Union[str, bytes] = value
+        self.never_indexed: bool = never_indexed
 
     def size(self):
         """What the field costs the dynamic table: its octets plus the overhead."""
@@ -56,13 +66,20 @@ class HeaderField:
         name = ffi.Library.encoded(self.name)
         return library.soyokaze_field_is_sensitive(name, len(name))
 
-    def __eq__(self, other):
-        return isinstance(other, HeaderField) and (self.name, self.value) == (other.name, other.value)
+    def indexable(self) -> bool:
+        """Whether an encoder may index the field: not when it is marked
+        never-indexed, and not when it carries a credential."""
+        return not self.never_indexed and not self.sensitive()
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, HeaderField) and (self.name, self.value, self.never_indexed) == (other.name, other.value, other.never_indexed)
 
     def __iter__(self):
         return iter((self.name, self.value))
 
-    def __repr__(self):
+    def __repr__(self) -> str:
+        if self.never_indexed:
+            return f"HeaderField({self.name!r}, {self.value!r}, never_indexed=True)"
         return f"HeaderField({self.name!r}, {self.value!r})"
 
 class Fields:
@@ -85,6 +102,38 @@ class Fields:
         ]
         library.soyokaze_fields_free(handle)
         return pairs
+
+    @classmethod
+    def handle(cls, fields: Iterable[HeaderField]) -> ctypes.c_void_p:
+        """A new ``soyokaze_fields_t`` holding ``fields``, marks included.
+
+        The caller frees it with ``soyokaze_fields_free``.
+        """
+        handle = ctypes.c_void_p(library.soyokaze_fields_new())
+
+        for index, field in enumerate(fields):
+            name, value = ffi.Library.encoded(field.name), ffi.Library.encoded(field.value)
+            if not library.soyokaze_fields_append(handle, name, len(name), value, len(value)):
+                library.soyokaze_fields_free(handle)
+                raise ProtocolError("a field name or value is not UTF-8")
+            library.soyokaze_fields_set_never_indexed(handle, index, bool(field.never_indexed))
+
+        return handle
+
+    @classmethod
+    def taken_fields(cls, handle: ctypes.c_void_p) -> List[HeaderField]:
+        """The :class:`HeaderField` values a ``soyokaze_fields_t`` holds, marks
+        included, releasing it as they are read."""
+        fields = [
+            HeaderField(
+                library.soyokaze_fields_name(handle, index).text(),
+                library.soyokaze_fields_value(handle, index).text(),
+                library.soyokaze_fields_never_indexed(handle, index),
+            )
+            for index in range(library.soyokaze_fields_count(handle))
+        ]
+        library.soyokaze_fields_free(handle)
+        return fields
 
 class Integer:
     """The prefixed integer representation both HPACK and QPACK are built out of."""

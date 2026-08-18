@@ -204,6 +204,10 @@ jobs:
       - name: Build Docs
         run: cargo doc --no-deps --all-features
 
+  conformance:
+    name: Conformance
+    uses: ./.github/workflows/conformance.yml
+
   osv-scanner:
     name: OSV-Scanner
     if: ${{ github.event_name != 'pull_request' }}

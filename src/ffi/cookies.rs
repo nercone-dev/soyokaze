@@ -11,7 +11,7 @@ use std::time::Instant;
 use crate::ffi::models::Limits;
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::{Buffer, Slice};
-use crate::cookies::{Cookie, CookieJar, SameSite, SetCookie};
+use crate::cookies::{Cookie, CookieJar, PublicSuffixList, SameSite, SetCookie};
 use crate::models::URL;
 
 /// Builds an empty `Cookie` field: no pairs yet.
@@ -548,6 +548,47 @@ pub unsafe extern "C" fn soyokaze_cookiejar_cookie(jar: *const CookieJar, url: *
         Some(value) => Buffer::new(value.into_bytes()),
         None => Buffer::EMPTY,
     }
+}
+
+/// Gives the jar a Public Suffix List, read from `text` in the list's own
+/// format (<https://publicsuffix.org/list/>), to refuse `Domain` attributes
+/// by (RFC 6265 §5.3 step 5).
+///
+/// The library ships no list; the caller supplies and refreshes its own.
+/// Works on a client's jar too (`soyokaze_client_jar`). Cookies already
+/// stored are kept. Returns false when an argument is null or `text` is not
+/// UTF-8, leaving the jar as it was.
+///
+/// # Safety
+///
+/// `jar` must either be null or be a handle that has not been freed, and
+/// `text` must point to `text_len` readable octets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_cookiejar_set_public_suffixes(jar: *const CookieJar, text: *const u8, text_len: usize) -> bool {
+    let (Some(jar), Some(text)) = (unsafe { jar.as_ref() }, unsafe { Slice::borrow_text(text, text_len) }) else {
+        return false;
+    };
+
+    jar.set_suffixes(std::sync::Arc::new(PublicSuffixList::parse(text)));
+    true
+}
+
+/// Whether the jar takes `domain` for a public suffix, by the list it was
+/// given or, with none, by the single-label rule.
+///
+/// `domain` is compared as given: lowercase, no leading or trailing dot.
+///
+/// # Safety
+///
+/// `jar` must either be null or be a handle that has not been freed, and
+/// `domain` must point to `domain_len` readable octets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_cookiejar_is_public_suffix(jar: *const CookieJar, domain: *const u8, domain_len: usize) -> bool {
+    let (Some(jar), Some(domain)) = (unsafe { jar.as_ref() }, unsafe { Slice::borrow_text(domain, domain_len) }) else {
+        return false;
+    };
+
+    jar.suffixes().is_public_suffix(domain)
 }
 
 /// Drops every cookie that has expired.

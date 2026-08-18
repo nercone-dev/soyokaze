@@ -248,8 +248,14 @@ fn ready() -> QpackEncoder {
 const STREAM_CHUNK: usize = 4096;
 
 fn warmed(fields: &[HeaderField]) -> (QpackEncoder, QpackDecoder) {
-    let mut encoder = ready();
+    let mut encoder = QpackEncoder::new();
     let mut decoder = QpackDecoder::new();
+
+    // RFC 9204 §3.2.3: a decoder's table starts at capacity 0, so the encoder
+    // announces its capacity before inserting anything.
+    if let Some(capacity) = encoder.set_max_capacity(QpackDecoder::DEFAULT_MAX_CAPACITY) {
+        decoder.on_encoder_instruction(capacity).expect("the decoder refused the capacity");
+    }
 
     let block = encoder.encode(0, fields);
     let stream = encoder.take_encoder_stream();
@@ -263,7 +269,7 @@ fn warmed(fields: &[HeaderField]) -> (QpackEncoder, QpackDecoder) {
     }
 
     if let Ok((_, Some(acknowledgment))) = decoder.decode(0, &block) {
-        encoder.on_decoder_instruction(acknowledgment);
+        encoder.on_decoder_instruction(acknowledgment).expect("the acknowledgment was refused");
     }
 
     (encoder, decoder)
@@ -281,7 +287,10 @@ fn qpack() {
 
         group.throughput(&format!("{} (warm table)", section.name), section.octets(), || {
             let encoded = encoder.encode(4, black_box(&section.fields));
-            encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 });
+            // A section that referenced nothing dynamic has nothing to
+            // acknowledge, which the encoder reports as an error; either way
+            // the stream holds nothing afterwards, which is all this needs.
+            let _ = encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 });
             encoded
         });
     }
@@ -295,14 +304,17 @@ fn qpack() {
         },
         |(encoder, fields)| {
             let encoded = encoder.encode(4, black_box(fields));
-            encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 });
+            // As above: an acknowledgment with nothing outstanding is refused, harmlessly.
+            let _ = encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 });
             encoded
         },
     );
 
     let mut group = Group::new("qpack::Decoder::decode");
     for section in &sections {
-        let block = ready().encode(0, &section.fields);
+        // An encoder whose table was never given room references only the
+        // static table, which is what a fresh decoder can read on its own.
+        let block = QpackEncoder::new().encode(0, &section.fields);
         group.throughput(&format!("{} (static only)", section.name), block.len(), || QpackDecoder::new().decode(0, black_box(&block)));
     }
     for section in &sections {

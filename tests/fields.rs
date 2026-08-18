@@ -60,6 +60,22 @@ fn refuses_an_integer_that_does_not_fit() {
     assert_eq!(Integer::decode(&overflowing, 8), Err(Error::IntegerOverflow));
 }
 
+/// RFC 7541 §5.1: an integer too large for the decoder must be refused, not
+/// read as some other number. Nine continuation octets carry 63 bits, so the
+/// tenth may add one more and no further; a second bit there would be shifted
+/// out of a 64-bit value and lost.
+#[test]
+fn refuses_an_integer_whose_last_octet_would_lose_bits() {
+    let mut dropping = vec![0x7f];
+    dropping.extend_from_slice(&[0x80; 9]);
+    dropping.push(0x02);
+    assert_eq!(Integer::decode(&dropping, 7), Err(Error::IntegerOverflow), "the bit above the 64th was dropped silently");
+
+    let mut largest = Vec::new();
+    Integer::encode(&mut largest, u64::MAX, 7, 0);
+    assert_eq!(Integer::decode(&largest, 7), Ok((largest.len(), u64::MAX)), "the largest value must still decode");
+}
+
 #[test]
 fn round_trips_strings_both_ways() {
     for value in [&b""[..], b"a", b"custom-key", b"www.example.com", &[0xff, 0x00, 0x80]] {
@@ -287,4 +303,46 @@ fn the_static_index_finds_every_entry_it_was_built_from() {
 
         assert_eq!(index.lookup("x-not-in-any-static-table", "?"), (None, None));
     }
+}
+
+/// The C entry points carry the never-indexed mark both ways: a decoded field
+/// reports it, and a section built by hand and marked goes out never-indexed
+/// (RFC 7541 §6.2.3, RFC 9204 §4.5.4).
+#[test]
+fn the_never_indexed_mark_crosses_the_c_interface() {
+    use soyokaze::ffi::helpers::fields::{soyokaze_fields_append, soyokaze_fields_count, soyokaze_fields_free, soyokaze_fields_never_indexed, soyokaze_fields_new, soyokaze_fields_set_never_indexed};
+    use soyokaze::ffi::helpers::hpack::{soyokaze_hpack_encode_fields, soyokaze_hpack_encoder_free, soyokaze_hpack_encoder_new};
+    use soyokaze::ffi::helpers::qpack::{soyokaze_qpack_encode_fields, soyokaze_qpack_encoder_free, soyokaze_qpack_encoder_new};
+    use soyokaze::ffi::{soyokaze_buffer_free, Buffer};
+
+    let fields = soyokaze_fields_new();
+    for (name, value) in [("x-secret", "v"), ("x-plain", "w")] {
+        assert!(unsafe { soyokaze_fields_append(fields, name.as_ptr(), name.len(), value.as_ptr(), value.len()) });
+    }
+    assert!(unsafe { soyokaze_fields_set_never_indexed(fields, 0, true) });
+    assert!(!unsafe { soyokaze_fields_set_never_indexed(fields, 2, true) }, "an index past the end was accepted");
+    assert!(unsafe { soyokaze_fields_never_indexed(fields, 0) } && !unsafe { soyokaze_fields_never_indexed(fields, 1) });
+    assert_eq!(unsafe { soyokaze_fields_count(fields) }, 2);
+
+    let encoder = soyokaze_hpack_encoder_new();
+    let block = unsafe { soyokaze_hpack_encode_fields(encoder, fields) };
+    let octets = unsafe { std::slice::from_raw_parts(block.data, block.len) }.to_vec();
+    unsafe { soyokaze_buffer_free(block) };
+    unsafe { soyokaze_hpack_encoder_free(encoder) };
+
+    let decoded = hpack::Decoder::new().decode(&octets).expect("the block did not decode");
+    assert_eq!(decoded, vec![field("x-secret", "v").with_never_indexed(true), field("x-plain", "w")]);
+
+    let encoder = soyokaze_qpack_encoder_new();
+    let (mut block, mut instructions) = (Buffer::EMPTY, Buffer::EMPTY);
+    assert!(unsafe { soyokaze_qpack_encode_fields(encoder, 0, fields, &mut block, &mut instructions) });
+    let octets = unsafe { std::slice::from_raw_parts(block.data, block.len) }.to_vec();
+    unsafe { soyokaze_buffer_free(block) };
+    unsafe { soyokaze_buffer_free(instructions) };
+    unsafe { soyokaze_qpack_encoder_free(encoder) };
+
+    let (decoded, _) = qpack::Decoder::new().decode(0, &octets).expect("the section did not decode");
+    assert_eq!(decoded[0], field("x-secret", "v").with_never_indexed(true));
+
+    unsafe { soyokaze_fields_free(fields) };
 }

@@ -151,8 +151,13 @@ fn field_codecs() {
     group.footprint("hpack::Decoder::decode (cold table)", ROUNDS, |_| HpackDecoder::new().decode(&block));
 
     let mut encoder = QpackEncoder::new();
-    encoder.set_max_capacity(QpackDecoder::DEFAULT_MAX_CAPACITY);
     let mut decoder = QpackDecoder::new();
+
+    // RFC 9204 §3.2.3: the decoder's table starts at capacity 0 until the
+    // encoder announces one.
+    if let Some(capacity) = encoder.set_max_capacity(QpackDecoder::DEFAULT_MAX_CAPACITY) {
+        decoder.on_encoder_instruction(capacity).expect("the decoder refused the capacity");
+    }
 
     let block = encoder.encode(0, &section.fields);
     let stream = encoder.take_encoder_stream();

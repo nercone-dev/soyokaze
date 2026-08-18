@@ -22,13 +22,15 @@ import asyncio
 import ctypes
 import traceback
 
+from typing import Any, Optional, Tuple
+
 from .. import ffi
 from ..errors import Error, InvalidError
 from ..ffi import library
 from ..models import Limits, Message, Port, Version
-from ..runtime import Runtime, offload, resolved
-from ..websocket import CloseCode, WebSocketConnection
-from .cluster import Cluster
+from ..runtime import Handle, Runtime, resolved
+from ..websocket import WebSocketConnection
+from .cluster import Callbacks, Cluster
 from .gate import Gate
 
 class ServerLimits:
@@ -83,13 +85,13 @@ class ServerConfig:
     """How a :class:`Server` is configured.
 
     Every field has a working default: every supported version offered, no
-    admission limits, ``SO_REUSEPORT`` on, a Unix socket anyone may connect
-    to, and no identity, which leaves a TCP port in plaintext and a QUIC port
+    admission limits, ``SO_REUSEPORT`` on, a Unix socket only its owner and
+    group may connect to, and no identity, which leaves a TCP port in plaintext and a QUIC port
     unservable.
 
-    ``uds_mode`` is the filesystem mode a Unix socket is bound at, ``0o666``
-    by default, since connecting to one asks for write permission on it and a
-    reverse proxy in front usually runs as another user. Zero leaves the
+    ``uds_mode`` is the filesystem mode a Unix socket is bound at, ``0o660``
+    by default: connecting to one asks for write permission on it, so this
+    lets the owner and a reverse proxy in the same group in and nobody else. Zero leaves the
     socket the mode the process umask gave it.
 
     ``identity`` is an :class:`Identity`, ``tls`` a :class:`TLSConfig`,
@@ -97,13 +99,22 @@ class ServerConfig:
     ``certificate`` and ``key`` are the blob shorthand for an identity of one
     chain entry.
 
+    ``address`` is the address TCP and QUIC ports bind to, as text
+    (``"127.0.0.1"``, ``"::1"``); ``None`` binds every interface, dual stack.
+    ``ipv6_prefix`` is how many leading bits of an IPv6 address name one peer
+    for the per-address limits (64 by default). ``accept_backoff`` is the
+    ``(initial, maximum)`` pause in seconds after an accept fails for want of
+    a resource (``(0.01, 1.0)`` by default). ``ticket_rotation`` is how long,
+    in seconds, one session ticket key seals new tickets (48 hours by
+    default); every worker of the server shares the keys.
+
     :class:`Identity`: soyokaze.tls.Identity
     :class:`TLSConfig`: soyokaze.tls.TLSConfig
     :class:`ECHKeys`: soyokaze.tls.ECHKeys
     :class:`HSTSPolicy`: soyokaze.hsts.HSTSPolicy
     """
 
-    def __init__(self, versions=None, limits=None, identity=None, certificate=None, key=None, tls=None, ech=None, hsts=None, reuseport=True, uds_mode=0o666):
+    def __init__(self, versions=None, limits=None, identity=None, certificate=None, key=None, tls=None, ech=None, hsts=None, reuseport=True, uds_mode=0o660, address: Optional[str] = None, ipv6_prefix: Optional[int] = None, accept_backoff: Optional[Tuple[float, float]] = None, ticket_rotation: Optional[float] = None) -> None:
         self.versions = versions
         self.limits = limits
         self.identity = identity
@@ -114,6 +125,10 @@ class ServerConfig:
         self.hsts = hsts
         self.reuseport = reuseport
         self.uds_mode = uds_mode
+        self.address: Optional[str] = address
+        self.ipv6_prefix: Optional[int] = ipv6_prefix
+        self.accept_backoff: Optional[Tuple[float, float]] = accept_backoff
+        self.ticket_rotation: Optional[float] = ticket_rotation
 
     def build(self):
         """The ``soyokaze_server_config_t`` this stands for.
@@ -122,8 +137,24 @@ class ServerConfig:
         identity and ECH handles are borrowed, so those objects must outlive
         the ``soyokaze_server_new`` call, which copies what it needs.
         """
-        struct = ffi.ServerConfig()
+        struct = library.soyokaze_server_config_default()
         keepalive = []
+
+        if self.address is not None:
+            address = ffi.Slice.of(ffi.Library.encoded(self.address))
+            keepalive.append(address)
+            struct.address = address
+
+        if self.ipv6_prefix is not None:
+            if not 1 <= self.ipv6_prefix <= 128:
+                raise InvalidError("ipv6_prefix must be between 1 and 128")
+            struct.ipv6_prefix = self.ipv6_prefix
+
+        if self.accept_backoff is not None:
+            struct.accept_backoff_initial, struct.accept_backoff_maximum = self.accept_backoff
+
+        if self.ticket_rotation is not None:
+            struct.ticket_rotation = self.ticket_rotation
 
         if self.versions is not None:
             versions = (ctypes.c_int32 * len(self.versions))(*[int(Version(version)) for version in self.versions])
@@ -172,18 +203,20 @@ class ServerHandle:
 
     Everything runs on the runtime the server was served on. Dropping this
     leaves the server running; await :meth:`close` to wind it down. The
-    callbacks live on the handle, so it must outlive the server's use of
-    them — close it before letting it go. Usable as an async context manager,
-    which closes it on the way out::
+    callbacks and the runtime are held on the server's behalf in
+    :class:`Callbacks` until it can no longer reach them, so letting the
+    handle go is safe, if wasteful. Usable as an async context manager, which
+    closes it on the way out::
 
         async with await server.serve(handler, [Port.TCP(8080)]) as handle:
             ...
     """
 
-    def __init__(self, handle, runtime, callbacks):
-        self.handle = handle
-        self.runtime = runtime
-        self.callbacks = callbacks
+    def __init__(self, handle: Optional[int], runtime: Runtime, callbacks: Tuple[Any, ...], token: Optional[int] = None) -> None:
+        self.handle: Optional[int] = handle
+        self.runtime: Runtime = runtime
+        self.callbacks: Tuple[Any, ...] = callbacks
+        self.token: Optional[int] = token
 
     async def __aenter__(self):
         return self
@@ -220,9 +253,24 @@ class ServerHandle:
         coroutine handler still in flight finish rather than deadlock against
         the close waiting for it.
         """
-        if self.handle:
-            handle, self.handle = self.handle, None
-            await offload(library.soyokaze_server_handle_close, self.runtime.handle, handle, -1.0 if timeout is None else timeout)
+        if not self.handle:
+            return
+
+        handle, self.handle = self.handle, None
+        token, self.token = self.token, None
+        timeout = -1.0 if timeout is None else timeout
+
+        def close() -> None:
+            # The callbacks are given up only once the close has wholly
+            # returned, here on the worker, rather than when the awaiting
+            # task resumes — which a cancellation can make happen first,
+            # while the server is still answering requests through them.
+            try:
+                library.soyokaze_server_handle_close(self.runtime.native.current(), handle, timeout)
+            finally:
+                Callbacks.retire(token)
+
+        await Handle.offload(close, shared=(self.runtime.native,))
 
 class RawSocket:
     """A bound socket that no runtime has adopted yet.
@@ -284,16 +332,22 @@ class Server:
     Holds the :class:`ServerConfig` a listener is built from.
     """
 
-    def __init__(self, config=None):
+    def __init__(self, config: Optional[ServerConfig] = None) -> None:
         struct = config.build() if config is not None else None
-        self.handle = library.soyokaze_server_new(ctypes.byref(struct) if struct is not None else None)
-        if not self.handle:
+        pointer = library.soyokaze_server_new(ctypes.byref(struct) if struct is not None else None)
+        if not pointer:
             raise InvalidError("the configuration was refused")
+        self.native: Handle = Handle(pointer, library.soyokaze_server_free, "server")
 
-    def __del__(self):
-        if getattr(self, "handle", None):
-            library.soyokaze_server_free(self.handle)
-            self.handle = None
+    def __del__(self) -> None:
+        native = getattr(self, "native", None)
+        if native is not None:
+            native.release()
+
+    @property
+    def handle(self) -> int:
+        """The native pointer, for a call made on the caller's own thread."""
+        return self.native.peek()
 
     @classmethod
     def request_callback(cls, handler, loop):
@@ -343,8 +397,7 @@ class Server:
             except BaseException:
                 traceback.print_exc()
             finally:
-                if connection.handle and not connection.closing():
-                    library.soyokaze_websocket_close(connection.handle, int(CloseCode.NORMAL), b"", 0)
+                connection.finish()
 
         return ffi.ON_WEBSOCKET(run)
 
@@ -391,12 +444,32 @@ class Server:
         loop = asyncio.get_running_loop()
         callbacks = (self.request_callback(handler, loop), self.websocket_callback(on_websocket, loop))
         array, structs = Port.array(ports)
+        count = len(ports)
+
+        # Registered before the server can call them, and kept — along with
+        # the runtime they are called on — until the server can no longer:
+        # ctypes frees a callback's code the moment its object is collected,
+        # and a server calling one after that jumps into freed memory.
+        token = Callbacks.register((callbacks, runtime))
 
         out = ctypes.c_void_p()
         error = Error.out()
-        status = await offload(library.soyokaze_server_serve, runtime.handle, self.handle, callbacks[0], callbacks[1], None, array, len(ports), ctypes.byref(out), ctypes.byref(error))
+
+        def serve() -> int:
+            status = library.soyokaze_server_serve(runtime.native.current(), self.native.current(), callbacks[0], callbacks[1], None, array, count, ctypes.byref(out), ctypes.byref(error))
+            if status != 0:
+                Callbacks.retire(token)
+            else:
+                Callbacks.track(token, library.soyokaze_server_handle_callbacks(out.value))
+            return status
+
+        try:
+            status = await Handle.offload(serve, shared=(runtime.native, self.native))
+        except InvalidError:
+            Callbacks.retire(token)
+            raise
         Error.raise_for(status, error)
-        return ServerHandle(out.value, runtime, callbacks)
+        return ServerHandle(out.value, runtime, callbacks, token)
 
     async def run(self, handler, ports, workers=0, on_websocket=None):
         """Runs the server across several threads, each with its own runtime.
@@ -409,9 +482,26 @@ class Server:
         loop = asyncio.get_running_loop()
         callbacks = (self.request_callback(handler, loop), self.websocket_callback(on_websocket, loop))
         array, structs = Port.array(ports)
+        count = len(ports)
+
+        # As in serve: held until the workers can no longer call them.
+        token = Callbacks.register((callbacks,))
 
         out = ctypes.c_void_p()
         error = Error.out()
-        status = await offload(library.soyokaze_server_run, self.handle, callbacks[0], callbacks[1], None, array, len(ports), workers, ctypes.byref(out), ctypes.byref(error))
+
+        def run() -> int:
+            status = library.soyokaze_server_run(self.native.current(), callbacks[0], callbacks[1], None, array, count, workers, ctypes.byref(out), ctypes.byref(error))
+            if status != 0:
+                Callbacks.retire(token)
+            else:
+                Callbacks.track(token, library.soyokaze_cluster_callbacks(out.value))
+            return status
+
+        try:
+            status = await Handle.offload(run, shared=(self.native,))
+        except InvalidError:
+            Callbacks.retire(token)
+            raise
         Error.raise_for(status, error)
-        return Cluster(out.value, callbacks)
+        return Cluster(out.value, callbacks, token)

@@ -10,7 +10,7 @@ import ctypes
 import enum
 
 from .. import ffi
-from ..errors import Error, Status
+from ..errors import Error, InvalidError, Status
 from ..ffi import library
 from ..models import Limits
 
@@ -134,7 +134,10 @@ class FrameHeader:
     def encode(self):
         """The header as it sits on the wire. Always :data:`SIZE` octets."""
         struct = ffi.H2FrameHeader(self.length, int(self.kind), self.flags, self.stream_id)
-        return library.soyokaze_h2_header_encode(struct).take()
+        encoded = library.soyokaze_h2_header_encode(struct).take()
+        if not encoded:
+            raise InvalidError("the length does not fit the 24 bits a frame header has for it")
+        return encoded
 
     @classmethod
     def decode(cls, data):
@@ -263,61 +266,72 @@ class Frame:
             self.handle = None
 
     @classmethod
+    def built(cls, handle):
+        """The frame a constructor handed back, or :class:`InvalidError` when it refused.
+
+        A constructor refuses a frame that could not be written out
+        faithfully: for one, its payload is longer than the 24-bit frame length can state.
+        """
+        if not handle:
+            raise InvalidError("the frame was refused")
+        return cls(handle)
+
+    @classmethod
     def Data(cls, stream_id, data=b"", end_stream=False):
         """Message body octets."""
         data = ffi.Library.encoded(data)
-        return cls(library.soyokaze_h2_frame_data(stream_id, end_stream, data, len(data)))
+        return cls.built(library.soyokaze_h2_frame_data(stream_id, end_stream, data, len(data)))
 
     @classmethod
     def Headers(cls, stream_id, block=b"", end_stream=False, end_headers=True):
         """A compressed field section."""
         block = ffi.Library.encoded(block)
-        return cls(library.soyokaze_h2_frame_headers(stream_id, end_stream, end_headers, block, len(block)))
+        return cls.built(library.soyokaze_h2_frame_headers(stream_id, end_stream, end_headers, block, len(block)))
 
     @classmethod
     def Priority(cls, stream_id, dependency=0, exclusive=False, weight=0):
         """A priority hint, which this implementation reads and ignores."""
-        return cls(library.soyokaze_h2_frame_priority(stream_id, dependency, exclusive, weight))
+        return cls.built(library.soyokaze_h2_frame_priority(stream_id, dependency, exclusive, weight))
 
     @classmethod
     def RstStream(cls, stream_id, error_code=Code.CANCEL):
         """Abandon one stream."""
-        return cls(library.soyokaze_h2_frame_rst_stream(stream_id, int(error_code)))
+        return cls.built(library.soyokaze_h2_frame_rst_stream(stream_id, int(error_code)))
 
     @classmethod
     def Settings(cls, params=(), ack=False):
         """Connection parameters, or their acknowledgement."""
         array = (ffi.H2Parameter * len(params))(*[ffi.H2Parameter(id, value) for id, value in params])
-        return cls(library.soyokaze_h2_frame_settings(ack, array, len(params)))
+        return cls.built(library.soyokaze_h2_frame_settings(ack, array, len(params)))
 
     @classmethod
     def PushPromise(cls, stream_id, promised_stream_id, block=b""):
         """A promised stream. Refused here, since push is disabled."""
         block = ffi.Library.encoded(block)
-        return cls(library.soyokaze_h2_frame_push_promise(stream_id, promised_stream_id, block, len(block)))
+        return cls.built(library.soyokaze_h2_frame_push_promise(stream_id, promised_stream_id, block, len(block)))
 
     @classmethod
     def Ping(cls, payload=b"\x00" * 8, ack=False):
         """A liveness probe, or its acknowledgement. Eight octets."""
         payload = ffi.Library.encoded(payload)
-        return cls(library.soyokaze_h2_frame_ping(ack, payload))
+        return cls.built(library.soyokaze_h2_frame_ping(ack, payload))
 
     @classmethod
     def GoAway(cls, last_stream_id, error_code=Code.NO_ERROR, debug_data=b""):
         """No further streams will be accepted."""
         debug_data = ffi.Library.encoded(debug_data)
-        return cls(library.soyokaze_h2_frame_goaway(last_stream_id, int(error_code), debug_data, len(debug_data)))
+        return cls.built(library.soyokaze_h2_frame_goaway(last_stream_id, int(error_code), debug_data, len(debug_data)))
 
     @classmethod
     def WindowUpdate(cls, stream_id, increment):
         """More flow control credit."""
-        return cls(library.soyokaze_h2_frame_window_update(stream_id, increment))
+        return cls.built(library.soyokaze_h2_frame_window_update(stream_id, increment))
 
     @classmethod
     def Continuation(cls, stream_id, block=b"", end_headers=True):
         """More of the field section a ``HEADERS`` frame began."""
         block = ffi.Library.encoded(block)
-        return cls(library.soyokaze_h2_frame_continuation(stream_id, end_headers, block, len(block)))
+        return cls.built(library.soyokaze_h2_frame_continuation(stream_id, end_headers, block, len(block)))
 
     @classmethod
     def parse(cls, data, max_frame_size=None):

@@ -93,7 +93,11 @@ pub fn session(sections: &[Vec<HeaderField>]) {
             rest = &rest[consumed..];
 
             match decoder.on_encoder_instruction(delivered) {
-                Ok(Some(acknowledgment)) => encoder.on_decoder_instruction(acknowledgment),
+                Ok(Some(acknowledgment)) => {
+                    if let Err(err) = encoder.on_decoder_instruction(acknowledgment) {
+                        panic!("the encoder rejected an answer its own instruction drew: {err}");
+                    }
+                }
                 Ok(None) => {}
                 Err(err) => panic!("the decoder rejected an instruction this encoder produced: {err}"),
             }
@@ -106,10 +110,15 @@ pub fn session(sections: &[Vec<HeaderField>]) {
             Err(err) => panic!("a section this encoder produced did not decode: {err}"),
         };
 
-        assert_eq!(&decoded, fields, "a field section changed in transit");
+        // A field the encoder may not index arrives with the N bit (RFC
+        // 9204 §4.5.4); everything else arrives as it was sent.
+        let expected: Vec<HeaderField> = fields.iter().map(|field| field.clone().with_never_indexed(!field.indexable())).collect();
+        assert_eq!(decoded, expected, "a field section changed in transit");
 
-        if let Some(acknowledgment) = acknowledgment {
-            encoder.on_decoder_instruction(acknowledgment);
+        if let Some(acknowledgment) = acknowledgment
+            && let Err(err) = encoder.on_decoder_instruction(acknowledgment)
+        {
+            panic!("the encoder rejected the acknowledgement of its own section: {err}");
         }
 
         assert_eq!(

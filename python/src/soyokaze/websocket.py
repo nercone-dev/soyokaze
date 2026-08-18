@@ -13,11 +13,15 @@ the handshake below it — :class:`Frame`, :class:`Upgrade`, :class:`Connect`
 import ctypes
 import enum
 
+from typing import Any, Callable, Optional, Sequence, Tuple, TypeVar, Union
+
 from . import ffi
 from .errors import Error, InvalidError, Status, TLSError
 from .ffi import library
 from .models import Limits, Message, Role, Version
-from .runtime import offload
+from .runtime import Handle, Runtime
+
+T = TypeVar("T")
 
 GUID = library.soyokaze_websocket_guid().text()
 """The fixed string a ``Sec-WebSocket-Accept`` is derived with."""
@@ -188,56 +192,121 @@ class WebSocketConnection:
 
         async with await client.websocket(url) as socket:
             ...
+
+    The socket is full duplex: a send runs while a receive is waiting, so one
+    task can wait for messages while another sends them. Calls in the same
+    direction — two sends, or two receives — are made one after another in
+    the order they were asked for, and frames never interleave on the wire.
+
+    Cancelling a waiting call makes it give up. A cancelled receive leaves
+    sending working and a cancelled send leaves receiving working, but the
+    direction given up on is then fit only for :meth:`close`.
     """
 
-    def __init__(self, handle):
-        """Wraps a native socket handle, taking ownership of it."""
-        self.handle = handle
+    def __init__(self, handle: Any, runtime: Optional[Runtime] = None) -> None:
+        """Wraps a native socket handle, taking ownership of it.
 
-    def __del__(self):
-        if getattr(self, "handle", None):
-            library.soyokaze_websocket_free(self.handle)
-            self.handle = None
+        ``runtime`` is the runtime the socket's I/O runs on, held so that it
+        outlives the socket; a socket a server handed over is held by the
+        server instead, and passes none.
+        """
+        pointer = getattr(handle, "value", handle)
+        self.native: Handle = Handle(pointer, library.soyokaze_websocket_free, "socket")
+        """The socket itself, held by every call so it is never freed under one."""
+        self.sending: Handle = Handle(pointer, None, "socket")
+        """Orders the calls that send, one at a time; never frees anything."""
+        self.receiving: Handle = Handle(pointer, None, "socket")
+        """Orders the calls that receive, one at a time; never frees anything."""
+        self.runtime: Optional[Runtime] = runtime
 
-    async def __aenter__(self):
+        # What never changes is read once, while nothing else can be using
+        # the handle; whether the closing handshake has begun is noted after
+        # every call.
+        self.settled_role: Role = Role(library.soyokaze_websocket_role(pointer))
+        self.settled_id: bytes = library.soyokaze_websocket_id(pointer).take()
+        self.settled_limits: "WebSocketLimits" = WebSocketLimits.taken(library.soyokaze_websocket_limits(pointer))
+        self.known_closing: bool = library.soyokaze_websocket_closing(pointer)
+
+    def __del__(self) -> None:
+        native = getattr(self, "native", None)
+        if native is not None:
+            native.release()
+
+    @property
+    def handle(self) -> Optional[int]:
+        """The native pointer, or ``None`` once the socket is released."""
+        return self.native.pointer
+
+    async def __aenter__(self) -> "WebSocketConnection":
         return self
 
-    async def __aexit__(self, kind, value, traceback):
-        if self.handle and not self.closing():
+    async def __aexit__(self, kind: Any, value: Any, traceback: Any) -> bool:
+        # Even when the closing handshake has begun: a close echo the socket
+        # still owes the peer goes out here, and a socket already shut down
+        # makes this a no-op.
+        if self.native:
             await self.close()
         return False
 
     @property
-    def role(self):
+    def role(self) -> Role:
         """Which end of the connection this is, which decides masking."""
-        return Role(library.soyokaze_websocket_role(self.handle))
+        return self.settled_role
 
-    def closing(self):
-        """Whether the closing handshake has begun."""
-        return library.soyokaze_websocket_closing(self.handle)
+    def closing(self) -> bool:
+        """Whether the closing handshake has begun, as of the last call that finished."""
+        return self.known_closing
 
-    def id(self):
+    def id(self) -> bytes:
         """The identifier of the connection this came from."""
-        return library.soyokaze_websocket_id(self.handle).take()
+        return self.settled_id
 
-    async def send(self, frame):
+    def run(self, call: Callable[[int], T]) -> Callable[[], T]:
+        """``call`` with the socket pointer, noting afterwards whether the socket is closing."""
+
+        def run() -> T:
+            result = call(self.native.current())
+            self.known_closing = library.soyokaze_websocket_closing(self.native.current())
+            return result
+
+        return run
+
+    def interrupt(self, call: Callable[[int], Any]) -> None:
+        """Makes ``call`` — one of the ``_interrupt`` functions — on the socket, unless it is already freed."""
+        self.native.interrupt(call)
+
+    async def offload(self, call: Callable[[int], T], lane: Handle, interrupt: Callable[[int], Any]) -> T:
+        """Awaits a call on a worker thread, after the calls queued before it in ``lane``.
+
+        ``lane`` is :attr:`sending` or :attr:`receiving`, so calls in one
+        direction wait for each other and never for the other direction. The
+        socket itself is held, not had exclusively, so a call in each
+        direction can run at once; the library allows that. A cancelled call
+        is made to give up through ``interrupt``, which is reached through
+        :attr:`native` so it is never made on a socket already freed.
+        """
+        shared = (self.native,) if self.runtime is None else (self.native, self.runtime.native)
+        return await Handle.offload(self.run(call), exclusive=lane, shared=shared, interrupt=lambda _: self.interrupt(interrupt))
+
+    async def send(self, frame: Frame) -> None:
         """Sends one frame. The mask is set from the role."""
         payload = ffi.Library.encoded(frame.payload)
+        fin, opcode = frame.fin, int(frame.opcode)
         error = Error.out()
-        status = await offload(library.soyokaze_websocket_send, self.handle, frame.fin, int(frame.opcode), payload, len(payload), ctypes.byref(error))
+        status = await self.offload(lambda socket: library.soyokaze_websocket_send(socket, fin, opcode, payload, len(payload), ctypes.byref(error)), self.sending, library.soyokaze_websocket_interrupt_send)
         Error.raise_for(status, error)
 
-    async def receive(self):
+    async def receive(self) -> Frame:
         """Receives one frame, without reassembling or answering anything."""
         fin = ctypes.c_bool()
         opcode = ctypes.c_uint8()
         out = ffi.Buffer()
         error = Error.out()
-        status = await offload(library.soyokaze_websocket_receive, self.handle, ctypes.byref(fin), ctypes.byref(opcode), ctypes.byref(out), ctypes.byref(error))
+        status = await self.offload(lambda socket: library.soyokaze_websocket_receive(socket, ctypes.byref(fin), ctypes.byref(opcode), ctypes.byref(out), ctypes.byref(error)), self.receiving, library.soyokaze_websocket_interrupt_receive)
         Error.raise_for(status, error)
         return Frame(Opcode(opcode.value), out.take(), fin.value)
 
-    async def send_message(self, opcode, payload):
+    async def send_message(self, opcode: Optional[Opcode], payload: Union[str, bytes]) -> None:
         """Sends a whole message as one unfragmented frame.
 
         The mirror of :meth:`receive_message`, which hands back the same pair
@@ -248,34 +317,82 @@ class WebSocketConnection:
         if opcode is None:
             opcode = Opcode.TEXT if isinstance(payload, str) else Opcode.BINARY
 
-        payload = ffi.Library.encoded(payload)
+        code = int(Opcode(opcode))
+        encoded = ffi.Library.encoded(payload)
         error = Error.out()
-        status = await offload(library.soyokaze_websocket_send_message, self.handle, int(Opcode(opcode)), payload, len(payload), ctypes.byref(error))
+        status = await self.offload(lambda socket: library.soyokaze_websocket_send_message(socket, code, encoded, len(encoded), ctypes.byref(error)), self.sending, library.soyokaze_websocket_interrupt_send)
         Error.raise_for(status, error)
 
-    async def receive_message(self):
+    async def receive_message(self) -> Tuple[Opcode, bytes]:
         """Receives one whole message, reassembling fragments.
 
         A ping is answered with a pong along the way, and a close is echoed
-        back and then returned as ``(Opcode.CLOSE, payload)`` so the caller
-        knows the connection is finishing.
+        back — unless this end sent one first — and then returned as
+        ``(Opcode.CLOSE, payload)`` so the caller knows the connection is
+        finishing.
         """
         opcode = ctypes.c_uint8()
         out = ffi.Buffer()
         error = Error.out()
-        status = await offload(library.soyokaze_websocket_receive_message, self.handle, ctypes.byref(opcode), ctypes.byref(out), ctypes.byref(error))
+        status = await self.offload(lambda socket: library.soyokaze_websocket_receive_message(socket, ctypes.byref(opcode), ctypes.byref(out), ctypes.byref(error)), self.receiving, library.soyokaze_websocket_interrupt_receive)
         Error.raise_for(status, error)
         return Opcode(opcode.value), out.take()
 
-    def limits(self):
+    def limits(self) -> "WebSocketLimits":
         """The limits this connection is running under."""
-        return WebSocketLimits.taken(library.soyokaze_websocket_limits(self.handle))
+        return self.settled_limits
 
-    async def close(self, code=CloseCode.NORMAL, reason=""):
-        """Closes the connection, running the closing handshake."""
+    async def close(self, code: CloseCode = CloseCode.NORMAL, reason: str = "") -> None:
+        """Closes the connection, running the closing handshake.
+
+        The close frame goes out after the sends queued before it. A receive
+        waiting meanwhile is left to take the peer's answer, which it returns
+        as ``(Opcode.CLOSE, payload)``; one still waiting once the close is
+        done — the peer never answered — is made to give up. A pong or close
+        echo still owed the peer goes out first. Once the socket is shut down
+        — closed before, or failed because the peer broke the protocol — this
+        does nothing.
+        """
+        number = int(CloseCode(code))
         encoded = ffi.Library.encoded(reason)
-        if not await offload(library.soyokaze_websocket_close, self.handle, int(CloseCode(code)), encoded, len(encoded)):
+        try:
+            closed = await self.offload(lambda socket: library.soyokaze_websocket_close(socket, number, encoded, len(encoded)), self.sending, library.soyokaze_websocket_interrupt_send)
+        finally:
+            self.interrupt(library.soyokaze_websocket_interrupt_receive)
+        if not closed:
             raise InvalidError("the close was refused")
+
+    def finish(self) -> None:
+        """Closes the socket without awaiting, from a thread that may block.
+
+        For a server's WebSocket callback, which runs on one of the library's
+        threads once the handler is done: a call still waiting is made to
+        give up, the closing handshake is run — or finished, sending a close
+        echo still owed — unless the socket is already shut down, and the
+        socket is released.
+        """
+        if not self.native:
+            return
+
+        if self.sending.writers or self.receiving.writers:
+            self.interrupt(library.soyokaze_websocket_interrupt)
+        try:
+            self.native.reserve(False)
+        except InvalidError:
+            return
+
+        try:
+            ticket = self.sending.reserve(True)
+            try:
+                with self.sending.turn(ticket):
+                    pointer = self.native.current()
+                    library.soyokaze_websocket_close(pointer, int(CloseCode.NORMAL), b"", 0)
+                    self.known_closing = True
+            finally:
+                self.sending.settle(True)
+        finally:
+            self.native.settle(False)
+            self.native.release()
 
 class Upgrade:
     """The HTTP/1.1 ``Upgrade`` handshake.
@@ -391,6 +508,27 @@ class Handshake:
         """The response that turns a handshake away."""
         version = request.version if version is None else version
         return Message(handle=library.soyokaze_websocket_refusal(request.handle, int(version)))
+
+    @classmethod
+    def origin_allowed(cls, request: Message, allowed: Sequence[str], absent: bool = True) -> bool:
+        """Whether a handshake's ``Origin`` is one of ``allowed``, compared ignoring ASCII case.
+
+        ``absent`` decides a handshake that carries no ``Origin``, which a
+        browser always sends (RFC 6455 §4.1), so one without comes from some
+        other client; one that carries more than one is refused. A server
+        answers a handshake this refuses with :meth:`forbidden`
+        (RFC 6455 §4.2.2, §10.2).
+        """
+        encoded = [ffi.Library.encoded(origin) for origin in allowed]
+        slices = [ffi.Slice.of(origin) for origin in encoded]
+        array = (ffi.Slice * len(slices))(*slices)
+        return library.soyokaze_websocket_origin_allowed(request.handle, array, len(slices), absent)
+
+    @classmethod
+    def forbidden(cls, request: Message, version: Optional[Version] = None) -> Message:
+        """The ``403 Forbidden`` that turns away a handshake from an origin that is not allowed."""
+        version = request.version if version is None else version
+        return Message(handle=library.soyokaze_websocket_forbidden(request.handle, int(version)))
 
     @classmethod
     def token_present(cls, headers, name, token):

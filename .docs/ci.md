@@ -1,0 +1,105 @@
+# CI: conformance and benchmarks
+
+What the workflows under `.github/workflows/` run beyond `cargo test`, and why
+they are built the way they are.
+
+## Workflows
+
+| Workflow | When | What |
+|---|---|---|
+| `test.yml` | push to `main`, pull requests | tests, FFI, Python, docs, and `conformance.yml` |
+| `release.yml` | a published release | the same tests and `conformance.yml`, before anything is built or published |
+| `conformance.yml` | called by the two above; by hand | h2spec, Autobahn, interoperability |
+| `bench.yml` | push to `main`, weekly, by hand | `cargo bench` and load runs on six platforms |
+
+## Conformance (`conformance.yml`)
+
+A reusable workflow (`workflow_call`), so the pull request checks and the
+release gate run exactly the same thing.
+
+- **h2spec** (HTTP/2, HPACK) against `examples/bench_server.rs`, over TLS and
+  over h2c. Results are read from h2spec's JUnit report by
+  `.github/scripts/ci.py h2spec`, which fails on any failure *or error* (h2spec
+  records a connection that ends early as `<error>`, not `<failure>`) not
+  allowed by name. One case is allowed, and only on h2c: the plaintext port
+  also serves HTTP/1.1, so h2spec's invalid preface, which does not begin like
+  HTTP/2's, is a malformed HTTP/1.1 request there (nginx answers the same way).
+- **Autobahn testsuite** (WebSocket, `fuzzingclient`) against
+  `examples/ws_echo_server.rs`, in Docker with host networking, every case but
+  12.* and 13.* (permessage-deflate, which the crate does not implement).
+  `ci.py autobahn` fails unless every case ends OK or INFORMATIONAL, in
+  behaviour and in how it closed — NON-STRICT included, since the crate passes
+  strictly today and a regression to non-strict is worth knowing about.
+- **Interoperability**, on Linux x86_64 and macOS AArch64: curl against
+  soyokaze over HTTP/1.1, h2c, HTTP/2 and, where curl has it (Homebrew's on
+  macOS), HTTP/3, each checked against the certificate rather than with `-k`;
+  and soyokaze's client (`examples/bench_client.rs`) against nginx over
+  HTTP/1.1, HTTP/2 and HTTP/3. The second direction is the one that found the
+  QUIC dial stalling on an unanswered address (fixed with Happy Eyeballs), so
+  it stays.
+
+## Benchmarks (`bench.yml`)
+
+Six jobs: Linux, macOS and Windows, each on x86_64 and AArch64 (GitHub's
+`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15-intel`, `macos-latest`,
+`windows-latest`, `windows-11-arm`). Each runs:
+
+1. `cargo bench` with `SOYOKAZE_BENCH_FORMAT=json`, written to the job
+   summary (`ci.py bench`) and kept as an artifact.
+2. `examples/bench_server.rs` under load from `.github/scripts/load.sh`:
+   h2load and oha where installed (Linux, macOS), and this crate's own client
+   everywhere, including HTTP/3.
+3. On Linux and macOS, the same load against nginx on the same runner
+   (`.github/scripts/nginx.conf`), for a comparison measured the same way.
+
+Linux and macOS are the supported platforms. Windows is supported only in
+part, so its two jobs run with `continue-on-error` (the matrix's
+`experimental` flag) and are labelled "[partial support]": a Windows failure
+is reported on its job but does not fail the workflow, and the summary and
+artifact steps still run (`if: always()`) so whatever it measured is kept.
+
+Nothing here gates a merge. Shared runners vary run to run by more than the
+differences worth catching, so a fixed threshold would either never fire or
+fire at random; the numbers are for reading and for comparing over time. What
+does fail the job is a benchmark that panics: benchmarks exercise real code
+paths, and one breaking is a regression (it is how the QPACK benchmarks that
+still assumed a 4096-octet starting table were found).
+
+Measurement times are short by default (`SOYOKAZE_BENCH_TIME=0.2`,
+`LOAD_TIME=5`) to keep six jobs affordable; `workflow_dispatch` takes longer
+ones.
+
+## Platform notes
+
+- **Windows** is a partial port, not a supported platform: it is built and
+  benchmarked so that it does not rot, but nothing guarantees it works, and a
+  failure there does not fail CI. It has no Unix domain sockets and no
+  `SO_REUSEPORT`. The crate builds there with `Port::UDS` refusing to open (`ErrorKind::Unsupported`),
+  `libc` only a Unix dependency, and every worker of `Server::run` sharing one
+  TCP socket. A QUIC port runs on one worker there, since QUIC connection
+  state lives on the worker that owns the socket.
+  `soyokaze_raw_socket_descriptor` returns -1, a Windows socket being a 64-bit
+  handle rather than a descriptor. BoringSSL needs CMake, Perl, LLVM (for
+  bindgen) and, on x86_64, NASM; the job installs whichever the image lacks.
+- **nginx with HTTP/3** comes from the `nginx:mainline` Docker image on Linux
+  (Ubuntu's package predates QUIC support) and from Homebrew on macOS.
+- **Tools are built from source where practical**: h2spec through
+  `go install` at a pinned tag, oha through `cargo install --locked` on Linux
+  and Homebrew on macOS, rather than downloading release binaries.
+
+## Considered and not done
+
+- **One workflow for conformance and benchmarks.** Conformance has a pass or
+  fail answer and belongs in every pull request; benchmarks are expensive and
+  have none. Kept apart.
+- **Benchmarks on pull requests.** Six runners per push, and numbers that do
+  not gate anything; `main`, a weekly run and a manual trigger cover it.
+- **Autobahn on macOS.** GitHub's macOS runners have no Docker.
+- **Windows as a supported platform.** The crate's own Unix-only parts
+  (Unix sockets, the race-free socket placement in `PrivateDirectory`) have no
+  Windows counterpart yet, the FFI's descriptor accessor cannot carry a
+  Windows socket, and neither the tests nor the FFI and Python suites run
+  there. Until they do, Windows stays partial.
+- **nginx on Windows.** Its Windows build has no QUIC, and the Windows port is
+  documented by nginx as not performance-tuned, so the comparison would not
+  mean the same thing; Windows runs soyokaze's own load only.

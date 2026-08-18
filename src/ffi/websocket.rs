@@ -9,21 +9,90 @@
 //! argument: the handle carries its runtime with it, because the server-side
 //! callback runs on a thread that must not block the runtime it was born on.
 //! Opcodes and close codes cross as their wire numbers.
+//!
+//! A socket is full duplex: a send may run on one thread while a receive
+//! waits on another. Two sends, or two receives, wait for each other.
 
 use crate::ffi::errors::{ErrorHandle, Status};
-use crate::ffi::{Buffer, Slice};
-use crate::models::Role;
+use crate::ffi::{Buffer, Interrupt, Slice};
+use crate::models::{ConnectionID, Role};
 use crate::protocol::base::Transport;
-use crate::websocket::{CloseCode, Frame, Opcode, WebSocketConnection};
+use crate::websocket::{CloseCode, Frame, Opcode, WebSocketConnection, WebSocketReader, WebSocketWriter};
+
+/// A WebSocket connection over whichever transport its HTTP version left it,
+/// as the crate types it.
+pub type SocketConnection = WebSocketConnection<Box<dyn Transport>>;
+
+/// The receiving half of a [`SocketConnection`].
+pub type SocketReader = WebSocketReader<Box<dyn Transport>>;
+
+/// The sending half of a [`SocketConnection`].
+pub type SocketWriter = WebSocketWriter<Box<dyn Transport>>;
 
 /// A WebSocket connection, over whichever transport its HTTP version left it.
 ///
-/// Carries the runtime handle its blocking calls are driven on.
+/// Held split, so that a send and a receive can run on two threads at once:
+/// the reader sits behind a lock of its own, and the writer already
+/// serialises frames behind one. Every field is reached through a shared
+/// reference and is safe to share between threads, so calls running side by
+/// side never hold overlapping `&mut` — there is no `&mut WebSocket` anywhere
+/// but in [`soyokaze_websocket_free`].
+///
+/// Carries the runtime handle its blocking calls are driven on, and an
+/// [`Interrupt`] for each direction, so that giving up a receive leaves sends
+/// working and the other way round.
 pub struct WebSocket {
-    /// The connection itself.
-    pub connection: WebSocketConnection<Box<dyn Transport>>,
+    /// The receiving half, one receive at a time.
+    pub reader: tokio::sync::Mutex<SocketReader>,
+    /// The sending half, which the reader also answers pings through.
+    pub writer: SocketWriter,
+    /// The identifier of the connection this came from.
+    pub id: ConnectionID,
     /// The runtime the connection's I/O runs on.
     pub handle: tokio::runtime::Handle,
+    /// What makes a waiting receive give up.
+    pub receiving: Interrupt,
+    /// What makes a waiting send give up.
+    pub sending: Interrupt,
+}
+
+// Calls on one handle run on several threads at once through `&WebSocket`,
+// which is only sound while the whole of it is `Sync`.
+const _: fn() = || {
+    fn shared<T: Sync + Send>() {}
+    shared::<WebSocket>();
+};
+
+impl WebSocket {
+    /// A handle for `connection`, driven on `handle`, owned by the caller.
+    pub fn into_raw(connection: SocketConnection, handle: tokio::runtime::Handle) -> *mut WebSocket {
+        let id = connection.id();
+        let (reader, writer) = connection.split();
+
+        Box::into_raw(Box::new(WebSocket {
+            reader: tokio::sync::Mutex::new(reader),
+            writer,
+            id,
+            handle,
+            receiving: Interrupt::new(),
+            sending: Interrupt::new(),
+        }))
+    }
+
+    /// The socket, or `None` for a null handle.
+    ///
+    /// # Safety
+    ///
+    /// `socket` must either be null or be a handle that has not been freed.
+    pub unsafe fn get<'a>(socket: *const WebSocket) -> Option<&'a WebSocket> {
+        unsafe { socket.as_ref() }
+    }
+
+    /// Runs `work` on the socket's runtime, giving up when `interrupt` is
+    /// raised.
+    pub fn block_on<T>(&self, interrupt: &Interrupt, work: impl std::future::Future<Output = Result<T, crate::errors::Error>>) -> Result<T, crate::errors::Error> {
+        self.handle.block_on(interrupt.guard(work))
+    }
 }
 
 /// Releases a [`WebSocket`], dropping the transport as it stands.
@@ -33,7 +102,8 @@ pub struct WebSocket {
 ///
 /// # Safety
 ///
-/// `socket` must be a handle the caller owns and has not freed.
+/// `socket` must be a handle the caller owns and has not freed, with no other
+/// call on it running.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_websocket_free(socket: *mut WebSocket) {
     if !socket.is_null() {
@@ -52,20 +122,22 @@ pub unsafe extern "C" fn soyokaze_websocket_free(socket: *mut WebSocket) {
 /// `socket` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_websocket_role(socket: *const WebSocket) -> u32 {
-    match unsafe { socket.as_ref() } {
-        Some(socket) => Role::build(socket.connection.role()),
+    match unsafe { WebSocket::get(socket) } {
+        Some(socket) => Role::build(socket.writer.role()),
         None => Role::build(Role::UserAgent),
     }
 }
 
-/// Whether the closing handshake has begun.
+/// Whether the closing handshake has begun, from either end.
+///
+/// Safe to ask while a send or receive is running on another thread.
 ///
 /// # Safety
 ///
 /// As [`soyokaze_websocket_role`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_websocket_closing(socket: *const WebSocket) -> bool {
-    unsafe { socket.as_ref() }.is_some_and(|socket| socket.connection.closing())
+    unsafe { WebSocket::get(socket) }.is_some_and(|socket| socket.writer.closing())
 }
 
 /// The identifier of the connection this came from, owned by the caller.
@@ -75,8 +147,8 @@ pub unsafe extern "C" fn soyokaze_websocket_closing(socket: *const WebSocket) ->
 /// As [`soyokaze_websocket_role`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_websocket_id(socket: *const WebSocket) -> Buffer {
-    match unsafe { socket.as_ref() } {
-        Some(socket) => Buffer::new(socket.connection.id().0.to_vec()),
+    match unsafe { WebSocket::get(socket) } {
+        Some(socket) => Buffer::new(socket.id.0.to_vec()),
         None => Buffer::EMPTY,
     }
 }
@@ -85,7 +157,8 @@ pub unsafe extern "C" fn soyokaze_websocket_id(socket: *const WebSocket) -> Buff
 ///
 /// `opcode` is the wire number: `0x0` continuation, `0x1` text, `0x2` binary,
 /// `0x8` close, `0x9` ping, `0xa` pong. The mask is set from the role, so the
-/// caller never supplies one.
+/// caller never supplies one. May run while a receive waits on another
+/// thread; a second send waits for this one, so frames never interleave.
 ///
 /// # Safety
 ///
@@ -93,7 +166,7 @@ pub unsafe extern "C" fn soyokaze_websocket_id(socket: *const WebSocket) -> Buff
 /// either be null or point to `payload_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_websocket_send(socket: *mut WebSocket, fin: bool, opcode: u8, payload: *const u8, payload_len: usize, error: *mut *mut ErrorHandle) -> Status {
-    let Some(socket) = (unsafe { socket.as_mut() }) else {
+    let Some(socket) = (unsafe { WebSocket::get(socket) }) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
@@ -104,7 +177,7 @@ pub unsafe extern "C" fn soyokaze_websocket_send(socket: *mut WebSocket, fin: bo
     let payload = unsafe { Slice::borrow(payload, payload_len) }.unwrap_or_default().to_vec();
     let frame = Frame { fin, opcode, mask: None, payload: payload.into() };
 
-    match socket.handle.clone().block_on(socket.connection.send(frame)) {
+    match socket.block_on(&socket.sending, socket.writer.send(frame)) {
         Ok(()) => Status::Ok,
         Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
     }
@@ -114,7 +187,8 @@ pub unsafe extern "C" fn soyokaze_websocket_send(socket: *mut WebSocket, fin: bo
 ///
 /// Writes the frame's payload through `out`, its opcode through `opcode`, and
 /// whether it ends its message through `fin`; `opcode` and `fin` may each be
-/// null when the caller does not care.
+/// null when the caller does not care. May run while a send runs on another
+/// thread; a second receive waits for this one.
 ///
 /// # Safety
 ///
@@ -122,7 +196,7 @@ pub unsafe extern "C" fn soyokaze_websocket_send(socket: *mut WebSocket, fin: bo
 /// and `fin` and `opcode` must each either be null or be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_websocket_receive(socket: *mut WebSocket, fin: *mut bool, opcode: *mut u8, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status {
-    let Some(socket) = (unsafe { socket.as_mut() }) else {
+    let Some(socket) = (unsafe { WebSocket::get(socket) }) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
@@ -130,7 +204,7 @@ pub unsafe extern "C" fn soyokaze_websocket_receive(socket: *mut WebSocket, fin:
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
 
-    match socket.handle.clone().block_on(socket.connection.receive()) {
+    match socket.block_on(&socket.receiving, async { socket.reader.lock().await.receive().await }) {
         Ok(frame) => {
             if !fin.is_null() {
                 unsafe { *fin = frame.fin };
@@ -158,15 +232,16 @@ pub unsafe extern "C" fn soyokaze_websocket_send_message(socket: *mut WebSocket,
 /// Receives one whole message, reassembling fragments.
 ///
 /// Control frames are dealt with along the way: a ping is answered with a
-/// pong, and a close is echoed back and then returned with an opcode of
-/// `0x8`, so the caller knows the connection is finishing.
+/// pong, and a close is echoed back — unless this end sent one first — and
+/// then returned with an opcode of `0x8`, so the caller knows the connection
+/// is finishing.
 ///
 /// # Safety
 ///
 /// As [`soyokaze_websocket_receive`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_websocket_receive_message(socket: *mut WebSocket, opcode: *mut u8, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status {
-    let Some(socket) = (unsafe { socket.as_mut() }) else {
+    let Some(socket) = (unsafe { WebSocket::get(socket) }) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
@@ -174,7 +249,7 @@ pub unsafe extern "C" fn soyokaze_websocket_receive_message(socket: *mut WebSock
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
 
-    match socket.handle.clone().block_on(socket.connection.receive_message()) {
+    match socket.block_on(&socket.receiving, async { socket.reader.lock().await.receive_message().await }) {
         Ok((received, payload)) => {
             if !opcode.is_null() {
                 unsafe { *opcode = received.code() };
@@ -192,13 +267,22 @@ pub unsafe extern "C" fn soyokaze_websocket_receive_message(socket: *mut WebSock
 /// 1002, 1003, 1007, 1008, 1009, 1010 or 1011 — and any other number is
 /// refused. The handle is left to be freed with [`soyokaze_websocket_free`].
 ///
+/// Does nothing once the socket has been shut down — by an earlier close, or
+/// because the peer broke the protocol and the library failed the
+/// connection with the close code that names the fault.
+///
+/// Sends the close frame once any send in flight has finished, then waits —
+/// for no longer than the linger timeout in all — for the peer's answer. A
+/// receive running on another thread meanwhile is left to take that answer,
+/// and returns it with an opcode of `0x8`; otherwise this reads it itself.
+///
 /// # Safety
 ///
 /// `socket` must be a handle that has not been freed, and `reason` must
 /// either be null or point to `reason_len` readable octets of UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_websocket_close(socket: *mut WebSocket, code: u16, reason: *const u8, reason_len: usize) -> bool {
-    let Some(socket) = (unsafe { socket.as_mut() }) else {
+    let Some(socket) = (unsafe { WebSocket::get(socket) }) else {
         return false;
     };
 
@@ -207,9 +291,132 @@ pub unsafe extern "C" fn soyokaze_websocket_close(socket: *mut WebSocket, code: 
     };
 
     let reason = unsafe { Slice::borrow_text(reason, reason_len) }.unwrap_or_default();
-    socket.handle.clone().block_on(socket.connection.close(code, reason));
+    socket.handle.block_on(async {
+        if socket.writer.close_state().shut_down() {
+            return;
+        }
+
+        if socket.writer.send_close(code, reason).await.is_ok() {
+            let linger = socket.writer.limits().linger();
+            let _ = tokio::time::timeout(linger, async { socket.reader.lock().await.linger().await }).await;
+        }
+
+        socket.writer.shutdown().await;
+    });
     true
 }
+
+/// Makes every call waiting on the socket give up, in both directions.
+///
+/// As [`soyokaze_websocket_interrupt_send`] and
+/// [`soyokaze_websocket_interrupt_receive`] together.
+///
+/// # Safety
+///
+/// `socket` must either be null or be a handle that has not been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_websocket_interrupt(socket: *const WebSocket) {
+    if let Some(socket) = unsafe { WebSocket::get(socket) } {
+        socket.sending.raise();
+        socket.receiving.raise();
+    }
+}
+
+/// Makes a send waiting on the socket give up.
+///
+/// May be made from any thread while other calls on the socket run. The send
+/// that is waiting returns [`Status::Closed`], and so does every send made
+/// afterwards. A send given up part-way through a frame leaves the rest of
+/// that frame to go out first, ahead of anything else, so the peer never
+/// reads half a frame: [`soyokaze_websocket_close`] finishes it and then runs
+/// the closing handshake. Receives carry on, and their pongs and close echo
+/// still go out.
+///
+/// Interrupting frees nothing: the handle must still not be freed until the
+/// interrupted call has returned.
+///
+/// # Safety
+///
+/// As [`soyokaze_websocket_interrupt`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_websocket_interrupt_send(socket: *const WebSocket) {
+    if let Some(socket) = unsafe { WebSocket::get(socket) } {
+        socket.sending.raise();
+    }
+}
+
+/// Makes a receive waiting on the socket give up.
+///
+/// May be made from any thread while other calls on the socket run. The
+/// receive that is waiting returns [`Status::Closed`], and so does every
+/// receive made afterwards; sends carry on, and
+/// [`soyokaze_websocket_close`] still runs the closing handshake. A pong or
+/// close echo the receive owed and was cut off while sending is not lost: it
+/// is finished, or sent, ahead of the next send or close.
+///
+/// Interrupting frees nothing: the handle must still not be freed until the
+/// interrupted call has returned.
+///
+/// # Safety
+///
+/// As [`soyokaze_websocket_interrupt`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_websocket_interrupt_receive(socket: *const WebSocket) {
+    if let Some(socket) = unsafe { WebSocket::get(socket) } {
+        socket.receiving.raise();
+    }
+}
+
+/// Whether a handshake's `Origin` is one of `origins`, compared ignoring
+/// ASCII case.
+///
+/// `absent` decides a handshake that carries no `Origin`; one that carries
+/// more than one is refused. A server answers a handshake this refuses with
+/// a `403` (RFC 6455 §4.2.2, §10.2). Returns false when the arguments are not
+/// usable.
+///
+/// # Safety
+///
+/// `request` must either be null or be a handle that has not been freed, and
+/// `origins` must either be null with `origin_count` zero or point to
+/// `origin_count` readable slices whose own pointers are valid UTF-8 text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_websocket_origin_allowed(request: *const crate::models::Message, origins: *const Slice, origin_count: usize, absent: bool) -> bool {
+    let Some(request) = (unsafe { request.as_ref() }) else {
+        return false;
+    };
+
+    if origins.is_null() && origin_count > 0 {
+        return false;
+    }
+
+    let mut allowed = Vec::with_capacity(origin_count);
+    for index in 0..origin_count {
+        let slice = unsafe { *origins.add(index) };
+        let Some(origin) = (unsafe { Slice::borrow_text(slice.data, slice.len) }) else {
+            return false;
+        };
+        allowed.push(origin);
+    }
+
+    crate::websocket::Handshake::origin_allowed(request, &allowed, absent)
+}
+
+/// The `403 Forbidden` that turns away a handshake from an origin that is not
+/// allowed.
+///
+/// # Safety
+///
+/// `request` must either be null or be a handle that has not been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_websocket_forbidden(request: *const crate::models::Message, version: i32) -> *mut crate::models::Message {
+    let Some(request) = (unsafe { request.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+
+    Box::into_raw(Box::new(crate::websocket::Handshake::forbidden(request, crate::models::Version::of(version))))
+}
+
 
 /// The fixed string a `Sec-WebSocket-Accept` is derived with, borrowed from
 /// the library.
@@ -673,9 +880,10 @@ pub unsafe extern "C" fn soyokaze_websocket_token_present(headers: *const crate:
 
 /// What one WebSocket connection may spend on the peer's behalf.
 ///
-/// The C half of [`WebSocketLimits`], field for field. Derived from a
-/// [`Limits`] when a connection is built, so a caller sets these through that
-/// rather than here.
+/// The C half of [`WebSocketLimits`], field for field but for its
+/// `origins`, which a C server checks itself with
+/// [`soyokaze_websocket_origin_allowed`]. Derived from a [`Limits`] when a
+/// connection is built, so a caller sets these through that rather than here.
 ///
 /// [`WebSocketLimits`]: crate::websocket::WebSocketLimits
 /// [`Limits`]: crate::ffi::models::Limits
@@ -685,7 +893,7 @@ pub struct WebSocketLimits {
     /// How large one reassembled message may grow.
     pub max_message_size: u64,
     /// How many fragments one message may arrive in.
-    pub ws_max_fragments: u16,
+    pub ws_max_fragments: u32,
     /// How long to wait for the peer's close frame after sending one.
     pub ws_linger_timeout: f64,
     /// How long one read may take.
@@ -738,8 +946,8 @@ pub unsafe extern "C" fn soyokaze_websocket_limits_of(limits: *const crate::ffi:
 /// `socket` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_websocket_limits(socket: *const WebSocket) -> WebSocketLimits {
-    match unsafe { socket.as_ref() } {
-        Some(socket) => WebSocketLimits::build(&socket.connection.limits()),
+    match unsafe { WebSocket::get(socket) } {
+        Some(socket) => WebSocketLimits::build(&socket.writer.limits()),
         None => WebSocketLimits::build(&crate::websocket::WebSocketLimits::default()),
     }
 }

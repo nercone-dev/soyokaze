@@ -10,11 +10,15 @@ differs from QPACK here.
 """
 
 import ctypes
+from typing import Iterable, List
 
 from .. import ffi
 from ..errors import Error
 from ..ffi import library
 from .fields import Fields, HeaderField, StaticIndex
+
+# Declared here rather than in ``ffi.py`` only because this change was
+# confined to the helpers.
 
 class StaticTable:
     """The fixed table both ends already agree on."""
@@ -149,6 +153,19 @@ class Encoder:
         array, slices = Fields.argument(headers)
         return library.soyokaze_hpack_encode(self.handle, array, len(array)).take()
 
+    def encode_fields(self, fields: Iterable[HeaderField]) -> bytes:
+        """Encodes one field section of :class:`HeaderField` values as a block.
+
+        A field marked ``never_indexed`` goes out as a literal never indexed
+        (RFC 7541 §6.2.3), so a section from :meth:`Decoder.decode_fields` is
+        forwarded the way it arrived.
+        """
+        handle = Fields.handle(fields)
+        try:
+            return library.soyokaze_hpack_encode_fields(self.handle, handle).take()
+        finally:
+            library.soyokaze_fields_free(handle)
+
     def encode_field(self, field):
         """Encodes one field onto the end of a block."""
         name, value = ffi.Library.encoded(field.name), ffi.Library.encoded(field.value)
@@ -194,3 +211,12 @@ class Decoder:
         block = ffi.Library.encoded(block)
         Error.raise_for(library.soyokaze_hpack_decode(self.handle, block, len(block), ctypes.byref(out), ctypes.byref(error)), error)
         return Fields.taken(out)
+
+    def decode_fields(self, block: bytes) -> List[HeaderField]:
+        """Decodes one block into :class:`HeaderField` values, each marked
+        ``never_indexed`` when it arrived as a literal never indexed."""
+        out = ctypes.c_void_p()
+        error = Error.out()
+        block = ffi.Library.encoded(block)
+        Error.raise_for(library.soyokaze_hpack_decode(self.handle, block, len(block), ctypes.byref(out), ctypes.byref(error)), error)
+        return Fields.taken_fields(out)

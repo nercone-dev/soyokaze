@@ -101,9 +101,11 @@ fn contexts(certificate: &Certificate) {
 
     group.time("client (three versions, one root)", || black_box(&config).client(&roots, versions));
     group.time("client (three versions, platform roots)", || black_box(&config).client(&[], versions));
-    group.time("server (three versions)", || black_box(&config).server(&identity, versions, None));
-    group.time("quic_client (one root)", || black_box(&config).quic_client(&roots));
-    group.time("quic_server", || black_box(&config).quic_server(&identity, None));
+    group.time("server (three versions)", || black_box(&config).server(&identity, versions, None, None));
+    let store = soyokaze::tls::TLSConfig::trust_store(&roots).expect("the root parses");
+    group.time("trust_store (one root)", || soyokaze::tls::TLSConfig::trust_store(black_box(&roots)));
+    group.time("quic_client (shared store)", || black_box(&config).quic_client(&store));
+    group.time("quic_server", || black_box(&config).quic_server(&identity, None, None));
 
     let tuned = TLSConfig {
         ciphers: Some("ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256".to_owned()),
@@ -113,7 +115,7 @@ fn contexts(certificate: &Certificate) {
     };
 
     group.time("client (a restricted suite and group list)", || black_box(&tuned).client(&roots, versions));
-    group.time("server (certificate compression on)", || black_box(&tuned).server(&identity, versions, None));
+    group.time("server (certificate compression on)", || black_box(&tuned).server(&identity, versions, None, None));
 
     for version in Fixtures::VERSIONS {
         group.time(&format!("client (one version, {version})"), || black_box(&config).client(&roots, std::slice::from_ref(version)));
@@ -145,8 +147,8 @@ fn ech(certificate: &Certificate) {
 
     let config = TLSConfig::default();
     let identity = certificate.identity();
-    group.time("a server context with ECH installed", || black_box(&config).server(&identity, Fixtures::VERSIONS, Some(&keys)));
-    group.time("a QUIC server context with ECH installed", || black_box(&config).quic_server(&identity, Some(&keys)));
+    group.time("a server context with ECH installed", || black_box(&config).server(&identity, Fixtures::VERSIONS, Some(&keys), None));
+    group.time("a QUIC server context with ECH installed", || black_box(&config).quic_server(&identity, Some(&keys), None));
 }
 
 /// A published `ECHConfigList` carrying this many configs.

@@ -716,3 +716,176 @@ fn a_pseudo_header_is_a_name_beginning_with_a_colon() {
     assert!(!Fields::pseudo("method"));
     assert!(!Fields::pseudo("m:ethod"));
 }
+
+#[test]
+fn an_hsts_max_age_too_large_to_represent_is_clamped_not_dropped() {
+    let store = HSTSStore::new();
+    let now = std::time::Instant::now();
+
+    store.learn("example.test", "max-age=9223372036854775807", true, now);
+    assert!(store.secure("example.test", now), "a huge max-age must still protect the host");
+
+    store.learn("other.test", "max-age=99999999999999999999999999", true, now);
+    assert!(store.secure("other.test", now));
+}
+
+#[test]
+fn a_full_hsts_store_evicts_from_the_crowded_domain_first() {
+    let store = HSTSStore::new().with_limits(soyokaze::HSTSLimits { max_hsts_entries: 8 });
+    let now = std::time::Instant::now();
+
+    store.learn("bank.test", "max-age=60", true, now);
+    for index in 0..32 {
+        store.learn(&format!("x{index}.evil.test"), "max-age=31536000", true, now);
+    }
+
+    assert!(store.secure("bank.test", now), "one party's subdomains must not push out another host's policy");
+}
+
+#[test]
+fn hsts_refuses_a_repeated_directive() {
+    // RFC 6797 §6.1: each directive appears at most once.
+    assert_eq!(HSTSPolicy::parse("max-age=1; max-age=2"), None);
+    assert_eq!(HSTSPolicy::parse("max-age=1; includeSubDomains; INCLUDESUBDOMAINS"), None);
+}
+
+#[test]
+fn gzip_decoding_reads_every_member_and_refuses_trailing_garbage() {
+    use soyokaze::helpers::compression::Compression;
+
+    // RFC 1952 §2.2: a gzip file is a series of members.
+    let mut both = Compression::Gzip.encode(b"AAAA").expect("encoding failed").to_vec();
+    both.extend_from_slice(&Compression::Gzip.encode(b"BBBB").expect("encoding failed"));
+    assert_eq!(Compression::Gzip.decode(&both, 1 << 20).ok().as_deref(), Some(&b"AAAABBBB"[..]));
+
+    let mut junk = Compression::Gzip.encode(b"AAAA").expect("encoding failed").to_vec();
+    junk.extend_from_slice(b"junk");
+    assert!(Compression::Gzip.decode(&junk, 1 << 20).is_err());
+}
+
+#[test]
+fn deflate_decoding_reads_zlib_and_raw_streams() {
+    use soyokaze::helpers::compression::Compression;
+    use std::io::Write;
+
+    let zlib = Compression::Deflate.encode(b"hello").expect("encoding failed");
+    assert_eq!(Compression::Deflate.decode(&zlib, 1 << 20).ok().as_deref(), Some(&b"hello"[..]));
+
+    let mut raw = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    raw.write_all(b"hello").expect("writing failed");
+    let raw = raw.finish().expect("finishing failed");
+    assert_eq!(Compression::Deflate.decode(&raw, 1 << 20).ok().as_deref(), Some(&b"hello"[..]));
+}
+
+#[test]
+fn zstd_decoding_refuses_a_window_over_eight_mebibytes() {
+    use soyokaze::helpers::compression::Compression;
+
+    // RFC 9659 §3: a zstd content coding window is at most 8 MB.
+    let large = zstd::bulk::Compressor::new(19)
+        .and_then(|mut compressor| {
+            compressor.set_parameter(zstd::stream::raw::CParameter::WindowLog(27))?;
+            compressor.set_parameter(zstd::stream::raw::CParameter::ContentSizeFlag(false))?;
+            compressor.compress(&vec![7u8; 1 << 25])
+        })
+        .expect("encoding failed");
+    assert!(Compression::Zstd.decode(&large, 1 << 26).is_err());
+
+    let small = Compression::Zstd.encode(b"hello").expect("encoding failed");
+    assert_eq!(Compression::Zstd.decode(&small, 1 << 20).ok().as_deref(), Some(&b"hello"[..]));
+}
+
+/// Unicode 15 §3.9, "U+FFFD Substitution of Maximal Subparts", Table 3-8: each
+/// maximal subpart of an ill-formed sequence becomes one U+FFFD.
+#[test]
+fn lossy_text_substitutes_each_maximal_subpart() {
+    use soyokaze::helpers::text::Text;
+
+    let octets = [0x61, 0xf1, 0x80, 0x80, 0xe1, 0x80, 0xc2, 0x62, 0x80, 0x63, 0x80, 0xbf, 0x64];
+    assert_eq!(Text::from_utf8_lossy(&octets).as_str(), "a\u{FFFD}\u{FFFD}\u{FFFD}b\u{FFFD}c\u{FFFD}\u{FFFD}d");
+}
+
+/// Lossy decoding agrees with the standard library's, which follows the same
+/// substitution practice, across short and long inputs, inline and heap
+/// results, and invalid octets at the start, middle and end.
+#[test]
+fn lossy_text_agrees_with_the_standard_library() {
+    use soyokaze::helpers::text::{Text, INLINE};
+
+    let pieces: [&[u8]; 8] = [b"a", "\u{e9}".as_bytes(), "\u{1F600}".as_bytes(), &[0xff], &[0xe2, 0x82], &[0xc0, 0xaf], &[0xed, 0xa0, 0x80], &[0xf4, 0x90, 0x80, 0x80]];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+
+    for length in 0..(INLINE * 3) {
+        for _ in 0..8 {
+            let mut octets = Vec::new();
+            while octets.len() < length {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                octets.extend_from_slice(pieces[(state % pieces.len() as u64) as usize]);
+            }
+
+            let expected = String::from_utf8_lossy(&octets);
+            let text = Text::from_utf8_lossy(&octets);
+            assert_eq!(text.as_str(), expected, "{octets:02x?}");
+            assert_eq!(text.is_inline(), expected.len() <= INLINE, "{octets:02x?}");
+        }
+    }
+}
+
+/// A caller's claim about the valid prefix is not trusted past what is true.
+#[test]
+fn lossy_text_after_an_overstated_prefix_stays_utf8() {
+    use soyokaze::helpers::text::Text;
+
+    let octets = [b'a', 0xff, b'b'];
+    for valid in 0..=octets.len() + 1 {
+        assert_eq!(Text::from_utf8_lossy_after(&octets, valid).as_str(), "a\u{FFFD}b", "valid = {valid}");
+    }
+}
+
+
+/// RFC 9110 §6.5.1 names the kinds of field that "cannot be processed outside
+/// the header section": framing, routing, authentication, request modifiers,
+/// response controls and content format. One or more of each is forbidden in
+/// a trailer section; fields defined for trailers are not.
+#[test]
+fn trailers_may_not_carry_fields_needed_before_the_content() {
+    let forbidden = [
+        ("framing", "content-length"),
+        ("framing", "transfer-encoding"),
+        ("framing", "trailer"),
+        ("routing", "host"),
+        ("authentication", "authorization"),
+        ("authentication", "proxy-authorization"),
+        ("authentication", "www-authenticate"),
+        ("authentication", "cookie"),
+        ("authentication", "set-cookie"),
+        ("request modifier", "expect"),
+        ("request modifier", "te"),
+        ("request modifier", "max-forwards"),
+        ("request modifier", "range"),
+        ("request modifier", "if-match"),
+        ("request modifier", "if-none-match"),
+        ("request modifier", "if-modified-since"),
+        ("request modifier", "if-unmodified-since"),
+        ("request modifier", "if-range"),
+        ("response control", "cache-control"),
+        ("response control", "expires"),
+        ("response control", "location"),
+        ("response control", "vary"),
+        ("content format", "content-encoding"),
+        ("content format", "content-type"),
+        ("content format", "content-range"),
+    ];
+
+    for (kind, name) in forbidden {
+        assert!(Fields::forbidden_trailer(name), "{name:?} ({kind}) was allowed in a trailer section");
+    }
+
+    // RFC 9530 §2 and §3 define Content-Digest and Repr-Digest for trailers;
+    // Server-Timing and gRPC's status fields are sent there in practice.
+    for name in ["content-digest", "repr-digest", "server-timing", "grpc-status", "grpc-message", "x-checksum"] {
+        assert!(!Fields::forbidden_trailer(name), "{name:?} is meant for trailers but was refused");
+    }
+}

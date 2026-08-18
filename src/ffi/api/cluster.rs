@@ -8,6 +8,28 @@
 //! [`Cluster`]: crate::api::cluster::Cluster
 
 pub use crate::api::cluster::Cluster;
+use crate::ffi::api::server::CallbackCount;
+
+/// A cluster as `soyokaze_server_run` hands it out: the core [`Cluster`] and
+/// the count of its callbacks.
+pub struct CountedCluster {
+    /// The workers.
+    pub cluster: Cluster,
+    /// How many of their callbacks are queued or running.
+    pub callbacks: std::sync::Arc<CallbackCount>,
+}
+
+/// A reference to the count of `cluster`'s callbacks, which stays valid after
+/// the cluster is closed. Freed with `soyokaze_callback_count_free`; null
+/// when `cluster` is.
+///
+/// # Safety
+///
+/// `cluster` must either be null or be a handle that has not been closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_cluster_callbacks(cluster: *const CountedCluster) -> *const CallbackCount {
+    unsafe { cluster.as_ref() }.map_or(std::ptr::null(), |cluster| CallbackCount::into_raw(&cluster.callbacks))
+}
 
 /// How many cores the machine reports, which is how many workers a cluster
 /// takes when it is not told otherwise.
@@ -24,8 +46,8 @@ pub extern "C" fn soyokaze_cores() -> u32 {
 ///
 /// `cluster` must either be null or be a handle that has not been closed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_workers(cluster: *const Cluster) -> u32 {
-    unsafe { cluster.as_ref() }.map_or(0, |cluster| cluster.workers() as u32)
+pub unsafe extern "C" fn soyokaze_cluster_workers(cluster: *const CountedCluster) -> u32 {
+    unsafe { cluster.as_ref() }.map_or(0, |cluster| cluster.cluster.workers() as u32)
 }
 
 /// How many addresses the cluster is listening on.
@@ -34,8 +56,8 @@ pub unsafe extern "C" fn soyokaze_cluster_workers(cluster: *const Cluster) -> u3
 ///
 /// As [`soyokaze_cluster_workers`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_address_count(cluster: *const Cluster) -> usize {
-    unsafe { cluster.as_ref() }.map_or(0, |cluster| cluster.addresses().len())
+pub unsafe extern "C" fn soyokaze_cluster_address_count(cluster: *const CountedCluster) -> usize {
+    unsafe { cluster.as_ref() }.map_or(0, |cluster| cluster.cluster.addresses().len())
 }
 
 /// The port of the first address, or zero when there is none.
@@ -47,8 +69,8 @@ pub unsafe extern "C" fn soyokaze_cluster_address_count(cluster: *const Cluster)
 ///
 /// As [`soyokaze_cluster_workers`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_port(cluster: *const Cluster) -> u16 {
-    unsafe { cluster.as_ref() }.and_then(|cluster| cluster.address()).map_or(0, |address| address.port())
+pub unsafe extern "C" fn soyokaze_cluster_port(cluster: *const CountedCluster) -> u16 {
+    unsafe { cluster.as_ref() }.and_then(|cluster| cluster.cluster.address()).map_or(0, |address| address.port())
 }
 
 /// The port of the address at `index`, or zero past the end.
@@ -57,8 +79,8 @@ pub unsafe extern "C" fn soyokaze_cluster_port(cluster: *const Cluster) -> u16 {
 ///
 /// As [`soyokaze_cluster_workers`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_port_at(cluster: *const Cluster, index: usize) -> u16 {
-    unsafe { cluster.as_ref() }.and_then(|cluster| cluster.addresses().get(index)).map_or(0, |address| address.port())
+pub unsafe extern "C" fn soyokaze_cluster_port_at(cluster: *const CountedCluster, index: usize) -> u16 {
+    unsafe { cluster.as_ref() }.and_then(|cluster| cluster.cluster.addresses().get(index)).map_or(0, |address| address.port())
 }
 
 /// The address at `index` as text, owned by the caller.
@@ -69,8 +91,8 @@ pub unsafe extern "C" fn soyokaze_cluster_port_at(cluster: *const Cluster, index
 ///
 /// As [`soyokaze_cluster_workers`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_address_at(cluster: *const Cluster, index: usize) -> crate::ffi::Buffer {
-    match unsafe { cluster.as_ref() }.and_then(|cluster| cluster.addresses().get(index)) {
+pub unsafe extern "C" fn soyokaze_cluster_address_at(cluster: *const CountedCluster, index: usize) -> crate::ffi::Buffer {
+    match unsafe { cluster.as_ref() }.and_then(|cluster| cluster.cluster.addresses().get(index)) {
         Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
         None => crate::ffi::Buffer::EMPTY,
     }
@@ -86,10 +108,10 @@ pub unsafe extern "C" fn soyokaze_cluster_address_at(cluster: *const Cluster, in
 ///
 /// `cluster` must come from `soyokaze_server_run` and not have been closed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_close(cluster: *mut Cluster, timeout: f64) {
+pub unsafe extern "C" fn soyokaze_cluster_close(cluster: *mut CountedCluster, timeout: f64) {
     if cluster.is_null() {
         return;
     }
 
-    unsafe { Box::from_raw(cluster) }.close((timeout >= 0.0).then_some(timeout));
+    unsafe { Box::from_raw(cluster) }.cluster.close((timeout >= 0.0).then_some(timeout));
 }

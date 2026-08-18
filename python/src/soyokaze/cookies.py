@@ -8,11 +8,16 @@ the crate's ``headers`` module.
 
 import ctypes
 import enum
+import os
+from typing import Union
 
 from . import ffi
 from .models import Limits
 from .errors import Error, InvalidError
 from .ffi import library
+
+# Declared here rather than in ``ffi.py`` beside the other jar calls only
+# because this change was confined to this module.
 
 class SameSite(enum.IntEnum):
     """The ``SameSite`` attribute of a cookie, as the C ABI numbers it."""
@@ -341,3 +346,28 @@ class CookieJar:
     def prune(self):
         """Drops every cookie that has expired."""
         library.soyokaze_cookiejar_prune(self.handle)
+
+    def set_public_suffixes(self, text: Union[str, bytes]) -> None:
+        """Refuses ``Domain`` attributes the given Public Suffix List names.
+
+        ``text`` is the list in its own format (https://publicsuffix.org/list/).
+        No list is bundled: supply and refresh your own copy. A cookie whose
+        ``Domain`` is a public suffix is ignored, unless it is the host that
+        set it, which then gets a host-only cookie (RFC 6265 §5.3 step 5).
+        Cookies already stored are kept. Without a list, only a single label
+        (``com``) counts as a public suffix.
+        """
+        octets = ffi.Library.encoded(text)
+        if not library.soyokaze_cookiejar_set_public_suffixes(self.handle, octets, len(octets)):
+            raise InvalidError("the list is not UTF-8")
+
+    def load_public_suffixes(self, path: Union[str, "os.PathLike[str]"]) -> None:
+        """:meth:`set_public_suffixes` with the list read from a file."""
+        with open(path, "rb") as file:
+            self.set_public_suffixes(file.read())
+
+    def is_public_suffix(self, domain: str) -> bool:
+        """Whether the jar takes ``domain`` (lowercase, no dots around it)
+        for a public suffix."""
+        octets = ffi.Library.encoded(domain)
+        return library.soyokaze_cookiejar_is_public_suffix(self.handle, octets, len(octets))

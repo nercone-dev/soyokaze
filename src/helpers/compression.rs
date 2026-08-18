@@ -205,6 +205,20 @@ impl Compression {
         }
     }
 
+    /// The largest zstd window a decoder accepts, as a power of two: 2^23,
+    /// the 8 MiB RFC 9659 §3 sets for the `zstd` content coding.
+    pub const ZSTD_WINDOW_LOG: u32 = 23;
+
+    /// Whether `input` opens with a zlib header (RFC 1950 §2.2): compression
+    /// method 8, a window of at most 32 KiB, and a check value that makes the
+    /// first two octets a multiple of 31.
+    pub fn zlib_header(input: &[u8]) -> bool {
+        match input {
+            [cmf, flg, ..] => cmf & 0x0f == 8 && cmf >> 4 <= 7 && (u16::from(*cmf) << 8 | u16::from(*flg)) % 31 == 0,
+            _ => false,
+        }
+    }
+
     /// Encodes `input` in this coding.
     ///
     /// # Errors
@@ -255,16 +269,30 @@ impl Compression {
     ///
     /// As [`Compression::decode_into`].
     pub fn decode(&self, input: &[u8], max: u64) -> Result<Bytes, Error> {
-        let mut out = Vec::new();
+        // Start at a few times the coded size, bounded by `max` and by
+        // `BUFFER`, so a typical body skips most of the doubling reallocations
+        // without letting a small input reserve much on its own say-so.
+        let mut out = Vec::with_capacity(input.len().saturating_mul(4).min(usize::try_from(max).unwrap_or(usize::MAX)).min(Self::BUFFER));
         self.decode_into(input, max, &mut out)?;
         Ok(Bytes::from(out))
     }
 
     /// [`Compression::decode`], appending to a buffer the caller owns.
     ///
-    /// A `deflate` body is tried as zlib first and then as raw deflate: RFC
-    /// 9110 §8.4.1.2 names zlib, but enough deployed senders write the raw
-    /// stream that refusing it would turn a readable body into an error.
+    /// A `deflate` body is read as zlib when it opens with a zlib header and
+    /// as raw deflate otherwise: RFC 9110 §8.4.1.2 names zlib, but enough
+    /// deployed senders write the raw stream that refusing it would turn a
+    /// readable body into an error. Choosing by the header, rather than
+    /// retrying after a zlib failure, decodes each body once.
+    ///
+    /// A `gzip` body may hold several members, which RFC 1952 §2.2 defines a
+    /// gzip file as; all of them are decoded, and octets after the last that
+    /// do not start another member are an error rather than silently dropped.
+    ///
+    /// A `zstd` body may not ask for a window larger than
+    /// [`Compression::ZSTD_WINDOW_LOG`] allows, as RFC 9659 §3 lets a decoder
+    /// insist; without that, one frame header could make the decoder reserve
+    /// up to 128 MiB before producing anything.
     ///
     /// # Errors
     ///
@@ -274,16 +302,19 @@ impl Compression {
         match self {
             Self::Auto => Err(Error::Settled),
 
-            Self::Zstd => Self::drain(zstd::stream::read::Decoder::new(input).map_err(Error::coding)?, max, out),
+            Self::Zstd => {
+                let mut decoder = zstd::stream::read::Decoder::new(input).map_err(Error::coding)?;
+                decoder.window_log_max(Self::ZSTD_WINDOW_LOG).map_err(Error::coding)?;
+                Self::drain(decoder, max, out)
+            }
 
             Self::Brotli => Self::drain(brotli::Decompressor::new(input, Self::BUFFER), max, out),
 
-            Self::Gzip => Self::drain(flate2::read::GzDecoder::new(input), max, out),
+            Self::Gzip => Self::drain(flate2::read::MultiGzDecoder::new(input), max, out),
 
-            Self::Deflate => match Self::drain(flate2::read::ZlibDecoder::new(input), max, out) {
-                Err(Error::Coding(_)) => Self::drain(flate2::read::DeflateDecoder::new(input), max, out),
-                settled => settled,
-            },
+            Self::Deflate if Self::zlib_header(input) => Self::drain(flate2::read::ZlibDecoder::new(input), max, out),
+
+            Self::Deflate => Self::drain(flate2::read::DeflateDecoder::new(input), max, out),
         }
     }
 }

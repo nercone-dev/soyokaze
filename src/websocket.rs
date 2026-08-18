@@ -14,10 +14,21 @@
 //! Framing is enforced in both directions: clients must mask and servers must
 //! not, control frames must be short and unfragmented, text must be valid
 //! UTF-8, and close codes must be ones that may appear on the wire.
+//!
+//! A connection is full duplex once [`WebSocketConnection::split`] parts it
+//! into a [`WebSocketReader`] and a [`WebSocketWriter`]: one task waits for
+//! messages while others send. The reader answers pings and echoes a close
+//! through a writer of its own, and every writer of one connection goes
+//! through the same lock, so frames are never interleaved.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
+use crate::helpers::sync::Timeout;
 use crate::helpers::{base64, sha1};
 use crate::models::{ConnectionID, Headers, Limits, Message, Method, Role, Version};
 use crate::protocol::base::{AnyConnection, Connection, Transport};
@@ -145,11 +156,13 @@ impl CloseCode {
 
     /// Whether a close code may appear on the wire.
     ///
-    /// The defined codes, plus 3000–4999, which are left to applications and
+    /// The defined codes, the IANA-registered 1012–1014 (Service Restart,
+    /// Try Again Later, Bad Gateway — which proxies and servers send on a
+    /// normal restart), plus 3000–4999, which are left to applications and
     /// registered use. Codes such as 1005 and 1006 stand for "no code was
     /// sent" and must never be sent as one.
     pub fn permitted(code: u16) -> bool {
-        Self::from_code(code).is_some() || (3000..5000).contains(&code)
+        Self::from_code(code).is_some() || (1012..=1014).contains(&code) || (3000..5000).contains(&code)
     }
 }
 
@@ -173,6 +186,19 @@ pub struct FrameHead {
 }
 
 impl FrameHead {
+    /// The payload length a frame declares, once the octets that carry it
+    /// have arrived, and before the payload has.
+    ///
+    /// This lets a receiver refuse a frame that is too large on the strength
+    /// of its header, rather than buffer it up to the limit first.
+    pub fn declared_length(data: &[u8]) -> Option<u64> {
+        match data.get(1)? & 0x7f {
+            126 => Frame::octets::<2>(data, 2).map(|octets| u64::from(u16::from_be_bytes(octets))),
+            127 => Frame::octets::<8>(data, 2).map(u64::from_be_bytes),
+            length => Some(u64::from(length)),
+        }
+    }
+
     /// Reads a frame's header, leaving the payload where it is.
     ///
     /// `None` when the header — or, judged by the length it declares, the
@@ -185,6 +211,28 @@ impl FrameHead {
     /// its high bit set, or when a control frame is longer than
     /// [`MAXIMUM_CONTROL_PAYLOAD`] or fragmented.
     pub fn decode(data: &[u8]) -> Result<Option<Self>, Error> {
+        let Some(head) = Self::peek(data)? else {
+            return Ok(None);
+        };
+
+        if head.start.checked_add(head.length).filter(|end| *end <= data.len()).is_none() {
+            return Ok(None);
+        }
+
+        Ok(Some(head))
+    }
+
+    /// Reads a frame's header once the header itself has arrived, whether
+    /// or not its payload has.
+    ///
+    /// What lets a receiver look at a payload as it streams in — to check
+    /// that text is UTF-8 octet by octet, say — before the frame is whole.
+    /// `None` when the header has not fully arrived yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameHead::decode`].
+    pub fn peek(data: &[u8]) -> Result<Option<Self>, Error> {
         if data.len() < 2 {
             return Ok(None);
         }
@@ -244,10 +292,6 @@ impl FrameHead {
             return Ok(None);
         };
 
-        if start.checked_add(length).filter(|end| *end <= data.len()).is_none() {
-            return Ok(None);
-        }
-
         Ok(Some(Self { fin, opcode, mask, start, length }))
     }
 }
@@ -283,10 +327,103 @@ impl Frame {
 
     /// A complete, unmasked frame.
     ///
-    /// The mask is filled in by [`WebSocketConnection::send`] according to the
-    /// role, so it need not be set here.
+    /// The mask is filled in by [`FrameSink::send`] according to the role, so
+    /// it need not be set here.
     pub fn new(opcode: Opcode, payload: impl Into<Bytes>) -> Self {
         Self { fin: true, opcode, mask: None, payload: payload.into() }
+    }
+
+    /// The payload of a close frame: the code, then as much of the reason as
+    /// fits, per [`Frame::close_reason`].
+    pub fn close_payload(code: CloseCode, reason: &str) -> Bytes {
+        let reason = Self::close_reason(reason);
+
+        let mut payload = BytesMut::with_capacity(size_of::<u16>() + reason.len());
+        payload.extend_from_slice(&code.code().to_be_bytes());
+        payload.extend_from_slice(reason.as_bytes());
+        payload.freeze()
+    }
+
+    /// As much of a close reason as fits alongside its code.
+    ///
+    /// A close frame is a control frame, so the whole payload is held to
+    /// [`MAXIMUM_CONTROL_PAYLOAD`] and the code takes the first two octets of
+    /// it. The cut is made on a character boundary: RFC 6455 §5.5.1 requires
+    /// the reason to be valid UTF-8, and half a character is not.
+    pub fn close_reason(reason: &str) -> &str {
+        let room = MAXIMUM_CONTROL_PAYLOAD - size_of::<u16>();
+
+        let mut end = reason.len().min(room);
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+
+        &reason[..end]
+    }
+
+    /// Checks a close frame's payload.
+    ///
+    /// An empty payload is allowed and means no code was given.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the payload is a single octet, carries
+    /// a code that may not appear on the wire, or has a reason that is not
+    /// valid UTF-8.
+    pub fn verify_close(payload: &[u8]) -> Result<(), Error> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+
+        if payload.len() == 1 {
+            return Err(Error::Protocol("a close payload cannot be a single octet".into()));
+        }
+
+        let code = u16::from_be_bytes([payload[0], payload[1]]);
+        if !CloseCode::permitted(code) {
+            return Err(Error::Protocol(format!("close code {code} must not appear on the wire")));
+        }
+
+        if std::str::from_utf8(&payload[2..]).is_err() {
+            return Err(Error::Protocol("the close reason is not valid UTF-8".into()));
+        }
+
+        Ok(())
+    }
+
+    /// Checks a frame this end is about to send against what RFC 6455 lets
+    /// an endpoint put on the wire, as receiving checks the peer's.
+    ///
+    /// A control frame must be unfragmented and carry at most
+    /// [`MAXIMUM_CONTROL_PAYLOAD`] octets (§5.5), a close frame's payload
+    /// must pass [`Frame::verify_close`] (§5.5.1, §7.4), and a whole text
+    /// message in one frame must be UTF-8 (§5.6). Text spread over several
+    /// frames is the sender's to keep valid: one frame of it alone may end
+    /// part-way through a code point.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] for a frame that breaks any of these.
+    pub fn verify_outgoing(&self) -> Result<(), Error> {
+        if self.opcode.control() {
+            if !self.fin {
+                return Err(Error::Protocol("a control frame cannot be fragmented".into()));
+            }
+
+            if self.payload.len() > MAXIMUM_CONTROL_PAYLOAD {
+                return Err(Error::Protocol(format!("a control frame carries at most {MAXIMUM_CONTROL_PAYLOAD} octets")));
+            }
+        }
+
+        if self.opcode == Opcode::Close {
+            Self::verify_close(&self.payload)?;
+        }
+
+        if self.opcode == Opcode::Text && self.fin && std::str::from_utf8(&self.payload).is_err() {
+            return Err(Error::Protocol("a text message must be valid UTF-8".into()));
+        }
+
+        Ok(())
     }
 
     /// Applies a masking key in place, which also removes one.
@@ -305,6 +442,15 @@ impl Frame {
         for (offset, octet) in chunks.into_remainder().iter_mut().enumerate() {
             *octet ^= mask[offset & 3];
         }
+    }
+
+    /// Applies a masking key to part of a payload, `offset` octets in.
+    ///
+    /// The key repeats every four octets from the start of the payload, so
+    /// a slice that starts elsewhere takes the key turned to match.
+    pub fn apply_mask_at(mask: [u8; 4], offset: usize, payload: &mut [u8]) {
+        let turned = std::array::from_fn(|index| mask[(offset + index) & 3]);
+        Self::apply_mask(turned, payload);
     }
 
     /// The whole frame as its own buffer.
@@ -416,6 +562,80 @@ impl Frame {
     }
 }
 
+/// Checks that text is UTF-8 while it arrives in pieces.
+///
+/// RFC 6455 §8.1 has an endpoint fail the connection as soon as text stops
+/// being valid UTF-8, not only once the message is whole, so the check has to
+/// run on each fragment — or each part of one — as it comes. A code point
+/// split across two pieces is not an error: up to three octets of it are
+/// carried over until the rest arrives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Utf8Validator {
+    carry: [u8; 4],
+    carried: usize,
+}
+
+impl Utf8Validator {
+    /// A validator that has seen nothing yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Checks the next piece of text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the text so far cannot be the start
+    /// of valid UTF-8, whatever follows.
+    pub fn feed(&mut self, piece: &[u8]) -> Result<(), Error> {
+        let invalid = || Error::Protocol("text is not valid UTF-8".into());
+        let mut rest = piece;
+
+        // Finish the code point carried from the last piece first, an octet
+        // at a time, since how long it is depends on what arrives.
+        while self.carried > 0 {
+            let Some((&octet, after)) = rest.split_first() else {
+                return Ok(());
+            };
+
+            self.carry[self.carried] = octet;
+            self.carried += 1;
+            rest = after;
+
+            match std::str::from_utf8(&self.carry[..self.carried]) {
+                Ok(_) => self.carried = 0,
+                Err(error) if error.error_len().is_some() => return Err(invalid()),
+                Err(_) if self.carried == self.carry.len() => return Err(invalid()),
+                Err(_) => {}
+            }
+        }
+
+        match std::str::from_utf8(rest) {
+            Ok(_) => Ok(()),
+            Err(error) if error.error_len().is_some() => Err(invalid()),
+            Err(error) => {
+                let tail = &rest[error.valid_up_to()..];
+                self.carry[..tail.len()].copy_from_slice(tail);
+                self.carried = tail.len();
+                Ok(())
+            }
+        }
+    }
+
+    /// Checks that the text ended on a whole code point, and starts over.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the text ended part-way through one.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        let carried = std::mem::take(&mut self.carried);
+        match carried {
+            0 => Ok(()),
+            _ => Err(Error::Protocol("text ends part-way through a UTF-8 sequence".into())),
+        }
+    }
+}
+
 /// The HTTP/1.1 `Upgrade` handshake.
 ///
 /// The client offers a nonce and the server answers with the accept key
@@ -493,6 +713,10 @@ impl Upgrade {
             return Err(Error::Protocol("the request does not ask for an upgrade to WebSocket".into()));
         }
 
+        if !headers.contains("host") {
+            return Err(Error::Protocol("the request carries no Host (RFC 6455 §4.2.1)".into()));
+        }
+
         if headers.get("sec-websocket-version") != Some(VERSION) {
             return Err(Error::Protocol("the request does not offer WebSocket version 13".into()));
         }
@@ -532,7 +756,7 @@ impl Upgrade {
             return Err(Error::Protocol("Sec-WebSocket-Accept does not match the nonce".into()));
         }
 
-        Ok(())
+        Handshake::refuse_extensions(headers)
     }
 }
 
@@ -592,6 +816,11 @@ impl Connect {
             return Err(Error::Protocol("the request does not name the WebSocket protocol".into()));
         }
 
+        // RFC 8441 §5 keeps Sec-WebSocket-Version from RFC 6455.
+        if headers.get("sec-websocket-version") != Some(VERSION) {
+            return Err(Error::Protocol("the request does not offer WebSocket version 13".into()));
+        }
+
         Ok(())
     }
 
@@ -602,8 +831,13 @@ impl Connect {
     /// Returns [`Error::Protocol`] for any status outside 2xx.
     pub fn verify_response(response: &Message) -> Result<(), Error> {
         match response.status_code {
-            Some(200..=299) => Ok(()),
-            status_code => Err(Error::Protocol(format!("the server answered {status_code:?} rather than 2xx"))),
+            Some(200..=299) => {}
+            status_code => return Err(Error::Protocol(format!("the server answered {status_code:?} rather than 2xx"))),
+        }
+
+        match response.headers.as_ref() {
+            Some(headers) => Handshake::refuse_extensions(headers),
+            None => Ok(()),
         }
     }
 }
@@ -615,6 +849,24 @@ impl Connect {
 pub struct Handshake;
 
 impl Handshake {
+    /// Fails a handshake whose answer selects an extension.
+    ///
+    /// This crate offers no extension, and refuses any frame with a reserved
+    /// bit set; RFC 6455 §4.1 step 5 says a client MUST fail the connection
+    /// when the server selects one it did not offer, and accepting it would
+    /// only mean failing on the first compressed frame instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when `Sec-WebSocket-Extensions` is present.
+    pub fn refuse_extensions(headers: &Headers) -> Result<(), Error> {
+        if headers.contains("sec-websocket-extensions") {
+            return Err(Error::Protocol("the server selected a WebSocket extension that was not offered".into()));
+        }
+
+        Ok(())
+    }
+
     /// Whether a request is asking for a WebSocket.
     ///
     /// A cheap test meant for routing; it does not check that the handshake is
@@ -670,13 +922,23 @@ impl Handshake {
     /// Answers a WebSocket handshake on a server connection.
     ///
     /// A handshake that checks out upgrades the connection into the returned
-    /// socket; one that does not is answered with [`Handshake::refusal`] and
-    /// the connection is handed back to keep serving.
+    /// socket; one that does not is answered with [`Handshake::refusal`], and
+    /// one from an origin [`WebSocketLimits::origins`] does not permit with
+    /// [`Handshake::forbidden`], and the connection is handed back to keep
+    /// serving.
     pub async fn answer(connection: AnyConnection, request: &Message, limits: impl Into<WebSocketLimits>) -> Answer {
         let mut connection = connection;
+        let limits = limits.into();
 
-        if Self::verify(request).is_err() {
-            let refusal = Self::refusal(request, connection.version());
+        let refusal = if Self::verify(request).is_err() {
+            Some(Self::refusal(request, connection.version()))
+        } else if limits.origins.is_some_and(|origins| !origins.permits(request)) {
+            Some(Self::forbidden(request, connection.version()))
+        } else {
+            None
+        };
+
+        if let Some(refusal) = refusal {
             return match connection.send(refusal).await {
                 Ok(()) => Answer::Refused(connection),
                 Err(_) => Answer::Failed,
@@ -725,15 +987,23 @@ impl AnyConnection {
     /// serving other HTTP/3 streams should tunnel the stream itself rather
     /// than going through here.
     ///
+    /// A handshake from an origin [`WebSocketLimits::origins`] does not
+    /// permit is answered with [`Handshake::forbidden`] before failing.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the handshake does not check out or
-    /// the request names no stream, and otherwise as [`Connection::send`] and
-    /// [`AnyConnection::into_transport`].
+    /// Returns [`Error::Protocol`] when the handshake does not check out, its
+    /// origin is not permitted, or the request names no stream, and otherwise
+    /// as [`Connection::send`] and [`AnyConnection::into_transport`].
     pub async fn accept_websocket(self, request: &Message, limits: impl Into<WebSocketLimits>) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
         let id = self.id();
         let limits = limits.into();
         let mut connection = self;
+
+        if limits.origins.is_some_and(|origins| !origins.permits(request)) {
+            connection.send(Handshake::forbidden(request, connection.version())).await?;
+            return Err(Error::Protocol("the handshake comes from an origin that is not allowed".into()));
+        }
 
         let stream_id = match connection.version() {
             Version::V1_1 => {
@@ -813,6 +1083,76 @@ impl AnyConnection {
     }
 }
 
+
+/// Which origins a server lets open a WebSocket.
+///
+/// RFC 6455 §10.2: a browser sends the `Origin` of the page that asked for
+/// the socket, and a server that must not be reached from other sites'
+/// pages — one that trusts cookies, most of all — checks it. Set as
+/// [`WebSocketLimits::origins`], it is checked by
+/// [`AnyConnection::accept_websocket`] and [`Handshake::answer`], which turn
+/// an origin it does not permit away with `403 Forbidden` (RFC 6455 §4.2.2).
+///
+/// The list is `'static` so that [`WebSocketLimits`] stays a plain value that
+/// is copied wherever a connection is built; a list read at run time is
+/// leaked once, at start-up, with [`Box::leak`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Origins {
+    /// The origins accepted, as RFC 6454 §6.2 serialises them — such as
+    /// `https://example.com` or `http://localhost:8080` — compared ignoring
+    /// ASCII case. `null` accepts the opaque origin a sandboxed page sends.
+    pub allowed: &'static [&'static str],
+    /// Whether a handshake that carries no `Origin` is accepted.
+    ///
+    /// A browser always sends one (RFC 6455 §4.1 item 8), so a handshake
+    /// without comes from some other client, which can claim any origin it
+    /// likes; the check protects browsers' users, not the server.
+    pub absent: bool,
+}
+
+impl Origins {
+    /// Accepts `allowed`, and handshakes that carry no `Origin`.
+    pub const fn new(allowed: &'static [&'static str]) -> Self {
+        Self { allowed, absent: true }
+    }
+
+    /// Whether `request` comes from an origin this accepts.
+    pub fn permits(&self, request: &Message) -> bool {
+        Handshake::origin_allowed(request, self.allowed, self.absent)
+    }
+}
+
+impl Handshake {
+    /// Whether a handshake's `Origin` is one of `allowed`.
+    ///
+    /// `absent` decides a handshake that carries none. More than one `Origin`
+    /// is refused, since RFC 6454 §7.3 lets a user agent send only one and
+    /// there is no telling which the server should believe.
+    pub fn origin_allowed(request: &Message, allowed: &[&str], absent: bool) -> bool {
+        let mut values = request.headers.iter().flat_map(|headers| headers.get_all("origin"));
+
+        let Some(origin) = values.next() else {
+            return absent;
+        };
+
+        if values.next().is_some() {
+            return false;
+        }
+
+        let origin = origin.trim();
+        allowed.iter().any(|candidate| candidate.trim().eq_ignore_ascii_case(origin))
+    }
+
+    /// The `403 Forbidden` turning away a handshake from an origin that is
+    /// not allowed.
+    pub fn forbidden(request: &Message, version: Version) -> Message {
+        let mut response = Message::response(403, version);
+        response.stream_id = request.stream_id;
+        response.headers = Some(Headers::new());
+        response
+    }
+}
+
 /// The ceilings a [`WebSocketConnection`] keeps itself under.
 ///
 /// The socket's own, so this module reads as the WebSocket library it is:
@@ -824,17 +1164,31 @@ pub struct WebSocketLimits {
     /// In bytes, the largest message that may be reassembled.
     pub max_message_size: u64,
     /// The number of continuation frames allowed in one message.
-    pub ws_max_fragments: u16,
+    pub ws_max_fragments: u32,
     /// In seconds, how long a close waits for the peer to echo it back.
     pub ws_linger_timeout: f64,
     /// In seconds, how long one read may wait for more octets.
     pub read_timeout: f64,
-    /// In seconds, how long one write may wait for the peer.
+    /// In seconds, how long one frame may take to write.
     pub write_timeout: f64,
     /// In bytes, how much room each read from the transport is given.
     pub read_chunk_size: u64,
     /// In bytes, the buffer size above which an idle socket gives memory back.
     pub idle_capacity: u64,
+    /// The origins a server accepts a handshake from, or `None` to accept
+    /// any, which is the default.
+    pub origins: Option<Origins>,
+}
+
+impl WebSocketLimits {
+    /// [`WebSocketLimits::ws_linger_timeout`] as a [`Duration`].
+    ///
+    /// Zero, or anything below or not a number, means not waiting at all,
+    /// and a value too large for a [`Duration`] waits as long as one can.
+    pub fn linger(&self) -> Duration {
+        let seconds = if self.ws_linger_timeout.is_nan() { 0.0 } else { self.ws_linger_timeout.max(0.0) };
+        Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+    }
 }
 
 impl Default for WebSocketLimits {
@@ -853,66 +1207,651 @@ impl From<Limits> for WebSocketLimits {
             write_timeout: limits.write_timeout,
             read_chunk_size: limits.read_chunk_size,
             idle_capacity: limits.idle_capacity,
+            origins: None,
         }
     }
 }
 
-/// A WebSocket connection.
+/// Which close frames have crossed a connection so far.
 ///
-/// Generic over its transport, because the three HTTP versions leave it
-/// running over three different things — a bare transport, an HTTP/2 tunnel,
-/// or an HTTP/3 stream — and the protocol above them is the same.
-///
-/// Work in messages with [`WebSocketConnection::receive_message`], which
-/// reassembles fragments and answers pings on its own, or in frames with
-/// [`WebSocketConnection::receive`] where that control is wanted.
-pub struct WebSocketConnection<T> {
-    transport: T,
-    role: Role,
-    id: ConnectionID,
-    limits: WebSocketLimits,
-    buffer: Buffer,
-    fragments: Option<(Opcode, BytesMut)>,
-    fragment_count: usize,
-    closing: bool,
-    scratch: Vec<u8>,
+/// Shared by the two halves of one connection, so either can tell whether the
+/// closing handshake has begun without waiting for the other.
+#[derive(Debug, Default)]
+pub struct CloseState {
+    /// Whether this end has sent its close frame.
+    sent: AtomicBool,
+    /// Whether the peer's close frame has arrived.
+    received: AtomicBool,
+    /// Whether the transport has been shut down for writing.
+    shut: AtomicBool,
 }
 
-impl<T> WebSocketConnection<T>
+impl CloseState {
+    /// No close frame either way yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether this end has sent its close frame.
+    pub fn sent(&self) -> bool {
+        self.sent.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer's close frame has arrived.
+    pub fn received(&self) -> bool {
+        self.received.load(Ordering::Acquire)
+    }
+
+    /// Whether the closing handshake has begun, from either end.
+    pub fn closing(&self) -> bool {
+        self.sent() || self.received()
+    }
+
+    /// Notes that this end has sent its close frame.
+    pub fn mark_sent(&self) {
+        self.sent.store(true, Ordering::Release);
+    }
+
+    /// Notes that the peer's close frame has arrived.
+    pub fn mark_received(&self) {
+        self.received.store(true, Ordering::Release);
+    }
+
+    /// Whether the transport has been shut down for writing, after which
+    /// the connection is over as far as this end is concerned.
+    pub fn shut_down(&self) -> bool {
+        self.shut.load(Ordering::Acquire)
+    }
+
+    /// Notes that the transport has been shut down for writing.
+    pub fn mark_shut_down(&self) {
+        self.shut.store(true, Ordering::Release);
+    }
+}
+
+/// Writes whole frames to a byte stream.
+///
+/// Every frame goes out whole, and nothing else goes out until it has: a
+/// frame is encoded into a buffer the sink keeps ([`FrameSink::begin`]) and
+/// written from there ([`FrameSink::finish`]), remembering how far it got. A
+/// write that was cut off part-way — its future was dropped, or it ran past
+/// the write timeout — leaves the rest of the frame in that buffer, and the
+/// next call finishes it before beginning anything new, so the peer never
+/// reads half a frame followed by the start of another. Only a transport
+/// that failed leaves the sink refusing every later frame with
+/// [`Error::Closed`]; so does a close frame, after which RFC 6455 §5.5.1
+/// lets nothing more be sent.
+///
+/// Frames are checked on the way out as they are on the way in
+/// ([`Frame::verify_outgoing`]).
+pub struct FrameSink<W> {
+    sink: W,
+    role: Role,
+    write_timeout: f64,
+    pending: Vec<u8>,
+    written: usize,
+    unflushed: bool,
+    sent_close: bool,
+    broken: bool,
+}
+
+impl<W> FrameSink<W>
+where
+    W: AsyncWrite + Unpin,
+{
+    /// Frames for `sink`, masked as `role` requires, each given
+    /// `write_timeout` seconds to go out.
+    pub fn new(sink: W, role: Role, write_timeout: f64) -> Self {
+        Self { sink, role, write_timeout, pending: Vec::new(), written: 0, unflushed: false, sent_close: false, broken: false }
+    }
+
+    /// Which end of the connection this writes for, which decides masking.
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    /// Whether a close frame has been begun, after which nothing more is.
+    pub fn sent_close(&self) -> bool {
+        self.sent_close
+    }
+
+    /// Whether the transport failed, leaving the stream unusable.
+    pub fn broken(&self) -> bool {
+        self.broken
+    }
+
+    /// Whether part of a frame is still to go out.
+    pub fn pending(&self) -> bool {
+        self.written < self.pending.len() || self.unflushed
+    }
+
+    /// Encodes `frame` to go out next, without writing anything yet.
+    ///
+    /// The mask is set from the role, whatever the frame carried: a client
+    /// always masks and a server never does. A close frame counts as sent
+    /// from here: it will go out before anything else can.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] once a close frame has been begun or the
+    /// transport failed, [`Error::Protocol`] when a frame is still going out
+    /// or the frame breaks [`Frame::verify_outgoing`], and [`Error::TLS`]
+    /// when no randomness is available for the mask.
+    pub fn begin(&mut self, frame: Frame) -> Result<(), Error> {
+        if self.broken || self.sent_close {
+            return Err(Error::Closed);
+        }
+
+        if self.pending() {
+            return Err(Error::Protocol("a frame is still going out".into()));
+        }
+
+        frame.verify_outgoing()?;
+
+        let mut frame = frame;
+        frame.mask = if self.role.is_client() { Some(Frame::masking_key()?) } else { None };
+
+        self.pending.clear();
+        self.written = 0;
+        frame.encode_into(&mut self.pending);
+        self.unflushed = true;
+
+        if frame.opcode == Opcode::Close {
+            self.sent_close = true;
+        }
+
+        Ok(())
+    }
+
+    /// Writes whatever of the begun frame has not gone out yet, and flushes.
+    ///
+    /// Cancelling this, or running past the write timeout, loses nothing:
+    /// the next call carries on from where this one stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] when the transport failed earlier,
+    /// [`Error::Timeout`] when the frame does not go out within the write
+    /// timeout, and [`Error::IO`] when the transport fails, after which the
+    /// sink refuses everything.
+    pub async fn finish(&mut self) -> Result<(), Error> {
+        if self.broken {
+            return Err(Error::Closed);
+        }
+
+        if !self.pending() {
+            return Ok(());
+        }
+
+        let timeout = self.write_timeout;
+        let (sink, pending, written) = (&mut self.sink, &self.pending, &mut self.written);
+        let write = std::pin::pin!(async move {
+            while *written < pending.len() {
+                let count = sink.write(&pending[*written..]).await?;
+                if count == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+                }
+                *written += count;
+            }
+
+            sink.flush().await
+        });
+
+        match Timeout::within(timeout, write).await {
+            Ok(Ok(())) => {
+                self.unflushed = false;
+                Ok(())
+            }
+            Ok(Err(failure)) => {
+                self.broken = true;
+                Err(failure.into())
+            }
+            Err(elapsed) => Err(elapsed.into()),
+        }
+    }
+
+    /// Sends one frame, after finishing any frame still going out.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::finish`] and [`FrameSink::begin`].
+    pub async fn send(&mut self, frame: Frame) -> Result<(), Error> {
+        self.finish().await?;
+        self.begin(frame)?;
+        self.finish().await
+    }
+
+    /// Sends a close frame carrying `payload`, unless one has already been
+    /// begun, and returns whether this call began it.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::send`].
+    pub async fn close_with(&mut self, payload: impl Into<Bytes>) -> Result<bool, Error> {
+        self.finish().await?;
+        if self.sent_close {
+            return Ok(false);
+        }
+
+        self.begin(Frame::new(Opcode::Close, payload))?;
+        self.finish().await?;
+        Ok(true)
+    }
+
+    /// Answers a ping with a pong carrying its payload, unless a close frame
+    /// has already been begun, after which nothing more is sent.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::send`].
+    pub async fn pong(&mut self, payload: impl Into<Bytes>) -> Result<(), Error> {
+        self.finish().await?;
+        if self.sent_close {
+            return Ok(());
+        }
+
+        self.send(Frame::new(Opcode::Pong, payload)).await
+    }
+
+    /// Finishes any frame still going out, then shuts the stream down for
+    /// writing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IO`] when the transport fails.
+    pub async fn shutdown(&mut self) -> Result<(), Error> {
+        let _ = self.finish().await;
+        self.sink.shutdown().await?;
+        Ok(())
+    }
+}
+
+/// The control frames a receiver owes the peer and has not sent yet.
+///
+/// A receiver that takes a ping or a close off the wire owes a pong
+/// (RFC 6455 §5.5.2) or a close (§5.5.1). It notes the debt here before it
+/// waits to send it, so a receive that is cancelled while waiting does not
+/// lose it: whoever next sends on the connection pays it first.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Replies {
+    pong: Option<Bytes>,
+    close: Option<Bytes>,
+}
+
+impl Replies {
+    /// Nothing owed.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Owes a pong for a ping carrying `payload`.
+    ///
+    /// A later ping replaces an earlier one still unanswered: RFC 6455 §5.5.3
+    /// lets an endpoint answer only the most recent.
+    pub fn owe_pong(&mut self, payload: Bytes) {
+        self.pong = Some(payload);
+    }
+
+    /// Owes a close echoing `payload`, unless one is owed already.
+    pub fn owe_close(&mut self, payload: Bytes) {
+        self.close.get_or_insert(payload);
+    }
+
+    /// Whether anything is owed.
+    pub fn is_empty(&self) -> bool {
+        self.pong.is_none() && self.close.is_none()
+    }
+
+    /// The next frame owed — a pong before a close — no longer owed once
+    /// taken.
+    pub fn take_next(&mut self) -> Option<Frame> {
+        if let Some(payload) = self.pong.take() {
+            return Some(Frame::new(Opcode::Pong, payload));
+        }
+
+        self.close.take().map(|payload| Frame::new(Opcode::Close, payload))
+    }
+}
+
+/// The half of a WebSocket connection that sends.
+///
+/// Cloned freely: every clone sends through the same lock, so frames from
+/// any number of tasks go out one whole frame at a time and are never
+/// interleaved. A [`WebSocketReader`] holds one of its own, which is how it
+/// answers pings and echoes a close while another task is sending; what it
+/// owes is noted in [`Replies`] first and sent by whoever next holds the
+/// lock, ahead of their own frame.
+pub struct WebSocketWriter<T> {
+    sink: Arc<tokio::sync::Mutex<FrameSink<WriteHalf<T>>>>,
+    replies: Arc<std::sync::Mutex<Replies>>,
+    close: Arc<CloseState>,
+    role: Role,
+    limits: WebSocketLimits,
+}
+
+impl<T> Clone for WebSocketWriter<T> {
+    fn clone(&self) -> Self {
+        Self {
+            sink: Arc::clone(&self.sink),
+            replies: Arc::clone(&self.replies),
+            close: Arc::clone(&self.close),
+            role: self.role,
+            limits: self.limits,
+        }
+    }
+}
+
+impl<T> WebSocketWriter<T>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    /// A connection over a transport nothing has been read from yet.
-    pub fn new(transport: T, role: Role, id: ConnectionID, limits: impl Into<WebSocketLimits>) -> Self {
-        Self::resume(transport, role, id, limits, Buffer::new())
-    }
-
-    /// A connection over a transport that has already been read from.
-    ///
-    /// This is what an HTTP/1.1 upgrade needs: whatever the peer sent
-    /// immediately after the handshake is already buffered.
-    pub fn resume(transport: T, role: Role, id: ConnectionID, limits: impl Into<WebSocketLimits>, buffer: Buffer) -> Self {
+    /// The sending half over `half`, masking as `role` requires.
+    pub fn new(half: WriteHalf<T>, role: Role, limits: impl Into<WebSocketLimits>) -> Self {
         let limits = limits.into();
-
-        let mut buffer = buffer;
-        buffer.set_chunk_size(limits.read_chunk_size as usize);
+        let sink = FrameSink::new(half, role, limits.write_timeout);
 
         Self {
-            transport,
+            sink: Arc::new(tokio::sync::Mutex::new(sink)),
+            replies: Arc::new(std::sync::Mutex::new(Replies::new())),
+            close: Arc::new(CloseState::new()),
             role,
-            id,
             limits,
-            buffer,
-            fragments: None,
-            fragment_count: 0,
-            closing: false,
-            scratch: Vec::new(),
         }
     }
 
     /// Which end of the connection this is, which decides masking.
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    /// The limits this connection holds itself to.
+    pub fn limits(&self) -> WebSocketLimits {
+        self.limits
+    }
+
+    /// Which close frames have crossed the connection so far.
+    pub fn close_state(&self) -> &CloseState {
+        &self.close
+    }
+
+    /// Whether the closing handshake has begun, from either end.
+    pub fn closing(&self) -> bool {
+        self.close.closing()
+    }
+
+    /// The control frames owed the peer, held only for as long as it takes
+    /// to read or change them.
+    pub fn replies(&self) -> std::sync::MutexGuard<'_, Replies> {
+        // A panic while holding this lock leaves the replies as they were;
+        // nothing in them can be half-changed.
+        self.replies.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Owes the peer a pong for a ping carrying `payload`, to be sent by
+    /// [`WebSocketWriter::flush_replies`] or ahead of the next frame.
+    pub fn owe_pong(&self, payload: impl Into<Bytes>) {
+        self.replies().owe_pong(payload.into());
+    }
+
+    /// Owes the peer a close echoing `payload`, sent as
+    /// [`WebSocketWriter::owe_pong`] says, unless this end's own close goes
+    /// out first.
+    pub fn owe_close(&self, payload: impl Into<Bytes>) {
+        self.replies().owe_close(payload.into());
+    }
+
+    /// Whether a control frame is owed the peer.
+    pub fn owes(&self) -> bool {
+        !self.replies().is_empty()
+    }
+
+    /// Finishes any frame still going out, then sends what is owed, with the
+    /// sink locked by the caller.
+    ///
+    /// Each owed frame is taken only as it is begun, so a call cancelled
+    /// part-way loses none: what was begun is finished by the next holder of
+    /// the sink, and what was not is still owed.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::finish`].
+    pub async fn settle(&self, sink: &mut FrameSink<WriteHalf<T>>) -> Result<(), Error> {
+        loop {
+            sink.finish().await?;
+
+            let Some(frame) = self.replies().take_next() else {
+                return Ok(());
+            };
+
+            if sink.sent_close() {
+                continue;
+            }
+
+            sink.begin(frame)?;
+            if sink.sent_close() {
+                self.close.mark_sent();
+            }
+        }
+    }
+
+    /// Sends what is owed the peer, after any frame still going out.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::finish`].
+    pub async fn flush_replies(&self) -> Result<(), Error> {
+        let mut sink = self.sink.lock().await;
+        let settled = self.settle(&mut sink).await;
+        drop(sink);
+
+        self.settle_left_over().await;
+        settled
+    }
+
+    /// Sends what is owed the peer if nobody is sending, and otherwise leaves
+    /// it to whoever is: every holder of the sink sends what is owed when it
+    /// is done with it ([`WebSocketWriter::settle_left_over`]).
+    ///
+    /// What a receiver uses, so that it never waits behind a send that is
+    /// stuck on a peer not reading — the receiving side would otherwise stop
+    /// draining the very transport that send is waiting on.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::finish`].
+    pub async fn try_flush_replies(&self) -> Result<(), Error> {
+        let Ok(mut sink) = self.sink.try_lock() else {
+            return Ok(());
+        };
+
+        let settled = self.settle(&mut sink).await;
+        drop(sink);
+
+        self.settle_left_over().await;
+        settled
+    }
+
+    /// Sends what was owed while the sink was held, once it has been let go.
+    ///
+    /// Called by every holder after releasing the sink, so a reply a
+    /// receiver owed while it could not take the sink is not left behind.
+    /// When the sink has been taken again meanwhile, its new holder does
+    /// this in turn. Failures are swallowed: they belong to the reply, not
+    /// to the call that happens to send it.
+    pub async fn settle_left_over(&self) {
+        if !self.owes() {
+            return;
+        }
+
+        if let Ok(mut sink) = self.sink.try_lock() {
+            let _ = self.settle(&mut sink).await;
+        }
+    }
+
+    /// Sends one frame, after any frame already going out and anything owed.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::send`].
+    pub async fn send(&self, frame: Frame) -> Result<(), Error> {
+        let mut sink = self.sink.lock().await;
+
+        let sent = match self.settle(&mut sink).await {
+            Ok(()) => sink.send(frame).await,
+            Err(error) => Err(error),
+        };
+
+        if sink.sent_close() {
+            self.close.mark_sent();
+        }
+        drop(sink);
+
+        self.settle_left_over().await;
+        sent
+    }
+
+    /// Sends a whole message as one unfragmented frame.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::send`].
+    pub async fn send_message(&self, opcode: Opcode, payload: impl Into<Bytes>) -> Result<(), Error> {
+        self.send(Frame::new(opcode, payload)).await
+    }
+
+    /// Sends a close frame carrying `payload` unless one has already been
+    /// begun — this end's own, or the echo of the peer's — and returns
+    /// whether this call began it.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::send`].
+    pub async fn close_with(&self, payload: impl Into<Bytes>) -> Result<bool, Error> {
+        let mut sink = self.sink.lock().await;
+
+        let sent = match self.settle(&mut sink).await {
+            Ok(()) => sink.close_with(payload).await,
+            Err(error) => Err(error),
+        };
+
+        if sink.sent_close() {
+            self.close.mark_sent();
+        }
+        drop(sink);
+
+        self.settle_left_over().await;
+        sent
+    }
+
+    /// Begins the closing handshake, unless this end already has, and returns
+    /// whether this call sent the close frame.
+    ///
+    /// Only the sending half of it: the peer's answer arrives through the
+    /// [`WebSocketReader`], whose [`WebSocketReader::receive_message`]
+    /// returns it, or whose [`WebSocketReader::linger`] waits for it. The
+    /// reason is cut to what fits, per [`Frame::close_reason`].
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::send`].
+    pub async fn send_close(&self, code: CloseCode, reason: &str) -> Result<bool, Error> {
+        self.close_with(Frame::close_payload(code, reason)).await
+    }
+
+    /// Answers a ping, unless a close frame has already gone out.
+    ///
+    /// The pong is owed first, so it is not lost if this is cancelled.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::send`].
+    pub async fn pong(&self, payload: impl Into<Bytes>) -> Result<(), Error> {
+        self.owe_pong(payload);
+        self.flush_replies().await
+    }
+
+    /// Shuts the transport down for writing, once, swallowing any failure:
+    /// there is nothing left to report it to.
+    ///
+    /// What is still going out or owed is sent first. Noted in
+    /// [`CloseState::shut_down`], after which closing again does nothing.
+    pub async fn shutdown(&self) {
+        let mut sink = self.sink.lock().await;
+        if self.close.shut_down() {
+            return;
+        }
+
+        let _ = self.settle(&mut sink).await;
+        if sink.sent_close() {
+            self.close.mark_sent();
+        }
+
+        let _ = sink.shutdown().await;
+        self.close.mark_shut_down();
+    }
+}
+
+/// The half of a WebSocket connection that receives.
+///
+/// Answers pings and echoes a close through a [`WebSocketWriter`] of its
+/// own, so it keeps the protocol going while another task holds the other
+/// half and sends.
+///
+/// When the peer breaks the protocol, the connection is failed as
+/// RFC 6455 §7.1.7 describes, before the error is returned: a close frame
+/// goes out with the code that names the fault — 1002 for broken framing,
+/// 1007 for text that is not UTF-8, 1009 for a message past the limits — and
+/// the transport is shut down for writing. A close the caller makes
+/// afterwards does nothing.
+pub struct WebSocketReader<T> {
+    source: ReadHalf<T>,
+    writer: WebSocketWriter<T>,
+    id: ConnectionID,
+    limits: WebSocketLimits,
+    buffer: Buffer,
+    fragments: Option<(Opcode, BytesMut)>,
+    fragment_count: usize,
+    /// The text message being received, checked as far as it has come.
+    text: Option<Utf8Validator>,
+    /// How much of the payload of the frame at the front of the buffer has
+    /// already been checked, while that frame is still arriving.
+    checked: usize,
+    /// Room for unmasking part of a payload to check it.
+    scratch: Vec<u8>,
+}
+
+impl<T> WebSocketReader<T>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    /// The receiving half over `half`, answering through `writer`.
+    ///
+    /// `buffer` holds whatever was already read from the transport, which is
+    /// what an HTTP/1.1 upgrade leaves: what the peer sent immediately after
+    /// the handshake.
+    pub fn resume(half: ReadHalf<T>, writer: WebSocketWriter<T>, id: ConnectionID, buffer: Buffer) -> Self {
+        let limits = writer.limits();
+
+        let mut buffer = buffer;
+        buffer.set_chunk_size(limits.read_chunk_size as usize);
+
+        Self {
+            source: half,
+            writer,
+            id,
+            limits,
+            buffer,
+            fragments: None,
+            fragment_count: 0,
+            text: None,
+            checked: 0,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Which end of the connection this is, which decides masking.
+    pub fn role(&self) -> Role {
+        self.writer.role()
     }
 
     /// The identifier of the connection this came from.
@@ -925,81 +1864,158 @@ where
         self.limits
     }
 
-    /// Whether the closing handshake has begun.
+    /// Whether the closing handshake has begun, from either end.
     pub fn closing(&self) -> bool {
-        self.closing
+        self.writer.closing()
     }
 
-    /// Sends one frame.
-    ///
-    /// The mask is set from the role, whatever the frame carried: a client
-    /// always masks and a server never does.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::TLS`] when no randomness is available for the mask,
-    /// and [`Error::IO`] when the transport fails.
-    pub async fn send(&mut self, mut frame: Frame) -> Result<(), Error> {
-        frame.mask = if self.role.is_client() { Some(Frame::masking_key()?) } else { None };
+    /// The writer this answers through, which sends for the same connection.
+    pub fn writer(&self) -> &WebSocketWriter<T> {
+        &self.writer
+    }
 
-        let mut out = std::mem::take(&mut self.scratch);
-        out.clear();
-        frame.encode_into(&mut out);
+    /// Fails the connection (RFC 6455 §7.1.7) and hands `error` back.
+    ///
+    /// Sends a close frame carrying `code` unless one has gone out already,
+    /// then shuts the transport down for writing without waiting for the
+    /// peer's answer: a peer that broke the protocol is not trusted to give
+    /// one. Failures along the way are swallowed, since `error` is what the
+    /// caller needs to hear about.
+    pub async fn fail(&mut self, code: CloseCode, error: Error) -> Error {
+        let _ = self.writer.send_close(code, "").await;
+        self.writer.shutdown().await;
+        error
+    }
 
-        let result = self.transport.write_all(&out).await;
-        self.scratch = out;
-
-        result?;
-        self.transport.flush().await?;
-        Ok(())
+    /// Whether a data frame with `opcode` carries text to be checked: it
+    /// begins a text message, or continues one.
+    pub fn carries_text(&self, opcode: Opcode) -> bool {
+        opcode == Opcode::Text || (opcode == Opcode::Continuation && self.text.is_some())
     }
 
     /// Receives one frame, without reassembling or answering anything.
     ///
+    /// Text is checked as it arrives, octet by octet, across the frames of a
+    /// message and within a frame still coming in, so text that stops being
+    /// UTF-8 fails the connection at once (RFC 6455 §8.1) rather than once
+    /// the message is whole. A close frame is noted in
+    /// [`CloseState::received`], so a close waiting for one knows it has
+    /// come.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the frame is malformed or masked the
-    /// wrong way round for the peer's role, [`Error::Limit`] when it grows
-    /// past [`WebSocketLimits::max_message_size`], and [`Error::Closed`] when
+    /// Returns [`Error::Protocol`] when the frame is malformed, masked the
+    /// wrong way round for the peer's role, or carries text that is not
+    /// UTF-8, [`Error::Limit`] when it grows past
+    /// [`WebSocketLimits::max_message_size`], each after failing the
+    /// connection with [`WebSocketReader::fail`]; and [`Error::Closed`] when
     /// the transport ends mid-frame. Otherwise as [`Buffer::fill`].
     pub async fn receive(&mut self) -> Result<Frame, Error> {
         loop {
-            if let Some(frame) = Frame::take(self.buffer.as_bytes_mut())? {
-                if self.role.is_client() == frame.mask.is_some() {
-                    return Err(Error::Protocol(match frame.mask {
+            let frame = match Frame::take(self.buffer.as_bytes_mut()) {
+                Ok(frame) => frame,
+                Err(error) => return Err(self.fail(CloseCode::ProtocolError, error).await),
+            };
+
+            if let Some(frame) = frame {
+                let checked = std::mem::take(&mut self.checked);
+
+                if self.role().is_client() == frame.mask.is_some() {
+                    let error = Error::Protocol(match frame.mask {
                         Some(_) => "a masked frame arrived from a server".into(),
                         None => "an unmasked frame arrived from a client".into(),
-                    }));
+                    });
+                    return Err(self.fail(CloseCode::ProtocolError, error).await);
+                }
+
+                if self.carries_text(frame.opcode) {
+                    if frame.opcode == Opcode::Text && checked == 0 {
+                        self.text = Some(Utf8Validator::new());
+                    }
+
+                    let mut validator = self.text.take().unwrap_or_default();
+                    let mut checked = validator.feed(&frame.payload[checked..]);
+                    if frame.fin {
+                        checked = checked.and_then(|()| validator.finish());
+                    } else {
+                        self.text = Some(validator);
+                    }
+
+                    if let Err(error) = checked {
+                        return Err(self.fail(CloseCode::InvalidPayload, error).await);
+                    }
+                }
+
+                if frame.opcode == Opcode::Close {
+                    self.writer.close_state().mark_received();
                 }
 
                 return Ok(frame);
             }
 
-            if self.buffer.len() as u64 > self.limits.max_message_size {
-                return Err(Error::Limit(format!("frame exceeds {} octets", self.limits.max_message_size)));
+            // Text in a frame still arriving is checked as far as it has
+            // come, so the connection fails at the octet that broke it.
+            if let Ok(Some(head)) = FrameHead::peek(self.buffer.as_slice())
+                && self.carries_text(head.opcode)
+            {
+                let arrived = self.buffer.len().saturating_sub(head.start).min(head.length);
+                if arrived > self.checked {
+                    if head.opcode == Opcode::Text && self.checked == 0 {
+                        self.text = Some(Utf8Validator::new());
+                    }
+
+                    self.scratch.clear();
+                    self.scratch.extend_from_slice(&self.buffer.as_slice()[head.start + self.checked..head.start + arrived]);
+                    if let Some(mask) = head.mask {
+                        Frame::apply_mask_at(mask, self.checked, &mut self.scratch);
+                    }
+
+                    let fed = self.text.as_mut().map_or(Ok(()), |validator| validator.feed(&self.scratch));
+                    self.checked = arrived;
+
+                    if let Err(error) = fed {
+                        return Err(self.fail(CloseCode::InvalidPayload, error).await);
+                    }
+                }
             }
 
-            if !self.buffer.fill(&mut self.transport, self.limits.read_timeout).await? {
+            // Only a continuation adds to the message being reassembled; a
+            // control frame between fragments stands on its own.
+            let continuing = self.buffer.as_slice().first().is_some_and(|first| first & 0x0f == Opcode::Continuation.code());
+            let pending = match (&self.fragments, continuing) {
+                (Some((_, pending)), true) => pending.len() as u64,
+                _ => 0,
+            };
+            let declared = FrameHead::declared_length(self.buffer.as_slice()).unwrap_or(0);
+
+            if self.buffer.len() as u64 > self.limits.max_message_size || pending.saturating_add(declared) > self.limits.max_message_size {
+                let error = Error::Limit(format!("frame exceeds {} octets", self.limits.max_message_size));
+                return Err(self.fail(CloseCode::MessageTooBig, error).await);
+            }
+
+            if !self.buffer.fill(&mut self.source, self.limits.read_timeout).await? {
                 return Err(Error::Closed);
             }
         }
     }
 
-    /// Sends a whole message as one unfragmented frame.
-    ///
-    /// # Errors
-    ///
-    /// As [`WebSocketConnection::send`].
-    pub async fn send_message(&mut self, opcode: Opcode, payload: impl Into<Bytes>) -> Result<(), Error> {
-        self.send(Frame::new(opcode, payload)).await
-    }
-
     /// Receives one whole message, reassembling fragments.
     ///
     /// Control frames are dealt with along the way: a ping is answered with a
-    /// pong, and a close is echoed back and then returned as
+    /// pong, and a close is echoed back — unless this end sent one first, in
+    /// which case it is the answer to it — and then returned as
     /// `(Opcode::Close, payload)` so the caller knows the connection is
     /// finishing.
+    ///
+    /// The answers are owed ([`Replies`]) before they are sent, and sent
+    /// only when no other task is sending — otherwise that task sends them
+    /// as soon as its own frame is out — so a receive never waits behind a
+    /// stuck send. Cancelling this while it sends one loses nothing: whoever
+    /// next sends on the connection finishes or sends it first, as does the
+    /// next call to this. A receive that does send one may wait up to the
+    /// write timeout for the peer to take a frame still going out. A failure
+    /// to send one is not this call's to report; the close is still
+    /// returned, and receiving carries on.
     ///
     /// # Errors
     ///
@@ -1007,29 +2023,46 @@ where
     /// [`WebSocketLimits::max_message_size`] or spans more than
     /// [`WebSocketLimits::ws_max_fragments`] frames, and [`Error::Protocol`]
     /// when fragmentation is misused — a new message beginning inside one, or
-    /// a continuation beginning one — or when a text message is not valid
-    /// UTF-8, in which case the connection is closed with
-    /// [`CloseCode::InvalidPayload`] first. Otherwise as
-    /// [`WebSocketConnection::receive`], [`WebSocketConnection::verify_close`]
-    /// and [`WebSocketConnection::send`].
+    /// a continuation beginning one — or a close frame's payload breaks
+    /// [`Frame::verify_close`]; each after failing the connection with
+    /// [`WebSocketReader::fail`], with 1009, 1002, or — for a close reason
+    /// that is not UTF-8 — 1007. Otherwise as [`WebSocketReader::receive`]
+    /// and [`FrameSink::send`].
     pub async fn receive_message(&mut self) -> Result<(Opcode, Bytes), Error> {
+        // A reply an earlier, cancelled call owed and did not get to send.
+        if self.writer.owes() {
+            let _ = self.writer.try_flush_replies().await;
+        }
+
         loop {
             let frame = self.receive().await?;
 
             if frame.opcode.control() {
                 match frame.opcode {
                     Opcode::Close => {
-                        self.verify_close(&frame.payload)?;
-
-                        if !self.closing {
-                            self.closing = true;
-                            self.send(Frame::new(Opcode::Close, frame.payload.clone())).await?;
+                        if let Err(error) = Frame::verify_close(&frame.payload) {
+                            let code = match frame.payload.get(..2) {
+                                Some(&[high, low]) if CloseCode::permitted(u16::from_be_bytes([high, low])) && frame.payload.len() > 2 => CloseCode::InvalidPayload,
+                                _ => CloseCode::ProtocolError,
+                            };
+                            return Err(self.fail(code, error).await);
                         }
 
+                        // Owed before it is sent, so a cancelled receive
+                        // does not lose it; a failed echo does not hide the
+                        // close from the caller either.
+                        self.writer.owe_close(frame.payload.clone());
+                        let _ = self.writer.try_flush_replies().await;
                         return Ok((Opcode::Close, frame.payload));
                     }
 
-                    Opcode::Ping => self.send(Frame::new(Opcode::Pong, frame.payload)).await?,
+                    // A pong that cannot go out — the transport failed, or a
+                    // send of this end's is stuck — is no reason to stop
+                    // receiving; it stays owed or is dropped with the stream.
+                    Opcode::Ping => {
+                        self.writer.owe_pong(frame.payload);
+                        let _ = self.writer.try_flush_replies().await;
+                    }
 
                     _ => {}
                 }
@@ -1043,25 +2076,24 @@ where
             };
 
             if reassembled_len as u64 > self.limits.max_message_size {
-                return Err(Error::Limit(format!("message exceeds {} octets", self.limits.max_message_size)));
+                let error = Error::Limit(format!("message exceeds {} octets", self.limits.max_message_size));
+                return Err(self.fail(CloseCode::MessageTooBig, error).await);
             }
 
+            // Text was checked to be UTF-8 by `receive`, frame by frame.
             if frame.fin && self.fragments.is_none() && frame.opcode != Opcode::Continuation {
-                if frame.opcode == Opcode::Text && std::str::from_utf8(&frame.payload).is_err() {
-                    self.close(CloseCode::InvalidPayload, "invalid utf-8").await;
-                    return Err(Error::Protocol("a text message is not valid UTF-8".into()));
-                }
-
                 return Ok((frame.opcode, frame.payload));
             }
 
             let opcode = match (&mut self.fragments, frame.opcode) {
                 (Some(_), Opcode::Text | Opcode::Binary) => {
-                    return Err(Error::Protocol("a new message began before the last one ended".into()));
+                    let error = Error::Protocol("a new message began before the last one ended".into());
+                    return Err(self.fail(CloseCode::ProtocolError, error).await);
                 }
 
                 (None, Opcode::Continuation) => {
-                    return Err(Error::Protocol("a continuation frame began a message".into()));
+                    let error = Error::Protocol("a continuation frame began a message".into());
+                    return Err(self.fail(CloseCode::ProtocolError, error).await);
                 }
 
                 (Some((opcode, pending)), Opcode::Continuation) => {
@@ -1078,7 +2110,8 @@ where
             };
 
             if self.fragment_count > self.limits.ws_max_fragments as usize {
-                return Err(Error::Limit(format!("message spans more than {} frames", self.limits.ws_max_fragments)));
+                let error = Error::Limit(format!("message spans more than {} frames", self.limits.ws_max_fragments));
+                return Err(self.fail(CloseCode::MessageTooBig, error).await);
             }
 
             if !frame.fin {
@@ -1090,95 +2123,183 @@ where
                 return Err(Error::Protocol("a message ended before it began".into()));
             };
 
-            if opcode == Opcode::Text && std::str::from_utf8(&payload).is_err() {
-                self.close(CloseCode::InvalidPayload, "invalid utf-8").await;
-                return Err(Error::Protocol("a text message is not valid UTF-8".into()));
-            }
-
             return Ok((opcode, payload.freeze()));
         }
     }
 
-    /// Checks a close frame's payload.
-    ///
-    /// An empty payload is allowed and means no code was given.
+    /// Checks a close frame's payload, as [`Frame::verify_close`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the payload is a single octet, carries
-    /// a code that may not appear on the wire, or has a reason that is not
-    /// valid UTF-8.
+    /// As [`Frame::verify_close`].
     pub fn verify_close(&self, payload: &[u8]) -> Result<(), Error> {
-        if payload.is_empty() {
-            return Ok(());
-        }
-
-        if payload.len() == 1 {
-            return Err(Error::Protocol("a close payload cannot be a single octet".into()));
-        }
-
-        let code = u16::from_be_bytes([payload[0], payload[1]]);
-        if !CloseCode::permitted(code) {
-            return Err(Error::Protocol(format!("close code {code} must not appear on the wire")));
-        }
-
-        if std::str::from_utf8(&payload[2..]).is_err() {
-            return Err(Error::Protocol("the close reason is not valid UTF-8".into()));
-        }
-
-        Ok(())
+        Frame::verify_close(payload)
     }
 
-    /// As much of a close reason as fits alongside its code.
+    /// Waits, for up to [`WebSocketLimits::ws_linger_timeout`], for the
+    /// peer's close frame, discarding whatever arrives before it.
     ///
-    /// A close frame is a control frame, so the whole payload is held to
-    /// [`MAXIMUM_CONTROL_PAYLOAD`] and the code takes the first two octets of
-    /// it. The cut is made on a character boundary: RFC 6455 §5.5.1 requires
-    /// the reason to be valid UTF-8, and half a character is not.
-    pub fn reason(reason: &str) -> &str {
-        let room = MAXIMUM_CONTROL_PAYLOAD - size_of::<u16>();
-
-        let mut end = reason.len().min(room);
-        while !reason.is_char_boundary(end) {
-            end -= 1;
-        }
-
-        &reason[..end]
+    /// Returns at once when it has already arrived. Failures end the wait:
+    /// a transport that broke will not deliver it either.
+    pub async fn linger(&mut self) {
+        let _ = tokio::time::timeout(self.limits.linger(), async {
+            while !self.writer.close_state().received() {
+                if self.receive().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
     }
 
     /// Closes the connection, running the closing handshake.
     ///
-    /// Sends a close frame and then waits, for up to
-    /// [`WebSocketLimits::ws_linger_timeout`], for the peer to echo one back,
-    /// so both ends agree the exchange ended rather than the transport simply
-    /// vanishing. The reason is cut to what fits, per
-    /// [`WebSocketConnection::reason`].
+    /// Sends a close frame unless one has gone out, then waits with
+    /// [`WebSocketReader::linger`] for the peer's, so both ends agree the
+    /// exchange ended rather than the transport simply vanishing. The reason
+    /// is cut to what fits, per [`Frame::close_reason`].
     ///
     /// The transport is shut down either way, and failures are swallowed:
-    /// there is nothing left to report them to.
+    /// there is nothing left to report them to. Once it has been shut down —
+    /// by an earlier close, or by [`WebSocketReader::fail`] when the peer
+    /// broke the protocol — this does nothing.
     pub async fn close(&mut self, code: CloseCode, reason: &str) {
-        if !self.closing {
-            self.closing = true;
-
-            let mut payload = code.code().to_be_bytes().to_vec();
-            payload.extend_from_slice(Self::reason(reason).as_bytes());
-
-            if self.send(Frame::new(Opcode::Close, payload)).await.is_err() {
-                let _ = self.transport.shutdown().await;
-                return;
-            }
-
-            let linger = std::time::Duration::from_secs_f64(self.limits.ws_linger_timeout.max(0.0));
-            let _ = tokio::time::timeout(linger, async {
-                while let Ok(frame) = self.receive().await {
-                    if frame.opcode == Opcode::Close {
-                        break;
-                    }
-                }
-            })
-            .await;
+        if self.writer.close_state().shut_down() {
+            return;
         }
 
-        let _ = self.transport.shutdown().await;
+        if self.writer.send_close(code, reason).await.is_ok() {
+            self.linger().await;
+        }
+
+        self.writer.shutdown().await;
+    }
+}
+
+/// A WebSocket connection.
+///
+/// Generic over its transport, because the three HTTP versions leave it
+/// running over three different things — a bare transport, an HTTP/2 tunnel,
+/// or an HTTP/3 stream — and the protocol above them is the same.
+///
+/// Work in messages with [`WebSocketConnection::receive_message`], which
+/// reassembles fragments and answers pings on its own, or in frames with
+/// [`WebSocketConnection::receive`] where that control is wanted.
+///
+/// One task drives both directions here. To send from one task while another
+/// waits to receive, [`WebSocketConnection::split`] it into a
+/// [`WebSocketReader`] and a [`WebSocketWriter`].
+pub struct WebSocketConnection<T> {
+    reader: WebSocketReader<T>,
+    writer: WebSocketWriter<T>,
+}
+
+impl<T> WebSocketConnection<T>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    /// A connection over a transport nothing has been read from yet.
+    pub fn new(transport: T, role: Role, id: ConnectionID, limits: impl Into<WebSocketLimits>) -> Self {
+        Self::resume(transport, role, id, limits, Buffer::new())
+    }
+
+    /// A connection over a transport that has already been read from.
+    ///
+    /// This is what an HTTP/1.1 upgrade needs: whatever the peer sent
+    /// immediately after the handshake is already buffered.
+    pub fn resume(transport: T, role: Role, id: ConnectionID, limits: impl Into<WebSocketLimits>, buffer: Buffer) -> Self {
+        let (read, write) = tokio::io::split(transport);
+
+        let writer = WebSocketWriter::new(write, role, limits);
+        let reader = WebSocketReader::resume(read, writer.clone(), id, buffer);
+
+        Self { reader, writer }
+    }
+
+    /// Splits the connection into a half that receives and a half that
+    /// sends, each usable from its own task.
+    ///
+    /// The reader keeps answering pings and echoing a close through a writer
+    /// of its own, which shares the lock of the one handed back, so frames
+    /// never interleave.
+    pub fn split(self) -> (WebSocketReader<T>, WebSocketWriter<T>) {
+        (self.reader, self.writer)
+    }
+
+    /// Which end of the connection this is, which decides masking.
+    pub fn role(&self) -> Role {
+        self.writer.role()
+    }
+
+    /// The identifier of the connection this came from.
+    pub fn id(&self) -> ConnectionID {
+        self.reader.id()
+    }
+
+    /// The limits this connection holds itself to.
+    pub fn limits(&self) -> WebSocketLimits {
+        self.writer.limits()
+    }
+
+    /// Whether the closing handshake has begun, from either end.
+    pub fn closing(&self) -> bool {
+        self.writer.closing()
+    }
+
+    /// Sends one frame.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::send`].
+    pub async fn send(&mut self, frame: Frame) -> Result<(), Error> {
+        self.writer.send(frame).await
+    }
+
+    /// Receives one frame, without reassembling or answering anything.
+    ///
+    /// # Errors
+    ///
+    /// As [`WebSocketReader::receive`].
+    pub async fn receive(&mut self) -> Result<Frame, Error> {
+        self.reader.receive().await
+    }
+
+    /// Sends a whole message as one unfragmented frame.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::send`].
+    pub async fn send_message(&mut self, opcode: Opcode, payload: impl Into<Bytes>) -> Result<(), Error> {
+        self.writer.send_message(opcode, payload).await
+    }
+
+    /// Receives one whole message, reassembling fragments.
+    ///
+    /// # Errors
+    ///
+    /// As [`WebSocketReader::receive_message`].
+    pub async fn receive_message(&mut self) -> Result<(Opcode, Bytes), Error> {
+        self.reader.receive_message().await
+    }
+
+    /// Checks a close frame's payload, as [`Frame::verify_close`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Frame::verify_close`].
+    pub fn verify_close(&self, payload: &[u8]) -> Result<(), Error> {
+        Frame::verify_close(payload)
+    }
+
+    /// As much of a close reason as fits alongside its code, as
+    /// [`Frame::close_reason`].
+    pub fn reason(reason: &str) -> &str {
+        Frame::close_reason(reason)
+    }
+
+    /// Closes the connection, running the closing handshake, as
+    /// [`WebSocketReader::close`].
+    pub async fn close(&mut self, code: CloseCode, reason: &str) {
+        self.reader.close(code, reason).await;
     }
 }

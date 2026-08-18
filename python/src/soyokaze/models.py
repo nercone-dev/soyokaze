@@ -11,12 +11,14 @@ import ctypes
 import enum
 import pathlib
 
+from typing import Any, Callable, Optional
+
 from . import ffi
 from .errors import Error, InvalidError
 from .ffi import library
 from .helpers.compression import Compression
 from .responses import ResponseMixin
-from .runtime import Runtime, offload
+from .runtime import Handle, Runtime
 
 class Version(enum.IntEnum):
     """An HTTP version."""
@@ -347,8 +349,10 @@ class Headers:
     the same name, and ``set-cookie`` in particular must never be folded
     together. Names are stored lowercase and compared case-insensitively.
 
-    One borrowed from a :class:`Message` belongs to that message and is valid
-    only for as long as it is; one built here owns itself.
+    One borrowed from a :class:`Message` belongs to that message: it reaches
+    the section through the message on every use, so it follows the message
+    rather than outliving it, and raises :class:`InvalidError` once the
+    message has been consumed. One built here owns itself.
     """
 
     @classmethod
@@ -378,7 +382,7 @@ class Headers:
         """An empty section with room for ``fields`` entries."""
         return cls(handle=library.soyokaze_headers_with_capacity(fields), owned=True)
 
-    def __init__(self, handle=None, owned=None, owner=None):
+    def __init__(self, handle: Optional[int] = None, owned: Optional[bool] = None, owner: Any = None, section: Optional[Callable[[int], int]] = None) -> None:
         """An empty section, or a view of one the library handed back.
 
         ``owner`` is whatever the handle is borrowed from — a :class:`Message`,
@@ -386,15 +390,34 @@ class Headers:
         cannot be collected while the view is still alive; without that,
         ``message.headers`` outliving the message it came from would leave a
         handle pointing at freed memory.
-        """
-        self.owned = owned if owned is not None else handle is None
-        self.owner = owner
-        self.handle = handle if handle is not None else library.soyokaze_headers_new()
 
-    def __del__(self):
-        if getattr(self, "owned", False) and getattr(self, "handle", None):
-            library.soyokaze_headers_free(self.handle)
-        self.handle = None
+        ``section``, given alongside an ``owner``, is the call that finds the
+        section in the owner's handle. The view then holds no pointer of its
+        own and asks the owner for one on every use, since the owner's handle
+        can be consumed — sent, most of all — while the view is still held,
+        and a pointer kept from before would point into freed memory.
+        """
+        self.owned: bool = owned if owned is not None else (handle is None and section is None)
+        self.owner: Any = owner
+        self.section: Optional[Callable[[int], int]] = section
+        self.pointer: Optional[int] = None if section is not None else (handle if handle is not None else library.soyokaze_headers_new())
+
+    @classmethod
+    def borrowed(cls, owner: Any, section: Callable[[int], int]) -> "Headers":
+        """A view of the section ``section`` finds in ``owner``'s handle."""
+        return cls(owned=False, owner=owner, section=section)
+
+    @property
+    def handle(self) -> Optional[int]:
+        """The section's pointer, found afresh through the owner for a borrowed view."""
+        if self.section is not None:
+            return self.section(self.owner.handle)
+        return self.pointer
+
+    def __del__(self) -> None:
+        if getattr(self, "owned", False) and getattr(self, "pointer", None):
+            library.soyokaze_headers_free(self.pointer)
+        self.pointer = None
 
     def len(self):
         """How many fields the section holds."""
@@ -434,7 +457,8 @@ class Headers:
     def append_lowercase(self, name, value):
         """Adds a field whose name is already lowercase, skipping the lowercasing.
 
-        A name that is not already lowercase will never be found by a lookup.
+        A name carrying an uppercase letter is refused with
+        :class:`InvalidError`, since no lookup would ever find it.
         """
         name, value = ffi.Library.encoded(name), ffi.Library.encoded(value)
         if not library.soyokaze_headers_append_lowercase(self.handle, name, len(name), value, len(value)):
@@ -489,26 +513,45 @@ class Message(ResponseMixin):
 
     Wraps a native message handle and owns it until a call documented as
     consuming the message takes it over — sending it, most of all — after
-    which the object is spent and must not be used again.
+    which the object is spent: every use raises :class:`InvalidError`.
+
+    While :meth:`body` or :meth:`materialize` is in flight, the message is
+    that call's alone, and every other use raises :class:`InvalidError`
+    rather than racing it.
     """
 
-    def __init__(self, version=Version.V1_1, handle=None):
+    def __init__(self, version: Any = Version.V1_1, handle: Any = None) -> None:
         """An empty message, or a wrapper around an existing native handle."""
         handle = getattr(handle, "value", handle)
-        self.handle = handle if handle is not None else library.soyokaze_message_new(int(version))
+        pointer = handle if handle is not None else library.soyokaze_message_new(int(version))
+        self.native: Handle = Handle(pointer, library.soyokaze_message_free, "message")
 
-    def __del__(self):
-        if getattr(self, "handle", None):
-            library.soyokaze_message_free(self.handle)
-            self.handle = None
+    def __del__(self) -> None:
+        native = getattr(self, "native", None)
+        if native is not None:
+            native.release()
 
-    def take(self):
+    @property
+    def handle(self) -> int:
+        """The native pointer, for a call made on the caller's own thread.
+
+        Raises :class:`InvalidError` once the message is consumed, or while
+        a call on it is in flight.
+        """
+        return self.native.peek()
+
+    def consumed(self) -> bool:
+        """Whether the message has been handed to a consuming call."""
+        return not self.native
+
+    def take(self) -> int:
         """Hands the native handle over to a consuming call."""
-        handle = self.handle
-        if not handle:
-            raise InvalidError("the message was already consumed")
-        self.handle = None
-        return handle
+        return self.native.take()
+
+    async def offload(self, call: Callable[[int, int], Any], runtime: Optional[Runtime]) -> Any:
+        """Awaits ``call`` with the runtime and message pointers, having the message to itself."""
+        runtime = runtime if runtime is not None else Runtime.default()
+        return await Handle.offload(lambda: call(runtime.native.current(), self.native.current()), exclusive=self.native, shared=(runtime.native,))
 
     @classmethod
     def request(cls, method, target, version=Version.V1_1):
@@ -676,9 +719,8 @@ class Message(ResponseMixin):
 
         Every other body is left alone and nothing is read.
         """
-        runtime = runtime if runtime is not None else Runtime.default()
         error = Error.out()
-        status = await offload(library.soyokaze_message_materialize, self.handle, runtime.handle, ctypes.byref(error))
+        status = await self.offload(lambda runtime, message: library.soyokaze_message_materialize(message, runtime, ctypes.byref(error)), runtime)
         Error.raise_for(status, error)
 
     def compress(self, accepted=None):
@@ -748,7 +790,7 @@ class Message(ResponseMixin):
         Built empty when the message has none yet. The view holds the message,
         so it stays valid for as long as the view itself is held.
         """
-        return Headers(handle=library.soyokaze_message_headers(self.handle), owned=False, owner=self)
+        return Headers.borrowed(self, library.soyokaze_message_headers)
 
     def header(self, name):
         """The first header value stored under ``name``, or ``None``.
@@ -782,7 +824,7 @@ class Message(ResponseMixin):
 
         As :attr:`headers`, for the fields that follow the body.
         """
-        return Headers(handle=library.soyokaze_message_trailers(self.handle), owned=False, owner=self)
+        return Headers.borrowed(self, library.soyokaze_message_trailers)
 
     def trailer(self, name):
         """The first trailer value stored under ``name``, or ``None``."""
@@ -863,10 +905,9 @@ class Message(ResponseMixin):
         than being one call in one case and another in the other. Use
         :meth:`body_inline` where only what is already in hand will do.
         """
-        runtime = runtime if runtime is not None else Runtime.default()
         out = ffi.Buffer()
         error = Error.out()
-        status = await offload(library.soyokaze_message_body, runtime.handle, self.handle, ctypes.byref(out), ctypes.byref(error))
+        status = await self.offload(lambda runtime, message: library.soyokaze_message_body(runtime, message, ctypes.byref(out), ctypes.byref(error)), runtime)
         Error.raise_for(status, error)
         return out.take()
 

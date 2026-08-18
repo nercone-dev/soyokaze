@@ -25,7 +25,7 @@
 //!
 //! [`fields`]: crate::helpers::fields
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -429,6 +429,12 @@ pub enum Error {
     Huffman(huffman::DecodeError),
     /// The decoded fields exceed what the decoder was told to accept.
     DecodedSizeExceeded,
+    /// An Insert Count Increment of zero, or one that acknowledges more
+    /// insertions than the encoder has made (RFC 9204 §4.4.3).
+    InvalidIncrement,
+    /// A Section Acknowledgment for a stream with no section waiting on one
+    /// (RFC 9204 §4.4.1).
+    UnexpectedAcknowledgment,
 }
 
 impl fmt::Display for Error {
@@ -446,6 +452,8 @@ impl fmt::Display for Error {
             Self::Incomplete => write!(f, "representation ends before the block does"),
             Self::Blocked => write!(f, "decoding is blocked on a pending dynamic table insertion"),
             Self::Huffman(err) => write!(f, "huffman error: {err}"),
+            Self::InvalidIncrement => write!(f, "insert count increment is zero or exceeds the insertions made"),
+            Self::UnexpectedAcknowledgment => write!(f, "section acknowledgment for a stream with no outstanding section"),
         }
     }
 }
@@ -744,7 +752,9 @@ pub struct Encoder {
     capacity_limit: usize,
     max_outstanding_sections: usize,
     max_instruction_size: usize,
-    sections: VecDeque<Section>,
+    sections: fields::FieldMap<u64, VecDeque<Section>>,
+    outstanding: usize,
+    floors: BTreeMap<u64, usize>,
     section_floor: u64,
     idle_capacity: usize,
     stream_out: Vec<u8>,
@@ -777,7 +787,9 @@ impl Encoder {
             max_outstanding_sections: Self::DEFAULT_MAX_OUTSTANDING_SECTIONS,
             idle_capacity: Self::DEFAULT_IDLE_CAPACITY,
             max_instruction_size: Self::DEFAULT_MAX_INSTRUCTION_SIZE,
-            sections: VecDeque::new(),
+            sections: fields::FieldMap::default(),
+            outstanding: 0,
+            floors: BTreeMap::new(),
             section_floor: u64::MAX,
             stream_out: Vec::new(),
             stream_recv: BytesMut::new(),
@@ -820,19 +832,23 @@ impl Encoder {
     pub fn on_decoder_stream(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.stream_recv.extend_from_slice(bytes);
 
-        if self.stream_recv.len() > self.max_instruction_size {
-            return Err(Error::InstructionTooLarge);
-        }
-
+        // Whole instructions are taken off before the size is judged, so the
+        // ceiling bounds one instruction still arriving rather than a burst of
+        // small ones that came in a single read.
         loop {
             match DecoderInstruction::decode(&self.stream_recv) {
+                Ok((consumed, _)) if consumed > self.max_instruction_size => return Err(Error::InstructionTooLarge),
                 Ok((consumed, instruction)) => {
                     let _ = self.stream_recv.split_to(consumed);
-                    self.on_decoder_instruction(instruction);
+                    self.on_decoder_instruction(instruction)?;
                 }
                 Err(Error::Incomplete) => break,
                 Err(err) => return Err(err),
             }
+        }
+
+        if self.stream_recv.len() > self.max_instruction_size {
+            return Err(Error::InstructionTooLarge);
         }
 
         Ok(())
@@ -895,7 +911,7 @@ impl Encoder {
         matches.clear();
 
         let mut required = 0;
-        let tracked = self.sections.len() < self.max_outstanding_sections;
+        let tracked = self.outstanding < self.max_outstanding_sections;
 
         // The block being built is not yet a section the peer knows about, so
         // it is tracked here for the length of the loop: an insertion made
@@ -905,6 +921,15 @@ impl Encoder {
 
         for field in headers {
             let in_static = StaticTable::find(field);
+
+            // A field that is not indexable is never referred to by a full
+            // index, nor inserted: it goes out as a literal with the N bit
+            // (RFC 9204 §4.5.4), its name referenced where the static table
+            // has it.
+            if !field.indexable() {
+                matches.push(in_static.map(|(index, _)| (true, index, false)));
+                continue;
+            }
 
             let (matched, indexed) = match in_static {
                 Some((index, true)) => (Some((true, index, true)), true),
@@ -931,7 +956,7 @@ impl Encoder {
                 self.section_floor = self.section_floor.min(absolute);
             }
 
-            if tracked && !indexed && !field.sensitive() {
+            if tracked && !indexed {
                 self.insert(field, matched);
             }
 
@@ -947,7 +972,7 @@ impl Encoder {
         }
 
         if required > 0 {
-            self.sections.push_back(Section { stream_id, required, floor: self.section_floor });
+            self.track(Section { stream_id, required, floor: self.section_floor });
         }
 
         self.section_floor = u64::MAX;
@@ -960,7 +985,31 @@ impl Encoder {
     /// evict whatever it needs to. Entries at or above this may not be
     /// evicted; see [`DynamicTable::admits`].
     pub fn referenced(&self) -> u64 {
-        self.sections.iter().map(|section| section.floor).min().unwrap_or(u64::MAX).min(self.section_floor)
+        let floor = self.floors.first_key_value().map_or(u64::MAX, |(floor, _)| *floor);
+        floor.min(self.section_floor)
+    }
+
+    /// Records a section as sent and waiting on its acknowledgement.
+    ///
+    /// Sections are kept by stream, oldest first, which is the order RFC 9204
+    /// §4.4.1 acknowledges them in; their floors are kept apart in order, so
+    /// [`Encoder::referenced`] does not walk every section to find the lowest.
+    pub fn track(&mut self, section: Section) {
+        self.sections.entry(section.stream_id).or_default().push_back(section);
+        *self.floors.entry(section.floor).or_default() += 1;
+        self.outstanding += 1;
+    }
+
+    /// Stops tracking a section, freeing the entries it named for eviction.
+    pub fn release(&mut self, section: Section) {
+        if let std::collections::btree_map::Entry::Occupied(mut floor) = self.floors.entry(section.floor) {
+            *floor.get_mut() -= 1;
+            if *floor.get() == 0 {
+                floor.remove();
+            }
+        }
+
+        self.outstanding = self.outstanding.saturating_sub(1);
     }
 
     /// Picks the reference to use for a field.
@@ -1023,10 +1072,17 @@ impl Encoder {
 
     /// Writes one field representation against `base`.
     ///
-    /// Sensitive fields go out in the never-indexed form, which asks
-    /// intermediaries not to index them either.
+    /// A field that is not [`HeaderField::indexable`] goes out as a literal
+    /// with the `N` bit, which RFC 9204 §4.5.4 makes binding on every
+    /// intermediary that forwards it; a full match in `matched` is then used
+    /// only for its name, since an indexed field line cannot carry the bit.
     pub fn encode_field(&self, out: &mut Vec<u8>, field: &HeaderField, matched: Option<(bool, u64, bool)>, base: u64) {
-        let never = u8::from(field.sensitive());
+        let indexable = field.indexable();
+        let never = u8::from(!indexable);
+        let matched = match matched {
+            Some((from_static, index, true)) if !indexable => Some((from_static, index, false)),
+            matched => matched,
+        };
 
         match matched {
             Some((true, index, true)) => Integer::encode(out, index, 6, 0xc0),
@@ -1053,33 +1109,62 @@ impl Encoder {
     /// Takes in one instruction from the peer's decoder stream.
     ///
     /// Acknowledgements are what raise the known received count, and so what
-    /// makes further entries safe to reference.
-    pub fn on_decoder_instruction(&mut self, instruction: DecoderInstruction) {
+    /// makes further entries safe to reference. They are also the only thing
+    /// besides a Stream Cancellation that lets a section's entries be evicted
+    /// (RFC 9204 §2.1.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnexpectedAcknowledgment`] for a Section
+    /// Acknowledgment on a stream with nothing outstanding, and
+    /// [`Error::InvalidIncrement`] for an Insert Count Increment of zero or
+    /// one past the insertions this encoder has made. RFC 9204 §4.4 makes
+    /// both a connection error of type `QPACK_DECODER_STREAM_ERROR`.
+    pub fn on_decoder_instruction(&mut self, instruction: DecoderInstruction) -> Result<(), Error> {
         match instruction {
             DecoderInstruction::SectionAcknowledgment { stream_id } => {
-                if let Some(offset) = self.sections.iter().position(|section| section.stream_id == stream_id)
-                    && let Some(section) = self.sections.remove(offset)
-                {
-                    self.known_received_count = self.known_received_count.max(section.required);
+                let sections = self.sections.get_mut(&stream_id).ok_or(Error::UnexpectedAcknowledgment)?;
+                let section = sections.pop_front().ok_or(Error::UnexpectedAcknowledgment)?;
+
+                if sections.is_empty() {
+                    self.sections.remove(&stream_id);
                 }
+
+                self.release(section);
+                self.known_received_count = self.known_received_count.max(section.required);
             }
 
             DecoderInstruction::InsertCountIncrement { increment } => {
-                self.known_received_count = self.known_received_count.saturating_add(increment);
+                let known = self.known_received_count.checked_add(increment).ok_or(Error::InvalidIncrement)?;
+
+                if increment == 0 || known > self.dynamic_table.inserted_count() {
+                    return Err(Error::InvalidIncrement);
+                }
+
+                self.known_received_count = known;
             }
 
             DecoderInstruction::StreamCancellation { stream_id } => self.cancel(stream_id),
         }
+
+        Ok(())
     }
 
     /// Forgets the sections on a stream that will never be acknowledged.
+    ///
+    /// Only the peer can say so — through a Stream Cancellation, which
+    /// [`Encoder::on_decoder_instruction`] passes here. A stream this end has
+    /// finished with may still have its sections in the peer's hands, and the
+    /// entries they name must stay until the peer says it is done with them.
     pub fn cancel(&mut self, stream_id: u64) {
-        self.sections.retain(|section| section.stream_id != stream_id);
+        for section in self.sections.remove(&stream_id).into_iter().flatten() {
+            self.release(section);
+        }
     }
 
     /// How many sections are still waiting to be acknowledged.
     pub fn outstanding(&self) -> usize {
-        self.sections.len()
+        self.outstanding
     }
 
     /// Sets the ceiling the peer advertised, and resizes the table under it.
@@ -1156,6 +1241,7 @@ pub struct Decoder {
     max_instruction_size: usize,
     max_blocked_streams: usize,
     blocked: fields::FieldMap<u64, u64>,
+    acknowledged: u64,
     scratch: Vec<u8>,
     section: usize,
     idle_capacity: usize,
@@ -1181,16 +1267,21 @@ impl Decoder {
     /// otherwise.
     pub const DEFAULT_IDLE_CAPACITY: usize = 64 * 1024;
 
-    /// A decoder holding up to [`Decoder::DEFAULT_MAX_CAPACITY`], accepting up
-    /// to [`Decoder::DEFAULT_MAX_DECODED_SIZE`] of decoded fields.
+    /// A decoder permitting up to [`Decoder::DEFAULT_MAX_CAPACITY`], accepting
+    /// up to [`Decoder::DEFAULT_MAX_DECODED_SIZE`] of decoded fields.
+    ///
+    /// The table itself starts at a capacity of zero, as RFC 9204 §3.2.2
+    /// requires: the encoder has to size it with Set Dynamic Table Capacity
+    /// before it inserts anything.
     pub fn new() -> Self {
         Self {
-            dynamic_table: DynamicTable::new(Self::DEFAULT_MAX_CAPACITY),
+            dynamic_table: DynamicTable::new(0),
             max_capacity: Self::DEFAULT_MAX_CAPACITY,
             max_decoded_size: Self::DEFAULT_MAX_DECODED_SIZE,
             max_instruction_size: Self::DEFAULT_MAX_INSTRUCTION_SIZE,
             max_blocked_streams: Self::DEFAULT_MAX_BLOCKED_STREAMS,
             blocked: fields::FieldMap::default(),
+            acknowledged: 0,
             scratch: Vec::new(),
             section: HeaderField::SECTION_FLOOR,
             idle_capacity: Self::DEFAULT_IDLE_CAPACITY,
@@ -1229,37 +1320,66 @@ impl Decoder {
     /// Takes in octets from the peer's encoder stream.
     ///
     /// Partial instructions are buffered until the rest arrives. Each complete
-    /// instruction is applied to the table, and whatever answer it calls for
-    /// is queued on the decoder stream. An insertion may unblock streams;
-    /// ask [`Decoder::unblocked`] afterwards and decode their held blocks
-    /// again.
+    /// instruction is applied to the table, and the insertions they made are
+    /// acknowledged together: one Insert Count Increment is queued on the
+    /// decoder stream however many arrived, as RFC 9204 §2.2.2.3 permits. A
+    /// peer that inserts one entry at a time would otherwise be answered one
+    /// instruction at a time. An insertion may unblock streams; ask
+    /// [`Decoder::unblocked`] afterwards and decode their held blocks again.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InstructionTooLarge`] when a single instruction grows
     /// past [`Decoder::set_max_instruction_size`], and otherwise as
-    /// [`EncoderInstruction::decode`] and [`Decoder::on_encoder_instruction`].
+    /// [`EncoderInstruction::decode`] and [`Decoder::apply`].
     pub fn on_encoder_stream(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.stream_recv.extend_from_slice(bytes);
+
+        // Whole instructions are taken off before the size is judged, so the
+        // ceiling bounds one instruction still arriving rather than a burst of
+        // small ones that came in a single read.
+        let applied = loop {
+            match EncoderInstruction::decode(&self.stream_recv) {
+                Ok((consumed, _)) if consumed > self.max_instruction_size => break Err(Error::InstructionTooLarge),
+                Ok((consumed, instruction)) => {
+                    let _ = self.stream_recv.split_to(consumed);
+                    if let Err(err) = self.apply(instruction) {
+                        break Err(err);
+                    }
+                }
+                Err(Error::Incomplete) => break Ok(()),
+                Err(err) => break Err(err),
+            }
+        };
+
+        if let Some(increment) = self.increment() {
+            increment.encode_into(&mut self.stream_out);
+        }
+
+        applied?;
 
         if self.stream_recv.len() > self.max_instruction_size {
             return Err(Error::InstructionTooLarge);
         }
 
-        loop {
-            match EncoderInstruction::decode(&self.stream_recv) {
-                Ok((consumed, instruction)) => {
-                    let _ = self.stream_recv.split_to(consumed);
-                    if let Some(answer) = self.on_encoder_instruction(instruction)? {
-                        answer.encode_into(&mut self.stream_out);
-                    }
-                }
-                Err(Error::Incomplete) => break,
-                Err(err) => return Err(err),
-            }
-        }
-
         Ok(())
+    }
+
+    /// The Insert Count Increment that tells the encoder of every insertion it
+    /// has not been told of yet, or `None` when it knows of them all.
+    ///
+    /// The decoder counts what it has reported, Section Acknowledgments
+    /// included, since one of those tells the encoder of every insertion the
+    /// section needed (RFC 9204 §2.1.4). Reporting an insertion twice would
+    /// lift the encoder's Known Received Count past what it sent, which RFC
+    /// 9204 §4.4.3 makes a connection error. The returned instruction is
+    /// counted as sent, so it has to be sent.
+    pub fn increment(&mut self) -> Option<DecoderInstruction> {
+        let inserted = self.dynamic_table.inserted_count();
+        let increment = inserted.checked_sub(self.acknowledged).filter(|increment| *increment > 0)?;
+
+        self.acknowledged = inserted;
+        Some(DecoderInstruction::InsertCountIncrement { increment })
     }
 
     /// Bounds how large the decoder stream buffer stays while idle.
@@ -1306,8 +1426,15 @@ impl Decoder {
     /// A stream leaves the blocked set once its block is decoded again or the
     /// stream is cancelled, not here, so asking twice reports the same streams.
     pub fn unblocked(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.unblocked_into(&mut out);
+        out
+    }
+
+    /// [`Decoder::unblocked`], appending to a list the caller reuses.
+    pub fn unblocked_into(&self, out: &mut Vec<u64>) {
         let inserted = self.dynamic_table.inserted_count();
-        self.blocked.iter().filter(|(_, required)| **required <= inserted).map(|(stream_id, _)| *stream_id).collect()
+        out.extend(self.blocked.iter().filter(|(_, required)| **required <= inserted).map(|(stream_id, _)| *stream_id));
     }
 
     /// Forgets the blocked state of a stream that was reset or abandoned.
@@ -1320,11 +1447,23 @@ impl Decoder {
         self.blocked.len()
     }
 
-    /// Applies one instruction from the peer's encoder stream.
+    /// Applies one instruction from the peer's encoder stream and returns the
+    /// answer to send back, if the peer should be told.
     ///
-    /// Returns the instruction to send back, if the peer should be told. An
-    /// insertion unblocks any block that was waiting on it, so the caller
-    /// should retry blocked streams afterwards.
+    /// [`Decoder::apply`] followed by [`Decoder::increment`]. An insertion
+    /// unblocks any block that was waiting on it, so the caller should retry
+    /// blocked streams afterwards.
+    ///
+    /// # Errors
+    ///
+    /// As [`Decoder::apply`].
+    pub fn on_encoder_instruction(&mut self, instruction: EncoderInstruction) -> Result<Option<DecoderInstruction>, Error> {
+        self.apply(instruction)?;
+        Ok(self.increment())
+    }
+
+    /// Applies one instruction from the peer's encoder stream to the table,
+    /// leaving the acknowledgement to [`Decoder::increment`].
     ///
     /// # Errors
     ///
@@ -1332,7 +1471,7 @@ impl Decoder {
     /// table than was advertised, [`Error::IndexOutOfRange`] when a name
     /// reference addresses nothing, and [`Error::EntryTooLarge`] when an entry
     /// could not fit in the table at all.
-    pub fn on_encoder_instruction(&mut self, instruction: EncoderInstruction) -> Result<Option<DecoderInstruction>, Error> {
+    pub fn apply(&mut self, instruction: EncoderInstruction) -> Result<(), Error> {
         let field = match instruction {
             EncoderInstruction::SetDynamicTableCapacity { capacity } => {
                 if capacity > self.max_capacity {
@@ -1340,7 +1479,7 @@ impl Decoder {
                 }
 
                 self.dynamic_table.set_capacity(capacity);
-                return Ok(None);
+                return Ok(());
             }
 
             EncoderInstruction::InsertWithNameReference { from_static, name_index, value } => {
@@ -1373,7 +1512,7 @@ impl Decoder {
         }
 
         self.dynamic_table.insert(field);
-        Ok(Some(DecoderInstruction::InsertCountIncrement { increment: 1 }))
+        Ok(())
     }
 
     /// Decodes a field block that arrived on `stream_id`.
@@ -1431,17 +1570,20 @@ impl Decoder {
             let (consumed, field) = match first {
                 _ if first & 0x80 != 0 => {
                     let (consumed, index) = Integer::decode(rest, 6)?;
-                    (consumed, self.resolve(first & 0x40 != 0, base, index)?)
+                    (consumed, self.resolve_within(first & 0x40 != 0, base, index, required)?)
                 }
 
                 _ if first & 0x40 != 0 => {
                     let (mut consumed, index) = Integer::decode(rest, 4)?;
-                    let name = self.resolve_name(first & 0x10 != 0, base, index)?;
+                    let name = self.resolve_name_within(first & 0x10 != 0, base, index, required)?;
 
                     let (taken, value) = StringLiteral::decode_text_into(&rest[consumed..], 7, scratch)?;
                     consumed += taken;
 
-                    (consumed, HeaderField::new(name, value))
+                    // `01NT`: the N bit is kept on the field, so whoever
+                    // forwards it encodes it as a literal too (RFC 9204
+                    // §4.5.4). Likewise below for `001N` and `0000N`.
+                    (consumed, HeaderField::new(name, value).with_never_indexed(first & 0x20 != 0))
                 }
 
                 _ if first & 0x20 != 0 => {
@@ -1449,12 +1591,13 @@ impl Decoder {
                     let (taken, value) = StringLiteral::decode_text_into(&rest[consumed..], 7, scratch)?;
                     consumed += taken;
 
-                    (consumed, HeaderField::new(name, value))
+                    (consumed, HeaderField::new(name, value).with_never_indexed(first & 0x10 != 0))
                 }
 
                 _ if first & 0x10 != 0 => {
                     let (consumed, index) = Integer::decode(rest, 4)?;
                     let absolute = self.dynamic_table.post_base(base, index).ok_or(Error::IndexOutOfRange(index))?;
+                    Self::within(absolute, required)?;
 
                     (consumed, self.dynamic_table.get(absolute).ok_or(Error::IndexOutOfRange(absolute))?.clone())
                 }
@@ -1462,12 +1605,13 @@ impl Decoder {
                 _ => {
                     let (mut consumed, index) = Integer::decode(rest, 3)?;
                     let absolute = self.dynamic_table.post_base(base, index).ok_or(Error::IndexOutOfRange(index))?;
+                    Self::within(absolute, required)?;
                     let name = self.dynamic_table.get(absolute).ok_or(Error::IndexOutOfRange(absolute))?.name.clone();
 
                     let (taken, value) = StringLiteral::decode_text_into(&rest[consumed..], 7, scratch)?;
                     consumed += taken;
 
-                    (consumed, HeaderField::new(name, value))
+                    (consumed, HeaderField::new(name, value).with_never_indexed(first & 0x08 != 0))
                 }
             };
 
@@ -1484,7 +1628,10 @@ impl Decoder {
             rest = &rest[consumed..];
         }
 
+        // An acknowledgement tells the encoder of every insertion the section
+        // needed, so those are not reported again; see [`Decoder::increment`].
         let acknowledgment = (required > 0).then_some(DecoderInstruction::SectionAcknowledgment { stream_id });
+        self.acknowledged = self.acknowledged.max(required);
 
         self.section = headers.len();
         Ok((headers, acknowledgment))
@@ -1496,11 +1643,24 @@ impl Decoder {
     ///
     /// Returns [`Error::IndexOutOfRange`] when the index addresses no entry.
     pub fn resolve(&self, from_static: bool, base: u64, index: u64) -> Result<HeaderField, Error> {
+        self.resolve_within(from_static, base, index, u64::MAX)
+    }
+
+    /// [`Decoder::resolve`] for a block declaring `required` as its Required
+    /// Insert Count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IndexOutOfRange`] when the index addresses no entry,
+    /// or one at or above `required`, which RFC 9204 §2.2.3 forbids a block
+    /// to name.
+    pub fn resolve_within(&self, from_static: bool, base: u64, index: u64, required: u64) -> Result<HeaderField, Error> {
         if from_static {
             return StaticTable::entries().get(index as usize).cloned().ok_or(Error::IndexOutOfRange(index));
         }
 
         let absolute = self.dynamic_table.indexed(base, index).ok_or(Error::IndexOutOfRange(index))?;
+        Self::within(absolute, required)?;
         self.dynamic_table.get(absolute).cloned().ok_or(Error::IndexOutOfRange(absolute))
     }
 
@@ -1510,14 +1670,39 @@ impl Decoder {
     ///
     /// Returns [`Error::IndexOutOfRange`] when the index addresses no entry.
     pub fn resolve_name(&self, from_static: bool, base: u64, index: u64) -> Result<Text, Error> {
+        self.resolve_name_within(from_static, base, index, u64::MAX)
+    }
+
+    /// [`Decoder::resolve_name`] for a block declaring `required` as its
+    /// Required Insert Count.
+    ///
+    /// # Errors
+    ///
+    /// As [`Decoder::resolve_within`].
+    pub fn resolve_name_within(&self, from_static: bool, base: u64, index: u64, required: u64) -> Result<Text, Error> {
         if from_static {
             let field = StaticTable::entries().get(index as usize).ok_or(Error::IndexOutOfRange(index))?;
             return Ok(field.name.clone());
         }
 
         let absolute = self.dynamic_table.indexed(base, index).ok_or(Error::IndexOutOfRange(index))?;
+        Self::within(absolute, required)?;
         let field = self.dynamic_table.get(absolute).ok_or(Error::IndexOutOfRange(absolute))?;
         Ok(field.name.clone())
+    }
+
+    /// Checks that a block declaring `required` as its Required Insert Count
+    /// may name the entry at `absolute`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IndexOutOfRange`] when `absolute` is at or above
+    /// `required`, which RFC 9204 §2.2.3 forbids.
+    pub fn within(absolute: u64, required: u64) -> Result<(), Error> {
+        match absolute < required {
+            true => Ok(()),
+            false => Err(Error::IndexOutOfRange(absolute)),
+        }
     }
 
     /// Sets the ceiling this end advertises, above which the peer may not size

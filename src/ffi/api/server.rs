@@ -8,7 +8,7 @@
 //! WebSocket to the [`OnWebSocket`] callback, when one was given.
 
 use crate::api::cluster::Cluster;
-use crate::api::server::{Handler, Server, ServerHandle};
+use crate::api::server::{Handler, Server, ServerHandle, Shutdown};
 use crate::ffi::SendPtr;
 use crate::ffi::models::Limits;
 use crate::ffi::errors::{ErrorHandle, Status};
@@ -57,6 +57,8 @@ pub struct CallbackHandler {
     pub context: *mut std::ffi::c_void,
     /// The ceilings an accepted WebSocket holds itself to.
     pub limits: crate::websocket::WebSocketLimits,
+    /// How many of this server's callbacks are queued or running.
+    pub callbacks: std::sync::Arc<CallbackCount>,
 }
 
 unsafe impl Send for CallbackHandler {}
@@ -91,15 +93,142 @@ impl Drop for Answered {
     }
 }
 
+/// How many callbacks of one server are queued or running.
+///
+/// Every [`CallbackHandler`] counts into one, which the handle a server is
+/// served or run under shares, and which a caller can take a reference to
+/// that outlives the handle ([`soyokaze_server_handle_callbacks`],
+/// [`soyokaze_cluster_callbacks`]): a close under a deadline returns while
+/// callbacks may still run, and only once this server's count is zero can the
+/// caller free what they call into — without waiting for every other server
+/// in the process to go quiet too.
+///
+/// [`soyokaze_cluster_callbacks`]: crate::ffi::api::cluster::soyokaze_cluster_callbacks
+#[derive(Default)]
+pub struct CallbackCount(std::sync::atomic::AtomicUsize);
+
+impl CallbackCount {
+    /// A count of zero.
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    /// How many callbacks are counted now.
+    pub fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Hands a reference to C, to be released with
+    /// [`soyokaze_callback_count_free`].
+    pub fn into_raw(count: &std::sync::Arc<Self>) -> *const Self {
+        std::sync::Arc::into_raw(std::sync::Arc::clone(count))
+    }
+}
+
+/// One callback that has been handed to a blocking thread and has not yet
+/// come back, counted for as long as this is held.
+///
+/// The count is taken before the callback is queued and given back once it
+/// has returned to Rust — or once it is dropped without having run, when the
+/// runtime it was queued on shuts down first — so it covers a callback from
+/// the moment nothing can stop it being called to the moment the C function
+/// has wholly returned. It is counted twice: in its server's
+/// [`CallbackCount`], and in the process-wide total that
+/// [`soyokaze_server_callbacks_in_flight`] reports.
+pub struct InFlight(std::sync::Arc<CallbackCount>);
+
+impl InFlight {
+    /// How many callbacks, across every server in the process, are counted.
+    pub fn count() -> &'static std::sync::atomic::AtomicUsize {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        &COUNT
+    }
+
+    /// Counts one more callback of the server `server` counts, until the
+    /// result is dropped.
+    pub fn enter(server: &std::sync::Arc<CallbackCount>) -> Self {
+        Self::count().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        server.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(std::sync::Arc::clone(server))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        Self::count().fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// How many server callbacks are queued or running, across every server in
+/// the process.
+///
+/// A callback is counted from just before it is queued on a blocking thread
+/// until the C function has returned. Prefer the count of one server
+/// ([`soyokaze_server_handle_callbacks`]), which lets that server's callbacks
+/// go while others are busy.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_server_callbacks_in_flight() -> usize {
+    InFlight::count().load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// How many callbacks the server `count` belongs to has queued or running.
+///
+/// # Safety
+///
+/// `count` must either be null (which reads zero) or come from
+/// [`soyokaze_server_handle_callbacks`] or `soyokaze_cluster_callbacks` and
+/// not have been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_callback_count_in_flight(count: *const CallbackCount) -> usize {
+    unsafe { count.as_ref() }.map_or(0, CallbackCount::get)
+}
+
+/// Releases a reference to a [`CallbackCount`].
+///
+/// # Safety
+///
+/// `count` must either be null or come from
+/// [`soyokaze_server_handle_callbacks`] or `soyokaze_cluster_callbacks` and
+/// not have been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_callback_count_free(count: *const CallbackCount) {
+    if !count.is_null() {
+        drop(unsafe { std::sync::Arc::from_raw(count) });
+    }
+}
+
+/// A running server, as [`soyokaze_server_serve`] hands it out: the core
+/// [`ServerHandle`] and the count of its callbacks.
+pub struct CountedServerHandle {
+    /// The server.
+    pub handle: ServerHandle,
+    /// How many of its callbacks are queued or running.
+    pub callbacks: std::sync::Arc<CallbackCount>,
+}
+
+/// A reference to the count of `handle`'s callbacks, which stays valid after
+/// the handle is closed. Freed with [`soyokaze_callback_count_free`]; null
+/// when `handle` is.
+///
+/// # Safety
+///
+/// `handle` must either be null or be a handle that has not been closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_server_handle_callbacks(handle: *const CountedServerHandle) -> *const CallbackCount {
+    unsafe { handle.as_ref() }.map_or(std::ptr::null(), |handle| CallbackCount::into_raw(&handle.callbacks))
+}
+
 impl CallbackHandler {
     pub async fn answer(&self, request: Message, version: Version) -> Message {
         let stream_id = request.stream_id;
         let callback = self.on_request;
         let context = SendPtr(self.context);
         let request = SendPtr(Box::into_raw(Box::new(request)));
+        let counted = InFlight::enter(&self.callbacks);
 
         let answered = tokio::task::spawn_blocking(move || {
-            let (context, request) = (context, request);
+            let (context, request, _counted) = (context, request, counted);
             Answered(callback(context.0, request.0))
         })
         .await;
@@ -118,10 +247,16 @@ impl Handler for CallbackHandler {
     async fn on_connection(&self, connection: AnyConnection) {
         let mut connection = connection;
         let version = connection.version();
+        let mut shutdown = Shutdown::current();
 
         loop {
-            let Ok(request) = connection.receive().await else {
-                break;
+            // A failure confined to one stream (a peer resetting it) leaves the
+            // connection's other streams untouched, as in the Rust default
+            // handler; anything else, or the shutdown signal, ends it.
+            let request = match Shutdown::receive(&mut shutdown, &mut connection).await {
+                Some(Ok(request)) => request,
+                Some(Err(crate::errors::Error::Stream { .. })) => continue,
+                _ => break,
             };
 
             if self.on_websocket.is_some() && crate::websocket::Handshake::requested(&request) {
@@ -138,11 +273,14 @@ impl Handler for CallbackHandler {
                 }
             }
 
-            if connection.send(self.answer(request, version).await).await.is_err() {
+            let mut response = self.answer(request, version).await;
+            let closing = Shutdown::conclude(shutdown.as_ref(), &mut response);
+
+            if connection.send(response).await.is_err() {
                 break;
             }
 
-            if !connection.reusable() {
+            if closing || !connection.reusable() {
                 break;
             }
         }
@@ -158,11 +296,12 @@ impl Handler for CallbackHandler {
         };
 
         let handle = tokio::runtime::Handle::current();
-        let socket = SendPtr(Box::into_raw(Box::new(WebSocket { connection: socket, handle })));
+        let socket = SendPtr(WebSocket::into_raw(socket, handle));
         let context = SendPtr(self.context);
+        let counted = InFlight::enter(&self.callbacks);
 
         let _ = tokio::task::spawn_blocking(move || {
-            let (context, socket) = (context, socket);
+            let (context, socket, _counted) = (context, socket, counted);
             callback(context.0, socket.0)
         })
         .await;
@@ -269,8 +408,8 @@ pub extern "C" fn soyokaze_server_limits_default() -> ServerLimits {
 /// How a [`Server`] is configured.
 ///
 /// Passing null wherever one of these is asked for takes every default: every
-/// version on offer, no ceilings, `SO_REUSEPORT` on, a Unix socket anyone may
-/// connect to, and no identity, which leaves a TCP port in plaintext and a
+/// version on offer, no ceilings, `SO_REUSEPORT` on, a Unix socket its owner
+/// and group may connect to, every interface bound, and no identity, which leaves a TCP port in plaintext and a
 /// QUIC port unservable. A null pointer inside the struct takes that field's
 /// default the same way.
 ///
@@ -315,6 +454,21 @@ pub struct ServerConfig {
     /// The filesystem mode a Unix socket is bound at. Zero leaves it the mode
     /// the process umask gave it.
     pub uds_mode: u32,
+
+    /// The address TCP and QUIC ports bind to, as text (`127.0.0.1`, `::1`).
+    /// Absent or empty binds every interface, dual stack.
+    pub address: Slice,
+    /// How many leading bits of an IPv6 address name one peer for the
+    /// per-address limits, 1 to 128. Zero takes the default, 64.
+    pub ipv6_prefix: u8,
+    /// In seconds, the first pause after an accept fails for want of a
+    /// resource. Zero or below takes the default, 0.01.
+    pub accept_backoff_initial: f64,
+    /// In seconds, the longest such pause. Zero or below takes the default, 1.
+    pub accept_backoff_maximum: f64,
+    /// In seconds, how long a session ticket key seals new tickets before the
+    /// next takes over. Zero or below takes the default, 48 hours.
+    pub ticket_rotation: f64,
 }
 
 impl ServerConfig {
@@ -330,12 +484,18 @@ impl ServerConfig {
         ech: std::ptr::null(),
         hsts: std::ptr::null(),
         reuseport: true,
-        uds_mode: 0o666,
+        uds_mode: crate::api::server::ServerConfig::UDS_MODE,
+        address: Slice::ABSENT,
+        ipv6_prefix: 0,
+        accept_backoff_initial: 0.0,
+        accept_backoff_maximum: 0.0,
+        ticket_rotation: 0.0,
     };
 
     /// The [`Server`] this configures.
     ///
-    /// `None` when a version number names no version.
+    /// `None` when a version number names no version, the address is not an
+    /// IP address, or the IPv6 prefix is past 128.
     ///
     /// # Safety
     ///
@@ -375,8 +535,41 @@ impl ServerConfig {
             config.hsts = Some(hsts.parse());
         }
 
+        if let Some(address) = unsafe { Slice::borrow_text(self.address.data, self.address.len) }.filter(|address| !address.is_empty()) {
+            config.address = address.parse().ok()?;
+        } else if !self.address.data.is_null() && self.address.len != 0 {
+            return None;
+        }
+
+        match self.ipv6_prefix {
+            0 => {}
+            prefix @ 1..=128 => config.ipv6_prefix = prefix,
+            _ => return None,
+        }
+
+        let armed = crate::helpers::sync::Timeout::armed;
+        if armed(self.accept_backoff_initial) {
+            config.accept_backoff.initial = self.accept_backoff_initial;
+        }
+        if armed(self.accept_backoff_maximum) {
+            config.accept_backoff.maximum = self.accept_backoff_maximum;
+        }
+        if armed(self.ticket_rotation) {
+            config.ticket_rotation = self.ticket_rotation;
+        }
+
         Some(Server::new(config))
     }
+}
+
+/// The configuration a null pointer stands for, to be adjusted and passed to
+/// [`soyokaze_server_new`].
+///
+/// Starting from this rather than from a zeroed struct is what keeps a caller
+/// working when fields are added.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_server_config_default() -> ServerConfig {
+    ServerConfig::DEFAULT
 }
 
 /// Builds a [`Server`].
@@ -419,7 +612,8 @@ pub unsafe extern "C" fn soyokaze_server_free(server: *mut Server) {
 /// `runtime`, which must outlive the returned handle. Every request is handed
 /// to `on_request` along with `context`, and every accepted WebSocket to
 /// `on_websocket` when it is not null — a null `on_websocket` hands upgrade
-/// requests to `on_request` like any other.
+/// requests to `on_request` like any other. A null `on_request` is refused
+/// with [`Status::Invalid`]: every request needs an answer.
 ///
 /// `context` is passed between threads, so whatever it points at has to stand
 /// being reached from more than one at a time.
@@ -430,8 +624,8 @@ pub unsafe extern "C" fn soyokaze_server_free(server: *mut Server) {
 /// must point to `port_count` readable [`Port`] values whose own pointers are
 /// valid, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_serve(runtime: *mut Runtime, server: *const Server, on_request: OnRequest, on_websocket: Option<OnWebSocket>, context: *mut std::ffi::c_void, ports: *const Port, port_count: usize, out: *mut *mut ServerHandle, error: *mut *mut ErrorHandle,) -> Status {
-    let (Some(runtime), Some(server)) = (unsafe { runtime.as_ref() }, unsafe { server.as_ref() }) else {
+pub unsafe extern "C" fn soyokaze_server_serve(runtime: *mut Runtime, server: *const Server, on_request: Option<OnRequest>, on_websocket: Option<OnWebSocket>, context: *mut std::ffi::c_void, ports: *const Port, port_count: usize, out: *mut *mut CountedServerHandle, error: *mut *mut ErrorHandle,) -> Status {
+    let (Some(runtime), Some(server), Some(on_request)) = (unsafe { runtime.as_ref() }, unsafe { server.as_ref() }, on_request) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
@@ -443,11 +637,12 @@ pub unsafe extern "C" fn soyokaze_server_serve(runtime: *mut Runtime, server: *c
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
-    let handler = CallbackHandler { on_request, on_websocket, context, limits: server.config.limits.message.into() };
+    let callbacks = CallbackCount::new();
+    let handler = CallbackHandler { on_request, on_websocket, context, limits: server.config.limits.message.into(), callbacks: callbacks.clone() };
 
     match runtime.0.block_on(server.serve(handler, &bound)) {
         Ok(handle) => {
-            unsafe { *out = Box::into_raw(Box::new(handle)) };
+            unsafe { *out = Box::into_raw(Box::new(CountedServerHandle { handle, callbacks })) };
             Status::Ok
         }
         Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
@@ -464,8 +659,8 @@ pub unsafe extern "C" fn soyokaze_server_serve(runtime: *mut Runtime, server: *c
 ///
 /// `handle` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_port(handle: *const ServerHandle) -> u16 {
-    unsafe { handle.as_ref() }.and_then(|handle| handle.address()).map_or(0, |address| address.port())
+pub unsafe extern "C" fn soyokaze_server_handle_port(handle: *const CountedServerHandle) -> u16 {
+    unsafe { handle.as_ref() }.and_then(|handle| handle.handle.address()).map_or(0, |address| address.port())
 }
 
 /// How many addresses the handle bound.
@@ -476,8 +671,8 @@ pub unsafe extern "C" fn soyokaze_server_handle_port(handle: *const ServerHandle
 ///
 /// As [`soyokaze_server_handle_port`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_address_count(handle: *const ServerHandle) -> usize {
-    unsafe { handle.as_ref() }.map_or(0, |handle| handle.addresses.len())
+pub unsafe extern "C" fn soyokaze_server_handle_address_count(handle: *const CountedServerHandle) -> usize {
+    unsafe { handle.as_ref() }.map_or(0, |handle| handle.handle.addresses.len())
 }
 
 /// The port of the address at `index`, or zero when there is no such address.
@@ -486,13 +681,18 @@ pub unsafe extern "C" fn soyokaze_server_handle_address_count(handle: *const Ser
 ///
 /// As [`soyokaze_server_handle_port`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_port_at(handle: *const ServerHandle, index: usize) -> u16 {
+pub unsafe extern "C" fn soyokaze_server_handle_port_at(handle: *const CountedServerHandle, index: usize) -> u16 {
     unsafe { handle.as_ref() }
-        .and_then(|handle| handle.addresses.get(index))
+        .and_then(|handle| handle.handle.addresses.get(index))
         .map_or(0, |address| address.port())
 }
 
-/// Stops accepting, waits for connections to finish, and releases the handle.
+/// Stops accepting, signals every connection to finish (the callback handler
+/// answers the exchange in progress and closes), waits for connections to
+/// finish, and releases the handle.
+///
+/// Callbacks may still be running when this returns under a timeout; take
+/// [`soyokaze_server_handle_callbacks`] first to learn when they are done.
 ///
 /// `timeout` bounds the wait in seconds; connections still running when it
 /// passes are aborted. A negative `timeout` waits as long as it takes. The
@@ -503,12 +703,12 @@ pub unsafe extern "C" fn soyokaze_server_handle_port_at(handle: *const ServerHan
 /// `runtime` must be a handle that has not been freed, and `handle` must be one
 /// the caller owns and has not freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: *mut Runtime, handle: *mut ServerHandle, timeout: f64) {
+pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: *mut Runtime, handle: *mut CountedServerHandle, timeout: f64) {
     if handle.is_null() {
         return;
     }
 
-    let handle = *unsafe { Box::from_raw(handle) };
+    let handle = unsafe { Box::from_raw(handle) }.handle;
 
     if let Some(runtime) = unsafe { runtime.as_ref() } {
         runtime.0.block_on(handle.close((timeout >= 0.0).then_some(timeout)));
@@ -519,8 +719,9 @@ pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: *mut Runtime, han
 ///
 /// The multi-worker counterpart of [`soyokaze_server_serve`]: no runtime is
 /// passed in, because each worker brings its own, and the callbacks are the
-/// same. A `workers` of zero takes one per core. Returns once every worker is
-/// ready, so a bind failure surfaces here.
+/// same, and a null `on_request` is refused as it is there. A `workers` of
+/// zero takes one per core. Returns once every worker is ready, so a bind
+/// failure surfaces here.
 ///
 /// # Safety
 ///
@@ -528,8 +729,8 @@ pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: *mut Runtime, han
 /// `port_count` readable [`Port`] values whose own pointers are valid, and
 /// `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_run(server: *const Server, on_request: OnRequest, on_websocket: Option<OnWebSocket>, context: *mut std::ffi::c_void, ports: *const Port, port_count: usize, workers: u32, out: *mut *mut Cluster, error: *mut *mut ErrorHandle,) -> Status {
-    let Some(server) = (unsafe { server.as_ref() }) else {
+pub unsafe extern "C" fn soyokaze_server_run(server: *const Server, on_request: Option<OnRequest>, on_websocket: Option<OnWebSocket>, context: *mut std::ffi::c_void, ports: *const Port, port_count: usize, workers: u32, out: *mut *mut crate::ffi::api::cluster::CountedCluster, error: *mut *mut ErrorHandle,) -> Status {
+    let (Some(server), Some(on_request)) = (unsafe { server.as_ref() }, on_request) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
@@ -546,11 +747,12 @@ pub unsafe extern "C" fn soyokaze_server_run(server: *const Server, on_request: 
         count => count as usize,
     };
 
-    let handler = CallbackHandler { on_request, on_websocket, context, limits: server.config.limits.message.into() };
+    let callbacks = CallbackCount::new();
+    let handler = CallbackHandler { on_request, on_websocket, context, limits: server.config.limits.message.into(), callbacks: callbacks.clone() };
 
     match server.run(handler, &bound, workers) {
         Ok(cluster) => {
-            unsafe { *out = Box::into_raw(Box::new(cluster)) };
+            unsafe { *out = Box::into_raw(Box::new(crate::ffi::api::cluster::CountedCluster { cluster, callbacks })) };
             Status::Ok
         }
         Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
@@ -664,18 +866,31 @@ pub unsafe extern "C" fn soyokaze_raw_socket_share(socket: *const RawSocket, out
 /// caller that passes this on must keep the handle alive for as long as the
 /// descriptor is in use.
 ///
+/// `-1` for a null handle, and on a platform whose sockets are not file
+/// descriptors (Windows, where a socket is a 64-bit handle an `int` cannot
+/// carry).
+///
 /// # Safety
 ///
 /// As [`soyokaze_raw_socket_address`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_raw_socket_descriptor(socket: *const RawSocket) -> i32 {
-    use std::os::fd::AsRawFd;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
 
-    match unsafe { socket.as_ref() } {
-        Some(RawSocket::UDS(listener)) => listener.as_raw_fd(),
-        Some(RawSocket::TCP(listener)) => listener.as_raw_fd(),
-        Some(RawSocket::QUIC(socket)) => socket.as_raw_fd(),
-        None => -1,
+        match unsafe { socket.as_ref() } {
+            Some(RawSocket::UDS(listener)) => listener.as_raw_fd(),
+            Some(RawSocket::TCP(listener)) => listener.as_raw_fd(),
+            Some(RawSocket::QUIC(socket)) => socket.as_raw_fd(),
+            None => -1,
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+        -1
     }
 }
 
@@ -750,8 +965,8 @@ pub unsafe extern "C" fn soyokaze_server_limits_gate(limits: *const ServerLimits
 ///
 /// `handle` must either be null or be a handle that has not been closed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_address_at(handle: *const ServerHandle, index: usize) -> crate::ffi::Buffer {
-    match unsafe { handle.as_ref() }.and_then(|handle| handle.addresses().get(index)) {
+pub unsafe extern "C" fn soyokaze_server_handle_address_at(handle: *const CountedServerHandle, index: usize) -> crate::ffi::Buffer {
+    match unsafe { handle.as_ref() }.and_then(|handle| handle.handle.addresses().get(index)) {
         Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
         None => crate::ffi::Buffer::EMPTY,
     }

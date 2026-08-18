@@ -205,6 +205,10 @@ jobs:
       - name: Build Docs
         run: cargo doc --release --no-deps --all-features
 
+  conformance:
+    name: Conformance
+    uses: ./.github/workflows/conformance.yml
+
   osv-scanner:
     name: OSV-Scanner
     uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@v2.5.0"
@@ -214,7 +218,7 @@ jobs:
       security-events: write
 
   update:
-    needs: [test, test-ffi, test-python, test-doc]
+    needs: [test, test-ffi, test-python, test-doc, conformance]
     name: Update
     runs-on: ubuntu-latest
     permissions:

@@ -227,6 +227,7 @@ fn an_entry_larger_than_the_table_is_refused() {
 #[test]
 fn an_insert_raises_the_decoders_insert_count() {
     let mut decoder = Decoder::new();
+    decoder.apply(EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }).expect("the capacity update was refused");
 
     let insert = EncoderInstruction::InsertWithLiteralName { name: b"x-a".to_vec(), value: b"1".to_vec() };
     assert_eq!(
@@ -344,7 +345,7 @@ fn a_section_that_outruns_the_inserts_blocks() {
 
     let _ = section(&mut encoder, 0, &fields);
     assert_eq!(encoder.dynamic_table().inserted_count(), 1);
-    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 1 });
+    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 1 }).expect("the decoder instruction was refused");
 
     let (block, _) = section(&mut encoder, 4, &fields);
     assert_eq!(decoder.decode(4, &block), Err(Error::Blocked));
@@ -360,7 +361,7 @@ fn never_indexes_a_sensitive_field() {
     assert!(stream.is_empty(), "a sensitive field was inserted into the dynamic table");
     exchange(&mut encoder, &mut decoder, &stream);
 
-    assert_eq!(decoder.decode(0, &block), Ok((vec![secret], None)));
+    assert_eq!(decoder.decode(0, &block), Ok((vec![secret.with_never_indexed(true)], None)), "RFC 9204 4.5.4: the field arrives with the N bit");
     assert!(encoder.dynamic_table().is_empty());
 }
 
@@ -425,10 +426,15 @@ fn a_stream_cancellation_drops_the_pending_section() {
     exchange(&mut encoder, &mut decoder, &stream);
 
     let _ = section(&mut encoder, 4, &fields);
-    encoder.on_decoder_instruction(DecoderInstruction::StreamCancellation { stream_id: 4 });
+    encoder.on_decoder_instruction(DecoderInstruction::StreamCancellation { stream_id: 4 }).expect("the decoder instruction was refused");
 
+    // RFC 9204 §4.4.1: the cancelled section is gone, so acknowledging it is
+    // a decoder stream error, and teaches the encoder nothing.
     let known = encoder.known_received_count();
-    encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 });
+    assert_eq!(
+        encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 }),
+        Err(Error::UnexpectedAcknowledgment),
+    );
     assert_eq!(encoder.known_received_count(), known);
 }
 
@@ -446,7 +452,6 @@ fn a_decoder_that_never_acknowledges_cannot_grow_the_section_queue() {
 
     let (_, stream) = section(&mut encoder, 0, &fields);
     exchange(&mut encoder, &mut decoder, &stream);
-    encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 0 });
 
     let ceiling = Encoder::DEFAULT_MAX_OUTSTANDING_SECTIONS;
 
@@ -469,7 +474,6 @@ fn sections_beyond_the_queue_still_decode() {
 
     let (_, stream) = section(&mut encoder, 0, &fields);
     exchange(&mut encoder, &mut decoder, &stream);
-    encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 0 });
 
     let mut block = Vec::new();
     for stream_id in 1..(Encoder::DEFAULT_MAX_OUTSTANDING_SECTIONS as u64 + 8) {
@@ -489,7 +493,6 @@ fn a_cancelled_stream_releases_its_sections() {
 
     let (_, stream) = section(&mut encoder, 0, &fields);
     exchange(&mut encoder, &mut decoder, &stream);
-    encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 0 });
 
     encoder.encode(4, &fields);
     assert_eq!(encoder.outstanding(), 1, "a section referencing the table waits to be acknowledged");
@@ -505,7 +508,7 @@ fn a_blocked_stream_is_registered_until_its_insertions_arrive() {
     let (mut encoder, mut decoder) = paired();
 
     let (_, stream) = section(&mut encoder, 0, &fields);
-    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 1 });
+    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 1 }).expect("the decoder instruction was refused");
     let (block, _) = section(&mut encoder, 4, &fields);
 
     assert_eq!(decoder.decode(4, &block), Err(Error::Blocked));
@@ -529,7 +532,7 @@ fn refuses_more_blocked_streams_than_were_advertised() {
     decoder.set_max_blocked_streams(2);
 
     let _ = section(&mut encoder, 0, &fields);
-    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 1 });
+    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 1 }).expect("the decoder instruction was refused");
 
     let (block, _) = section(&mut encoder, 4, &fields);
     assert_eq!(decoder.decode(4, &block), Err(Error::Blocked));
@@ -585,7 +588,7 @@ fn acknowledgements_on_the_decoder_stream_free_the_encoder() {
     let (mut encoder, _) = paired();
 
     let _ = section(&mut encoder, 0, &fields);
-    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 1 });
+    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 1 }).expect("the decoder instruction was refused");
 
     let _ = section(&mut encoder, 4, &fields);
     assert_eq!(encoder.outstanding(), 1);
@@ -757,7 +760,8 @@ fn an_encoder_never_evicts_what_its_unacknowledged_sections_name() {
     let capacity = 2 * (HeaderField::OVERHEAD + 8);
 
     let mut encoder = Encoder::new();
-    encoder.set_max_capacity(capacity);
+    let update = encoder.set_max_capacity(capacity).expect("the table was not sized");
+    encoder.queue(&[update]);
     encoder.set_capacity_limit(capacity);
 
     let mut decoder = Decoder::new();
@@ -769,7 +773,7 @@ fn an_encoder_never_evicts_what_its_unacknowledged_sections_name() {
 
     // Tell the encoder the insertions arrived, so it may reference them, but
     // never acknowledge the section itself.
-    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 2 });
+    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 2 }).expect("the decoder instruction was refused");
     let referencing = encoder.encode(4, &[field("aaaa", "1111"), field("bbbb", "2222")]);
 
     let before = encoder.dynamic_table().inserted_count();
@@ -802,11 +806,11 @@ fn acknowledging_a_section_frees_what_it_named() {
     encoder.set_capacity_limit(capacity);
 
     let _ = encoder.encode(0, &[field("aaaa", "1111"), field("bbbb", "2222")]);
-    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 2 });
+    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 2 }).expect("the decoder instruction was refused");
     let _ = encoder.encode(4, &[field("aaaa", "1111"), field("bbbb", "2222")]);
 
     assert_eq!(encoder.outstanding(), 1, "the section on stream 4 names dynamic entries and is not acknowledged");
-    encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 });
+    encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 }).expect("the decoder instruction was refused");
     assert_eq!(encoder.outstanding(), 0);
 
     let before = encoder.dynamic_table().inserted_count();
@@ -816,4 +820,192 @@ fn acknowledging_a_section_frees_what_it_named() {
         encoder.dynamic_table().inserted_count() > before,
         "once nothing names them, the table is free to evict and insert again"
     );
+}
+
+// ---------------------------------------------------------------- RFC 9204
+
+/// RFC 9204 §3.2.2: the dynamic table starts at a capacity of zero, so the
+/// encoder must size it before inserting anything.
+#[test]
+fn a_decoders_table_starts_with_no_capacity() {
+    let mut decoder = Decoder::new();
+    assert_eq!(decoder.dynamic_table().capacity(), 0);
+
+    let insert = EncoderInstruction::InsertWithLiteralName { name: b"x-a".to_vec(), value: b"1".to_vec() };
+    assert_eq!(decoder.apply(insert), Err(Error::EntryTooLarge), "an insertion into an unsized table was accepted");
+}
+
+/// A decoder whose table holds `x-a: 1` at absolute 0 and `x-b: 2` at 1.
+fn holding_two() -> Decoder {
+    let mut decoder = Decoder::new();
+    decoder.apply(EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }).expect("the capacity update was refused");
+    for (name, value) in [("x-a", "1"), ("x-b", "2")] {
+        decoder
+            .apply(EncoderInstruction::InsertWithLiteralName { name: name.as_bytes().to_vec(), value: value.as_bytes().to_vec() })
+            .expect("the insertion was refused");
+    }
+    decoder
+}
+
+/// RFC 9204 §2.2.3: a field line naming an entry at or above the section's
+/// Required Insert Count is a QPACK_DECOMPRESSION_FAILED error, even when the
+/// decoder happens to hold that entry already.
+#[test]
+fn a_section_may_not_name_an_entry_at_or_above_its_required_insert_count() {
+    let required = qpack::Prefix::encode_insert_count(1, Decoder::DEFAULT_MAX_CAPACITY) as u8;
+
+    // Base 1, relative index 0: absolute 0, within the count.
+    let (fields, _) = holding_two().decode(0, &[required, 0x00, 0x80]).expect("a reference below the count was refused");
+    assert_eq!(fields, vec![field("x-a", "1")]);
+
+    // Base 2 (delta 1), relative index 0: absolute 1.
+    assert!(holding_two().decode(0, &[required, 0x01, 0x80]).is_err(), "an indexed line at the count was accepted");
+
+    // Base 1, post-base index 0: absolute 1.
+    assert!(holding_two().decode(0, &[required, 0x00, 0x10]).is_err(), "a post-base line at the count was accepted");
+
+    // Base 1, post-base name reference 0: absolute 1.
+    assert!(holding_two().decode(0, &[required, 0x00, 0x00, 0x01, b'v']).is_err(), "a post-base name at the count was accepted");
+}
+
+/// RFC 9204 §2.2.2.3: the insertions in one batch of the encoder stream are
+/// acknowledged together, with one Insert Count Increment.
+#[test]
+fn insertions_that_arrive_together_are_acknowledged_together() {
+    let mut decoder = Decoder::new();
+
+    let mut stream = EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }.encode();
+    for value in ["1", "2", "3"] {
+        EncoderInstruction::InsertWithLiteralName { name: b"x-a".to_vec(), value: value.as_bytes().to_vec() }.encode_into(&mut stream);
+    }
+
+    decoder.on_encoder_stream(&stream).expect("the encoder stream was refused");
+    assert_eq!(decoder.take_decoder_stream(), DecoderInstruction::InsertCountIncrement { increment: 3 }.encode());
+}
+
+/// RFC 9204 §2.1.4: a Section Acknowledgment tells the encoder of every
+/// insertion the section needed, so those are not counted again — doing so
+/// would lift the encoder's Known Received Count past what it sent.
+#[test]
+fn an_acknowledged_section_is_not_followed_by_an_increment_for_the_same_insertions() {
+    let mut decoder = holding_two();
+    let required = qpack::Prefix::encode_insert_count(2, Decoder::DEFAULT_MAX_CAPACITY) as u8;
+
+    let (_, acknowledgment) = decoder.decode(0, &[required, 0x00, 0x80]).expect("the section was refused");
+    assert_eq!(acknowledgment, Some(DecoderInstruction::SectionAcknowledgment { stream_id: 0 }));
+    assert_eq!(decoder.increment(), None, "insertions the acknowledgement covered were reported again");
+}
+
+/// What a decoder sends back must always be acceptable to the encoder that
+/// produced the stream, however the inserts and sections interleave.
+#[test]
+fn a_decoders_answers_never_overrun_the_encoder() {
+    let (mut encoder, mut decoder) = paired();
+
+    for round in 0..32u64 {
+        let fields = vec![field("x-round", &round.to_string()), field("x-fixed", "same")];
+        let (block, stream) = section(&mut encoder, round * 4, &fields);
+
+        // The section first, ahead of its insertions, then the insertions.
+        let _ = decoder.decode(round * 4, &block);
+        decoder.on_encoder_stream(&stream).expect("the encoder stream was refused");
+        if let Ok((_, Some(acknowledgment))) = decoder.decode(round * 4, &block) {
+            decoder.queue(&[acknowledgment]);
+        }
+
+        let answers = decoder.take_decoder_stream();
+        encoder.on_decoder_stream(&answers).unwrap_or_else(|error| panic!("round {round}: the encoder refused {answers:?}: {error}"));
+    }
+}
+
+/// RFC 9204 §4.4.1 and §4.4.3: decoder instructions no working decoder
+/// could send are refused.
+#[test]
+fn an_encoder_refuses_instructions_no_working_decoder_could_send() {
+    let (mut encoder, _) = paired();
+
+    assert_eq!(
+        encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 0 }),
+        Err(Error::UnexpectedAcknowledgment),
+        "an acknowledgement for a stream with nothing outstanding was accepted"
+    );
+    assert_eq!(encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 0 }), Err(Error::InvalidIncrement));
+    assert_eq!(
+        encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: 1 }),
+        Err(Error::InvalidIncrement),
+        "an increment past the insertions made was accepted"
+    );
+
+    // A Stream Cancellation for a stream with nothing outstanding is not an
+    // error: the decoder cannot know whether anything was.
+    encoder.on_decoder_instruction(DecoderInstruction::StreamCancellation { stream_id: 8 }).expect("a harmless cancellation was refused");
+}
+
+/// Sections on one stream are acknowledged oldest first (RFC 9204 §4.4.1).
+#[test]
+fn sections_on_one_stream_are_acknowledged_in_order() {
+    let (mut encoder, mut decoder) = paired();
+    let fields = vec![field("x-one", "1")];
+
+    let (_, stream) = section(&mut encoder, 0, &fields);
+    exchange(&mut encoder, &mut decoder, &stream);
+
+    let _ = section(&mut encoder, 4, &fields);
+    let _ = section(&mut encoder, 4, &[field("x-one", "1"), field("x-two", "2")]);
+    assert_eq!(encoder.outstanding(), 2);
+
+    encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 }).expect("the first acknowledgement was refused");
+    encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 }).expect("the second acknowledgement was refused");
+    assert_eq!(encoder.outstanding(), 0);
+
+    assert!(encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 }).is_err());
+}
+
+// ------------------------------------------------------ never indexed
+
+/// RFC 9204 §4.5.4 and §4.5.6: the N bit of a literal field line is decoded
+/// onto the field, for a static name reference (`01NT`) and a literal name
+/// (`001NH`) alike; without it the field carries no mark.
+#[test]
+fn the_n_bit_of_a_literal_is_decoded_with_the_field() {
+    let mut decoder = Decoder::new();
+
+    // Required Insert Count 0, Base 0; `:path` is static entry 1.
+    let marked = [0x00, 0x00, 0x71, 0x03, b'/', b'a', b'b', 0x32, b'x', b'y', 0x01, b'z'];
+    let (decoded, _) = decoder.decode(0, &marked).expect("the section did not decode");
+    assert_eq!(decoded, vec![field(":path", "/ab").with_never_indexed(true), field("xy", "z").with_never_indexed(true)]);
+
+    let plain = [0x00, 0x00, 0x51, 0x03, b'/', b'a', b'b', 0x22, b'x', b'y', 0x01, b'z'];
+    let (decoded, _) = decoder.decode(4, &plain).expect("the section did not decode");
+    assert_eq!(decoded, vec![field(":path", "/ab"), field("xy", "z")]);
+}
+
+/// RFC 9204 §4.5.4: "When the 'N' bit is set, the encoded field line MUST
+/// always be encoded with a literal representation." An exact static match
+/// becomes a name reference with N, and nothing is inserted.
+#[test]
+fn a_never_indexed_field_is_encoded_as_a_literal_with_the_n_bit() {
+    let (mut encoder, mut decoder) = paired();
+
+    let fields = [field(":method", "GET").with_never_indexed(true), field("x-secret", "v").with_never_indexed(true)];
+    let (block, stream) = section(&mut encoder, 0, &fields);
+
+    assert!(stream.is_empty(), "a never-indexed field was inserted into the dynamic table");
+    assert_eq!(block[2], 0x50 | 0x20 | 0x0f, "{block:02x?}");
+    assert_eq!(block[3], 17 - 15, "{block:02x?}");
+    assert_eq!(decoder.decode(0, &block), Ok((fields.to_vec(), None)));
+}
+
+/// RFC 9204 §7.1.3 and §4.5.4: an intermediary forwards a field that arrived
+/// with the N bit with the N bit, which re-encoding what was decoded does.
+#[test]
+fn a_field_received_with_the_n_bit_is_forwarded_with_it() {
+    let mut decoder = Decoder::new();
+    let (decoded, _) = decoder.decode(0, &[0x00, 0x00, 0x32, b'x', b'y', 0x01, b'z']).expect("the section did not decode");
+
+    let (mut forwarder, mut next) = paired();
+    let (block, stream) = section(&mut forwarder, 0, &decoded);
+    assert!(stream.is_empty());
+    assert_eq!(block[2] & 0xf0, 0x30, "{block:02x?}");
+    assert_eq!(next.decode(0, &block), Ok((decoded, None)));
 }

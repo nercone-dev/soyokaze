@@ -103,6 +103,8 @@ static void check_layouts(void) {
     assert(limits.max_header_count == 100);
     assert(limits.read_timeout == 30.0);
     assert(limits.max_hsts_entries == 4096);
+    assert(limits.qpack_feedback_delay == 0.002);
+    assert(limits.qpack_feedback_timeout == 0.1);
     /* A coded body is small on the wire and large once decoded, so its ceiling
      * has to be the roomier of the two. */
     assert(limits.max_decompressed_body_size > limits.max_message_body_size);
@@ -241,10 +243,11 @@ static void check_compression(void) {
  * the struct the header describes is the one the library reads. */
 static void check_server_config(void) {
     /* Connecting to a unix socket asks for write permission on it, so one is
-     * left reachable by a peer running as another user unless asked otherwise. */
+     * left reachable by its owner and group — a reverse proxy in that group —
+     * and nobody else unless asked otherwise. */
     soyokaze_server_t *server = soyokaze_server_new(NULL);
     assert(server != NULL);
-    assert(soyokaze_server_uds_mode(server) == 0666);
+    assert(soyokaze_server_uds_mode(server) == 0660);
     assert(soyokaze_server_reuseport(server));
     soyokaze_server_free(server);
 
@@ -257,6 +260,79 @@ static void check_server_config(void) {
     assert(soyokaze_server_uds_mode(restricted) == 0600);
     assert(!soyokaze_server_reuseport(restricted));
     soyokaze_server_free(restricted);
+
+    /* The fields added later take their defaults at zero, and the _default()
+     * calls hand out what NULL stands for. */
+    soyokaze_server_config_t defaults = soyokaze_server_config_default();
+    assert(defaults.uds_mode == 0660 && defaults.reuseport);
+    defaults.address = (soyokaze_slice_t){(const uint8_t *)"127.0.0.1", 9};
+    defaults.ipv6_prefix = 56;
+    defaults.ticket_rotation = 3600.0;
+    soyokaze_server_t *tuned = soyokaze_server_new(&defaults);
+    assert(tuned != NULL);
+    soyokaze_server_free(tuned);
+
+    defaults.address = (soyokaze_slice_t){(const uint8_t *)"nowhere", 7};
+    assert(soyokaze_server_new(&defaults) == NULL);
+    defaults.address = (soyokaze_slice_t){NULL, 0};
+    defaults.ipv6_prefix = 129;
+    assert(soyokaze_server_new(&defaults) == NULL);
+
+    soyokaze_client_config_t client = soyokaze_client_config_default();
+    assert(client.max_informational_responses == 8);
+    assert(client.connection_attempt_delay == 0.25);
+    soyokaze_client_t *built = soyokaze_client_new(&client);
+    assert(built != NULL);
+    soyokaze_client_free(built);
+
+    soyokaze_tls_config_t tls = soyokaze_tls_config_default();
+    assert(tls.minimum_version == 0x0303);
+
+    assert(soyokaze_server_handle_callbacks(NULL) == NULL);
+    assert(soyokaze_cluster_callbacks(NULL) == NULL);
+    assert(soyokaze_callback_count_in_flight(NULL) == 0);
+    soyokaze_callback_count_free(NULL);
+}
+
+/* What the header promises is refused, refused through the header's own
+ * declarations: a number naming no enumeration value, inside an array as much
+ * as alone, a payload past the 24-bit HTTP/2 frame length, and a number past
+ * a QUIC variable-length integer. */
+static void check_refusals(void) {
+    const soyokaze_version_t mixed[] = {SOYOKAZE_HTTP_1_1, (soyokaze_version_t)99};
+    soyokaze_buffer_t wire = soyokaze_alpn_wire(mixed, 2);
+    assert(wire.data == NULL && wire.len == 0);
+    soyokaze_version_t out = SOYOKAZE_HTTP_1_0;
+    assert(soyokaze_alpn_negotiated(LIT("http/1.1"), mixed, 2, &out, NULL) == SOYOKAZE_INVALID);
+    assert(soyokaze_alpn_negotiated(LIT("http/1.1"), mixed, 1, &out, NULL) == SOYOKAZE_OK);
+    assert(out == SOYOKAZE_HTTP_1_1);
+
+    assert(soyokaze_h2_frame_type_streamed((soyokaze_h2_frame_kind_t)0x2a) == -1);
+    soyokaze_h2_frame_header_t header = {1u << 24, SOYOKAZE_H2_DATA, 0, 1};
+    assert(soyokaze_h2_header_encode(header).data == NULL);
+    header.length = (1u << 24) - 1;
+    soyokaze_buffer_t encoded = soyokaze_h2_header_encode(header);
+    assert(encoded.len == 9 && encoded.data[0] == 0xff && encoded.data[3] == SOYOKAZE_H2_DATA);
+    soyokaze_buffer_free(encoded);
+
+    assert(soyokaze_varint_encode(soyokaze_varint_maximum() + 1).data == NULL);
+    assert(soyokaze_h3_frame_goaway(UINT64_MAX) == NULL);
+    soyokaze_h2_frame_t *settings = soyokaze_h2_frame_settings(false, NULL, SIZE_MAX);
+    assert(settings != NULL);
+    soyokaze_h2_frame_free(settings);
+
+    soyokaze_server_t *server = soyokaze_server_new(NULL);
+    soyokaze_runtime_t *runtime = soyokaze_runtime_new(1);
+    soyokaze_port_t port = {SOYOKAZE_PORT_TCP, 0, NULL, 0};
+    soyokaze_server_handle_t *handle = NULL;
+    assert(soyokaze_server_serve(runtime, server, NULL, NULL, NULL, &port, 1, &handle, NULL) == SOYOKAZE_INVALID);
+    assert(handle == NULL);
+    soyokaze_runtime_free(runtime);
+    soyokaze_server_free(server);
+
+    soyokaze_connection_interrupt(NULL);
+    soyokaze_websocket_interrupt(NULL);
+    (void)soyokaze_server_callbacks_in_flight();
 }
 
 int main(void) {
@@ -270,6 +346,7 @@ int main(void) {
     check_server_config();
     check_codecs();
     check_compression();
+    check_refusals();
 
     soyokaze_runtime_t *runtime = soyokaze_runtime_new(0);
     assert(runtime != NULL);

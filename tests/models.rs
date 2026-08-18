@@ -13,8 +13,104 @@ fn parses_an_ordinary_url() {
     assert_eq!(url.scheme, "https");
     assert_eq!(url.host, "example.test");
     assert_eq!(url.port, 443);
-    assert_eq!(url.target, "/index.html?q=1#top");
+    assert_eq!(url.target, "/index.html?q=1", "RFC 9110 §4.2.5: the fragment is not part of the request target");
     assert!(url.secure());
+}
+
+#[test]
+fn a_url_query_with_no_path_gets_an_origin_form_target() {
+    // RFC 9112 §3.2.1: origin-form is an absolute path, optionally followed by a query.
+    let url = URL::parse("http://example.test?x=1").expect("a URL with a bare query did not parse");
+    assert_eq!(url.target, "/?x=1");
+}
+
+#[test]
+fn a_url_host_is_lowercased() {
+    // RFC 3986 §3.2.2: the host is case-insensitive, and normalizes to lowercase.
+    assert_eq!(URL::parse("http://EXAMPLE.Test/").map(|url| url.host).ok().as_deref(), Some("example.test"));
+}
+
+#[test]
+fn refuses_urls_that_parsers_read_with_different_hosts() {
+    for text in [
+        // WHATWG reads the backslash as a path separator; RFC 3986 does not.
+        "http://good.test\\@evil.test/",
+        "http://good.test\\evil.test/",
+        // Whitespace and control octets anywhere.
+        "http://exa mple.test/",
+        "http://example.test/\tpath",
+        "http://example.test/\r\nHost: evil",
+        // Userinfo octets RFC 3986 §3.2.1 does not allow.
+        "http://a b@example.test/",
+        "http://user@name@example.test/",
+        // Numeric hosts that are not a canonical dotted quad (WHATWG reads them as IPv4).
+        "http://2130706433/",
+        "http://0x7f.1/",
+        "http://0177.0.0.1/",
+        "http://127.1/",
+        // Bracketed hosts that are not IPv6 addresses.
+        "http://[cafe]/",
+        "http://[1.2.3.4]/",
+        // Ports outside 1-65535, or not digits.
+        "http://example.test:0/",
+        "http://example.test:65536/",
+        "http://example.test:+80/",
+        "http://example.test:-1/",
+        // Schemes this crate cannot dial.
+        "ftp://example.test/",
+        "htps://example.test/",
+    ] {
+        assert!(matches!(URL::parse(text), Err(Error::Protocol(_))), "{text:?} should not parse");
+    }
+}
+
+#[test]
+fn accepts_canonical_numeric_and_well_formed_authorities() {
+    assert_eq!(URL::parse("http://127.0.0.1:8080/").map(|url| (url.host, url.port)).ok(), Some(("127.0.0.1".to_owned(), 8080)));
+    assert_eq!(URL::parse("http://user:p%41ss@example.test/").map(|url| url.host).ok().as_deref(), Some("example.test"));
+    assert_eq!(URL::parse("http://example.test:/").map(|url| url.port).ok(), Some(80), "RFC 3986 §3.2.3: an empty port is the default");
+    assert_eq!(URL::parse("http://[2001:DB8::1]/").map(|url| url.host).ok().as_deref(), Some("2001:db8::1"));
+}
+
+#[test]
+fn append_lowercase_never_stores_a_name_lookups_cannot_see() {
+    let mut headers = Headers::new();
+    headers.append_lowercase("Content-Length", "5");
+
+    assert!(headers.contains("content-length"));
+    assert_eq!(headers.get("content-length"), Some("5"));
+}
+
+#[test]
+fn compressing_a_response_adds_accept_encoding_to_an_existing_vary() {
+    // RFC 9110 §12.5.5: a response selected by Accept-Encoding must list it in Vary.
+    let mut response = Message::response(200, Version::V1_1);
+    let mut headers = Headers::new();
+    headers.append("vary", "Cookie");
+    response.headers = Some(headers);
+    response.body = Some(Body::Data(Bytes::from(vec![b'a'; 4096])));
+    response.compression = Some(Compression::Auto);
+
+    response.compress(Some(Compression::Gzip)).expect("compressing failed");
+
+    let headers = response.headers.as_ref().expect("the response lost its fields");
+    let vary: Vec<&str> = headers.get_all("vary").collect();
+    assert!(vary.iter().any(|value| value.split(',').any(|token| token.trim().eq_ignore_ascii_case("accept-encoding"))), "{vary:?}");
+}
+
+#[test]
+fn a_partial_response_is_not_decoded() {
+    // RFC 9110 §14: a 206 carries a range of the coded representation.
+    let coded = Compression::Gzip.encode(b"hello world").expect("encoding failed");
+    let mut response = Message::response(206, Version::V1_1);
+    let mut headers = Headers::new();
+    headers.append("content-encoding", "gzip");
+    headers.append("content-range", "bytes 0-4/31");
+    response.headers = Some(headers);
+    response.body = Some(Body::Data(coded.slice(..5)));
+
+    response.decompress(1 << 20).expect("a partial response must be left alone");
+    assert_eq!(response.headers.as_ref().and_then(|headers| headers.get("content-encoding")), Some("gzip"));
 }
 
 #[test]
@@ -654,4 +750,10 @@ fn asking_for_more_room_than_a_section_could_hold_is_not_an_allocation() {
     let headers = Headers::with_capacity(usize::MAX);
 
     assert!(headers.is_empty(), "room is an optimisation, so an outsized ask is taken as the ceiling");
+}
+
+#[test]
+fn a_dotted_quad_with_a_root_dot_is_an_address() {
+    assert_eq!(URL::parse("http://1.2.3.4./").map(|url| url.host).ok().as_deref(), Some("1.2.3.4."));
+    assert!(URL::parse("http://127.1./").is_err());
 }

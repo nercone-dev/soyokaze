@@ -2531,6 +2531,7 @@ dependencies = [
  "bytes",
  "flate2",
  "foreign-types",
+ "libc",
  "quiche",
  "rcgen",
  "socket2",

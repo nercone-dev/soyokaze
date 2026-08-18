@@ -10,7 +10,7 @@ itself is driven by the library, so nothing here opens a connection.
 import ctypes
 
 from .. import ffi
-from ..errors import Error
+from ..errors import Error, InvalidError
 from ..ffi import library
 from ..models import Version
 from ..tls import Security
@@ -31,8 +31,15 @@ class Varint:
 
     @classmethod
     def encode(cls, value):
-        """The value as it sits on the wire."""
-        return library.soyokaze_varint_encode(value).take()
+        """The value as it sits on the wire.
+
+        Raises :class:`InvalidError` for a value past :data:`MAXIMUM`, which
+        no variable-length integer holds.
+        """
+        encoded = library.soyokaze_varint_encode(value).take()
+        if not encoded:
+            raise InvalidError("the value is past what a variable-length integer holds")
+        return encoded
 
     @classmethod
     def decode(cls, data):

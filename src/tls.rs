@@ -35,10 +35,10 @@ use boring::pkcs12::Pkcs12;
 use boring::pkey::{PKey, Private};
 use boring::ssl::{
     AlpnError, CertificateCompressionAlgorithm, CertificateCompressor, SslAcceptor, SslConnector, SslContextBuilder, SslEchKeys,
-    SslMethod, SslOptions, SslVerifyMode,
+    SslMethod, SslOptions, SslVerifyMode, SslVersion,
 };
 use boring::stack::Stack;
-use boring::x509::store::X509StoreBuilder;
+use boring::x509::store::{X509Store, X509StoreBuilder};
 use boring::x509::X509;
 use foreign_types::{ForeignType, ForeignTypeRef};
 
@@ -50,6 +50,9 @@ use crate::models::{ALPN, Message, Version};
 pub struct TLSVersion(pub u16);
 
 impl TLSVersion {
+    /// TLS 1.2, the oldest version RFC 8996 still permits.
+    pub const V1_2: Self = Self(0x0303);
+
     /// TLS 1.3, which is the version QUIC carries.
     ///
     /// RFC 9001 admits nothing older underneath QUIC version 1.
@@ -302,6 +305,16 @@ pub struct TLSConfig {
     /// served, and either falls back to plain certificates against a peer
     /// that does not join in.
     pub certificate_compression: bool,
+
+    /// The oldest TLS version a context built from this will negotiate.
+    ///
+    /// [`TLSConfig::MINIMUM_VERSION`] (TLS 1.2) by default. Raise it to
+    /// [`TLSVersion::V1_3`] to refuse TLS 1.2 as well. Anything older than
+    /// TLS 1.2, and any code that names no version BoringSSL knows, is
+    /// refused when a context is built: RFC 8996 says TLS 1.0 and 1.1 MUST
+    /// NOT be negotiated. A QUIC context speaks TLS 1.3 whatever this says
+    /// (RFC 9001 §4.2).
+    pub minimum_version: TLSVersion,
 }
 
 impl Default for TLSConfig {
@@ -314,18 +327,56 @@ impl Default for TLSConfig {
             session_tickets: true,
             early_data: false,
             certificate_compression: false,
+            minimum_version: Self::MINIMUM_VERSION,
         }
     }
 }
 
 impl TLSConfig {
+    /// The oldest TLS version any context built here will ever negotiate,
+    /// and the default for [`TLSConfig::minimum_version`].
+    ///
+    /// RFC 8996 deprecates TLS 1.0 and 1.1 and says they MUST NOT be
+    /// negotiated, so this is a floor rather than a preference: a peer that
+    /// only offers something older fails the handshake instead of falling
+    /// back to it, and [`TLSConfig::minimum_version`] may raise it but never
+    /// lower it.
+    pub const MINIMUM_VERSION: TLSVersion = TLSVersion::V1_2;
+
+    /// The BoringSSL constant for a [`TLSVersion`], when it names one.
+    pub fn ssl_version(version: TLSVersion) -> Option<SslVersion> {
+        match version {
+            TLSVersion::V1_2 => Some(SslVersion::TLS1_2),
+            TLSVersion::V1_3 => Some(SslVersion::TLS1_3),
+            _ => None,
+        }
+    }
+
+    /// The BoringSSL constant for [`TLSConfig::minimum_version`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when the version is older than
+    /// [`TLSConfig::MINIMUM_VERSION`] or names no version this crate knows.
+    /// An unknown code is refused rather than guessed at: a floor that
+    /// silently became some other floor would be no floor at all.
+    pub fn minimum(&self) -> Result<SslVersion, Error> {
+        match Self::ssl_version(self.minimum_version) {
+            Some(version) if self.minimum_version.0 >= Self::MINIMUM_VERSION.0 => Ok(version),
+            _ => Err(Error::TLS(format!("TLS version 0x{:04x} cannot be the minimum; it must be TLS 1.2 or TLS 1.3", self.minimum_version.0))),
+        }
+    }
+
     /// Applies every setting to a context.
     ///
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when BoringSSL rejects a list — a name it does
-    /// not know, or a list that leaves nothing usable.
+    /// not know, or a list that leaves nothing usable — and as
+    /// [`TLSConfig::minimum`].
     pub fn install(&self, builder: &mut SslContextBuilder) -> Result<(), Error> {
+        builder.set_min_proto_version(Some(self.minimum()?)).map_err(Error::tls)?;
+
         if let Some(ciphers) = &self.ciphers {
             builder.set_cipher_list(ciphers).map_err(Error::tls)?;
         }
@@ -355,6 +406,12 @@ impl TLSConfig {
         Ok(())
     }
 
+    /// Turns early data off on a context, whatever [`TLSConfig::install`]
+    /// set.
+    pub fn disable_early_data(builder: &mut SslContextBuilder) {
+        unsafe { boring_sys::SSL_CTX_set_early_data_enabled(builder.as_ptr(), 0) };
+    }
+
     /// Points a context at the roots it should verify against.
     ///
     /// An empty `roots` leaves the platform's trust store in place; otherwise
@@ -381,6 +438,32 @@ impl TLSConfig {
         Ok(())
     }
 
+    /// Builds the store of certificates a client trusts.
+    ///
+    /// An empty `roots` loads the platform's trust store; otherwise only the
+    /// certificates given are in it, each DER or PEM. A store is immutable
+    /// once built and may be shared by any number of contexts, which is what
+    /// lets a client load it once rather than once per dial — see
+    /// [`TLSConfig::quic_client`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when a certificate will not parse or the
+    /// platform store cannot be loaded.
+    pub fn trust_store(roots: &[Vec<u8>]) -> Result<X509Store, Error> {
+        let mut store = X509StoreBuilder::new().map_err(Error::tls)?;
+
+        if roots.is_empty() {
+            store.set_default_paths().map_err(Error::tls)?;
+        } else {
+            for root in Format::certificate_list(roots)? {
+                store.add_cert(root).map_err(Error::tls)?;
+            }
+        }
+
+        Ok(store.build())
+    }
+
     /// Builds the TLS configuration a client dials with.
     ///
     /// An empty `roots` uses the platform's trust store; otherwise only the
@@ -396,27 +479,60 @@ impl TLSConfig {
         builder.set_alpn_protos(&ALPN::wire(versions)).map_err(Error::tls)?;
         Self::install_roots(roots, &mut builder)?;
         self.install(&mut builder)?;
+        Self::read_ahead(&mut builder);
 
         Ok(builder.build())
     }
 
+    /// Lets a TLS-over-TCP context read ahead of the record it needs.
+    ///
+    /// Without it, BoringSSL asks the transport for exactly the five octets
+    /// of a record header and then exactly the rest of the record: two reads,
+    /// and so two system calls, for every record, where the bytes almost
+    /// always arrived together. With it, a read takes whatever is waiting, up
+    /// to the record buffer, and later records are served from that buffer.
+    /// The octets read ahead stay inside the TLS session and come out of it
+    /// in order, so nothing above sees a difference; the transport is never
+    /// handed back to anyone after TLS starts on it, which is the one case
+    /// read-ahead would get wrong. QUIC contexts have no record layer to read
+    /// and are left alone.
+    pub fn read_ahead(builder: &mut SslContextBuilder) {
+        builder.set_read_ahead(true);
+    }
+
     /// Builds the TLS configuration a server accepts with.
     ///
-    /// A handshake offering none of `versions` is failed rather than completed
-    /// without a protocol.
+    /// A client that offers ALPN but none of `versions` is failed with a fatal
+    /// `no_application_protocol` alert, as RFC 7301 §3.2 asks. Completing the
+    /// handshake without a protocol instead, and then serving HTTP/1.1 to it,
+    /// is what cross-protocol attacks such as ALPACA rely on: a client that
+    /// named only, say, `ftp` would have its connection answered by an HTTP
+    /// server holding the same certificate. A client that offers no ALPN at
+    /// all never reaches the callback, and is still served the HTTP/1.x that
+    /// [`ALPN::negotiated`] falls back to.
     ///
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when the identity carries no certificate, when a
     /// certificate or key will not parse, or when BoringSSL rejects the
     /// configuration.
-    pub fn server(&self, identity: &Identity, versions: &[Version], ech: Option<&ECHKeys>) -> Result<SslAcceptor, Error> {
+    ///
+    /// `tickets` is the set of session ticket keys to seal tickets with, for
+    /// a server whose tickets must be readable by other contexts as well;
+    /// `None` leaves the context to BoringSSL's own keys, which no other
+    /// context shares. See [`TicketKeys`].
+    pub fn server(&self, identity: &Identity, versions: &[Version], ech: Option<&ECHKeys>, tickets: Option<&std::sync::Arc<TicketKeys>>) -> Result<SslAcceptor, Error> {
         let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(Error::tls)?;
         identity.install(&mut builder)?;
         self.install(&mut builder)?;
+        Self::read_ahead(&mut builder);
+
+        if let Some(tickets) = tickets {
+            tickets.install(&mut builder)?;
+        }
 
         let offered = ALPN::list(versions);
-        builder.set_alpn_select_callback(move |_ssl, client| ALPN::select(&offered, client).ok_or(AlpnError::NOACK));
+        builder.set_alpn_select_callback(move |_ssl, client| ALPN::select(&offered, client).ok_or(AlpnError::ALERT_FATAL));
 
         if let Some(ech) = ech {
             ech.install(&builder)?;
@@ -427,16 +543,24 @@ impl TLSConfig {
 
     /// Builds the TLS context a QUIC client uses.
     ///
-    /// The server's certificate is verified, against the platform trust store
-    /// when `roots` is empty.
+    /// The server's certificate is verified against `store`, which the
+    /// context shares rather than copies: a client builds one with
+    /// [`TLSConfig::trust_store`] and hands the same store to every dial.
+    /// The context itself cannot be shared the same way, since the QUIC stack
+    /// goes on changing it after it is handed over.
+    ///
+    /// Early data is never enabled here, whatever [`TLSConfig::early_data`]
+    /// says: 0-RTT requests are replayable, and the HTTP/3 path has no way yet
+    /// to tell a caller which of its requests rode in on it.
     ///
     /// # Errors
     ///
     /// As [`TLSConfig::client`].
-    pub fn quic_client(&self, roots: &[Vec<u8>]) -> Result<SslContextBuilder, Error> {
+    pub fn quic_client(&self, store: &X509Store) -> Result<SslContextBuilder, Error> {
         let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(Error::tls)?;
-        Self::install_roots(roots, &mut builder)?;
+        builder.set_cert_store_ref(store);
         self.install(&mut builder)?;
+        Self::disable_early_data(&mut builder);
 
         builder.set_verify(SslVerifyMode::PEER);
         Ok(builder)
@@ -448,20 +572,279 @@ impl TLSConfig {
     /// the list in its settings. Peer certificates are not requested, since
     /// HTTP/3 clients do not present them.
     ///
+    /// Early data is never enabled here, whatever [`TLSConfig::early_data`]
+    /// says. A 0-RTT request can be replayed by anyone who captured it, which
+    /// is only safe when the handler can see that it arrived early (RFC 8470,
+    /// RFC 9114 §10.9) — and the QUIC stack does not hand its TLS session out
+    /// for [`Security::early_data`] to be read from. Accepting early data that
+    /// then reports itself as ordinary data would make every replay look
+    /// legitimate, so it is refused until it can be reported.
+    ///
+    /// `tickets` is as for [`TLSConfig::server`], and matters more here: the
+    /// QUIC stack builds one context per endpoint, so without shared keys a
+    /// client that `SO_REUSEPORT` routes to another worker cannot resume.
+    ///
     /// # Errors
     ///
     /// As [`TLSConfig::server`].
-    pub fn quic_server(&self, identity: &Identity, ech: Option<&ECHKeys>) -> Result<SslContextBuilder, Error> {
+    pub fn quic_server(&self, identity: &Identity, ech: Option<&ECHKeys>, tickets: Option<&std::sync::Arc<TicketKeys>>) -> Result<SslContextBuilder, Error> {
         let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(Error::tls)?;
         identity.install(&mut builder)?;
         self.install(&mut builder)?;
+        Self::disable_early_data(&mut builder);
         builder.set_verify(SslVerifyMode::NONE);
+
+        if let Some(tickets) = tickets {
+            tickets.install(&mut builder)?;
+        }
 
         if let Some(ech) = ech {
             ech.install(&builder)?;
         }
 
         Ok(builder)
+    }
+}
+
+/// One session ticket key: the name a ticket carries in the clear, and the
+/// keys that seal it.
+///
+/// Tickets are sealed the way BoringSSL seals its own (RFC 5077 §4's
+/// recommended layout): the 16-octet name, a fresh 16-octet IV, the session
+/// encrypted with AES-CBC, and an HMAC-SHA256 over all of it. The keys here
+/// are 256-bit for both, rather than BoringSSL's built-in 128-bit AES key.
+/// The key material is wiped when the key is dropped.
+pub struct TicketKey {
+    /// The name a ticket sealed with this key starts with, which is how the
+    /// key is found again when the ticket comes back.
+    pub name: [u8; TicketKey::NAME_LEN],
+    /// The HMAC-SHA256 key.
+    pub hmac_key: [u8; 32],
+    /// The AES-256-CBC key.
+    pub aes_key: [u8; 32],
+    /// When the key was made, which is what its rotation is counted from.
+    pub created: std::time::Instant,
+}
+
+impl TicketKey {
+    /// How long a key name is: BoringSSL's `SSL_TICKET_KEY_NAME_LEN`.
+    pub const NAME_LEN: usize = 16;
+    /// How long the IV in front of a ticket is: AES-CBC's block.
+    pub const IV_LEN: usize = 16;
+
+    /// A key of fresh random octets, made at `now`.
+    pub fn generate(now: std::time::Instant) -> Self {
+        let mut key = Self { name: [0; Self::NAME_LEN], hmac_key: [0; 32], aes_key: [0; 32], created: now };
+
+        // RAND_bytes cannot fail in BoringSSL: it aborts the process rather
+        // than hand out weak randomness.
+        unsafe {
+            boring_sys::RAND_bytes(key.name.as_mut_ptr(), key.name.len());
+            boring_sys::RAND_bytes(key.hmac_key.as_mut_ptr(), key.hmac_key.len());
+            boring_sys::RAND_bytes(key.aes_key.as_mut_ptr(), key.aes_key.len());
+        }
+
+        key
+    }
+
+    /// How long ago, from `now`, the key was made.
+    pub fn age(&self, now: std::time::Instant) -> std::time::Duration {
+        now.saturating_duration_since(self.created)
+    }
+
+    /// Sets up the cipher and MAC contexts BoringSSL hands a ticket key
+    /// callback, to seal (`encrypt`) or open a ticket with this key.
+    ///
+    /// Returns whether BoringSSL accepted both.
+    ///
+    /// # Safety
+    ///
+    /// `iv` must point to [`TicketKey::IV_LEN`] readable octets, and `cipher`
+    /// and `hmac` must be the initialised contexts BoringSSL passed to the
+    /// callback.
+    pub unsafe fn initialise(&self, iv: *const u8, cipher: *mut boring_sys::EVP_CIPHER_CTX, hmac: *mut boring_sys::HMAC_CTX, encrypt: bool) -> bool {
+        unsafe {
+            boring_sys::HMAC_Init_ex(hmac, self.hmac_key.as_ptr().cast(), self.hmac_key.len(), boring_sys::EVP_sha256(), std::ptr::null_mut()) == 1
+                && boring_sys::EVP_CipherInit_ex(cipher, boring_sys::EVP_aes_256_cbc(), std::ptr::null_mut(), self.aes_key.as_ptr(), iv, i32::from(encrypt)) == 1
+        }
+    }
+}
+
+impl Drop for TicketKey {
+    fn drop(&mut self) {
+        unsafe {
+            boring_sys::OPENSSL_cleanse(self.hmac_key.as_mut_ptr().cast(), self.hmac_key.len());
+            boring_sys::OPENSSL_cleanse(self.aes_key.as_mut_ptr().cast(), self.aes_key.len());
+        }
+    }
+}
+
+/// The two keys a [`TicketKeys`] holds at any moment.
+#[derive(Default)]
+pub struct TicketKeyring {
+    /// The key new tickets are sealed with.
+    pub current: Option<TicketKey>,
+    /// The key before it, which still opens tickets until it expires.
+    pub previous: Option<TicketKey>,
+}
+
+impl TicketKeyring {
+    /// Brings the keyring up to date at `now`.
+    ///
+    /// The current key is replaced once it is `rotation` old, and kept as the
+    /// previous key; the previous key is dropped once it is twice `rotation`
+    /// old. So a ticket is issued under a key for at most one period and
+    /// opens for at most two — BoringSSL's own scheme for its built-in keys.
+    pub fn rotate(&mut self, now: std::time::Instant, rotation: std::time::Duration) {
+        if self.current.as_ref().is_none_or(|key| key.age(now) >= rotation) {
+            self.previous = self.current.take();
+            self.current = Some(TicketKey::generate(now));
+        }
+
+        if self.previous.as_ref().is_some_and(|key| key.age(now) >= rotation.saturating_mul(2)) {
+            self.previous = None;
+        }
+    }
+}
+
+/// Session ticket keys shared by every TLS context they are installed on.
+///
+/// Each BoringSSL context otherwise seals tickets with keys of its own, so a
+/// ticket one context issued is one another context cannot open. That is
+/// what happens to a server whose workers each build a context — as every
+/// QUIC endpoint does — and whose clients the kernel spreads between them:
+/// resumption works only when a client lands on the worker it came from.
+/// Installing one `TicketKeys` on every context makes them seal and open
+/// tickets alike.
+///
+/// The keys are made on first use and rotated every
+/// [`TicketKeys::rotation`], as BoringSSL rotates its own (every 48 hours by
+/// default); a fixed key installed with `SSL_CTX_set_tlsext_ticket_keys`
+/// would instead never rotate, and one stolen key would open every ticket the
+/// server ever issued (and, before TLS 1.3, decrypt every session resumed
+/// with one). Nothing is ever written anywhere: the keys live only in this
+/// process, so a restart starts afresh.
+pub struct TicketKeys {
+    rotation: std::time::Duration,
+    keyring: std::sync::Mutex<TicketKeyring>,
+}
+
+impl TicketKeys {
+    /// The default rotation period, in seconds: BoringSSL's
+    /// `SSL_DEFAULT_TICKET_KEY_ROTATION_INTERVAL`, 48 hours.
+    pub const ROTATION: f64 = 2.0 * 24.0 * 60.0 * 60.0;
+
+    /// A set of keys rotated every `rotation` seconds.
+    ///
+    /// Zero, a negative or a non-finite `rotation` takes
+    /// [`TicketKeys::ROTATION`]: a key that is never rotated is exactly what
+    /// this exists to avoid.
+    pub fn new(rotation: f64) -> std::sync::Arc<Self> {
+        let rotation = crate::helpers::sync::Timeout::duration(rotation).unwrap_or(std::time::Duration::from_secs_f64(Self::ROTATION));
+        std::sync::Arc::new(Self { rotation, keyring: std::sync::Mutex::new(TicketKeyring::default()) })
+    }
+
+    /// How long a key seals new tickets before the next one takes over.
+    pub fn rotation(&self) -> std::time::Duration {
+        self.rotation
+    }
+
+    /// The name of the key new tickets would be sealed with at `now`.
+    pub fn current(&self, now: std::time::Instant) -> [u8; TicketKey::NAME_LEN] {
+        let mut keyring = crate::helpers::sync::Lock::on(&self.keyring);
+        keyring.rotate(now, self.rotation);
+        keyring.current.as_ref().map_or([0; TicketKey::NAME_LEN], |key| key.name)
+    }
+
+    /// The `SSL_CTX` ex-data slot a context's keys are kept in.
+    ///
+    /// Allocated once per process, the first time it is asked for. `None`
+    /// when BoringSSL had no slot to give.
+    pub fn index() -> Option<boring::ex_data::Index<boring::ssl::SslContext, std::sync::Arc<TicketKeys>>> {
+        static INDEX: std::sync::OnceLock<Option<boring::ex_data::Index<boring::ssl::SslContext, std::sync::Arc<TicketKeys>>>> = std::sync::OnceLock::new();
+        *INDEX.get_or_init(|| boring::ssl::SslContext::new_ex_index().ok())
+    }
+
+    /// Makes a context seal and open its session tickets with these keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when BoringSSL has no ex-data slot to keep the
+    /// keys in.
+    pub fn install(self: &std::sync::Arc<Self>, builder: &mut SslContextBuilder) -> Result<(), Error> {
+        let index = Self::index().ok_or_else(|| Error::TLS("no ex-data slot for the session ticket keys".into()))?;
+        builder.replace_ex_data(index, std::sync::Arc::clone(self));
+        unsafe { boring_sys::SSL_CTX_set_tlsext_ticket_key_cb(builder.as_ptr(), Some(Self::callback)) };
+        Ok(())
+    }
+
+    /// Answers one call of BoringSSL's ticket key callback.
+    ///
+    /// Sealing (`encrypt`) writes the current key's name and a fresh IV, and
+    /// returns 1, or -1 when the contexts cannot be set up. Opening looks the
+    /// name up and returns 1 for the current key, 2 for the previous one —
+    /// which asks BoringSSL to issue a fresh ticket under the current key —
+    /// 0 for a name that is not known (the ticket is ignored and a full
+    /// handshake follows), and -1 when the contexts cannot be set up.
+    ///
+    /// # Safety
+    ///
+    /// The pointers must be the ones BoringSSL passed to the callback:
+    /// `key_name` [`TicketKey::NAME_LEN`] octets, and `iv` at least
+    /// [`TicketKey::IV_LEN`], both writable when sealing.
+    pub unsafe fn answer(&self, key_name: *mut u8, iv: *mut u8, cipher: *mut boring_sys::EVP_CIPHER_CTX, hmac: *mut boring_sys::HMAC_CTX, encrypt: bool) -> i32 {
+        let mut keyring = crate::helpers::sync::Lock::on(&self.keyring);
+        keyring.rotate(std::time::Instant::now(), self.rotation);
+
+        if encrypt {
+            let Some(key) = keyring.current.as_ref() else {
+                return -1;
+            };
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(key.name.as_ptr(), key_name, TicketKey::NAME_LEN);
+                boring_sys::RAND_bytes(iv, TicketKey::IV_LEN);
+            }
+
+            return if unsafe { key.initialise(iv, cipher, hmac, true) } { 1 } else { -1 };
+        }
+
+        let name = unsafe { std::slice::from_raw_parts(key_name, TicketKey::NAME_LEN) };
+
+        let (key, renew) = match (&keyring.current, &keyring.previous) {
+            (Some(key), _) if key.name == name => (key, false),
+            (_, Some(key)) if key.name == name => (key, true),
+            _ => return 0,
+        };
+
+        match unsafe { key.initialise(iv, cipher, hmac, false) } {
+            true if renew => 2,
+            true => 1,
+            false => -1,
+        }
+    }
+
+    /// The ticket key callback [`TicketKeys::install`] gives a context.
+    ///
+    /// Finds the keys through the context the connection was made from, and
+    /// hands over to [`TicketKeys::answer`]. A context with no keys in its
+    /// slot fails the handshake (-1) rather than seal anything with keys it
+    /// does not have.
+    ///
+    /// # Safety
+    ///
+    /// Called only by BoringSSL, with the arguments its
+    /// `SSL_CTX_set_tlsext_ticket_key_cb` documents.
+    pub unsafe extern "C" fn callback(ssl: *mut boring_sys::SSL, key_name: *mut u8, iv: *mut u8, cipher: *mut boring_sys::EVP_CIPHER_CTX, hmac: *mut boring_sys::HMAC_CTX, encrypt: std::os::raw::c_int) -> std::os::raw::c_int {
+        let Some(index) = Self::index() else {
+            return -1;
+        };
+
+        let ssl = unsafe { boring::ssl::SslRef::from_ptr(ssl) };
+        match ssl.ssl_context().ex_data(index) {
+            Some(keys) => unsafe { keys.answer(key_name, iv, cipher, hmac, encrypt != 0) },
+            None => -1,
+        }
     }
 }
 
@@ -763,11 +1146,13 @@ impl ECHKeys {
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when `public_name` is longer than
-    /// [`ECHKeys::MAXIMUM_PUBLIC_NAME`] or `public_key` longer than a
-    /// two-octet length can describe. Neither fits its length prefix, and a
-    /// config that silently carried a truncated one would name a host the
-    /// server cannot present a certificate for — which is exactly where a
-    /// client that fails ECH falls back to.
+    /// [`ECHKeys::MAXIMUM_PUBLIC_NAME`], or when `public_key`, or the config
+    /// as a whole once published in a list, is longer than a two-octet length
+    /// can describe. None of these fits its length prefix, and a config
+    /// that silently carried a truncated one would be misread by every
+    /// client — a truncated name, for one, names a host the server cannot
+    /// present a certificate for, which is exactly where a client that fails
+    /// ECH falls back to.
     pub fn encode(public_name: &str, config_id: u8, public_key: &[u8]) -> Result<Vec<u8>, Error> {
         if public_name.len() > Self::MAXIMUM_PUBLIC_NAME {
             return Err(Error::TLS(format!("an ECH public name of {} octets does not fit its length prefix", public_name.len())));
@@ -790,8 +1175,14 @@ impl ECHKeys {
         contents.extend_from_slice(public_name.as_bytes());
         contents.extend_from_slice(&0u16.to_be_bytes());
 
+        // The config is published inside an ECHConfigList, whose own two-octet
+        // length has to cover this config's four-octet header as well.
+        let Some(contents_length) = u16::try_from(contents.len()).ok().filter(|length| *length <= u16::MAX - 4) else {
+            return Err(Error::TLS(format!("an ECHConfig of {} octets does not fit its length prefix", contents.len())));
+        };
+
         let mut config = ECHConfig::VERSION.to_be_bytes().to_vec();
-        config.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+        config.extend_from_slice(&contents_length.to_be_bytes());
         config.extend_from_slice(&contents);
         Ok(config)
     }

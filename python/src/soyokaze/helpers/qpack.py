@@ -13,11 +13,15 @@ differs from HPACK here.
 import ctypes
 import enum
 import sys
+from typing import Iterable, List, Tuple
 
 from .. import ffi
-from ..errors import Error, InvalidError
+from ..errors import Error, InvalidError, ProtocolError
 from ..ffi import library
 from .fields import Fields, HeaderField, StaticIndex
+
+# Declared here rather than in ``ffi.py`` only because this change was
+# confined to the helpers.
 
 class StaticTable:
     """The fixed table both ends already agree on."""
@@ -315,6 +319,31 @@ class DecoderInstruction:
     def __repr__(self):
         return f"DecoderInstruction({self.kind().name})"
 
+class Instructions:
+    """Handing a list of instruction handles to a call that consumes them all."""
+
+    @classmethod
+    def queue(cls, call, owner, instructions):
+        """Makes ``call`` with ``owner`` and every instruction's handle, consuming them.
+
+        Every instruction is checked before any is handed over, and the
+        handles are let go only once the library has taken them: an
+        instruction already consumed, or one listed twice, would otherwise be
+        freed twice. A refused call leaves every instruction with its owner.
+        """
+        handles = [instruction.handle for instruction in instructions]
+        if not all(handles):
+            raise InvalidError("an instruction was already consumed")
+        if len(set(handles)) != len(handles):
+            raise InvalidError("an instruction was listed twice")
+
+        array = (ctypes.c_void_p * len(handles))(*handles)
+        if not call(owner, array, len(handles)):
+            raise InvalidError("the instructions were refused")
+
+        for instruction in instructions:
+            instruction.release()
+
 class Encoder:
     """A QPACK encoder with its dynamic table and instruction stream."""
 
@@ -405,8 +434,7 @@ class Encoder:
 
     def queue(self, instructions):
         """Queues instructions onto the encoder stream, consuming them."""
-        array = (ctypes.c_void_p * len(instructions))(*[instruction.release() for instruction in instructions])
-        library.soyokaze_qpack_encoder_queue(self.handle, array, len(instructions))
+        Instructions.queue(library.soyokaze_qpack_encoder_queue, self.handle, instructions)
 
     def encoder_stream(self):
         """What the encoder has waiting on its stream."""
@@ -429,6 +457,22 @@ class Encoder:
             raise InvalidError("the fields were refused")
         return block.take(), instructions.take()
 
+    def encode_fields(self, stream_id: int, fields: Iterable[HeaderField]) -> Tuple[bytes, bytes]:
+        """:meth:`encode` over :class:`HeaderField` values.
+
+        A field marked ``never_indexed`` goes out as a literal with the N bit
+        (RFC 9204 §4.5.4), so a section from :meth:`Decoder.decode_fields`
+        is forwarded the way it arrived.
+        """
+        handle = Fields.handle(fields)
+        block, instructions = ffi.Buffer(), ffi.Buffer()
+        try:
+            if not library.soyokaze_qpack_encode_fields(self.handle, stream_id, handle, ctypes.byref(block), ctypes.byref(instructions)):
+                raise InvalidError("the fields were refused")
+        finally:
+            library.soyokaze_fields_free(handle)
+        return block.take(), instructions.take()
+
     def on_decoder_instructions(self, data):
         """Feeds the encoder what arrived on the decoder stream."""
         error = Error.out()
@@ -436,8 +480,14 @@ class Encoder:
         Error.raise_for(library.soyokaze_qpack_encoder_on_decoder_instructions(self.handle, data, len(data), ctypes.byref(error)), error)
 
     def on_decoder_instruction(self, instruction):
-        """Takes in one decoder-stream instruction, consuming it."""
-        library.soyokaze_qpack_encoder_on_decoder_instruction(self.handle, instruction.release())
+        """Takes in one decoder-stream instruction, consuming it.
+
+        Raises ProtocolError when the instruction breaks RFC 9204 §4.4 (an
+        acknowledgment with nothing outstanding, or an increment of zero or past
+        the insertions made), which is a QPACK_DECODER_STREAM_ERROR.
+        """
+        if not library.soyokaze_qpack_encoder_on_decoder_instruction(self.handle, instruction.release()):
+            raise ProtocolError("the decoder-stream instruction was refused")
 
     def cancel(self, stream_id):
         """Forgets the outstanding sections of a stream that was reset."""
@@ -520,8 +570,7 @@ class Decoder:
 
     def queue(self, instructions):
         """Queues instructions onto the decoder stream, consuming them."""
-        array = (ctypes.c_void_p * len(instructions))(*[instruction.release() for instruction in instructions])
-        library.soyokaze_qpack_decoder_queue(self.handle, array, len(instructions))
+        Instructions.queue(library.soyokaze_qpack_decoder_queue, self.handle, instructions)
 
     def decoder_stream(self):
         """What the decoder has waiting on its stream."""
@@ -565,3 +614,13 @@ class Decoder:
         block = ffi.Library.encoded(block)
         Error.raise_for(library.soyokaze_qpack_decode(self.handle, stream_id, block, len(block), ctypes.byref(out), ctypes.byref(instructions), ctypes.byref(error)), error)
         return Fields.taken(out), instructions.take()
+
+    def decode_fields(self, stream_id: int, block: bytes) -> Tuple[List[HeaderField], bytes]:
+        """:meth:`decode`, returning :class:`HeaderField` values, each marked
+        ``never_indexed`` when it arrived with the N bit."""
+        out = ctypes.c_void_p()
+        instructions = ffi.Buffer()
+        error = Error.out()
+        block = ffi.Library.encoded(block)
+        Error.raise_for(library.soyokaze_qpack_decode(self.handle, stream_id, block, len(block), ctypes.byref(out), ctypes.byref(instructions), ctypes.byref(error)), error)
+        return Fields.taken_fields(out), instructions.take()

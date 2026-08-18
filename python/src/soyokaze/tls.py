@@ -7,6 +7,8 @@ published — the same parts as the crate's ``tls`` module.
 """
 
 import ctypes
+
+from typing import Optional
 import enum
 
 from . import ffi
@@ -157,9 +159,14 @@ class TLSConfig:
     list, entries separated by ``:`` and most preferred first; ``None`` keeps
     that field's default. BoringSSL keeps its built-in order for the TLS 1.3
     suites, so ``ciphers`` restricts and orders TLS 1.2.
+
+    ``minimum_version`` is the oldest TLS version to negotiate, as a
+    :class:`TLSVersion` (``TLSVersion.V1_2`` by default; ``TLSVersion.V1_3``
+    refuses TLS 1.2 too). Nothing older than TLS 1.2 is accepted: building a
+    context with it fails.
     """
 
-    def __init__(self, ciphers=None, groups=None, signature_algorithms=None, prefer_server_ciphers=False, session_tickets=True, early_data=False, certificate_compression=False):
+    def __init__(self, ciphers=None, groups=None, signature_algorithms=None, prefer_server_ciphers=False, session_tickets=True, early_data=False, certificate_compression=False, minimum_version: Optional[int] = None) -> None:
         self.ciphers = ciphers
         self.groups = groups
         self.signature_algorithms = signature_algorithms
@@ -167,6 +174,7 @@ class TLSConfig:
         self.session_tickets = session_tickets
         self.early_data = early_data
         self.certificate_compression = certificate_compression
+        self.minimum_version: Optional[int] = minimum_version
 
     def build(self):
         """The ``soyokaze_tls_config_t`` this stands for.
@@ -187,6 +195,8 @@ class TLSConfig:
         struct.session_tickets = self.session_tickets
         struct.early_data = self.early_data
         struct.certificate_compression = self.certificate_compression
+        if self.minimum_version is not None:
+            struct.minimum_version = int(self.minimum_version)
 
         struct.keepalive = keepalive
         return struct

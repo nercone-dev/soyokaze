@@ -10,7 +10,7 @@ import ctypes
 import enum
 
 from .. import ffi
-from ..errors import Error, Status
+from ..errors import Error, InvalidError, Status
 from ..ffi import library
 from ..models import Limits
 
@@ -216,43 +216,54 @@ class Frame:
             self.handle = None
 
     @classmethod
+    def built(cls, handle):
+        """The frame a constructor handed back, or :class:`InvalidError` when it refused.
+
+        A constructor refuses a frame that could not be written out
+        faithfully: for one, a number it carries is past what a variable-length integer holds.
+        """
+        if not handle:
+            raise InvalidError("the frame was refused")
+        return cls(handle)
+
+    @classmethod
     def Data(cls, data=b""):
         """Message body octets."""
         data = ffi.Library.encoded(data)
-        return cls(library.soyokaze_h3_frame_data(data, len(data)))
+        return cls.built(library.soyokaze_h3_frame_data(data, len(data)))
 
     @classmethod
     def Headers(cls, block=b""):
         """A QPACK-compressed field section."""
         block = ffi.Library.encoded(block)
-        return cls(library.soyokaze_h3_frame_headers(block, len(block)))
+        return cls.built(library.soyokaze_h3_frame_headers(block, len(block)))
 
     @classmethod
     def CancelPush(cls, push_id):
         """A promised push is no longer wanted."""
-        return cls(library.soyokaze_h3_frame_cancel_push(push_id))
+        return cls.built(library.soyokaze_h3_frame_cancel_push(push_id))
 
     @classmethod
     def Settings(cls, params=()):
         """Connection parameters, as identifier and value pairs."""
         array = (ffi.H3Parameter * len(params))(*[ffi.H3Parameter(id, value) for id, value in params])
-        return cls(library.soyokaze_h3_frame_settings(array, len(params)))
+        return cls.built(library.soyokaze_h3_frame_settings(array, len(params)))
 
     @classmethod
     def PushPromise(cls, push_id, block=b""):
         """A promised stream. Refused here, since push is disabled."""
         block = ffi.Library.encoded(block)
-        return cls(library.soyokaze_h3_frame_push_promise(push_id, block, len(block)))
+        return cls.built(library.soyokaze_h3_frame_push_promise(push_id, block, len(block)))
 
     @classmethod
     def GoAway(cls, id):
         """No further requests will be accepted."""
-        return cls(library.soyokaze_h3_frame_goaway(id))
+        return cls.built(library.soyokaze_h3_frame_goaway(id))
 
     @classmethod
     def MaxPushID(cls, push_id):
         """How far push identifiers may go."""
-        return cls(library.soyokaze_h3_frame_max_push_id(push_id))
+        return cls.built(library.soyokaze_h3_frame_max_push_id(push_id))
 
     @classmethod
     def parse(cls, data):

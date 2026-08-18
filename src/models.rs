@@ -141,9 +141,81 @@ impl URL {
     /// authority is parsed with. A colon is among them: the port hangs off one,
     /// and the only host that carries one of its own is an IPv6 literal, which
     /// wears brackets and is unwrapped before this is asked.
+    ///
+    /// The octets admitted are those of an RFC 3986 §3.2.2 `reg-name`:
+    /// unreserved, percent-encoded and sub-delims. A host outside ASCII has
+    /// to arrive already in its IDNA (`xn--`) form; passing raw UTF-8 to a
+    /// resolver would reach whatever that resolver makes of it.
     pub fn is_host(host: &str) -> bool {
         !host.is_empty()
-            && host.bytes().all(|byte| byte > 0x20 && byte != 0x7f && !b"/?#@[]:".contains(&byte))
+            && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=".contains(&byte))
+    }
+
+    /// The schemes [`URL::parse`] accepts: the ones this crate can dial.
+    ///
+    /// Anything else is refused rather than read as plaintext HTTP, so a typo
+    /// such as `htps://` fails instead of quietly dropping TLS.
+    pub const SCHEMES: [&'static str; 4] = ["http", "https", "ws", "wss"];
+
+    /// Whether a string may be the userinfo of an authority, per RFC 3986
+    /// §3.2.1: unreserved, percent-encoded, sub-delims and `:`.
+    pub fn is_userinfo(userinfo: &str) -> bool {
+        let bytes = userinfo.as_bytes();
+        let mut index = 0;
+
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b'%' {
+                if !(bytes.get(index + 1).is_some_and(u8::is_ascii_hexdigit) && bytes.get(index + 2).is_some_and(u8::is_ascii_hexdigit)) {
+                    return false;
+                }
+                index += 3;
+                continue;
+            }
+            if !(byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&byte)) {
+                return false;
+            }
+            index += 1;
+        }
+
+        true
+    }
+
+    /// Whether a host reads as a number to a WHATWG URL parser without being
+    /// a dotted-quad IPv4 address in canonical form.
+    ///
+    /// `2130706433`, `0x7f.1` and `0177.0.0.1` all reach 127.0.0.1 through a
+    /// resolver, while a check that compares host strings sees something else.
+    /// WHATWG treats a host whose last label is numeric as an IPv4 address;
+    /// this refuses every such host except the canonical form, so the string
+    /// a caller sees is the address that gets dialled.
+    pub fn is_ambiguous_number(host: &str) -> bool {
+        // One trailing root dot is part of a fully qualified name, and
+        // `1.2.3.4.` is the address 1.2.3.4 to a WHATWG parser.
+        let host = host.strip_suffix('.').unwrap_or(host);
+        let last = host.rsplit('.').next().unwrap_or("");
+        let hex = last.len() > 2 && last.as_bytes()[..2].eq_ignore_ascii_case(b"0x");
+        let numeric = (!last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit()))
+            || (hex && last[2..].bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || last.eq_ignore_ascii_case("0x");
+
+        numeric && host.parse::<std::net::Ipv4Addr>().is_err()
+    }
+
+    /// Reads a port: digits only, from 1 to 65535. Empty means the default.
+    pub fn parse_port(digits: &str) -> Result<Option<u16>, Error> {
+        if digits.is_empty() {
+            return Ok(None);
+        }
+
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Error::Protocol(format!("port {digits:?} is not a number")));
+        }
+
+        match digits.parse::<u16>() {
+            Ok(port) if port != 0 => Ok(Some(port)),
+            _ => Err(Error::Protocol(format!("port {digits:?} is out of range"))),
+        }
     }
 
     /// Whether the scheme asks for TLS.
@@ -178,28 +250,58 @@ impl URL {
     /// Splits an absolute URL into its parts.
     ///
     /// Userinfo is discarded, an IPv6 literal is unwrapped from its brackets,
-    /// and a missing port is filled in from the scheme.
+    /// the host is lowercased, a missing port is filled in from the scheme,
+    /// and the fragment is dropped: RFC 9110 §4.2.5 keeps it out of the
+    /// request target, so it never travels to the server.
+    ///
+    /// The parser is deliberately narrower than a WHATWG one, and refuses the
+    /// inputs on which parsers are known to disagree about the host, rather
+    /// than pick one reading: a backslash, whitespace or a control octet
+    /// anywhere, userinfo that RFC 3986 does not allow, a bracketed host that
+    /// is not an IPv6 address, and a numeric host that is not a canonical
+    /// IPv4 address (see [`URL::is_ambiguous_number`]). Without this, a
+    /// URL checked against an allowlist by one parser could dial a different
+    /// host through this one.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the URL carries no scheme, when an
-    /// IPv6 authority is malformed, when the port is not a number, when the
-    /// URL carries no host or one [`URL::is_host`] refuses, or when the
-    /// request target is one [`URL::is_target`] refuses — which is what stops
-    /// a URL carrying a CRLF from writing a second request line.
+    /// Returns [`Error::Protocol`] when the URL carries no scheme or one not
+    /// in [`URL::SCHEMES`], when the authority is malformed in any of the ways
+    /// above, when the port is not 1 to 65535, when the URL carries no host
+    /// or one [`URL::is_host`] refuses, or when the request target is one
+    /// [`URL::is_target`] refuses — which is what stops a URL carrying a CRLF
+    /// from writing a second request line.
     pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.bytes().any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\') {
+            return Err(Error::Protocol(format!("url {text:?} carries whitespace, a control octet or a backslash")));
+        }
+
         let (scheme, rest) = text.split_once("://").ok_or_else(|| Error::Protocol(format!("url {text:?} has no scheme")))?;
         let scheme = scheme.to_ascii_lowercase();
 
+        if !Self::SCHEMES.contains(&scheme.as_str()) {
+            return Err(Error::Protocol(format!("scheme {scheme:?} is not supported")));
+        }
+
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, tail) = rest.split_at(end);
-        let target = if tail.is_empty() { "/".to_owned() } else { tail.to_owned() };
+
+        let tail = tail.split_once('#').map_or(tail, |(before, _)| before);
+        let target = match tail.as_bytes().first() {
+            None => "/".to_owned(),
+            Some(b'/') => tail.to_owned(),
+            Some(_) => format!("/{tail}"),
+        };
 
         if !Self::is_target(&target) {
             return Err(Error::Protocol(format!("request target {target:?} is malformed")));
         }
 
-        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let authority = match authority.rsplit_once('@') {
+            Some((userinfo, host)) if Self::is_userinfo(userinfo) => host,
+            Some(_) => return Err(Error::Protocol("url userinfo is malformed".into())),
+            None => authority,
+        };
 
         let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
             let (host, after) = rest
@@ -207,21 +309,20 @@ impl URL {
                 .ok_or_else(|| Error::Protocol("IPv6 authority is missing its closing bracket".into()))?;
 
             let port = match after.strip_prefix(':') {
-                Some(digits) => Some(digits.parse().map_err(|_| Error::Protocol(format!("port {digits:?} is not a number")))?),
+                Some(digits) => Self::parse_port(digits)?,
                 None if after.is_empty() => None,
                 None => return Err(Error::Protocol("IPv6 authority has trailing characters".into())),
             };
 
-            if host.is_empty() || !host.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b':' || byte == b'.') {
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
                 return Err(Error::Protocol(format!("IPv6 authority {host:?} is malformed")));
             }
 
-            (host.to_owned(), port)
+            (host.to_ascii_lowercase(), port)
         } else if let Some((host, digits)) = authority.rsplit_once(':') {
-            let port = digits.parse().map_err(|_| Error::Protocol(format!("port {digits:?} is not a number")))?;
-            (host.to_owned(), Some(port))
+            (host.to_ascii_lowercase(), Self::parse_port(digits)?)
         } else {
-            (authority.to_owned(), None)
+            (authority.to_ascii_lowercase(), None)
         };
 
         if host.is_empty() {
@@ -230,7 +331,7 @@ impl URL {
 
         // A bracketed literal has already been checked as one; anything else
         // reaching here with a colon was never an authority this could read.
-        if !authority.starts_with('[') && !Self::is_host(&host) {
+        if !authority.starts_with('[') && (!Self::is_host(&host) || Self::is_ambiguous_number(&host)) {
             return Err(Error::Protocol(format!("host {host:?} is malformed")));
         }
 
@@ -804,20 +905,24 @@ impl Headers {
         name.make_ascii_lowercase();
 
         self.present |= Self::well_known(&name);
-        self.fields.push(HeaderField { name, value: value.into() });
+        self.fields.push(HeaderField::new(name, value));
     }
 
-    /// [`Headers::append`] for a name already known to be lowercase.
+    /// [`Headers::append`] for a name expected to be lowercase already.
     ///
-    /// # Panics
-    ///
-    /// Debug builds assert that the name carries no uppercase ASCII.
+    /// The expectation is checked rather than trusted: a name that does carry
+    /// uppercase ASCII is lowercased, in release builds as in debug ones. A
+    /// stored name that is not lowercase would be invisible to every lookup,
+    /// so a `Content-Length` added this way could sit unseen beside one the
+    /// serializer adds — two lengths in one message.
     pub fn append_lowercase(&mut self, name: impl Into<Text>, value: impl Into<Text>) {
-        let name = name.into();
-        debug_assert!(!name.bytes().any(|byte| byte.is_ascii_uppercase()), "{name:?} is not lowercase");
+        let mut name = name.into();
+        if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            name.make_ascii_lowercase();
+        }
 
         self.present |= Self::well_known(&name);
-        self.fields.push(HeaderField { name, value: value.into() });
+        self.fields.push(HeaderField::new(name, value));
     }
 
     /// Adds a field, dropping every field that already carries this name.
@@ -832,7 +937,7 @@ impl Headers {
         }
 
         self.present |= Self::well_known(&name);
-        self.fields.push(HeaderField { name, value: value.into() });
+        self.fields.push(HeaderField::new(name, value));
     }
 
     /// Drops every field with this name, reporting whether any were there.
@@ -1221,7 +1326,14 @@ impl Message {
             headers.insert("content-length", length.to_string());
         }
 
-        if varying && !headers.contains("vary") {
+        // RFC 9110 §12.5.5: a response chosen by Accept-Encoding has to say
+        // so, or a shared cache hands the coded body to clients that never
+        // asked for it. An existing `Vary` is extended, not trusted to cover it.
+        let covered = headers.get_all("vary").any(|value| {
+            value.split(',').map(str::trim).any(|token| token == "*" || token.eq_ignore_ascii_case("accept-encoding"))
+        });
+
+        if varying && !covered {
             headers.append_lowercase("vary", "Accept-Encoding");
         }
 
@@ -1242,9 +1354,19 @@ impl Message {
     /// Returns [`Error::Limit`] once the decoded body passes `max`, and
     /// otherwise as [`Compression::decode`].
     pub fn decompress(&mut self, max: u64) -> Result<(), Error> {
+        // A partial response carries a range of the coded representation
+        // (RFC 9110 §14), which cannot be decoded on its own.
+        if self.status_code == Some(206) {
+            return Ok(());
+        }
+
         let Some(headers) = self.headers.as_mut() else {
             return Ok(());
         };
+
+        if headers.contains("content-range") {
+            return Ok(());
+        }
 
         let Some(coding) = Compression::applied(headers.get_all("content-encoding")) else {
             return Ok(());
@@ -1374,6 +1496,22 @@ pub struct Limits {
     pub max_requests_per_connection: u64,
     /// In seconds, how long to wait for a blocking QPACK reference to resolve before failing the connection.
     pub qpack_block_timeout:        f64,
+    /// In seconds, how long QPACK decoder feedback waits to be batched before it goes out with the next acknowledgement (0 sends it at once).
+    ///
+    /// Section Acknowledgments, Insert Count Increments and Stream
+    /// Cancellations are not tied to any deadline (RFC 9204 §2.2.2), and
+    /// `quiche` carries one stream per packet, so feedback written on every
+    /// request makes every acknowledgement this end sends ack-eliciting and
+    /// costs the peer a packet in reply. Held this long and then sent on a pass
+    /// that acknowledges stream data anyway, the feedback of many requests
+    /// shares one packet.
+    pub qpack_feedback_delay:       f64,
+    /// In seconds, the longest QPACK decoder feedback is held when no stream data arrives to carry it (never less than [`Limits::qpack_feedback_delay`]).
+    ///
+    /// Past this, the feedback is sent on its own packet, so a connection
+    /// that has gone quiet still lets the peer's encoder learn what was
+    /// received and evict.
+    pub qpack_feedback_timeout:     f64,
     /// The number of unidirectional streams a peer may open at once, per connection.
     pub max_peer_uni_streams:       u32,
     /// The number of unacknowledged QPACK field sections the encoder may track before it stops referencing the dynamic table.
@@ -1389,7 +1527,7 @@ pub struct Limits {
     /// In seconds, how long a close waits for the peer to echo it back before the transport is shut down.
     pub ws_linger_timeout: f64,
     /// The number of continuation frames allowed in one message.
-    pub ws_max_fragments:  u16,
+    pub ws_max_fragments:  u32,
 
     // Client state
     /// The number of cookies one jar may hold across all origins.
@@ -1434,6 +1572,8 @@ impl Default for Limits {
 
             max_requests_per_connection: 10_000,
             qpack_block_timeout: 5.0,
+            qpack_feedback_delay: 0.002,
+            qpack_feedback_timeout: 0.1,
             max_peer_uni_streams: 32,
             max_outstanding_sections: 512,
             max_blocked_streams: 16,

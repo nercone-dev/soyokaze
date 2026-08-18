@@ -230,6 +230,10 @@ pub enum Error {
     IntegerOverflow,
     /// A capacity update asks for more than the negotiated ceiling.
     InvalidCapacityUpdate,
+    /// A capacity update follows a field rather than opening the block.
+    ///
+    /// RFC 7541 §4.2 admits one only at the beginning of a block.
+    MisplacedCapacityUpdate,
     /// A representation runs past the end of the block.
     Incomplete,
     /// A Huffman string would not decode.
@@ -244,6 +248,7 @@ impl fmt::Display for Error {
             Self::IndexOutOfRange(index) => write!(f, "index {index} is out of range"),
             Self::IntegerOverflow => write!(f, "integer representation overflowed"),
             Self::InvalidCapacityUpdate => write!(f, "dynamic table capacity update exceeds the negotiated limit"),
+            Self::MisplacedCapacityUpdate => write!(f, "dynamic table capacity update follows a field"),
             Self::Incomplete => write!(f, "representation ends before the block does"),
             Self::Huffman(err) => write!(f, "huffman error: {err}"),
             Self::DecodedSizeExceeded => write!(f, "decoded header list exceeds the permitted size"),
@@ -279,6 +284,7 @@ pub struct Encoder {
     max_capacity: usize,
     capacity_limit: usize,
     pending_size_update: Option<usize>,
+    pending_smallest: Option<usize>,
 }
 
 impl Encoder {
@@ -292,6 +298,7 @@ impl Encoder {
             max_capacity: DynamicTable::DEFAULT_CAPACITY,
             capacity_limit: Self::DEFAULT_CAPACITY_LIMIT,
             pending_size_update: None,
+            pending_smallest: None,
         }
     }
 
@@ -305,11 +312,18 @@ impl Encoder {
     /// [`Encoder::encode`], appending to a buffer the caller reuses.
     ///
     /// Any pending size update is emitted first, since the format requires it
-    /// to lead the block.
+    /// to lead the block. When the capacity went down and back up since the
+    /// last block, the smallest it reached is announced before the one it
+    /// settled on, as RFC 7541 §4.2 requires: the peer's decoder has to evict
+    /// what the smaller table would have, or the two tables part ways.
     pub fn encode_into(&mut self, out: &mut Vec<u8>, headers: &[HeaderField]) {
         out.reserve(headers.len() * 8 + 16);
 
         if let Some(capacity) = self.pending_size_update.take() {
+            if let Some(smallest) = self.pending_smallest.take().filter(|smallest| *smallest < capacity) {
+                Integer::encode(out, smallest as u64, 5, 0x20);
+            }
+
             Integer::encode(out, capacity as u64, 5, 0x20);
         }
 
@@ -338,26 +352,35 @@ impl Encoder {
         in_static.or(in_dynamic)
     }
 
-    /// Encodes one field, and inserts it into the table unless it is sensitive.
+    /// Encodes one field, and inserts it into the table if it is
+    /// [`HeaderField::indexable`].
     ///
     /// A field already in a table is sent as a bare index. Otherwise it goes
-    /// out as a literal, against a name index where one exists. Sensitive
-    /// fields use the never-indexed form, which also asks intermediaries not
-    /// to index them.
+    /// out as a literal, against a name index where one exists.
+    ///
+    /// A field that is not indexable — [`HeaderField::never_indexed`], or
+    /// sensitive — always goes out as a "Literal Header Field Never Indexed"
+    /// (RFC 7541 §6.2.3), even when a table holds it whole: the
+    /// representation is what tells every intermediary after this one to
+    /// keep it out of its tables too (§7.1.3), and a bare index would not
+    /// carry that. Its name may still be referenced by index.
     pub fn encode_field(&mut self, out: &mut Vec<u8>, field: &HeaderField) {
+        let indexable = field.indexable();
         let found = self.reference(field);
-        if let Some((index, true)) = found {
+
+        if indexable && let Some((index, true)) = found {
             Integer::encode(out, index as u64, 7, 0x80);
             return;
         }
 
+        // An index that matched name and value names the name as well, so
+        // it serves as a name reference for a literal.
         let index = found.map_or(0, |(index, _)| index as u64);
-        let sensitive = field.sensitive();
 
-        if sensitive {
-            Integer::encode(out, index, 4, 0x10);
-        } else {
+        if indexable {
             Integer::encode(out, index, 6, 0x40);
+        } else {
+            Integer::encode(out, index, 4, 0x10);
         }
 
         if index == 0 {
@@ -365,7 +388,7 @@ impl Encoder {
         }
         StringLiteral::encode_shorter(out, field.value.as_bytes(), 7, 0x00);
 
-        if !sensitive {
+        if indexable {
             self.dynamic_table.insert(field.clone());
         }
     }
@@ -375,22 +398,33 @@ impl Encoder {
     ///
     /// Called when the peer's `SETTINGS_HEADER_TABLE_SIZE` arrives. The
     /// capacity actually used is the smaller of what the peer permits and
-    /// [`Encoder::capacity_limit`].
+    /// [`Encoder::capacity_limit`]. A ceiling that leaves that capacity where
+    /// it was announces nothing, since the peer's table has not changed.
     pub fn set_max_capacity(&mut self, max_capacity: usize) {
         self.max_capacity = max_capacity;
-
-        let capacity = max_capacity.min(self.capacity_limit);
-        self.dynamic_table.set_capacity(capacity);
-        self.pending_size_update = Some(capacity);
+        self.resize(max_capacity.min(self.capacity_limit));
     }
 
     /// Bounds the capacity this encoder keeps, whatever the peer permits.
     pub fn set_capacity_limit(&mut self, capacity_limit: usize) {
         self.capacity_limit = capacity_limit;
         if self.dynamic_table.capacity() > capacity_limit {
-            self.dynamic_table.set_capacity(capacity_limit);
-            self.pending_size_update = Some(capacity_limit);
+            self.resize(capacity_limit);
         }
+    }
+
+    /// Moves the table to `capacity` and arranges for the next block to say so.
+    ///
+    /// The smallest capacity passed through on the way is remembered as well,
+    /// since that is what decides what the peer has to evict.
+    pub fn resize(&mut self, capacity: usize) {
+        if capacity == self.dynamic_table.capacity() {
+            return;
+        }
+
+        self.dynamic_table.set_capacity(capacity);
+        self.pending_size_update = Some(capacity);
+        self.pending_smallest = Some(self.pending_smallest.map_or(capacity, |smallest| smallest.min(capacity)));
     }
 
     /// The capacity this encoder is willing to keep.
@@ -481,6 +515,10 @@ impl Decoder {
                 }
 
                 _ if first & 0x20 != 0 => {
+                    if !headers.is_empty() {
+                        return Err(Error::MisplacedCapacityUpdate);
+                    }
+
                     let (consumed, capacity) = Integer::decode(rest, 5)?;
                     if capacity as usize > self.max_capacity {
                         return Err(Error::InvalidCapacityUpdate);
@@ -490,9 +528,12 @@ impl Decoder {
                     (consumed, None)
                 }
 
+                // Without indexing (0000) or never indexed (0001); the second
+                // is recorded on the field, so whoever forwards it encodes it
+                // the same way (RFC 7541 §6.2.3).
                 _ => {
                     let (consumed, field) = self.decode_literal(rest, 4, scratch)?;
-                    (consumed, Some(field))
+                    (consumed, Some(field.with_never_indexed(first & 0x10 != 0)))
                 }
             };
 
@@ -571,7 +612,7 @@ impl Decoder {
         let (taken, ascii) = StringLiteral::decode_into_ascii(&input[consumed..], 7, scratch)?;
         consumed += taken;
 
-        Ok((consumed, HeaderField { name, value: StringLiteral::text(scratch, ascii) }))
+        Ok((consumed, HeaderField::new(name, StringLiteral::text(scratch, ascii))))
     }
 
     /// Sets the ceiling this end advertised, which is the largest capacity the
