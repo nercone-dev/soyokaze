@@ -45,6 +45,10 @@ jobs:
   bench:
     name: Bench (${{ matrix.arch }}-${{ matrix.os }})${{ matrix.experimental && ' [partial support]' || '' }}
     runs-on: ${{ matrix.runner }}
+    # See .docs/ci.md, "macOS runner queue".
+    concurrency:
+      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-bench-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     timeout-minutes: 90
     # Windows is supported only in part (Linux and macOS are the supported
     # platforms), so a Windows job that fails does not fail the workflow; its

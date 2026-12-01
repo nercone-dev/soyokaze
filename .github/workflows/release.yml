@@ -19,6 +19,10 @@ jobs:
   test:
     name: Test (${{ matrix.arch }}-${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
+    # See .docs/ci.md, "macOS runner queue".
+    concurrency:
+      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-test-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -69,6 +73,10 @@ jobs:
   test-ffi:
     name: Test FFI (${{ matrix.arch }}-${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
+    # See .docs/ci.md, "macOS runner queue".
+    concurrency:
+      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-test-ffi-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -134,6 +142,10 @@ jobs:
   test-python:
     name: Test Python Binding (${{ matrix.arch }}-${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
+    # See .docs/ci.md, "macOS runner queue".
+    concurrency:
+      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-test-python-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -271,6 +283,10 @@ jobs:
     name: Build (${{ matrix.arch }}-${{ matrix.os }})
     needs: update
     runs-on: ${{ matrix.runner }}
+    # See .docs/ci.md, "macOS runner queue".
+    concurrency:
+      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-build-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -345,6 +361,10 @@ jobs:
     name: Build Python Binding (${{ matrix.arch }}-${{ matrix.os }})
     needs: update
     runs-on: ${{ matrix.runner }}
+    # See .docs/ci.md, "macOS runner queue".
+    concurrency:
+      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-build-python-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     container: ${{ matrix.container }}
     permissions:
       contents: write

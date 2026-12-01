@@ -87,6 +87,62 @@ ones.
   `go install` at a pinned tag, oha through `cargo install --locked` on Linux
   and Homebrew on macOS, rather than downloading release binaries.
 
+## macOS runner queue
+
+GitHub runs at most one `macos-latest` job at a time for this account, and a
+job that waits for that runner for more than about 30 minutes is canceled. Up
+to ten jobs ask for `macos-latest` after a push to `main`: three in
+`test.yml`, one in `conformance.yml` and one in `bench.yml`, which all start
+together, plus five in `release.yml`. So whenever the job that got the runner
+took longer than 30 minutes, the ones behind it were canceled and the run
+failed. Re-running the failed jobs by hand after the others had finished got
+it through.
+
+Every job that may run on `macos-latest` therefore carries a job-level
+`concurrency` block:
+
+```yaml
+concurrency:
+  group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-<job>-{1}', github.run_id, strategy.job-index) }}
+  queue: max
+```
+
+- On `macos-latest`, every such job in the repository shares the group
+  `runner-macos-latest`. With `queue: max`, up to 100 jobs wait there in
+  order (FIFO) instead of only one, the default `queue: single`. A job waiting
+  on a concurrency group has not asked for a runner yet, so it cannot hit the
+  runner queue's time limit. Only one asks at a time, and it gets the runner
+  once the previous job is done.
+- Other matrix entries get a group of their own (run ID, job ID and matrix
+  index), which never waits. The job ID is written out because
+  `conformance.yml` runs inside the same run as its caller.
+- `queue: max` cannot be combined with `cancel-in-progress: true`, and is not
+  meant to be. The workflow-level groups in `test.yml` and `bench.yml` still
+  cancel a superseded run, and that cancels its waiting jobs along with it.
+- `matrix` is available in `jobs.<job_id>.concurrency` but not in
+  `jobs.<job_id>.if` or in workflow-level `concurrency`. That is why the
+  condition lives in the group name.
+
+When adding a job that runs on `macos-latest`, give it the same block, or its
+wait for the runner can time out again.
+
+Limits:
+
+- Concurrency groups belong to one repository. Another repository of the
+  same account using `macos-latest` can still hold the runner for more than
+  30 minutes and cancel a job here.
+- `macos-15-intel` is not grouped, since its limit has not been a problem.
+  If it becomes one, add `matrix.runner == 'macos-15-intel'` the same way.
+
+Considered and not used:
+
+- **Re-running failed jobs automatically** (a `workflow_run` workflow calling
+  `gh run rerun --failed`). It treats the symptom, needs `actions: write`,
+  and has to tell a queue timeout apart from a real failure.
+- **Moving all macOS work into one job.** The workflows start independently
+  (push, schedule, release), so they would still compete for the runner, and
+  the jobs would lose their separate results.
+
 ## Considered and not done
 
 - **One workflow for conformance and benchmarks.** Conformance has a pass or
