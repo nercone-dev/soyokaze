@@ -36,7 +36,7 @@ use crate::helpers::sync;
 /// The worker is a type parameter rather than an enum over the versions that
 /// run over QUIC: every one of them implements [`QUICApplicationTrait`]
 /// already, so an enum here would be a hand-written vtable over that trait,
-/// with an arm to add per version for each of the six methods the driver
+/// with an arm to add per version for each of the five methods the driver
 /// calls. A version that runs over QUIC is added by handing its worker and its
 /// [`Version`] to [`QUICApplication::new`], so nothing here changes; where it
 /// is added is [`Negotiation::assemble_quic`], and its client-side mirror
@@ -74,10 +74,6 @@ impl<W: QUICApplicationTrait> QUICApplicationTrait for QUICApplication<W> {
 
     fn should_act(&self) -> bool {
         self.worker.should_act()
-    }
-
-    fn buffer(&mut self) -> &mut [u8] {
-        self.worker.buffer()
     }
 
     async fn wait_for_data(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()> {

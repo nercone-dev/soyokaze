@@ -15,16 +15,16 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [dependencies]
 boring = "=4.22.0"
 boring-sys = "=4.22.0"
-brotli = "8"
+brotli = "9"
 bytes = "1.12.1"
 flate2 = "1"
 foreign-types = "0.5"
-quiche = { version = "0.29", features = ["boringssl-boring-crate"] }
+quiche = { version = "0.30", features = ["boringssl-boring-crate"] }
 socket2 = "0.6.5"
 tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-boring = "=4.22.0"
-tokio-quiche = "0.19"
-zstd = "0.13"
+tokio-quiche = "0.23"
+zstd = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

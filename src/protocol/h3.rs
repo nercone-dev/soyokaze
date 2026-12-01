@@ -1673,8 +1673,6 @@ pub struct H3Worker {
     /// Whether the connection has been closed after its GOAWAY drained.
     pub drained: bool,
 
-    /// The buffer the QUIC driver reads datagrams into.
-    pub scratch: Vec<u8>,
     /// The buffer stream octets are read into.
     pub read: Vec<u8>,
 
@@ -1725,7 +1723,6 @@ impl H3Worker {
             rejected: 0,
             rejected_floor: 0,
             drained: false,
-            scratch: vec![0u8; 64 * 1024],
             read: vec![0u8; 64 * 1024],
             readable: Vec::new(),
             flushing: Vec::new(),
@@ -2475,11 +2472,6 @@ impl QUICApplication for H3Worker {
     /// Always true: the worker has streams to run from the moment it exists.
     fn should_act(&self) -> bool {
         true
-    }
-
-    /// The buffer the QUIC driver reads datagrams into.
-    fn buffer(&mut self) -> &mut [u8] {
-        &mut self.scratch
     }
 
     /// Waits until there is something to do.
