@@ -128,6 +128,10 @@ jobs:
   interop:
     name: Interoperability (${{ matrix.arch }}-${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
+    # See .docs/ci.md, "macOS runner queue".
+    concurrency:
+      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-interop-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     strategy:
       fail-fast: false
       matrix:
