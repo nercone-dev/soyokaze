@@ -37,9 +37,11 @@ jobs:
       - name: Build the example server
         run: cargo build --release --example bench_server
 
+      # h2spec's go.mod declares no /v2 suffix, so Go refuses its v2 tags;
+      # this pseudo-version is the commit tagged v2.6.0 (70ac229).
       - name: Install h2spec
         run: |
-          go install github.com/summerwind/h2spec/cmd/h2spec@v2.6.0
+          go install github.com/summerwind/h2spec/cmd/h2spec@v1.5.1-0.20200804131034-70ac22940108
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Start the server
@@ -206,7 +208,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/nginx"
           sed -e "s|@CERTS@|$RUNNER_TEMP/bench|g" -e "s|@PREFIX@|$RUNNER_TEMP/nginx|g" .github/scripts/nginx.conf > "$RUNNER_TEMP/nginx/nginx.conf"
-          nginx -c "$RUNNER_TEMP/nginx/nginx.conf" -p "$RUNNER_TEMP/nginx" &
+          nginx -g "daemon off;" -c "$RUNNER_TEMP/nginx/nginx.conf" -p "$RUNNER_TEMP/nginx" &
           python3 -I .github/scripts/ci.py wait http://127.0.0.1:28080/
 
       - name: soyokaze's client against nginx

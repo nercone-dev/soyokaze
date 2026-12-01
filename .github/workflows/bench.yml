@@ -164,7 +164,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/nginx"
           sed -e "s|@CERTS@|$RUNNER_TEMP/bench|g" -e "s|@PREFIX@|$RUNNER_TEMP/nginx|g" .github/scripts/nginx.conf > "$RUNNER_TEMP/nginx/nginx.conf"
-          nginx -c "$RUNNER_TEMP/nginx/nginx.conf" -p "$RUNNER_TEMP/nginx" &
+          nginx -g "daemon off;" -c "$RUNNER_TEMP/nginx/nginx.conf" -p "$RUNNER_TEMP/nginx" &
           python3 -I .github/scripts/ci.py wait http://127.0.0.1:28080/
 
       - name: Load nginx
