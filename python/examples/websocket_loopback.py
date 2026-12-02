@@ -8,43 +8,42 @@ network access and no certificate:
 
 import asyncio
 
-from soyokaze import Client, CloseCode, Error, Message, Opcode, Port, Server
+from soyokaze import Client, CloseCode, Error, Handler, Port, Request, Response, Server, WebSocketConnection
 
-async def echo(socket):
-    """Sends every message back the way it came, until the socket ends.
+class Echo(Handler):
+    """Echoes every WebSocket message back, and answers plain requests with 404."""
 
-    The handler drives the socket for as long as it lives, awaiting the next
-    message rather than holding a thread while nothing arrives; the bindings
-    close and free it once the handler returns, so this one simply stops when
-    the connection does.
-    """
-    try:
-        while True:
-            opcode, payload = await socket.receive_message()
-            await socket.send_message(opcode, payload)
-    except Error:
-        pass
+    async def on_request(self, request: Request) -> Response:
+        return Response(404)
 
-async def decline(request):
-    """Answers every request that was not a WebSocket upgrade."""
-    response = Message.response(426, request.version)
-    response.set_body("this port speaks WebSocket")
-    return response
+    async def accept_websocket(self, request: Request) -> bool:
+        return request.path() == "/echo"
 
-async def main():
+    async def on_websocket(self, websocket: WebSocketConnection, request: Request) -> None:
+        # Stops at the close, or at the first failure either way, as the
+        # crate's example stops at the first error.
+        try:
+            while (message := await websocket.read()) is not None:
+                await websocket.write(message)
+        except Error:
+            pass
+
+        await websocket.close(CloseCode.NORMAL, "")
+
+async def main() -> None:
     # A port of zero lets the kernel choose one, so the example names none.
     server = Server()
-    handle = await server.serve(decline, [Port.TCP(0)], on_websocket=echo)
+    handle = await server.serve(Echo(), [Port.TCP(0)])
+    address = f"127.0.0.1:{handle.port}"
 
     client = Client()
-    socket = await client.websocket(f"ws://127.0.0.1:{handle.port}/echo")
+    websocket = await client.websocket(f"ws://{address}/echo")
 
     for message in ["hello", "soyokaze"]:
-        await socket.send_message(Opcode.TEXT, message)
-        opcode, payload = await socket.receive_message()
-        print(f"{opcode.name} {payload.decode()}")
+        await websocket.write(message)
+        print(repr(await websocket.read()))
 
-    await socket.close(CloseCode.NORMAL, "")
+    await websocket.close(CloseCode.NORMAL, "")
     await handle.close(5)
 
 if __name__ == "__main__":

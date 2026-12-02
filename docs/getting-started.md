@@ -48,9 +48,10 @@ Rust:
 #[tokio::main]
 async fn main() -> Result<(), soyokaze::Error> {
     let client = soyokaze::Client::default();
-    let response = client.get("https://example.com/").await?;
+    let mut response = client.get("https://example.com/").await?;
 
-    println!("{:?}", response.status_code);
+    let text = response.text().await?;
+    println!("{} {text}", response.status_code);
     Ok(())
 }
 ```
@@ -64,27 +65,26 @@ import soyokaze
 async def main():
     client = soyokaze.Client()
     response = await client.get("https://example.com/")
-    print(response.status_code)
+    print(response.status_code, await response.text())
 
 asyncio.run(main())
 ```
 
 ## A first server
 
-A server is a [`Handler`](server.md#handlers) and a list of ports. The
-`Handler` trait has defaults for everything, so an empty implementation
-already answers every request with a placeholder:
+A handler takes a `Request` and returns a `Response`. The names are the same
+in both languages:
 
 ```rust
-use soyokaze::{Port, Server};
+use soyokaze::{PlainTextResponse, Port, Request, Response, Server};
 
-struct Hello;
-impl soyokaze::Handler for Hello {}
+async fn hello(request: Request) -> Response {
+    PlainTextResponse::new(format!("Hello from {}!", request.path()))
+}
 
 #[tokio::main]
 async fn main() -> Result<(), soyokaze::Error> {
-    let server = Server::default();
-    let handle = server.serve(Hello, &[Port::TCP(8080)]).await?;
+    let handle = Server::default().serve(hello, &[Port::TCP(8080)]).await?;
 
     tokio::signal::ctrl_c().await.ok();
     handle.close(Some(5.0)).await;
@@ -94,23 +94,22 @@ async fn main() -> Result<(), soyokaze::Error> {
 
 (`tokio::signal` needs tokio's `signal` feature.)
 
-In Python a handler is a coroutine function that takes the request and returns
-the response:
-
 ```python
 import asyncio
-import soyokaze
+from soyokaze import PlainTextResponse, Port, Request, Response, Server
 
-async def hello(request):
-    return soyokaze.Message.text("Hello!", request.version)
+async def hello(request: Request) -> Response:
+    return PlainTextResponse(f"Hello from {request.path()}!")
 
 async def main():
-    server = soyokaze.Server()
-    async with await server.serve(hello, [soyokaze.Port.TCP(8080)]):
+    async with await Server().serve(hello, [Port.TCP(8080)]):
         await asyncio.Event().wait()
 
 asyncio.run(main())
 ```
+
+A handler that keeps state or speaks WebSocket implements `Handler`; see
+[Server](server.md#handlers).
 
 ## Examples
 

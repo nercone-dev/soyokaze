@@ -6,10 +6,10 @@ use std::thread::ThreadId;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use soyokaze::models::{Body, Message, Port};
-use soyokaze::protocol::base::{AnyConnection, Connection};
+use soyokaze::types::{Message, Port};
+use soyokaze::versions::connection::{AnyConnection, Connection};
 use soyokaze::api::server::{AcceptBackoff, AcceptFailure, Socket};
-use soyokaze::{Cluster, Handler, Server, ServerConfig};
+use soyokaze::{Cluster, Handler, Request, Response, Server, ServerConfig};
 
 #[derive(Clone)]
 struct Recorder {
@@ -27,22 +27,10 @@ impl Recorder {
 }
 
 impl Handler for Recorder {
-    async fn on_connection(&self, connection: AnyConnection) {
+    async fn on_request(&self, _request: Request) -> Response {
         self.threads.lock().expect("the recorder was poisoned").insert(std::thread::current().id());
 
-        let mut connection = connection;
-
-        while let Ok(request) = connection.receive().await {
-            let mut response = Message::response(200, connection.version());
-            response.stream_id = request.stream_id;
-            response.body = Some(Body::Data(Bytes::from_static(b"ok")));
-
-            if connection.send(response).await.is_err() || !connection.reusable() {
-                break;
-            }
-        }
-
-        connection.close().await;
+        Response::new(200).with_body(Bytes::from_static(b"ok"))
     }
 }
 
@@ -155,7 +143,7 @@ fn a_quic_port_needs_reuseport_across_workers() {
 /// available unless the port offered it, and a port left with no outcome must
 /// refuse the connection rather than settle on something unnegotiated.
 async fn sniff(versions: Vec<soyokaze::Version>, first: &[u8]) -> Result<AnyConnection, soyokaze::Error> {
-    let negotiation = soyokaze::protocol::Negotiation {
+    let negotiation = soyokaze::versions::Negotiation {
         versions,
         limits: soyokaze::Limits::default(),
         acceptor: None,
@@ -283,23 +271,11 @@ fn several_stream_versions_prefer_the_configured_order() {
 struct Authorities(Arc<Mutex<Vec<String>>>);
 
 impl Handler for Authorities {
-    async fn on_connection(&self, connection: AnyConnection) {
-        let mut connection = connection;
+    async fn on_request(&self, request: Request) -> Response {
+        let authority = request.headers.get("host").unwrap_or("<none>").to_owned();
+        self.0.lock().expect("the recorder was poisoned").push(format!("{} {}", request.version, authority));
 
-        while let Ok(request) = connection.receive().await {
-            let authority = request.headers.as_ref().and_then(|headers| headers.get("host")).unwrap_or("<none>").to_owned();
-            self.0.lock().expect("the recorder was poisoned").push(format!("{} {}", connection.version(), authority));
-
-            let mut response = Message::response(200, connection.version());
-            response.stream_id = request.stream_id;
-            response.body = Some(Body::Text("ok".to_owned()));
-
-            if connection.send(response).await.is_err() || !connection.reusable() {
-                break;
-            }
-        }
-
-        connection.close().await;
+        Response::new(200).with_body("ok")
     }
 }
 
@@ -328,7 +304,7 @@ async fn a_client_supplies_the_authority_it_dialled_on_every_version() {
         connection.close().await;
 
         client
-            .fetch(soyokaze::Method::GET, &format!("http://127.0.0.1:{port}/"), None, None)
+            .get(&format!("http://127.0.0.1:{port}/"))
             .await
             .expect("the one-off request failed");
 
@@ -353,23 +329,10 @@ async fn a_client_supplies_the_authority_it_dialled_on_every_version() {
 struct Reflector;
 
 impl Handler for Reflector {
-    async fn on_connection(&self, connection: AnyConnection) {
-        let mut connection = connection;
+    async fn on_request(&self, request: Request) -> Response {
+        let seen = request.client.map_or_else(|| "none".to_owned(), |client| client.to_string());
 
-        while let Ok(request) = connection.receive().await {
-            let seen = request.client.map_or_else(|| "none".to_owned(), |client| client.to_string());
-
-            let mut response = Message::response(200, connection.version());
-            response.stream_id = request.stream_id;
-            response.body = Some(Body::Data(Bytes::from(format!("{seen}|{}", "x".repeat(4096)))));
-            response.compression = Some(soyokaze::Compression::Auto);
-
-            if connection.send(response).await.is_err() || !connection.reusable() {
-                break;
-            }
-        }
-
-        connection.close().await;
+        Response::new(200).with_body(format!("{seen}|{}", "x".repeat(4096))).with_compression(soyokaze::Compression::Auto)
     }
 }
 
@@ -1066,10 +1029,44 @@ fn a_gate_without_per_address_limits_remembers_no_address() {
     let gate = soyokaze::Gate::new(0, 0, Vec::new(), 16);
     let permit = gate.admit(Some("192.0.2.1".parse().expect("not an address")), std::time::Instant::now()).expect("must be admitted");
 
-    assert_eq!(permit.ip, None, "nothing must be counted against the address");
-    assert!(gate.state.lock().expect("poisoned").history.is_empty());
-    assert!(gate.state.lock().expect("poisoned").per_ip.is_empty());
+    assert_eq!(permit.ip(), None, "nothing must be counted against the address");
+    assert_eq!(gate.remembered(), 0);
+    assert_eq!(gate.count_for("192.0.2.1".parse().expect("not an address")), 0);
     assert_eq!(gate.count(), 1);
+}
+
+/// A rate limit of zero refuses every address, and so has nothing to remember
+/// about any of them: refused attempts must not grow the history.
+#[test]
+fn a_zero_rate_limit_refuses_without_remembering() {
+    let gate = soyokaze::Gate::new(0, 0, vec![(60.0, 0)], 16);
+    let now = std::time::Instant::now();
+
+    for last in 1..=100u8 {
+        let address = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, last));
+        assert!(gate.admit(Some(address), now).is_none(), "a limit of zero admits nobody");
+    }
+
+    assert_eq!(gate.remembered(), 0, "refused addresses must not be remembered");
+    assert_eq!(gate.count(), 0, "every refused slot must be given back");
+}
+
+/// History that has aged out is forgotten by later admissions, without anyone
+/// calling `sweep`.
+#[test]
+fn admissions_forget_addresses_that_aged_out() {
+    let gate = soyokaze::Gate::new(0, 0, vec![(1.0, 10)], 1024);
+    let start = std::time::Instant::now();
+    let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+
+    for last in 1..=50u8 {
+        drop(gate.admit(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, last))), at(0)));
+    }
+    assert_eq!(gate.remembered(), 50);
+
+    drop(gate.admit(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1))), at(10)));
+    assert_eq!(gate.remembered(), 1, "only the address seen within the window is remembered");
+    assert_eq!(gate.count(), 0, "every dropped permit gives its slot back");
 }
 
 /// A directory of its own under the temporary directory, so a test can look
@@ -1164,7 +1161,11 @@ fn a_unix_socket_path_too_long_for_the_private_name_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_without_a_timeout_ends_idle_keep_alive_connections() {
     struct Default;
-    impl Handler for Default {}
+    impl Handler for Default {
+        async fn on_request(&self, _request: Request) -> Response {
+            Response::new(200)
+        }
+    }
 
     let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
     let handle = server.serve(Default, &[Port::TCP(0)]).await.expect("the server did not start");
@@ -1189,25 +1190,11 @@ async fn closing_without_a_timeout_ends_idle_keep_alive_connections() {
 async fn an_exchange_in_progress_finishes_with_connection_close() {
     struct Slow;
     impl Handler for Slow {
-        async fn on_connection(&self, connection: AnyConnection) {
-            let mut connection = connection;
-            let mut shutdown = soyokaze::api::server::Shutdown::current();
-            assert!(shutdown.is_some(), "a connection task must see its server's signal");
+        async fn on_request(&self, _request: Request) -> Response {
+            assert!(soyokaze::api::server::Shutdown::current().is_some(), "a connection task must see its server's signal");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-            while let Some(Ok(request)) = soyokaze::api::server::Shutdown::receive(&mut shutdown, &mut connection).await {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-
-                let mut response = Message::response(200, connection.version());
-                response.stream_id = request.stream_id;
-                response.body = Some(Body::Data(Bytes::from_static(b"ok")));
-                let closing = soyokaze::api::server::Shutdown::conclude(shutdown.as_ref(), &mut response);
-
-                if connection.send(response).await.is_err() || closing {
-                    break;
-                }
-            }
-
-            connection.close().await;
+            Response::new(200).with_body(Bytes::from_static(b"ok"))
         }
     }
 
@@ -1234,4 +1221,27 @@ async fn an_exchange_in_progress_finishes_with_connection_close() {
 #[tokio::test]
 async fn no_shutdown_signal_outside_a_connection_task() {
     assert!(soyokaze::api::server::Shutdown::current().is_none());
+}
+
+/// RFC 9110 §9.3.6: any 2xx to CONNECT switches the connection to a tunnel.
+/// The default loop has no tunnel to offer, so a handler that answers every
+/// request with 200 must not end up promising one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_success_to_connect_is_never_sent_by_the_default_loop() {
+    async fn always_ok(_request: Request) -> Response {
+        Response::new(200)
+    }
+
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let handle = server.serve(always_ok, &[Port::TCP(0)]).await.expect("the server did not start");
+    let port = handle.address().expect("no address").port();
+
+    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await.expect("no connection");
+    stream.write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n").await.expect("the request did not go out");
+
+    let mut head = [0u8; 12];
+    stream.read_exact(&mut head).await.expect("no response");
+    assert_ne!(&head[9..10], b"2", "a 2xx to CONNECT would open a tunnel: {:?}", String::from_utf8_lossy(&head));
+
+    handle.close(Some(5.0)).await;
 }

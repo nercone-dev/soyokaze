@@ -7,27 +7,35 @@
 //! cargo run --release --example ws_echo_server -- 9001
 //! ```
 
-use soyokaze::models::{Limits, Port};
-use soyokaze::protocol::base::Transport;
-use soyokaze::websocket::{CloseCode, WebSocketConnection, WebSocketLimits};
-use soyokaze::{Handler, Server};
+use soyokaze::websocket::{CloseCode, WebSocketLimits};
+use soyokaze::{Handler, Limits, Port, Request, Response, Server, WebSocketConnection};
 
 /// Echoes every message back.
 struct Echo;
 
 impl Handler for Echo {
-    fn websocket_limits(&self) -> WebSocketLimits {
-        Limits { max_message_size: 64 << 20, ws_max_fragments: u32::MAX, ..Limits::default() }.into()
+    async fn on_request(&self, _request: Request) -> Response {
+        Response::new(404)
     }
 
-    async fn on_websocket(&self, mut socket: WebSocketConnection<Box<dyn Transport>>) {
-        while let Ok((opcode, payload)) = socket.receive_message().await {
-            if opcode == soyokaze::websocket::Opcode::Close || socket.send_message(opcode, payload).await.is_err() {
+    async fn accept_websocket(&self, _request: &Request) -> bool {
+        true
+    }
+
+    fn websocket_limits(&self) -> WebSocketLimits {
+        Limits { max_message_size: 64 << 20, websocket_max_fragments: u32::MAX, ..Limits::default() }.into()
+    }
+
+    async fn on_websocket(&self, websocket: WebSocketConnection, _request: Request) {
+        let mut websocket = websocket;
+
+        while let Ok(Some(message)) = websocket.read().await {
+            if websocket.write(message).await.is_err() {
                 break;
             }
         }
 
-        socket.close(CloseCode::Normal, "").await;
+        websocket.close(CloseCode::Normal, "").await;
     }
 }
 

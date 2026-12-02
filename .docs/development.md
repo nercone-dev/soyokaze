@@ -60,9 +60,9 @@ Each bench target can be run alone, and filtered by group name:
 
 | Target | Measures |
 |---|---|
-| `helpers` | Codecs: Huffman, HPACK, QPACK, content codings |
-| `models` | `Message`, `Headers`, `URL` and friends |
-| `protocol` | One connection per version, over an in-memory transport |
+| `codecs` | Codecs: Huffman, HPACK, QPACK, content codings |
+| `types` | `Message`, `Headers`, `URL` and friends |
+| `versions` | One connection per version, over an in-memory transport |
 | `websocket` | WebSocket framing and messages |
 | `security` | The cost of the hardening checks |
 | `api` | `Client`, `Server` and the admission gate |
@@ -71,7 +71,7 @@ Each bench target can be run alone, and filtered by group name:
 | `load` | A real server over loopback (`SOYOKAZE_LOAD_TIME`, `SOYOKAZE_LOAD_SCALE`) |
 
 ```bash
-cargo bench --bench helpers -- hpack qpack
+cargo bench --bench codecs -- hpack qpack
 ```
 
 Load and conformance runs against a separate server process, and the comparison

@@ -9,7 +9,7 @@
 //! hand.
 
 use crate::ffi::{Buffer, Slice};
-use crate::models::{Message, Role};
+use crate::types::{Message, Role};
 
 pub use crate::finalizer::{DateCache, RequestFinalizer, ResponseFinalizer};
 
@@ -76,9 +76,7 @@ pub extern "C" fn soyokaze_date_cache_new() -> *mut DateCache {
 /// `cache` must come from [`soyokaze_date_cache_new`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_date_cache_free(cache: *mut DateCache) {
-    if !cache.is_null() {
-        drop(unsafe { Box::from_raw(cache) });
-    }
+    unsafe { crate::ffi::Owned::free(cache) }
 }
 
 /// The IMF-fixdate for now, owned by the caller.
@@ -121,9 +119,7 @@ pub unsafe extern "C" fn soyokaze_response_finalizer_new(hsts: *const crate::ffi
 /// been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_response_finalizer_free(finalizer: *mut ResponseFinalizer) {
-    if !finalizer.is_null() {
-        drop(unsafe { Box::from_raw(finalizer) });
-    }
+    unsafe { crate::ffi::Owned::free(finalizer) }
 }
 
 /// Puts the finishing fields on a message about to go out.
@@ -172,9 +168,7 @@ pub unsafe extern "C" fn soyokaze_request_finalizer_new(authority: *const u8, au
 /// been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_request_finalizer_free(finalizer: *mut RequestFinalizer) {
-    if !finalizer.is_null() {
-        drop(unsafe { Box::from_raw(finalizer) });
-    }
+    unsafe { crate::ffi::Owned::free(finalizer) }
 }
 
 /// The authority the finalizer fills in, borrowed from it.

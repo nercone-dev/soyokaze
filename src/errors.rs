@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use crate::helpers::compression;
-use crate::models::StreamID;
+use crate::codecs::compression;
+use crate::types::StreamID;
 
 /// What went wrong.
 ///
@@ -16,9 +16,15 @@ pub enum Error {
     Closed,
     /// The peer broke the protocol.
     Protocol(String),
+    /// The caller asked for something that cannot be done: a malformed
+    /// argument, or an operation the protocol forbids on this side.
+    ///
+    /// Kept apart from [`Error::Protocol`] so a mistake in the calling code is
+    /// never reported as the peer's fault.
+    Invalid(String),
     /// The peer went past one of the ceilings in [`Limits`].
     ///
-    /// [`Limits`]: crate::models::Limits
+    /// [`Limits`]: crate::types::Limits
     Limit(String),
     /// One stream failed, with the error code to reset it by.
     ///
@@ -75,6 +81,7 @@ impl fmt::Display for Error {
         match self {
             Self::Closed => write!(f, "connection closed"),
             Self::Protocol(reason) => write!(f, "protocol violation: {reason}"),
+            Self::Invalid(reason) => write!(f, "invalid argument: {reason}"),
             Self::Limit(reason) => write!(f, "limit exceeded: {reason}"),
             Self::Stream { id, code, reason } => write!(f, "stream {} failed with {code:#x}: {reason}", id.0),
             Self::Timeout(reason) => write!(f, "timed out: {reason}"),

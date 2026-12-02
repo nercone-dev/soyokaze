@@ -29,10 +29,11 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 use crate::helpers::sync::Timeout;
-use crate::helpers::{base64, sha1};
-use crate::models::{ConnectionID, Headers, Limits, Message, Method, Role, Version};
-use crate::protocol::base::{AnyConnection, Connection, Transport};
-use crate::protocol::common::{Buffer, Error};
+use crate::codecs::base64;
+use crate::helpers::sha1;
+use crate::types::{ConnectionID, Headers, Limits, Message, Method, Role, Version};
+use crate::versions::connection::{AnyConnection, Connection, Transport};
+use crate::versions::common::{Buffer, Error};
 
 /// The fixed string a server hashes with the client's nonce to prove it read
 /// the handshake.
@@ -433,13 +434,12 @@ impl Frame {
         let [a, b, c, d] = mask;
         let key = u64::from_ne_bytes([a, b, c, d, a, b, c, d]);
 
-        let mut chunks = payload.chunks_exact_mut(8);
-        for chunk in &mut chunks {
-            let masked = u64::from_ne_bytes(chunk.try_into().unwrap()) ^ key;
-            chunk.copy_from_slice(&masked.to_ne_bytes());
+        let (chunks, rest) = payload.as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = (u64::from_ne_bytes(*chunk) ^ key).to_ne_bytes();
         }
 
-        for (offset, octet) in chunks.into_remainder().iter_mut().enumerate() {
+        for (offset, octet) in rest.iter_mut().enumerate() {
             *octet ^= mask[offset & 3];
         }
     }
@@ -570,12 +570,12 @@ impl Frame {
 /// split across two pieces is not an error: up to three octets of it are
 /// carried over until the rest arrives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Utf8Validator {
+pub struct UTF8Validator {
     carry: [u8; 4],
     carried: usize,
 }
 
-impl Utf8Validator {
+impl UTF8Validator {
     /// A validator that has seen nothing yet.
     pub fn new() -> Self {
         Self::default()
@@ -677,7 +677,7 @@ impl Upgrade {
         headers.append("sec-websocket-version", VERSION);
 
         let mut request = Message::request(Method::GET, target, version);
-        request.headers = Some(headers);
+        request.headers = headers;
         request
     }
 
@@ -689,7 +689,7 @@ impl Upgrade {
         headers.append("sec-websocket-accept", Self::accept_key(key));
 
         let mut response = Message::response(101, version);
-        response.headers = Some(headers);
+        response.headers = headers;
         response
     }
 
@@ -701,7 +701,7 @@ impl Upgrade {
     /// `GET`, does not ask for a WebSocket upgrade, offers a version other than
     /// [`VERSION`], or carries a key that is not sixteen base64 encoded octets.
     pub fn verify_request(request: &Message) -> Result<String, Error> {
-        let headers = request.headers.as_ref().ok_or_else(|| Error::Protocol("the request has no fields".into()))?;
+        let headers = &request.headers;
 
         if request.method != Some(Method::GET) {
             return Err(Error::Protocol("a WebSocket handshake is a GET".into()));
@@ -732,15 +732,18 @@ impl Upgrade {
         Ok(key.to_owned())
     }
 
-    /// Checks the server's answer to an upgrade.
+    /// Checks the server's answer to an upgrade, and returns the subprotocol
+    /// it selected from `offered`, the ones the request offered (see
+    /// [`Handshake::selected_subprotocol`]).
     ///
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when the response has no fields, is not
-    /// `101`, does not confirm the upgrade, or carries a `Sec-WebSocket-Accept`
-    /// that does not match the nonce that was sent.
-    pub fn verify_response(response: &Message, key: &str) -> Result<(), Error> {
-        let headers = response.headers.as_ref().ok_or_else(|| Error::Protocol("the response has no fields".into()))?;
+    /// `101`, does not confirm the upgrade, carries a `Sec-WebSocket-Accept`
+    /// that does not match the nonce that was sent, or selects an extension
+    /// or a subprotocol that was not offered.
+    pub fn verify_response(response: &Message, key: &str, offered: &[&'static str]) -> Result<Option<&'static str>, Error> {
+        let headers = &response.headers;
 
         if response.status_code != Some(101) {
             return Err(Error::Protocol(format!("the server answered {:?} rather than 101", response.status_code)));
@@ -756,7 +759,8 @@ impl Upgrade {
             return Err(Error::Protocol("Sec-WebSocket-Accept does not match the nonce".into()));
         }
 
-        Handshake::refuse_extensions(headers)
+        Handshake::refuse_extensions(headers)?;
+        Handshake::selected_subprotocol(headers, offered)
     }
 }
 
@@ -775,7 +779,7 @@ impl Connect {
     /// the connection this is going out over, so an extended `CONNECT` over a
     /// plaintext connection is not framed as though it were secure.
     ///
-    /// [`Message::security`]: crate::models::Message::security
+    /// [`Message::security`]: crate::types::Message::security
     pub fn request(authority: &str, target: &str, version: Version) -> Message {
         let mut headers = Headers::new();
         headers.append("host", authority);
@@ -783,7 +787,7 @@ impl Connect {
         headers.append("sec-websocket-version", VERSION);
 
         let mut request = Message::request(Method::CONNECT, target, version);
-        request.headers = Some(headers);
+        request.headers = headers;
         request
     }
 
@@ -792,10 +796,10 @@ impl Connect {
     /// The caller must set [`Message::stream_id`] to the request's before
     /// sending.
     ///
-    /// [`Message::stream_id`]: crate::models::Message::stream_id
+    /// [`Message::stream_id`]: crate::types::Message::stream_id
     pub fn response(version: Version) -> Message {
         let mut response = Message::response(200, version);
-        response.headers = Some(Headers::new());
+        response.headers = Headers::new();
         response
     }
 
@@ -806,7 +810,7 @@ impl Connect {
     /// Returns [`Error::Protocol`] when the request has no fields, is not a
     /// `CONNECT`, or does not name [`PROTOCOL`] in `:protocol`.
     pub fn verify_request(request: &Message) -> Result<(), Error> {
-        let headers = request.headers.as_ref().ok_or_else(|| Error::Protocol("the request has no fields".into()))?;
+        let headers = &request.headers;
 
         if request.method != Some(Method::CONNECT) {
             return Err(Error::Protocol("an extended CONNECT is a CONNECT".into()));
@@ -824,21 +828,22 @@ impl Connect {
         Ok(())
     }
 
-    /// Checks the server's answer to an extended `CONNECT`.
+    /// Checks the server's answer to an extended `CONNECT`, and returns the
+    /// subprotocol it selected from `offered`, as [`Upgrade::verify_response`]
+    /// does.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] for any status outside 2xx.
-    pub fn verify_response(response: &Message) -> Result<(), Error> {
+    /// Returns [`Error::Protocol`] for any status outside 2xx, and for an
+    /// extension or a subprotocol that was not offered.
+    pub fn verify_response(response: &Message, offered: &[&'static str]) -> Result<Option<&'static str>, Error> {
         match response.status_code {
             Some(200..=299) => {}
             status_code => return Err(Error::Protocol(format!("the server answered {status_code:?} rather than 2xx"))),
         }
 
-        match response.headers.as_ref() {
-            Some(headers) => Handshake::refuse_extensions(headers),
-            None => Ok(()),
-        }
+        Handshake::refuse_extensions(&response.headers)?;
+        Handshake::selected_subprotocol(&response.headers, offered)
     }
 }
 
@@ -867,6 +872,79 @@ impl Handshake {
         Ok(())
     }
 
+    /// Offers subprotocols in a handshake request's
+    /// `Sec-WebSocket-Protocol`, most preferred first (RFC 6455 §4.1 item
+    /// 10). Offering none leaves the field out.
+    pub fn offer_subprotocols(headers: &mut Headers, offered: &[&str]) {
+        if !offered.is_empty() {
+            headers.append("sec-websocket-protocol", offered.join(", "));
+        }
+    }
+
+    /// The subprotocol a server picks for a handshake request: the first of
+    /// `supported` — so in the server's own order of preference — that the
+    /// request offers, or `None` when they share none.
+    ///
+    /// RFC 6455 §4.2.2 /subprotocol/ leaves the choice to the server, and
+    /// allows it to select none, in which case the field is left out of the
+    /// answer and the client decides whether to go on without one. Names are
+    /// compared exactly, as the client will compare the answer.
+    pub fn select_subprotocol(request: &Headers, supported: &[&'static str]) -> Option<&'static str> {
+        let offered = || request.get_all("sec-websocket-protocol").flat_map(|value| value.split(',')).map(|value| value.trim_matches([' ', '\t']));
+        supported.iter().copied().find(|candidate| offered().any(|name| name == *candidate))
+    }
+
+    /// The subprotocol a server's answer selected, checked against `offered`,
+    /// the ones the request offered.
+    ///
+    /// RFC 6455 §4.1 item 6 (client requirements after the handshake): a
+    /// `Sec-WebSocket-Protocol` naming a subprotocol the request did not offer
+    /// fails the connection. RFC 6455 §4.2.2 has the server answer with one
+    /// value, so a list or a repeated field is refused too. RFC 8441 §5 and
+    /// RFC 9220 §3 keep the field, and this rule, for HTTP/2 and HTTP/3.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the answer selects anything but one of
+    /// `offered`.
+    pub fn selected_subprotocol(response: &Headers, offered: &[&'static str]) -> Result<Option<&'static str>, Error> {
+        let mut values = response.get_all("sec-websocket-protocol");
+
+        let Some(selected) = values.next() else {
+            return Ok(None);
+        };
+
+        if values.next().is_some() {
+            return Err(Error::Protocol("the server selected more than one subprotocol".into()));
+        }
+
+        offered
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == selected.trim_matches([' ', '\t']))
+            .map(Some)
+            .ok_or_else(|| Error::Protocol(format!("the server selected subprotocol {selected:?}, which was not offered")))
+    }
+
+    /// Whether a handshake offers the WebSocket version this end speaks,
+    /// over a version of HTTP that carries a handshake at all.
+    ///
+    /// What [`Handshake::answer`] tells a malformed handshake (400) from one
+    /// it cannot speak (426) by.
+    pub fn version_offered(request: &Message) -> bool {
+        request.version != Version::V1_0 && request.headers.get("sec-websocket-version") == Some(VERSION)
+    }
+
+    /// The `400 Bad Request` refusing a handshake that is malformed — one
+    /// with no `Sec-WebSocket-Key`, say — rather than of a version this end
+    /// does not speak (RFC 6455 §4.2.1 and §4.2.2).
+    pub fn malformed(request: &Message, version: Version) -> Message {
+        let mut response = Message::response(400, version);
+        response.stream_id = request.stream_id;
+        response.headers = Headers::new();
+        response
+    }
+
     /// Whether a request is asking for a WebSocket.
     ///
     /// A cheap test meant for routing; it does not check that the handshake is
@@ -879,17 +957,16 @@ impl Handshake {
     /// WebSocket some third way has to be added here rather than falling into
     /// either.
     pub fn requested(request: &Message) -> bool {
-        let Some(headers) = request.headers.as_ref() else {
-            return false;
-        };
+        Self::requested_by(request.version, request.method, &request.headers)
+    }
 
-        match request.version {
+    /// [`Handshake::requested`], from the parts of a request it looks at.
+    pub fn requested_by(version: Version, method: Option<Method>, headers: &Headers) -> bool {
+        match version {
             Version::V1_1 => {
-                request.method == Some(Method::GET)
-                    && Self::token_present(headers, "upgrade", PROTOCOL)
-                    && Self::token_present(headers, "connection", "upgrade")
+                method == Some(Method::GET) && Self::token_present(headers, "upgrade", PROTOCOL) && Self::token_present(headers, "connection", "upgrade")
             }
-            Version::V2_0 | Version::V3_0 => request.method == Some(Method::CONNECT) && headers.get(":protocol") == Some(PROTOCOL),
+            Version::V2_0 | Version::V3_0 => method == Some(Method::CONNECT) && headers.get(":protocol") == Some(PROTOCOL),
             Version::V1_0 => false,
         }
     }
@@ -909,29 +986,37 @@ impl Handshake {
         }
     }
 
-    /// The `426 Upgrade Required` refusing a WebSocket handshake.
+    /// The `426 Upgrade Required` refusing a WebSocket handshake of a version
+    /// this end does not speak, or that carries none.
     ///
     /// [`Message::upgrade_required`] with what WebSocket owes on top: the
-    /// `Sec-WebSocket-Version` the client should retry with.
+    /// `Sec-WebSocket-Version` the client should retry with (RFC 6455 §4.2.2
+    /// item 4 and §4.4). A handshake that offers the right version but is
+    /// otherwise malformed is answered with [`Handshake::malformed`] instead.
     pub fn refusal(request: &Message, version: Version) -> Message {
         let mut response = Message::upgrade_required(request, version, PROTOCOL);
-        response.headers.get_or_insert_with(Headers::new).append("sec-websocket-version", VERSION);
+        response.headers.append("sec-websocket-version", VERSION);
         response
     }
 
     /// Answers a WebSocket handshake on a server connection.
     ///
     /// A handshake that checks out upgrades the connection into the returned
-    /// socket; one that does not is answered with [`Handshake::refusal`], and
-    /// one from an origin [`WebSocketLimits::origins`] does not permit with
-    /// [`Handshake::forbidden`], and the connection is handed back to keep
-    /// serving.
-    pub async fn answer(connection: AnyConnection, request: &Message, limits: impl Into<WebSocketLimits>) -> Answer {
+    /// socket. One that does not is answered, and the connection handed back
+    /// to keep serving: with [`Handshake::refusal`] (426) when it does not
+    /// offer the WebSocket version this end speaks, with
+    /// [`Handshake::malformed`] (400) when it does but is otherwise malformed,
+    /// and with [`Handshake::forbidden`] (403) when it comes from an origin
+    /// [`WebSocketLimits::origins`] does not permit.
+    pub async fn answer(connection: AnyConnection, request: &mut Message, limits: impl Into<WebSocketLimits>) -> Answer {
         let mut connection = connection;
         let limits = limits.into();
 
         let refusal = if Self::verify(request).is_err() {
-            Some(Self::refusal(request, connection.version()))
+            Some(match Self::version_offered(request) {
+                true => Self::malformed(request, connection.version()),
+                false => Self::refusal(request, connection.version()),
+            })
         } else if limits.origins.is_some_and(|origins| !origins.permits(request)) {
             Some(Self::forbidden(request, connection.version()))
         } else {
@@ -988,14 +1073,17 @@ impl AnyConnection {
     /// than going through here.
     ///
     /// A handshake from an origin [`WebSocketLimits::origins`] does not
-    /// permit is answered with [`Handshake::forbidden`] before failing.
+    /// permit is answered with [`Handshake::forbidden`] before failing. The
+    /// subprotocol is the first of [`WebSocketLimits::subprotocols`] the
+    /// request offers ([`Handshake::select_subprotocol`]), if any, and is
+    /// what [`WebSocketConnection::subprotocol`] reports.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when the handshake does not check out, its
     /// origin is not permitted, or the request names no stream, and otherwise
     /// as [`Connection::send`] and [`AnyConnection::into_transport`].
-    pub async fn accept_websocket(self, request: &Message, limits: impl Into<WebSocketLimits>) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
+    pub async fn accept_websocket(self, request: &mut Message, limits: impl Into<WebSocketLimits>) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
         let id = self.id();
         let limits = limits.into();
         let mut connection = self;
@@ -1005,11 +1093,12 @@ impl AnyConnection {
             return Err(Error::Protocol("the handshake comes from an origin that is not allowed".into()));
         }
 
-        let stream_id = match connection.version() {
+        let subprotocol = Handshake::select_subprotocol(&request.headers, limits.subprotocols);
+
+        let mut response = match connection.version() {
             Version::V1_1 => {
                 let key = Upgrade::verify_request(request)?;
-                connection.send(Upgrade::response(&key, connection.version())).await?;
-                None
+                Upgrade::response(&key, connection.version())
             }
 
             Version::V2_0 | Version::V3_0 => {
@@ -1018,68 +1107,88 @@ impl AnyConnection {
 
                 let mut response = Connect::response(connection.version());
                 response.stream_id = Some(stream_id);
-                connection.send(response).await?;
-
-                Some(stream_id)
+                response
             }
 
             Version::V1_0 => return Err(Error::Protocol("WebSocket needs HTTP/1.1 or later".into())),
         };
 
-        let (transport, buffered) = connection.into_transport(stream_id)?;
+        if let Some(subprotocol) = subprotocol {
+            response.headers.append("sec-websocket-protocol", subprotocol);
+        }
+        connection.send(response).await?;
 
-        Ok(match buffered {
+        let (transport, buffered) = connection.into_transport(request)?;
+
+        let socket = match buffered {
             Some(buffer) => WebSocketConnection::resume(transport, Role::Origin, id, limits, buffer),
             None => WebSocketConnection::new(transport, Role::Origin, id, limits),
-        })
+        };
+        Ok(socket.with_subprotocol(subprotocol))
     }
 
     /// Opens a WebSocket and takes the connection over.
     ///
     /// The client-side counterpart of [`AnyConnection::accept_websocket`], and
-    /// it takes the connection over in the same way.
+    /// it takes the connection over in the same way. The request offers
+    /// [`WebSocketLimits::subprotocols`], and the one the server selected is
+    /// what [`WebSocketConnection::subprotocol`] reports.
     ///
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when no randomness is available for the nonce,
     /// [`Error::Protocol`] when the server's answer does not check out or
-    /// names no stream, and otherwise as [`Connection::send`],
+    /// names no stream, as [`AnyConnection::extended_connect`] over HTTP/2
+    /// and HTTP/3 — which waits up to [`WebSocketLimits::read_timeout`] for
+    /// the server to allow the handshake — and otherwise as [`Connection::send`],
     /// [`Connection::receive`] and [`AnyConnection::into_transport`].
     pub async fn open_websocket(self, authority: &str, target: &str, limits: impl Into<WebSocketLimits>) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
         let id = self.id();
         let limits = limits.into();
         let mut connection = self;
 
-        let stream_id = match connection.version() {
+        let offered = limits.subprotocols;
+
+        let (mut response, subprotocol) = match connection.version() {
             Version::V1_1 => {
                 let key = Upgrade::nonce()?;
-                connection.send(Upgrade::request(authority, target, &key, connection.version())).await?;
-
-                let response = connection.receive().await?;
-                Upgrade::verify_response(&response, &key)?;
-                None
-            }
-
-            Version::V2_0 | Version::V3_0 => {
-                let mut request = Connect::request(authority, target, connection.version());
-                request.security = connection.security();
+                let mut request = Upgrade::request(authority, target, &key, connection.version());
+                Handshake::offer_subprotocols(&mut request.headers, offered);
                 connection.send(request).await?;
 
                 let response = connection.receive().await?;
-                Connect::verify_response(&response)?;
+                let subprotocol = Upgrade::verify_response(&response, &key, offered)?;
+                (response, subprotocol)
+            }
 
-                Some(response.stream_id.ok_or_else(|| Error::Protocol("the response names no stream".into()))?)
+            Version::V2_0 | Version::V3_0 => {
+                // RFC 8441 §3 and RFC 9220 §3: no `:protocol` before the
+                // server has said it understands one.
+                connection.extended_connect(limits.read_timeout).await?;
+
+                let mut request = Connect::request(authority, target, connection.version());
+                Handshake::offer_subprotocols(&mut request.headers, offered);
+                request.security = connection.security();
+
+                let response = connection.request(request, 0).await?;
+                let subprotocol = Connect::verify_response(&response, offered)?;
+
+                if response.stream_id.is_none() {
+                    return Err(Error::Protocol("the response names no stream".into()));
+                }
+                (response, subprotocol)
             }
 
             Version::V1_0 => return Err(Error::Protocol("WebSocket needs HTTP/1.1 or later".into())),
         };
 
-        let (transport, buffered) = connection.into_transport(stream_id)?;
+        let (transport, buffered) = connection.into_transport(&mut response)?;
 
-        Ok(match buffered {
+        let socket = match buffered {
             Some(buffer) => WebSocketConnection::resume(transport, Role::UserAgent, id, limits, buffer),
             None => WebSocketConnection::new(transport, Role::UserAgent, id, limits),
-        })
+        };
+        Ok(socket.with_subprotocol(subprotocol))
     }
 }
 
@@ -1118,18 +1227,22 @@ impl Origins {
 
     /// Whether `request` comes from an origin this accepts.
     pub fn permits(&self, request: &Message) -> bool {
-        Handshake::origin_allowed(request, self.allowed, self.absent)
+        Handshake::origin_allowed(&request.headers, self.allowed, self.absent)
     }
 }
 
 impl Handshake {
     /// Whether a handshake's `Origin` is one of `allowed`.
     ///
+    /// `headers` are the handshake request's — `&request.headers` inside
+    /// [`Handler::accept_websocket`], which is where this check belongs.
     /// `absent` decides a handshake that carries none. More than one `Origin`
     /// is refused, since RFC 6454 §7.3 lets a user agent send only one and
     /// there is no telling which the server should believe.
-    pub fn origin_allowed(request: &Message, allowed: &[&str], absent: bool) -> bool {
-        let mut values = request.headers.iter().flat_map(|headers| headers.get_all("origin"));
+    ///
+    /// [`Handler::accept_websocket`]: crate::api::server::Handler::accept_websocket
+    pub fn origin_allowed(headers: &Headers, allowed: &[&str], absent: bool) -> bool {
+        let mut values = headers.get_all("origin");
 
         let Some(origin) = values.next() else {
             return absent;
@@ -1148,8 +1261,87 @@ impl Handshake {
     pub fn forbidden(request: &Message, version: Version) -> Message {
         let mut response = Message::response(403, version);
         response.stream_id = request.stream_id;
-        response.headers = Some(Headers::new());
+        response.headers = Headers::new();
         response
+    }
+}
+
+/// One whole WebSocket message: text or binary.
+///
+/// What [`WebSocketConnection::read`] returns and
+/// [`WebSocketConnection::write`] takes. Text is checked to be UTF-8 on the
+/// way in (RFC 6455 §8.1), so a [`WebSocketMessage::Text`] always holds a
+/// valid string. The Python bindings use `str` and `bytes` for the two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebSocketMessage {
+    /// A text message.
+    Text(String),
+    /// A binary message.
+    Binary(Bytes),
+}
+
+impl WebSocketMessage {
+    /// The opcode the message is sent with.
+    pub fn opcode(&self) -> Opcode {
+        match self {
+            Self::Text(_) => Opcode::Text,
+            Self::Binary(_) => Opcode::Binary,
+        }
+    }
+
+    /// The message's payload as octets.
+    pub fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Text(text) => Bytes::from(text.into_bytes()),
+            Self::Binary(data) => data,
+        }
+    }
+
+    /// The message a received data frame's opcode and payload make, or
+    /// `None` for a control frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when a text payload is not UTF-8.
+    pub fn from_frame(opcode: Opcode, payload: Bytes) -> Result<Option<Self>, Error> {
+        match opcode {
+            Opcode::Text => match String::from_utf8(Vec::from(payload)) {
+                Ok(text) => Ok(Some(Self::Text(text))),
+                Err(_) => Err(Error::Protocol("a text message is not UTF-8".into())),
+            },
+            Opcode::Binary => Ok(Some(Self::Binary(payload))),
+            _ => Ok(None),
+        }
+    }
+}
+
+impl From<String> for WebSocketMessage {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for WebSocketMessage {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
+impl From<Bytes> for WebSocketMessage {
+    fn from(data: Bytes) -> Self {
+        Self::Binary(data)
+    }
+}
+
+impl From<Vec<u8>> for WebSocketMessage {
+    fn from(data: Vec<u8>) -> Self {
+        Self::Binary(Bytes::from(data))
+    }
+}
+
+impl From<&[u8]> for WebSocketMessage {
+    fn from(data: &[u8]) -> Self {
+        Self::Binary(Bytes::copy_from_slice(data))
     }
 }
 
@@ -1164,9 +1356,9 @@ pub struct WebSocketLimits {
     /// In bytes, the largest message that may be reassembled.
     pub max_message_size: u64,
     /// The number of continuation frames allowed in one message.
-    pub ws_max_fragments: u32,
+    pub websocket_max_fragments: u32,
     /// In seconds, how long a close waits for the peer to echo it back.
-    pub ws_linger_timeout: f64,
+    pub websocket_linger_timeout: f64,
     /// In seconds, how long one read may wait for more octets.
     pub read_timeout: f64,
     /// In seconds, how long one frame may take to write.
@@ -1178,15 +1370,24 @@ pub struct WebSocketLimits {
     /// The origins a server accepts a handshake from, or `None` to accept
     /// any, which is the default.
     pub origins: Option<Origins>,
+    /// The subprotocols (RFC 6455 §1.9) this end speaks, most preferred
+    /// first; none by default.
+    ///
+    /// A client offers them all in `Sec-WebSocket-Protocol` and fails the
+    /// handshake if the server selects anything else; a server selects the
+    /// first of them the client offered. Either way the outcome is
+    /// [`WebSocketConnection::subprotocol`]. `'static` for the reason
+    /// [`Origins`] gives.
+    pub subprotocols: &'static [&'static str],
 }
 
 impl WebSocketLimits {
-    /// [`WebSocketLimits::ws_linger_timeout`] as a [`Duration`].
+    /// [`WebSocketLimits::websocket_linger_timeout`] as a [`Duration`].
     ///
     /// Zero, or anything below or not a number, means not waiting at all,
     /// and a value too large for a [`Duration`] waits as long as one can.
     pub fn linger(&self) -> Duration {
-        let seconds = if self.ws_linger_timeout.is_nan() { 0.0 } else { self.ws_linger_timeout.max(0.0) };
+        let seconds = if self.websocket_linger_timeout.is_nan() { 0.0 } else { self.websocket_linger_timeout.max(0.0) };
         Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
     }
 }
@@ -1201,13 +1402,14 @@ impl From<Limits> for WebSocketLimits {
     fn from(limits: Limits) -> Self {
         Self {
             max_message_size: limits.max_message_size,
-            ws_max_fragments: limits.ws_max_fragments,
-            ws_linger_timeout: limits.ws_linger_timeout,
+            websocket_max_fragments: limits.websocket_max_fragments,
+            websocket_linger_timeout: limits.websocket_linger_timeout,
             read_timeout: limits.read_timeout,
             write_timeout: limits.write_timeout,
             read_chunk_size: limits.read_chunk_size,
             idle_capacity: limits.idle_capacity,
             origins: None,
+            subprotocols: &[],
         }
     }
 }
@@ -1719,6 +1921,16 @@ where
         self.send(Frame::new(opcode, payload)).await
     }
 
+    /// Sends one whole message, text or binary.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameSink::send`].
+    pub async fn write(&self, message: impl Into<WebSocketMessage>) -> Result<(), Error> {
+        let message = message.into();
+        self.send_message(message.opcode(), message.into_bytes()).await
+    }
+
     /// Sends a close frame carrying `payload` unless one has already been
     /// begun — this end's own, or the echo of the peer's — and returns
     /// whether this call began it.
@@ -1812,7 +2024,7 @@ pub struct WebSocketReader<T> {
     fragments: Option<(Opcode, BytesMut)>,
     fragment_count: usize,
     /// The text message being received, checked as far as it has come.
-    text: Option<Utf8Validator>,
+    text: Option<UTF8Validator>,
     /// How much of the payload of the frame at the front of the buffer has
     /// already been checked, while that frame is still arriving.
     checked: usize,
@@ -1930,7 +2142,7 @@ where
 
                 if self.carries_text(frame.opcode) {
                     if frame.opcode == Opcode::Text && checked == 0 {
-                        self.text = Some(Utf8Validator::new());
+                        self.text = Some(UTF8Validator::new());
                     }
 
                     let mut validator = self.text.take().unwrap_or_default();
@@ -1961,7 +2173,7 @@ where
                 let arrived = self.buffer.len().saturating_sub(head.start).min(head.length);
                 if arrived > self.checked {
                     if head.opcode == Opcode::Text && self.checked == 0 {
-                        self.text = Some(Utf8Validator::new());
+                        self.text = Some(UTF8Validator::new());
                     }
 
                     self.scratch.clear();
@@ -2021,7 +2233,7 @@ where
     ///
     /// Returns [`Error::Limit`] when the message goes past
     /// [`WebSocketLimits::max_message_size`] or spans more than
-    /// [`WebSocketLimits::ws_max_fragments`] frames, and [`Error::Protocol`]
+    /// [`WebSocketLimits::websocket_max_fragments`] frames, and [`Error::Protocol`]
     /// when fragmentation is misused — a new message beginning inside one, or
     /// a continuation beginning one — or a close frame's payload breaks
     /// [`Frame::verify_close`]; each after failing the connection with
@@ -2109,8 +2321,8 @@ where
                 }
             };
 
-            if self.fragment_count > self.limits.ws_max_fragments as usize {
-                let error = Error::Limit(format!("message spans more than {} frames", self.limits.ws_max_fragments));
+            if self.fragment_count > self.limits.websocket_max_fragments as usize {
+                let error = Error::Limit(format!("message spans more than {} frames", self.limits.websocket_max_fragments));
                 return Err(self.fail(CloseCode::MessageTooBig, error).await);
             }
 
@@ -2127,6 +2339,35 @@ where
         }
     }
 
+    /// Receives the next whole message, or `None` once the connection has
+    /// closed.
+    ///
+    /// Pings are answered and a close is echoed along the way, as
+    /// [`WebSocketReader::receive_message`] does; a close, from either end,
+    /// and a connection that is already gone both read as `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`WebSocketReader::receive_message`], but for [`Error::Closed`],
+    /// which reads as `None`.
+    pub async fn read(&mut self) -> Result<Option<WebSocketMessage>, Error> {
+        loop {
+            let (opcode, payload) = match self.receive_message().await {
+                Ok(received) => received,
+                Err(Error::Closed) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+
+            if opcode == Opcode::Close {
+                return Ok(None);
+            }
+
+            if let Some(message) = WebSocketMessage::from_frame(opcode, payload)? {
+                return Ok(Some(message));
+            }
+        }
+    }
+
     /// Checks a close frame's payload, as [`Frame::verify_close`].
     ///
     /// # Errors
@@ -2136,7 +2377,7 @@ where
         Frame::verify_close(payload)
     }
 
-    /// Waits, for up to [`WebSocketLimits::ws_linger_timeout`], for the
+    /// Waits, for up to [`WebSocketLimits::websocket_linger_timeout`], for the
     /// peer's close frame, discarding whatever arrives before it.
     ///
     /// Returns at once when it has already arrived. Failures end the wait:
@@ -2189,9 +2430,10 @@ where
 /// One task drives both directions here. To send from one task while another
 /// waits to receive, [`WebSocketConnection::split`] it into a
 /// [`WebSocketReader`] and a [`WebSocketWriter`].
-pub struct WebSocketConnection<T> {
+pub struct WebSocketConnection<T = Box<dyn Transport>> {
     reader: WebSocketReader<T>,
     writer: WebSocketWriter<T>,
+    subprotocol: Option<&'static str>,
 }
 
 impl<T> WebSocketConnection<T>
@@ -2213,7 +2455,25 @@ where
         let writer = WebSocketWriter::new(write, role, limits);
         let reader = WebSocketReader::resume(read, writer.clone(), id, buffer);
 
-        Self { reader, writer }
+        Self { reader, writer, subprotocol: None }
+    }
+
+    /// Records the subprotocol the handshake settled on.
+    pub fn with_subprotocol(mut self, subprotocol: Option<&'static str>) -> Self {
+        self.subprotocol = subprotocol;
+        self
+    }
+
+    /// The subprotocol the handshake settled on, or `None` when it settled on
+    /// none; see [`WebSocketLimits::subprotocols`].
+    pub fn subprotocol(&self) -> Option<&'static str> {
+        self.subprotocol
+    }
+
+    /// The sending half, shared with this connection: a clone of it can still
+    /// close the socket after the connection itself has been handed away.
+    pub fn writer(&self) -> &WebSocketWriter<T> {
+        &self.writer
     }
 
     /// Splits the connection into a half that receives and a half that
@@ -2280,6 +2540,33 @@ where
     /// As [`WebSocketReader::receive_message`].
     pub async fn receive_message(&mut self) -> Result<(Opcode, Bytes), Error> {
         self.reader.receive_message().await
+    }
+
+    /// Receives the next whole message, or `None` once the connection has
+    /// closed; see [`WebSocketReader::read`].
+    ///
+    /// ```no_run
+    /// # async fn echo(mut websocket: soyokaze::WebSocketConnection) -> Result<(), soyokaze::Error> {
+    /// while let Some(message) = websocket.read().await? {
+    ///     websocket.write(message).await?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`WebSocketReader::read`].
+    pub async fn read(&mut self) -> Result<Option<WebSocketMessage>, Error> {
+        self.reader.read().await
+    }
+
+    /// Sends one whole message, text or binary; see [`WebSocketWriter::write`].
+    ///
+    /// # Errors
+    ///
+    /// As [`WebSocketWriter::write`].
+    pub async fn write(&mut self, message: impl Into<WebSocketMessage>) -> Result<(), Error> {
+        self.writer.write(message).await
     }
 
     /// Checks a close frame's payload, as [`Frame::verify_close`].

@@ -8,7 +8,7 @@ user-facing summary of the resulting behaviour is
 
 | Note | Covers |
 |---|---|
-| [http1.md](http1.md) | HTTP/1.x framing, `Host`, response matching, chunked bodies, trailers, `Expect` (`src/protocol/h1.rs`) |
+| [http1.md](http1.md) | HTTP/1.x framing, `Host`, response matching, chunked bodies, trailers, `Expect` (`src/versions/h1.rs`) |
 | [h2.md](h2.md) | HTTP/2 and HPACK: memory per connection, floods, resets, GOAWAY, stream errors, h2spec findings |
 | [h3.md](h3.md) | HTTP/3 and QPACK: error codes, tunnels, framing, control streams, resource bounds |
 | [messages.md](messages.md) | URLs, cookies, public suffixes, HSTS, content codings, header fields, never-indexed fields, trailers |

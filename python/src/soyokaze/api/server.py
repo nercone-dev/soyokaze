@@ -4,14 +4,14 @@
 ports and runs accept loops on a runtime, and :meth:`Server.run` runs one
 runtime per worker thread instead, mirroring the crate's ``api::server``.
 
-A handler takes a :class:`Message` request and returns a :class:`Message`
-response; a WebSocket handler takes a :class:`WebSocketConnection` and drives
-it until it is done. Either may be a coroutine function, and normally is: the
-library calls a handler on one of its own threads, and a coroutine is run on
-the event loop :meth:`Server.serve` was awaited from, which is where the
-connection and WebSocket calls it awaits belong. A handler that waits for
-nothing may stay an ordinary callable and is then run on the library's thread
-without the event loop hearing of it at all.
+A :class:`Handler` answers each :class:`Request <soyokaze.types.Request>` with a
+:class:`Response <soyokaze.types.Response>` in :meth:`Handler.on_request`, and opts
+into WebSockets per request with :meth:`Handler.accept_websocket`; a
+coroutine function taking a request is a handler too. The library calls a
+handler on one of its own threads, and a coroutine is run on the event loop
+:meth:`Server.serve` was awaited from, which is where the calls it awaits
+belong. A method that waits for nothing may stay an ordinary function and is
+then run on the library's thread without the event loop hearing of it.
 
 Because a coroutine handler is run on the caller's loop, that loop has to
 keep running for as long as the server does — which is what awaiting
@@ -20,16 +20,20 @@ keep running for as long as the server does — which is what awaiting
 
 import asyncio
 import ctypes
+import inspect
 import traceback
 
-from typing import Any, Optional, Tuple
+from types import TracebackType
+from typing import Any, Awaitable, Callable, List, Optional, Sequence, Tuple, Type, Union
 
 from .. import ffi
 from ..errors import Error, InvalidError
 from ..ffi import library
-from ..models import Limits, Message, Port, Version
+from ..hsts import HSTSPolicy
+from ..tls import ECHKeys, Identity, TLSConfig
+from ..types import Limits, Message, Port, Request, Response, Version
 from ..runtime import Handle, Runtime, resolved
-from ..websocket import WebSocketConnection
+from ..websocket import CloseCode, WebSocketConnection
 from .cluster import Callbacks, Cluster
 from .gate import Gate
 
@@ -41,17 +45,17 @@ class ServerLimits:
     ``(period_seconds, count)`` pairs, every one of which must be satisfied.
     """
 
-    def __init__(self, message=None, backlog=None, max_connections=None, max_connections_per_ip=None, max_connection_rate=None, max_connection_history=None, worker_stack_size=None):
+    def __init__(self, message: Optional[Limits] = None, backlog: Optional[int] = None, max_connections: Optional[int] = None, max_connections_per_ip: Optional[int] = None, max_connection_rate: Optional[Sequence[Tuple[float, int]]] = None, max_connection_history: Optional[int] = None, worker_stack_size: Optional[int] = None) -> None:
         defaults = library.soyokaze_server_limits_default()
-        self.message = message if message is not None else Limits()
-        self.backlog = backlog if backlog is not None else defaults.backlog
-        self.max_connections = max_connections if max_connections is not None else defaults.max_connections
-        self.max_connections_per_ip = max_connections_per_ip if max_connections_per_ip is not None else defaults.max_connections_per_ip
-        self.max_connection_rate = max_connection_rate if max_connection_rate is not None else []
-        self.max_connection_history = max_connection_history if max_connection_history is not None else defaults.max_connection_history
-        self.worker_stack_size = worker_stack_size if worker_stack_size is not None else defaults.worker_stack_size
+        self.message: Limits = message if message is not None else Limits()
+        self.backlog: int = backlog if backlog is not None else defaults.backlog
+        self.max_connections: int = max_connections if max_connections is not None else defaults.max_connections
+        self.max_connections_per_ip: int = max_connections_per_ip if max_connections_per_ip is not None else defaults.max_connections_per_ip
+        self.max_connection_rate: Sequence[Tuple[float, int]] = max_connection_rate if max_connection_rate is not None else []
+        self.max_connection_history: int = max_connection_history if max_connection_history is not None else defaults.max_connection_history
+        self.worker_stack_size: int = worker_stack_size if worker_stack_size is not None else defaults.worker_stack_size
 
-    def gate(self):
+    def gate(self) -> Gate:
         """The admission gate these limits describe.
 
         The same gate a server built from these limits would admit connections
@@ -60,7 +64,7 @@ class ServerLimits:
         struct = self.build()
         return Gate(handle=library.soyokaze_server_limits_gate(ctypes.byref(struct)))
 
-    def build(self):
+    def build(self) -> ffi.ServerLimits:
         """The ``soyokaze_server_limits_t`` this stands for.
 
         The struct keeps its rate array alive on itself.
@@ -114,23 +118,23 @@ class ServerConfig:
     :class:`HSTSPolicy`: soyokaze.hsts.HSTSPolicy
     """
 
-    def __init__(self, versions=None, limits=None, identity=None, certificate=None, key=None, tls=None, ech=None, hsts=None, reuseport=True, uds_mode=0o660, address: Optional[str] = None, ipv6_prefix: Optional[int] = None, accept_backoff: Optional[Tuple[float, float]] = None, ticket_rotation: Optional[float] = None) -> None:
-        self.versions = versions
-        self.limits = limits
-        self.identity = identity
-        self.certificate = certificate
-        self.key = key
-        self.tls = tls
-        self.ech = ech
-        self.hsts = hsts
-        self.reuseport = reuseport
-        self.uds_mode = uds_mode
+    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ServerLimits] = None, identity: Optional[Identity] = None, certificate: Optional[Union[str, bytes]] = None, key: Optional[Union[str, bytes]] = None, tls: Optional[TLSConfig] = None, ech: Optional[ECHKeys] = None, hsts: Optional[HSTSPolicy] = None, reuseport: bool = True, uds_mode: int = 0o660, address: Optional[str] = None, ipv6_prefix: Optional[int] = None, accept_backoff: Optional[Tuple[float, float]] = None, ticket_rotation: Optional[float] = None) -> None:
+        self.versions: Optional[Sequence[Union[Version, int]]] = versions
+        self.limits: Optional[ServerLimits] = limits
+        self.identity: Optional[Identity] = identity
+        self.certificate: Optional[Union[str, bytes]] = certificate
+        self.key: Optional[Union[str, bytes]] = key
+        self.tls: Optional[TLSConfig] = tls
+        self.ech: Optional[ECHKeys] = ech
+        self.hsts: Optional[HSTSPolicy] = hsts
+        self.reuseport: bool = reuseport
+        self.uds_mode: int = uds_mode
         self.address: Optional[str] = address
         self.ipv6_prefix: Optional[int] = ipv6_prefix
         self.accept_backoff: Optional[Tuple[float, float]] = accept_backoff
         self.ticket_rotation: Optional[float] = ticket_rotation
 
-    def build(self):
+    def build(self) -> ffi.ServerConfig:
         """The ``soyokaze_server_config_t`` this stands for.
 
         The struct keeps everything it points at alive on itself; the
@@ -138,7 +142,7 @@ class ServerConfig:
         the ``soyokaze_server_new`` call, which copies what it needs.
         """
         struct = library.soyokaze_server_config_default()
-        keepalive = []
+        keepalive: List[object] = []
 
         if self.address is not None:
             address = ffi.Slice.of(ffi.Library.encoded(self.address))
@@ -218,32 +222,32 @@ class ServerHandle:
         self.callbacks: Tuple[Any, ...] = callbacks
         self.token: Optional[int] = token
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> "ServerHandle":
         return self
 
-    async def __aexit__(self, kind, value, traceback):
+    async def __aexit__(self, kind: Optional[Type[BaseException]], value: Optional[BaseException], traceback: Optional[TracebackType]) -> bool:
         await self.close()
         return False
 
     @property
-    def port(self):
+    def port(self) -> int:
         """The port the first listener actually bound.
 
         This is how to find a port the kernel chose, when zero was asked for.
         """
         return library.soyokaze_server_handle_port(self.handle)
 
-    def ports(self):
+    def ports(self) -> List[int]:
         """The port of every bound address."""
         count = library.soyokaze_server_handle_address_count(self.handle)
         return [library.soyokaze_server_handle_port_at(self.handle, index) for index in range(count)]
 
-    def addresses(self):
+    def addresses(self) -> List[str]:
         """Every address the server bound, as text."""
         count = library.soyokaze_server_handle_address_count(self.handle)
         return [library.soyokaze_server_handle_address_at(self.handle, index).take().decode() for index in range(count)]
 
-    async def close(self, timeout=None):
+    async def close(self, timeout: Optional[float] = None) -> None:
         """Stops accepting and waits for connections to finish.
 
         ``timeout`` bounds the wait in seconds; connections still running
@@ -258,19 +262,44 @@ class ServerHandle:
 
         handle, self.handle = self.handle, None
         token, self.token = self.token, None
-        timeout = -1.0 if timeout is None else timeout
+        await Handle.offload(lambda: ServerHandle.stop(self.runtime, handle, token, timeout), shared=(self.runtime.native,))
 
-        def close() -> None:
-            # The callbacks are given up only once the close has wholly
-            # returned, here on the worker, rather than when the awaiting
-            # task resumes — which a cancellation can make happen first,
-            # while the server is still answering requests through them.
-            try:
-                library.soyokaze_server_handle_close(self.runtime.native.current(), handle, timeout)
-            finally:
-                Callbacks.retire(token)
+    @classmethod
+    def stop(cls, runtime: Runtime, handle: int, token: Optional[int], timeout: Optional[float]) -> None:
+        """Closes ``handle`` on the calling thread, then gives up its callbacks.
 
-        await Handle.offload(close, shared=(self.runtime.native,))
+        Blocks until the close returns, so it is made on a worker thread,
+        with ``runtime`` held by the caller. The callbacks are given up only
+        once the close has wholly returned, rather than when an awaiting task
+        resumes — which a cancellation can make happen first, while the
+        server is still answering requests through them.
+        """
+        try:
+            status = library.soyokaze_server_handle_close(runtime.native.current(), handle, -1.0 if timeout is None else timeout)
+            if status != 0:
+                raise InvalidError("the server could not be closed")
+        finally:
+            Callbacks.retire(token)
+
+    def discard(self) -> None:
+        """Closes a server that nobody received, on the calling thread.
+
+        What :meth:`Server.serve` hands :meth:`Handle.offload
+        <soyokaze.runtime.Handle.offload>` as ``abandon``: when the task that
+        awaited the serve is cancelled while the server was starting, the
+        server is wound down here instead of being left running with no
+        handle anybody holds. Blocks like :meth:`stop`, on a worker thread.
+        """
+        if not self.handle:
+            return
+
+        handle, self.handle = self.handle, None
+        token, self.token = self.token, None
+        self.runtime.native.reserve(False)
+        try:
+            ServerHandle.stop(self.runtime, handle, token, None)
+        finally:
+            self.runtime.native.settle(False)
 
 class RawSocket:
     """A bound socket that no runtime has adopted yet.
@@ -283,15 +312,15 @@ class RawSocket:
     The handle owns the descriptor: dropping it closes the socket.
     """
 
-    def __init__(self, handle):
-        self.handle = handle
+    def __init__(self, handle: Union[int, ctypes.c_void_p, None]) -> None:
+        self.handle: Optional[int] = getattr(handle, "value", handle)
 
-    def __del__(self):
+    def __del__(self) -> None:
         if getattr(self, "handle", None):
             library.soyokaze_raw_socket_free(self.handle)
             self.handle = None
 
-    def address(self):
+    def address(self) -> Optional[str]:
         """The address the socket is bound to, or ``None``.
 
         A Unix socket has none, so it always reads as ``None``.
@@ -300,12 +329,12 @@ class RawSocket:
         return None if address is None else address.decode()
 
     @property
-    def port(self):
+    def port(self) -> int:
         """The port the socket is bound to, or zero when it has none."""
         return library.soyokaze_raw_socket_port(self.handle)
 
     @property
-    def descriptor(self):
+    def descriptor(self) -> int:
         """The descriptor underneath, for a caller handing the socket elsewhere.
 
         The socket still owns it: dropping this object closes the descriptor,
@@ -313,7 +342,7 @@ class RawSocket:
         """
         return library.soyokaze_raw_socket_descriptor(self.handle)
 
-    def share(self):
+    def share(self) -> "RawSocket":
         """Duplicates the descriptor, so several workers may accept from one socket.
 
         This is the fallback when ``SO_REUSEPORT`` is off, and the only way for
@@ -323,8 +352,69 @@ class RawSocket:
         Error.raise_for(library.soyokaze_raw_socket_share(self.handle, ctypes.byref(out), ctypes.byref(error)), error)
         return RawSocket(out)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"RawSocket({self.address()!r})"
+
+class Handler:
+    """What a server does with the requests it receives.
+
+    The Python form of the crate's ``Handler`` trait, with the same methods.
+    :meth:`on_request` is the one to write; the connection loop around it —
+    reading requests, framing each response in its request's version and
+    stream, keeping the connection open while it is reusable, stopping when
+    the server closes — is the library's::
+
+        class Hello(Handler):
+            async def on_request(self, request):
+                return PlainTextResponse(f"Hello, {request.path()}!")
+
+    A coroutine function taking a request is a handler too, when all it does
+    is answer requests; :meth:`Server.serve` wraps it in one. Each method may
+    be a coroutine or an ordinary function.
+    """
+
+    def on_request(self, request: Request) -> Union[Response, Awaitable[Response]]:
+        """Answers one request.
+
+        A refused WebSocket upgrade arrives here like any other request —
+        over HTTP/2 and HTTP/3 as a ``CONNECT``, which a ``2xx`` would turn
+        into a tunnel, so answer one with a ``4xx``. Raising answers with a
+        bare ``500``, and the traceback goes to stderr.
+        """
+        raise NotImplementedError("a Handler must implement on_request")
+
+    def accept_websocket(self, request: Request) -> Union[bool, Awaitable[bool]]:
+        """Whether to accept this WebSocket upgrade; ``False`` by default.
+
+        An accepted one becomes a WebSocket handed to :meth:`on_websocket`,
+        and a refused one goes to :meth:`on_request`. This is where to check
+        ``Origin``: a browser lets any site open a WebSocket to any server,
+        cookies included.
+        """
+        return False
+
+    def on_websocket(self, websocket: WebSocketConnection, request: Request) -> Union[None, Awaitable[None]]:
+        """Runs one accepted WebSocket to completion.
+
+        ``request`` is the request that asked for it. The socket is closed
+        when this returns, if it is not already. The default closes it with
+        ``1011``, since a handler that accepted a WebSocket without
+        implementing this has nothing to say over it.
+        """
+        return websocket.close(CloseCode.INTERNAL_ERROR, "WebSocket is not configured")
+
+class FunctionHandler(Handler):
+    """A :class:`Handler` that answers every request by calling a function.
+
+    What :meth:`Server.serve` makes of a function passed in place of a
+    handler; it accepts no WebSocket, as the crate's function handlers do.
+    """
+
+    def __init__(self, function: Callable[[Request], Union[Response, Awaitable[Response]]]) -> None:
+        self.function: Callable[[Request], Union[Response, Awaitable[Response]]] = function
+
+    def on_request(self, request: Request) -> Union[Response, Awaitable[Response]]:
+        return self.function(request)
 
 class Server:
     """An HTTP server.
@@ -350,73 +440,97 @@ class Server:
         return self.native.peek()
 
     @classmethod
-    def request_callback(cls, handler, loop):
-        """The C callback that hands each request to ``handler``.
+    def handler_of(cls, handler: Union[Handler, Callable[[Request], Union[Response, Awaitable[Response]]]]) -> Handler:
+        """``handler`` itself, or a :class:`FunctionHandler` around a function."""
+        if isinstance(handler, Handler):
+            return handler
+        if callable(handler):
+            return FunctionHandler(handler)
+        raise InvalidError("a handler is a Handler or a function taking a request")
 
-        The callback itself runs on one of the library's threads. A handler
-        that hands back a coroutine has it run on ``loop`` and this thread
-        waits for the response, so the handler may await the rest of the
-        bindings; one that hands back a response outright never leaves the
-        thread it was called on.
+    @classmethod
+    def callbacks(cls, handler: Handler, loop: asyncio.AbstractEventLoop) -> Tuple[Any, Any, Any]:
+        """The C callbacks that hand requests and WebSockets to ``handler``.
 
-        A handler that raises answers with a bare ``500``, the way a null
-        response does, and the traceback goes to stderr rather than vanishing.
+        Typed ``Any``: they are ``CFUNCTYPE`` instances, whose classes ctypes
+        makes at run time and does not expose to a type checker.
+
+        Each runs on one of the library's threads. A method that hands back a
+        coroutine has it run on ``loop`` and the thread waits for the answer,
+        so the handler may await the rest of the bindings; one that answers
+        outright never leaves the thread it was called on.
+
+        A raising ``on_request`` answers with a bare ``500``, as a null
+        response does, and a raising ``accept_websocket`` refuses the upgrade;
+        the traceback goes to stderr rather than vanishing.
         """
 
-        def answer(context, request):
+        def answer(context: Optional[int], pointer: int) -> Optional[int]:
             try:
-                response = resolved(handler(Message(handle=request)), loop)
-                return response.take()
+                request = Request.from_message(Message(handle=pointer))
+                response = resolved(handler.on_request(request), loop)
+                if not isinstance(response, Response):
+                    raise InvalidError(f"on_request returned {type(response).__name__}, not a Response")
+                return Message.from_response(response).take()
             except BaseException:
                 traceback.print_exc()
                 return None
 
-        return ffi.ON_REQUEST(answer)
+        def accept(context: Optional[int], pointer: int) -> bool:
+            try:
+                # Borrowed for the call: read it, and leave the handle to the
+                # library whatever happens, or collecting the wrapper would
+                # free what the library still owns.
+                borrowed = Message(handle=pointer)
+                try:
+                    request = Request.from_message(borrowed)
+                finally:
+                    borrowed.take()
+                return bool(resolved(handler.accept_websocket(request), loop))
+            except BaseException:
+                traceback.print_exc()
+                return False
 
-    @classmethod
-    def websocket_callback(cls, handler, loop):
-        """The C callback that hands each accepted WebSocket to ``handler``.
-
-        As :meth:`request_callback`, for a socket rather than a request: the
-        library gives the callback a thread of its own, and a coroutine
-        handler is run on ``loop`` and waited for here.
-
-        The socket is closed and freed when the handler returns without having
-        done so itself, so a handler may simply return when it is done. That
-        last close is made straight through the library rather than awaited,
-        since this thread is the library's to block and the loop may already
-        have stopped by the time a server is winding down.
-        """
-        if handler is None:
-            return ffi.ON_WEBSOCKET()
-
-        def run(context, socket):
+        def run(context: Optional[int], socket: int, pointer: int) -> None:
             connection = WebSocketConnection(socket)
             try:
-                resolved(handler(connection), loop)
+                request = Request.from_message(Message(handle=pointer))
+                resolved(handler.on_websocket(connection, request), loop)
             except BaseException:
                 traceback.print_exc()
             finally:
                 connection.finish()
 
-        return ffi.ON_WEBSOCKET(run)
+        return (ffi.ON_REQUEST(answer), ffi.ACCEPT_WEBSOCKET(accept), ffi.ON_WEBSOCKET(run))
 
-    def versions(self):
+    @classmethod
+    def struct(cls, handler: Handler, callbacks: Tuple[Any, Any, Any]) -> ffi.HandlerCallbacks:
+        """The ``soyokaze_handler_t`` the callbacks make.
+
+        A handler that keeps the default :meth:`Handler.accept_websocket`
+        accepts no upgrade, so its WebSocket callbacks are left null and the
+        library refuses upgrades without a call into Python.
+        """
+        if type(handler).accept_websocket is Handler.accept_websocket:
+            return ffi.HandlerCallbacks(None, callbacks[0], ffi.ACCEPT_WEBSOCKET(), ffi.ON_WEBSOCKET())
+        return ffi.HandlerCallbacks(None, callbacks[0], callbacks[1], callbacks[2])
+
+    def versions(self) -> List[Version]:
         """The versions this server accepts, in the order it accepts them."""
         count = library.soyokaze_server_version_count(self.handle)
         return [Version(library.soyokaze_server_version_at(self.handle, index)) for index in range(count)]
 
     @property
-    def reuseport(self):
+    def reuseport(self) -> bool:
         """Whether each worker's socket is bound with ``SO_REUSEPORT``."""
         return library.soyokaze_server_reuseport(self.handle)
 
     @property
-    def uds_mode(self):
+    def uds_mode(self) -> int:
         """The mode a Unix socket is bound at, or zero for the umask's own."""
         return library.soyokaze_server_uds_mode(self.handle)
 
-    def open(self, target):
+    def open(self, target: Port) -> RawSocket:
         """Binds one port without starting anything on it.
 
         The socket is bound and, for a stream port, listening, but nothing
@@ -427,14 +541,14 @@ class Server:
         Error.raise_for(library.soyokaze_server_open(self.handle, ctypes.byref(struct), ctypes.byref(out), ctypes.byref(error)), error)
         return RawSocket(out)
 
-    async def serve(self, handler, ports, on_websocket=None, runtime=None):
+    async def serve(self, handler: Union[Handler, Callable[[Request], Union[Response, Awaitable[Response]]]], ports: Sequence[Port], runtime: Optional[Runtime] = None) -> ServerHandle:
         """Binds every port and starts serving.
 
         Returns a :class:`ServerHandle` as soon as the ports are bound; the
         accept loops keep running on ``runtime``, which must outlive the
-        handle. ``handler`` answers each request; ``on_websocket``, when
-        given, runs each accepted WebSocket, and upgrade requests are
-        otherwise handed to ``handler`` like any other.
+        handle. ``handler`` is a :class:`Handler`, or a function that takes a
+        :class:`Request <soyokaze.types.Request>` and returns a
+        :class:`Response <soyokaze.types.Response>`.
 
         The event loop this is awaited from is the one a coroutine handler is
         run on for as long as the server lives, so serve from the loop the
@@ -442,7 +556,9 @@ class Server:
         """
         runtime = runtime if runtime is not None else Runtime.default()
         loop = asyncio.get_running_loop()
-        callbacks = (self.request_callback(handler, loop), self.websocket_callback(on_websocket, loop))
+        handler = self.handler_of(handler)
+        callbacks = self.callbacks(handler, loop)
+        struct = self.struct(handler, callbacks)
         array, structs = Port.array(ports)
         count = len(ports)
 
@@ -452,26 +568,25 @@ class Server:
         # and a server calling one after that jumps into freed memory.
         token = Callbacks.register((callbacks, runtime))
 
-        out = ctypes.c_void_p()
-        error = Error.out()
-
-        def serve() -> int:
-            status = library.soyokaze_server_serve(runtime.native.current(), self.native.current(), callbacks[0], callbacks[1], None, array, count, ctypes.byref(out), ctypes.byref(error))
+        def serve() -> ServerHandle:
+            # The handle is wrapped here, on the worker, so a server that
+            # started after the awaiting task was cancelled is still owned —
+            # and closed by `ServerHandle.discard` rather than left running.
+            out, error = ctypes.c_void_p(), Error.out()
+            status = library.soyokaze_server_serve(runtime.native.current(), self.native.current(), ctypes.byref(struct), array, count, ctypes.byref(out), ctypes.byref(error))
             if status != 0:
                 Callbacks.retire(token)
-            else:
-                Callbacks.track(token, library.soyokaze_server_handle_callbacks(out.value))
-            return status
+                Error.raise_for(status, error)
+            Callbacks.track(token, library.soyokaze_server_handle_callbacks(out.value))
+            return ServerHandle(out.value, runtime, callbacks, token)
 
         try:
-            status = await Handle.offload(serve, shared=(runtime.native, self.native))
+            return await Handle.offload(serve, shared=(runtime.native, self.native), abandon=ServerHandle.discard)
         except InvalidError:
             Callbacks.retire(token)
             raise
-        Error.raise_for(status, error)
-        return ServerHandle(out.value, runtime, callbacks, token)
 
-    async def run(self, handler, ports, workers=0, on_websocket=None):
+    async def run(self, handler: Union[Handler, Callable[[Request], Union[Response, Awaitable[Response]]]], ports: Sequence[Port], workers: int = 0) -> Cluster:
         """Runs the server across several threads, each with its own runtime.
 
         The multi-worker counterpart of :meth:`serve`; a ``workers`` of zero
@@ -480,28 +595,28 @@ class Server:
         the one event loop this was awaited from, as in :meth:`serve`.
         """
         loop = asyncio.get_running_loop()
-        callbacks = (self.request_callback(handler, loop), self.websocket_callback(on_websocket, loop))
+        handler = self.handler_of(handler)
+        callbacks = self.callbacks(handler, loop)
+        struct = self.struct(handler, callbacks)
         array, structs = Port.array(ports)
         count = len(ports)
 
         # As in serve: held until the workers can no longer call them.
         token = Callbacks.register((callbacks,))
 
-        out = ctypes.c_void_p()
-        error = Error.out()
-
-        def run() -> int:
-            status = library.soyokaze_server_run(self.native.current(), callbacks[0], callbacks[1], None, array, count, workers, ctypes.byref(out), ctypes.byref(error))
+        def run() -> Cluster:
+            # As in serve: wrapped on the worker, and closed by
+            # `Cluster.discard` when nobody is left to receive it.
+            out, error = ctypes.c_void_p(), Error.out()
+            status = library.soyokaze_server_run(self.native.current(), ctypes.byref(struct), array, count, workers, ctypes.byref(out), ctypes.byref(error))
             if status != 0:
                 Callbacks.retire(token)
-            else:
-                Callbacks.track(token, library.soyokaze_cluster_callbacks(out.value))
-            return status
+                Error.raise_for(status, error)
+            Callbacks.track(token, library.soyokaze_cluster_callbacks(out.value))
+            return Cluster(out.value, callbacks, token)
 
         try:
-            status = await Handle.offload(run, shared=(self.native,))
+            return await Handle.offload(run, shared=(self.native,), abandon=Cluster.discard)
         except InvalidError:
             Callbacks.retire(token)
             raise
-        Error.raise_for(status, error)
-        return Cluster(out.value, callbacks, token)

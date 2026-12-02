@@ -10,16 +10,16 @@ Sizes are in octets and timeouts in seconds. A timeout of zero waits forever.
 
 The defaults are meant to be safe for a public server. Raise a ceiling when an
 endpoint needs it (large uploads, long-lived streams) rather than turning it
-off. Every field is listed in the [API reference](https://docs.rs/soyokaze/latest/soyokaze/models/struct.Limits.html).
+off. Every field is listed in the [API reference](https://docs.rs/soyokaze/latest/soyokaze/types/struct.Limits.html).
 
 ## Messages
 
 | Field | Default | Meaning |
 |---|---|---|
 | `max_message_size` | 64 MiB | A whole received message |
-| `max_message_body_size` | 64 MiB | A received body, as it arrived |
+| `max_message_body_size` | 64 MiB | A received body, as it arrived; also the most an HTTP/1.0 request body of unknown length is read into memory to be measured before it is sent |
 | `max_decompressed_body_size` | 256 MiB | A received body once its content coding is undone |
-| `max_startline_size` | 8 KiB | The request or status line (HTTP/1) |
+| `max_start_line_size` | 8 KiB | The request or status line (HTTP/1) |
 | `max_headers_size` | 64 KiB | One header or trailer block |
 | `max_header_count` | 100 | Fields in one block |
 | `max_chunk_header_size` | 128 | One chunk-size line (HTTP/1) |
@@ -55,8 +55,8 @@ were never processed and are safe to retry.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `ws_max_fragments` | 4096 | Frames one message may arrive in |
-| `ws_linger_timeout` | 10 s | How long a close waits for the peer's answer |
+| `websocket_max_fragments` | 4096 | Frames one message may arrive in |
+| `websocket_linger_timeout` | 10 s | How long a close waits for the peer's answer |
 
 See [WebSocket](websocket.md#limits).
 
@@ -74,6 +74,7 @@ See [WebSocket](websocket.md#limits).
 |---|---|---|
 | `read_chunk_size` | 16 KiB | Room given to each read; reads start smaller and grow while they come back full |
 | `idle_capacity` | 64 KiB | Buffer size above which an idle connection gives memory back |
+| `stream_chunk_size` | 64 KiB | Largest piece a file or stream body is read and sent in, and so about the most of one a connection holds at once |
 | `inline_body_size` | 64 KiB | Body size up to which an HTTP/1 head and body go out as one write |
 | `output_high_water` | 64 KiB | Buffered HTTP/2 output at which a body write flushes |
 

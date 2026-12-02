@@ -1,0 +1,1023 @@
+//! The vocabulary every HTTP version shares.
+//!
+//! The traits a connection satisfies live in [`connection`]; what is here is the
+//! machinery the versions share to satisfy them: the [`Buffer`] between a
+//! transport and a parser, and the conversion between a [`Message`] and a
+//! field list, in [`Fields`]. HTTP/2
+//! and HTTP/3 both carry the start line as pseudo-headers, and both must
+//! enforce the same rules about them, so doing it once keeps the two from
+//! drifting apart.
+//!
+//! [`connection`]: crate::versions::connection
+
+use bytes::{Buf, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::codecs::fields::HeaderField;
+use crate::helpers::sync::Timeout;
+use crate::helpers::text::Text;
+use crate::codecs::{hpack, qpack};
+use crate::types::{Headers, Message, Method, URL, Version};
+
+pub use crate::errors::Error;
+
+impl From<hpack::Error> for Error {
+    fn from(err: hpack::Error) -> Self {
+        Self::Protocol(format!("hpack: {err}"))
+    }
+}
+
+impl From<qpack::Error> for Error {
+    fn from(err: qpack::Error) -> Self {
+        Self::Protocol(format!("qpack: {err}"))
+    }
+}
+
+/// A multiplicative hasher for stream identifiers.
+///
+/// Stream keys are small integers handed out in sequence, where a general
+/// purpose hash costs more than the lookup it protects.
+#[derive(Default)]
+pub struct StreamHasher(u64);
+
+impl std::hash::Hasher for StreamHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, octets: &[u8]) {
+        for octet in octets {
+            self.write_u64(*octet as u64 ^ self.0);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        let mixed = value.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ mixed >> 32;
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(value as u64);
+    }
+}
+
+/// A map keyed by stream, hashed with [`StreamHasher`].
+pub type StreamMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<StreamHasher>>;
+
+/// The read buffer sitting between a transport and a parser.
+///
+/// Holds whatever has arrived but not yet been consumed, which is what lets a
+/// parser ask for a line or a frame without caring how the octets were
+/// delivered. Each read is given room to grow: it starts at a
+/// [`Buffer::CHUNK_RAMP`]th of [`Buffer::chunk_size`] and doubles up to it as
+/// long as reads keep coming back full, so a small request costs a small read
+/// while a large body ramps up. How far it ramps is set by the caller, not
+/// fixed: [`Limits::read_chunk_size`] is what a connection passes in. It sizes
+/// a read rather than capping one — a read that finds spare room already
+/// there may return more.
+///
+/// It survives a protocol switch: an HTTP/1.1 connection that upgrades to
+/// WebSocket, or a plaintext connection sniffed for the HTTP/2 preface, hands
+/// its buffer to whatever takes over so the octets already read are not lost.
+///
+/// [`Limits::read_chunk_size`]: crate::types::Limits::read_chunk_size
+pub struct Buffer {
+    data: BytesMut,
+    chunk: usize,
+    chunk_size: usize,
+    eof: bool,
+}
+
+impl Buffer {
+    /// The room a read is given before a caller says otherwise.
+    pub const DEFAULT_CHUNK_SIZE: usize = 16 * 1024;
+    /// How much smaller the first read is than a fully ramped-up one.
+    pub const CHUNK_RAMP: usize = 8;
+    /// The most room one read is ever given.
+    ///
+    /// A read is sized rather than capped by this, so asking for more than the
+    /// machine could hand out is asking for an allocation it will refuse — and
+    /// a refused allocation ends the process rather than the read. Above this
+    /// the ask is taken as this.
+    pub const MAXIMUM_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+
+    /// Whether a buffer has grown past `idle_capacity` and since emptied out
+    /// enough to be worth rebuilding.
+    ///
+    /// One large message would otherwise leave every idle connection holding a
+    /// buffer sized for it, which across many connections is the difference
+    /// between idling at a few kilobytes and idling at megabytes. The threshold
+    /// is [`Limits::idle_capacity`].
+    ///
+    /// [`Limits::idle_capacity`]: crate::types::Limits::idle_capacity
+    pub fn oversized(capacity: usize, len: usize, idle_capacity: usize) -> bool {
+        capacity > idle_capacity && len <= idle_capacity / 2
+    }
+
+    /// Gives back the memory an outsized buffer is holding, if there is enough
+    /// to be worth it.
+    pub fn reclaim_bytes(buffer: &mut BytesMut, idle_capacity: usize) {
+        if Self::oversized(buffer.capacity(), buffer.len(), idle_capacity) {
+            let mut fresh = BytesMut::new();
+            fresh.extend_from_slice(buffer);
+            *buffer = fresh;
+        }
+    }
+
+    /// [`Buffer::reclaim_bytes`] for a plain octet buffer.
+    pub fn reclaim_octets(buffer: &mut Vec<u8>, idle_capacity: usize) {
+        if Self::oversized(buffer.capacity(), buffer.len(), idle_capacity) {
+            buffer.shrink_to(idle_capacity / 2);
+        }
+    }
+
+    /// An empty buffer reading [`Buffer::DEFAULT_CHUNK_SIZE`] at a time.
+    pub fn new() -> Self {
+        Self::with_chunk_size(Self::DEFAULT_CHUNK_SIZE)
+    }
+
+    /// An empty buffer whose reads are given room ramping up to `chunk_size`.
+    pub fn with_chunk_size(chunk_size: usize) -> Self {
+        let mut buffer = Self { data: BytesMut::new(), chunk: 0, chunk_size: 0, eof: false };
+        buffer.set_chunk_size(chunk_size);
+        buffer
+    }
+
+    /// How much room a fully ramped-up read is given.
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
+    /// Sets how much room a fully ramped-up read is given, and starts the ramp
+    /// over from a [`Buffer::CHUNK_RAMP`]th of it.
+    ///
+    /// A `chunk_size` of zero would ask for nothing at all, so one octet is the
+    /// floor, and [`Buffer::MAXIMUM_CHUNK_SIZE`] is the ceiling.
+    pub fn set_chunk_size(&mut self, chunk_size: usize) {
+        self.chunk_size = chunk_size.clamp(1, Self::MAXIMUM_CHUNK_SIZE);
+        self.chunk = (self.chunk_size / Self::CHUNK_RAMP).max(1);
+    }
+
+    /// How many octets are buffered but not yet consumed.
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Whether nothing is buffered right now.
+    ///
+    /// This says nothing about whether more will arrive; see [`Buffer::eof`].
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Whether the transport has reported end of file.
+    pub fn eof(&self) -> bool {
+        self.eof
+    }
+
+    /// The buffered octets.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The buffered octets, for a parser that takes from the front itself.
+    ///
+    /// A parser that splits a whole frame off the front — as
+    /// [`h2::Frame::parse`] and [`h3::Frame::parse`] do — cannot go through
+    /// [`Buffer::as_slice`] and [`Buffer::consume`] without working out the
+    /// length a second time.
+    ///
+    /// [`h2::Frame::parse`]: crate::versions::h2::Frame::parse
+    /// [`h3::Frame::parse`]: crate::versions::h3::Frame::parse
+    pub fn as_bytes_mut(&mut self) -> &mut BytesMut {
+        &mut self.data
+    }
+
+    /// Drops the first `count` octets, or all of them if fewer are buffered.
+    pub fn consume(&mut self, count: usize) {
+        self.data.advance(count.min(self.data.len()));
+    }
+
+    /// How much the buffer has allocated.
+    pub fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// Gives back memory the buffer no longer needs; see [`Buffer::reclaim_bytes`].
+    pub fn reclaim(&mut self, idle_capacity: usize) {
+        Self::reclaim_bytes(&mut self.data, idle_capacity);
+    }
+
+    /// Splits the first `count` octets off, or all of them if fewer are buffered.
+    pub fn take(&mut self, count: usize) -> BytesMut {
+        self.data.split_to(count.min(self.data.len()))
+    }
+
+    /// Reads once from the transport.
+    ///
+    /// Returns `false` at end of file, after which further calls return
+    /// `false` without touching the transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Timeout`] when nothing arrives in time, and
+    /// [`Error::IO`] when the transport fails.
+    pub async fn fill<T>(&mut self, transport: &mut T, timeout: f64) -> Result<bool, Error>
+    where
+        T: AsyncRead + Unpin,
+    {
+        if self.eof {
+            return Ok(false);
+        }
+
+        self.data.reserve(self.chunk);
+
+        let read = Timeout::within(timeout, transport.read_buf(&mut self.data)).await??;
+        if read == 0 {
+            self.eof = true;
+            return Ok(false);
+        }
+
+        if read >= self.chunk {
+            self.chunk = self.chunk.saturating_mul(2).min(self.chunk_size);
+        }
+
+        Ok(true)
+    }
+
+    /// Reads until at least `count` octets are buffered, and returns them.
+    ///
+    /// The octets stay buffered; consume them with [`Buffer::consume`] or
+    /// [`Buffer::take`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] when the transport ends before `count` octets
+    /// arrive, and otherwise as [`Buffer::fill`].
+    pub async fn require<T>(&mut self, transport: &mut T, count: usize, timeout: f64) -> Result<&[u8], Error>
+    where
+        T: AsyncRead + Unpin,
+    {
+        while self.data.len() < count && self.fill(transport, timeout).await? {}
+
+        if self.data.len() < count {
+            return Err(Error::Closed);
+        }
+
+        Ok(&self.data[..count])
+    }
+
+}
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The conversion between a [`Message`] and the field list HTTP/2 and HTTP/3
+/// frame.
+///
+/// Both versions carry the start line as pseudo-headers and both must enforce
+/// the same rules about them, so it is done once here rather than twice.
+pub struct Fields;
+
+impl Fields {
+    /// The pseudo-headers a request may carry.
+    pub const PSEUDO_REQUEST: &[&str] = &[":method", ":scheme", ":authority", ":path", ":protocol"];
+    /// The pseudo-headers a response may carry.
+    pub const PSEUDO_RESPONSE: &[&str] = &[":status"];
+
+    /// Fields that describe the HTTP/1.x connection rather than the message.
+    ///
+    /// These have no meaning above HTTP/1.1 and must not be framed there, since
+    /// a peer that honoured them could be talked into changing how the
+    /// connection itself is read.
+    pub const CONNECTION_SPECIFIC: &[&str] = &["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"];
+
+    /// Fields that must never appear in a trailer section, beside the
+    /// [`Fields::CONNECTION_SPECIFIC`] ones.
+    ///
+    /// RFC 9110 §6.5.1: "Many fields cannot be processed outside the header
+    /// section because their evaluation is necessary prior to receiving the
+    /// content, such as those that describe message framing, routing,
+    /// authentication, request modifiers, response controls, or content
+    /// format", and a sender must not generate one unless the field's
+    /// definition allows it in trailers. None of these does. By category:
+    ///
+    /// - framing: `content-length`, `trailer` (`transfer-encoding` is
+    ///   connection-specific);
+    /// - routing: `host`;
+    /// - request modifiers — controls (RFC 9110 §7.6.2, §10.1) and
+    ///   conditionals (§13): `expect`, `max-forwards`, `te`, `range`,
+    ///   `if-match`, `if-none-match`, `if-modified-since`,
+    ///   `if-unmodified-since`, `if-range`;
+    /// - authentication (RFC 9110 §11, RFC 6265): `authorization`,
+    ///   `proxy-authorization`, `www-authenticate`, `proxy-authenticate`,
+    ///   `cookie`, `set-cookie`;
+    /// - response controls (RFC 9110 §10.2, RFC 9111 §5): `age`,
+    ///   `cache-control`, `expires`, `location`, `retry-after`, `vary`;
+    /// - content format: `content-encoding`, `content-type`, `content-range`.
+    ///
+    /// A message carrying one is refused, on receipt as well as on sending,
+    /// rather than having the field dropped: see `.docs/security/messages.md`.
+    pub const FORBIDDEN_TRAILERS: &[&str] = &[
+        "content-length",
+        "trailer",
+        "host",
+        "expect",
+        "max-forwards",
+        "te",
+        "range",
+        "if-match",
+        "if-none-match",
+        "if-modified-since",
+        "if-unmodified-since",
+        "if-range",
+        "authorization",
+        "proxy-authorization",
+        "www-authenticate",
+        "proxy-authenticate",
+        "cookie",
+        "set-cookie",
+        "age",
+        "cache-control",
+        "expires",
+        "location",
+        "retry-after",
+        "vary",
+        "content-encoding",
+        "content-type",
+        "content-range",
+    ];
+
+    /// Whether a field name is a pseudo-header's.
+    ///
+    /// RFC 9113 §8.3 and RFC 9114 §4.3: a pseudo-header is exactly a name
+    /// beginning with a colon, and a colon may not appear in a token, so no
+    /// ordinary field can be taken for one.
+    pub fn pseudo(name: &str) -> bool {
+        matches!(name.as_bytes().first(), Some(b':'))
+    }
+
+    /// Whether a field name is one of [`Fields::CONNECTION_SPECIFIC`].
+    ///
+    /// The length and the first octet together name at most one candidate, so
+    /// an ordinary field is turned away without comparing anything. Every
+    /// field of every section framed or received goes through this.
+    pub fn connection_specific(name: &str) -> bool {
+        let Some(first) = name.as_bytes().first() else {
+            return false;
+        };
+
+        match (name.len(), first) {
+            (7, b'u') => name == "upgrade",
+            (10, b'c') => name == "connection",
+            (10, b'k') => name == "keep-alive",
+            (16, b'p') => name == "proxy-connection",
+            (17, b't') => name == "transfer-encoding",
+            _ => false,
+        }
+    }
+
+    /// Whether a field name may not appear in a trailer section.
+    ///
+    /// The [`Fields::FORBIDDEN_TRAILERS`] and the
+    /// [`Fields::CONNECTION_SPECIFIC`] ones alike, since neither belongs after
+    /// a body. `name` is compared as given, so it must already be lowercase,
+    /// as every received name is by the time this is asked.
+    ///
+    /// The list is searched rather than mirrored in a hand-written match: it
+    /// is asked only of trailer fields, which are few and rare, and one list
+    /// cannot drift from a copy of itself.
+    pub fn forbidden_trailer(name: &str) -> bool {
+        Self::connection_specific(name) || Self::FORBIDDEN_TRAILERS.contains(&name)
+    }
+
+    /// Checks one field of a section HTTP/2 or HTTP/3 delivered.
+    ///
+    /// RFC 9113 §8.2.1 and RFC 9114 §4.2: a name is a lowercase token and a
+    /// value carries no control octet and no surrounding whitespace. Both are
+    /// enforced here rather than left to whatever reads the section, because a
+    /// message framed over a binary version may be forwarded over HTTP/1.1,
+    /// where a CRLF in either would write a field of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] naming which of the two was broken.
+    pub fn check(field: &HeaderField) -> Result<(), Error> {
+        if !HeaderField::is_lowercase_name(&field.name) {
+            return Err(Error::Protocol(format!("field name {:?} is not a lowercase token", field.name)));
+        }
+
+        if !HeaderField::is_value(&field.value) {
+            return Err(Error::Protocol(format!("field value of {:?} is not a field value", field.name)));
+        }
+
+        Ok(())
+    }
+
+    /// Whether a `:scheme` value is a scheme at all.
+    ///
+    /// `scheme` of RFC 3986 §3.1: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+    /// RFC 9113 §8.3.1 and RFC 9114 §4.3.1 carry the target URI's scheme here,
+    /// and anything else would be rebuilt into a URI that means something the
+    /// peer did not send.
+    pub fn is_scheme(scheme: &str) -> bool {
+        let mut octets = scheme.bytes();
+
+        octets.next().is_some_and(|first| first.is_ascii_alphabetic())
+            && octets.all(|octet| octet.is_ascii_alphanumeric() || matches!(octet, b'+' | b'-' | b'.'))
+    }
+
+    /// Whether an `:authority` value is a host and an optional port.
+    ///
+    /// RFC 9113 §8.3.1 and RFC 9114 §4.3.1: the authority of an `http` or
+    /// `https` URI, which "MUST NOT include the deprecated userinfo
+    /// subcomponent". So this is RFC 3986 §3.2's `host [ ":" port ]` with no
+    /// `userinfo "@"` in front: an IP literal in brackets, or a non-empty
+    /// registered name or IPv4 address, then digits after a colon. Anything
+    /// carrying `@`, `/`, `?` or `#` is refused, since each of those makes the
+    /// authority read differently to a recipient that rebuilds a URI from it.
+    pub fn is_authority(authority: &str) -> bool {
+        let octets = authority.as_bytes();
+
+        let (host_ok, rest) = match octets.split_first() {
+            Some((b'[', inner)) => match inner.iter().position(|octet| *octet == b']') {
+                Some(close) => (Self::is_ip_literal(&inner[..close]), &inner[close + 1..]),
+                None => return false,
+            },
+            _ => {
+                let end = octets.iter().position(|octet| *octet == b':').unwrap_or(octets.len());
+                (end > 0 && Self::is_reg_name(&octets[..end]), &octets[end..])
+            }
+        };
+
+        let port_ok = match rest.split_first() {
+            None => true,
+            Some((b':', port)) => port.iter().all(u8::is_ascii_digit),
+            Some(_) => false,
+        };
+
+        host_ok && port_ok
+    }
+
+    /// Whether octets are a `reg-name` of RFC 3986 §3.2.2, which takes in an
+    /// IPv4 address as well: unreserved octets, sub-delimiters, and
+    /// percent-encodings.
+    pub fn is_reg_name(octets: &[u8]) -> bool {
+        let mut index = 0;
+
+        while let Some(octet) = octets.get(index) {
+            if *octet == b'%' {
+                let encoded = octets.get(index + 1..index + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
+                if !encoded {
+                    return false;
+                }
+                index += 3;
+                continue;
+            }
+
+            if !Self::unreserved_or_sub_delim(*octet) {
+                return false;
+            }
+            index += 1;
+        }
+
+        true
+    }
+
+    /// Whether octets are what RFC 3986 §3.2.2 and RFC 6874 put inside the
+    /// brackets of an `IP-literal`: an IPv6 address, possibly with a zone, or
+    /// an `IPvFuture`.
+    ///
+    /// The exact address grammar is not walked; what matters here is that no
+    /// delimiter that would end or redirect the authority can hide inside.
+    pub fn is_ip_literal(octets: &[u8]) -> bool {
+        !octets.is_empty() && octets.iter().all(|octet| *octet == b':' || *octet == b'%' || Self::unreserved_or_sub_delim(*octet))
+    }
+
+    /// `unreserved / sub-delims` of RFC 3986 §2.
+    pub fn unreserved_or_sub_delim(octet: u8) -> bool {
+        octet.is_ascii_alphanumeric()
+            || matches!(octet, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=')
+    }
+
+    /// Whether a `:path` value is one `method` may carry.
+    ///
+    /// RFC 9113 §8.3.1 and RFC 9114 §4.3.1: an `http` or `https` target's
+    /// path begins with `/`, and the one exception is the `*` an `OPTIONS`
+    /// request for the server as a whole carries. Forwarded over HTTP/1.1, a
+    /// path that began with anything else would become an absolute-form or
+    /// authority-form target, naming a different resource than the one this
+    /// end checked.
+    pub fn is_path(path: &str, method: Method) -> bool {
+        path.starts_with('/') || (path == "*" && method == Method::OPTIONS)
+    }
+
+    /// The length a message's `Content-Length` declares, if it declares one.
+    ///
+    /// The one rule every version reads the field by. RFC 9110 §8.6: the value
+    /// is `1*DIGIT`, but a field repeated across lines, or a comma-separated
+    /// list in one, may reach a recipient; it may take a list whose members
+    /// are all the same number as that number, and must otherwise treat the
+    /// message as an unrecoverable error. Identical members are accepted here,
+    /// in every version alike, so that a message one version accepts is not
+    /// refused by another after passing through a proxy; anything else —
+    /// members that differ, an empty member, one that is not a number or will
+    /// not fit in 64 bits — is refused, which RFC 9112 §6.3, RFC 9113 §8.1.1
+    /// and RFC 9114 §4.1.2 each make malformed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] for a member that is not a number, or for
+    /// members that disagree.
+    pub fn content_length(headers: &Headers) -> Result<Option<u64>, Error> {
+        let mut length: Option<u64> = None;
+
+        for member in headers.get_all("content-length").flat_map(|value| value.split(',')) {
+            let parsed = Self::content_length_value(member.trim_matches([' ', '\t']))?;
+
+            if length.is_some_and(|seen| seen != parsed) {
+                return Err(Error::Protocol("Content-Length values disagree".into()));
+            }
+            length = Some(parsed);
+        }
+
+        Ok(length)
+    }
+
+    /// Reads one `Content-Length` value.
+    ///
+    /// Only digits are accepted — no sign, no whitespace, no `+` — since
+    /// anything looser lets two intermediaries read one field as two different
+    /// lengths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the value is not a run of digits, or
+    /// does not fit in a `u64`.
+    pub fn content_length_value(value: &str) -> Result<u64, Error> {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Error::Protocol(format!("Content-Length {value:?} is not a number")));
+        }
+
+        value.parse().map_err(|_| Error::Protocol(format!("Content-Length {value:?} does not fit")))
+    }
+
+    /// Brings the length of a streamed body and the `Content-Length` of the
+    /// message it belongs to into agreement, before the field section goes
+    /// out, and returns the length the stream must be held to.
+    ///
+    /// `length` is the stream's own length, `None` when it has none or is
+    /// being coded. A stream that knows its length and goes out under no
+    /// `Content-Length` has one added, so the peer can tell how much is
+    /// coming. A stream that does not is held to the length the section
+    /// declares. A stream whose length differs from the declared one is
+    /// refused, since RFC 9113 §8.1.1 and RFC 9114 §4.1.2 make such a message
+    /// malformed and the peer would reset it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the two disagree, and otherwise as
+    /// [`Fields::content_length`].
+    pub fn measure(headers: &mut Headers, length: Option<u64>) -> Result<Option<u64>, Error> {
+        match (Self::content_length(headers)?, length) {
+            (Some(declared), Some(length)) if declared != length => {
+                Err(Error::Protocol(format!("Content-Length says {declared} octets but the body is {length}")))
+            }
+            (Some(declared), _) => Ok(Some(declared)),
+            (None, Some(length)) => {
+                headers.append_lowercase("content-length", length.to_string());
+                Ok(Some(length))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Turns a decoded trailer section into the [`Headers`] a message carries.
+    ///
+    /// The counterpart of [`Fields::into_message`] for the fields that follow
+    /// a body: the same octet rules apply, no pseudo-header may appear, and
+    /// nothing that frames or routes the message may either.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] as [`Fields::check`] does, when a
+    /// pseudo-header appears, and when the section carries a
+    /// [`Fields::forbidden_trailer`].
+    pub fn into_trailers(fields: Vec<HeaderField>) -> Result<Headers, Error> {
+        let mut present = 0u32;
+
+        for field in &fields {
+            Self::check_trailer(field)?;
+            present |= Headers::well_known(&field.name);
+        }
+
+        Ok(Headers::adopt(fields, present))
+    }
+
+    /// Checks one field of a trailer section, received or about to be sent.
+    ///
+    /// No pseudo-header (RFC 9113 §8.1, RFC 9114 §4.1), the octet rules of
+    /// [`Fields::check`], and no [`Fields::forbidden_trailer`]. A sender is
+    /// held to the same list a receiver is, since RFC 9110 §6.5.1 forbids
+    /// generating such a trailer in the first place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] naming the rule broken.
+    pub fn check_trailer(field: &HeaderField) -> Result<(), Error> {
+        if Self::pseudo(&field.name) {
+            return Err(Error::Protocol("trailer section carries a pseudo-header".into()));
+        }
+
+        Self::check(field)?;
+
+        if Self::forbidden_trailer(&field.name) {
+            return Err(Error::Protocol(format!("field {:?} cannot appear in a trailer section", field.name)));
+        }
+
+        Ok(())
+    }
+
+    /// A status code as the three digits `:status` carries.
+    ///
+    /// Codes outside three digits fall back to a plain decimal rendering; the
+    /// message will be rejected elsewhere, but formatting it must not panic.
+    pub fn status(status_code: u16) -> Text {
+        if !(100..1000).contains(&status_code) {
+            return Text::from_string(status_code.to_string());
+        }
+
+        let digits = [
+            b'0' + (status_code / 100) as u8,
+            b'0' + (status_code / 10 % 10) as u8,
+            b'0' + (status_code % 10) as u8,
+        ];
+
+        // SAFETY: three ASCII digits, since the status is in 100..1000.
+        unsafe { Text::from_verified_ascii(&digits) }
+    }
+
+    /// Turns a [`Message`] into the field list HTTP/2 and HTTP/3 frame.
+    ///
+    /// The start line becomes pseudo-headers, which lead the list as the format
+    /// requires. `Host` is dropped in favour of `:authority`, since the two say
+    /// the same thing and sending both invites disagreement. A `CONNECT` without
+    /// `:protocol` carries its authority as `:authority` and nothing else, because
+    /// it names a tunnel rather than a resource.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the message is neither a request nor a
+    /// response, or when it carries a [`Fields::CONNECTION_SPECIFIC`] field, which has no
+    /// meaning above HTTP/1.1.
+    pub fn of(message: &Message) -> Result<Vec<HeaderField>, Error> {
+        let mut fields = Vec::new();
+        Self::write(message, &mut fields)?;
+        Ok(fields)
+    }
+
+    /// [`Fields::of`], appending to a list the caller owns.
+    ///
+    /// A connection frames a message on every send, and the list is the same
+    /// shape every time; keeping one and refilling it is what stops each
+    /// message paying for a list of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fields::of`]. The list may hold a partial field list when this
+    /// fails.
+    pub fn write(message: &Message, fields: &mut Vec<HeaderField>) -> Result<(), Error> {
+        fields.reserve(Self::PSEUDO_REQUEST.len() + message.headers.len());
+
+        if let Some(method) = message.method {
+            let target = message.target.as_deref().unwrap_or("/");
+            let headers = &message.headers;
+
+            fields.push(HeaderField::new(":method", method.as_str()));
+
+            let protocol = headers.get(":protocol");
+            if method == Method::CONNECT && protocol.is_none() {
+                if !URL::is_authority(target) {
+                    return Err(Error::Protocol(format!("authority {target:?} is malformed")));
+                }
+
+                fields.push(HeaderField::new(":authority", target));
+            } else {
+                if !URL::is_target(target) {
+                    return Err(Error::Protocol(format!("request target {target:?} is malformed")));
+                }
+
+                fields.push(HeaderField::new(":scheme", if message.security.secure { "https" } else { "http" }));
+
+                if let Some(authority) = headers.get("host") {
+                    if !URL::is_authority(authority) {
+                        return Err(Error::Protocol(format!("authority {authority:?} is malformed")));
+                    }
+
+                    fields.push(HeaderField::new(":authority", authority));
+                }
+
+                fields.push(HeaderField::new(":path", target));
+
+                if let Some(protocol) = protocol {
+                    fields.push(HeaderField::new(":protocol", protocol));
+                }
+            }
+        } else if let Some(status_code) = message.status_code {
+            fields.push(HeaderField::new(":status", Self::status(status_code)));
+        } else {
+            return Err(Error::Protocol("message is neither a request nor a response".into()));
+        }
+
+        {
+            let headers = &message.headers;
+            for field in headers.fields() {
+                if Self::pseudo(&field.name) || field.name == "host" {
+                    continue;
+                }
+
+                Self::check(field)?;
+
+                if Self::connection_specific(&field.name) {
+                    return Err(Error::Protocol(format!("connection-specific field {:?} cannot be framed", field.name)));
+                }
+
+                fields.push(field.clone());
+            }
+        }
+
+        Ok(())
+    }
+
+    /// [`Fields::into_message`] over a borrowed field list.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fields::into_message`].
+    pub fn message(fields: &[HeaderField], version: Version) -> Result<Message, Error> {
+        let mut owned = Vec::with_capacity(HeaderField::section_hint(fields.len()));
+        owned.extend_from_slice(fields);
+        Self::into_message(owned, version)
+    }
+
+    /// Turns a decoded field list back into a [`Message`], enforcing the rules
+    /// HTTP/2 and HTTP/3 share.
+    ///
+    /// `:authority` is written back out as `Host`, so a handler sees one
+    /// authority field whatever version delivered it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the field list breaks any of the rules
+    /// both versions impose: a field name or value [`Fields::check`] refuses; a
+    /// [`Fields::CONNECTION_SPECIFIC`] field; a `TE` asking for anything but
+    /// trailers; a pseudo-header after a regular field, undefined, repeated, or
+    /// belonging to the other kind of message; a `:method` that is not
+    /// recognised; a `:status` that is not three digits; a `:scheme`,
+    /// `:path` or `:authority` that is malformed (see [`Fields::is_scheme`],
+    /// [`Fields::is_path`] and [`Fields::is_authority`]); neither `:method`
+    /// nor `:status`; a request without both a scheme and a non-empty path; a
+    /// `CONNECT` carrying more than an authority; or a `:protocol` on anything
+    /// but a `CONNECT`.
+    ///
+    /// Whether this end allowed extended `CONNECT` at all is a setting of the
+    /// connection, not something the section can say, so a version checks
+    /// that for itself.
+    pub fn into_message(fields: Vec<HeaderField>, version: Version) -> Result<Message, Error> {
+        // Seen-bits for each pseudo-header, so a repeat can be caught.
+        const PSEUDO_METHOD: u8 = 1 << 0;
+        const PSEUDO_STATUS: u8 = 1 << 1;
+        const PSEUDO_SCHEME: u8 = 1 << 2;
+        const PSEUDO_PATH: u8 = 1 << 3;
+        const PSEUDO_AUTHORITY: u8 = 1 << 4;
+        const PSEUDO_PROTOCOL: u8 = 1 << 5;
+
+        let mut message = Message::new(version);
+        let mut regular = false;
+
+        // Gathered as the section is walked, so that building the [`Headers`]
+        // costs nothing more: every field is looked at here anyway, and being
+        // lowercase is what `Fields::check` has just established.
+        let mut present = 0u32;
+        let mut seen = 0u8;
+        let mut authority: Option<Text> = None;
+        let mut path: Option<Text> = None;
+        let mut scheme: Option<Text> = None;
+
+        // The list is walked by reference and then becomes the field section
+        // as it stands: a decoded block already is what a section holds, so
+        // rebuilding one field at a time would copy every field to no end.
+        for field in &fields {
+            if !Self::pseudo(&field.name) {
+                Self::check(field)?;
+
+                if Self::connection_specific(&field.name) {
+                    return Err(Error::Protocol(format!("connection-specific field {:?} cannot be framed", field.name)));
+                }
+
+                if field.name == "te" && field.value != "trailers" {
+                    return Err(Error::Protocol("TE may only request trailers".into()));
+                }
+
+                present |= Headers::well_known(&field.name);
+                regular = true;
+                continue;
+            }
+
+            if regular {
+                return Err(Error::Protocol(format!("pseudo-header {:?} follows a regular field", field.name)));
+            }
+
+            // A pseudo-header's name is matched exhaustively below, so only its
+            // value is left to hold to the same octet rules a regular field's
+            // is held to.
+            if !HeaderField::is_value(&field.value) {
+                return Err(Error::Protocol(format!("pseudo-header {:?} carries a malformed value", field.name)));
+            }
+
+            let pseudo = match field.name.as_str() {
+                ":method" => PSEUDO_METHOD,
+                ":status" => PSEUDO_STATUS,
+                ":scheme" => PSEUDO_SCHEME,
+                ":path" => PSEUDO_PATH,
+                ":authority" => PSEUDO_AUTHORITY,
+                ":protocol" => PSEUDO_PROTOCOL,
+                name => return Err(Error::Protocol(format!("pseudo-header {name:?} is not defined"))),
+            };
+
+            if seen & pseudo != 0 {
+                return Err(Error::Protocol(format!("pseudo-header {:?} is repeated", field.name)));
+            }
+            seen |= pseudo;
+
+            match pseudo {
+                PSEUDO_METHOD => {
+                    let method = field.value.parse().map_err(|_| Error::Protocol(format!("method {:?} is not recognised", field.value)))?;
+                    message.method = Some(method);
+                }
+                PSEUDO_STATUS => {
+                    if field.value.len() != 3 || !field.value.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(Error::Protocol(format!("status {:?} is not three digits", field.value)));
+                    }
+                    let status_code = field.value.parse().map_err(|_| Error::Protocol(format!("status {:?} is not three digits", field.value)))?;
+                    message.status_code = Some(status_code);
+                }
+                PSEUDO_SCHEME => {
+                    if !Self::is_scheme(&field.value) {
+                        return Err(Error::Protocol(format!("scheme {:?} is malformed", field.value)));
+                    }
+                    message.security.secure = field.value == "https";
+                    scheme = Some(field.value.clone());
+                }
+                PSEUDO_AUTHORITY => {
+                    if !Self::is_authority(&field.value) {
+                        return Err(Error::Protocol(format!("authority {:?} is malformed", field.value)));
+                    }
+                    authority = Some(field.value.clone());
+                }
+                PSEUDO_PATH => {
+                    // A path carrying a space or a CRLF would write a second
+                    // request line if this message were forwarded over
+                    // HTTP/1.1, so it is refused here rather than there.
+                    if !URL::is_target(&field.value) {
+                        return Err(Error::Protocol(format!("path {:?} is malformed", field.value)));
+                    }
+                    path = Some(field.value.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let stray = if message.method.is_some() {
+            (seen & PSEUDO_STATUS != 0).then_some(":status")
+        } else {
+            [
+                (PSEUDO_METHOD, ":method"),
+                (PSEUDO_SCHEME, ":scheme"),
+                (PSEUDO_PATH, ":path"),
+                (PSEUDO_AUTHORITY, ":authority"),
+                (PSEUDO_PROTOCOL, ":protocol"),
+            ]
+            .into_iter()
+            .find_map(|(bit, name)| (seen & bit != 0).then_some(name))
+        };
+
+        if let Some(name) = stray {
+            return Err(Error::Protocol(format!("pseudo-header {name:?} does not belong to this message")));
+        }
+
+        if message.method.is_none() && message.status_code.is_none() {
+            return Err(Error::Protocol("message has neither :method nor :status".into()));
+        }
+
+        let mut headers = Headers::adopt(fields, present);
+
+        if let Some(method) = message.method {
+            // RFC 8441 §4 and RFC 9220 §3: `:protocol` turns a CONNECT into an
+            // extended one, and means nothing on any other method.
+            if seen & PSEUDO_PROTOCOL != 0 && method != Method::CONNECT {
+                return Err(Error::Protocol(format!("pseudo-header \":protocol\" rides on {} rather than CONNECT", method.as_str())));
+            }
+
+            if method == Method::CONNECT && seen & PSEUDO_PROTOCOL == 0 {
+                message.target = authority.clone();
+                if message.target.is_none() || seen & (PSEUDO_SCHEME | PSEUDO_PATH) != 0 {
+                    return Err(Error::Protocol("CONNECT carries an authority and nothing else".into()));
+                }
+            } else {
+                let path = path.unwrap_or_default();
+                if path.is_empty() || seen & PSEUDO_SCHEME == 0 {
+                    return Err(Error::Protocol("request needs both a scheme and a non-empty path".into()));
+                }
+                if !Self::is_path(&path, method) {
+                    return Err(Error::Protocol(format!("path {path:?} is not one {} may carry", method.as_str())));
+                }
+                message.target = Some(path);
+            }
+
+            Self::check_host(scheme.as_deref(), authority.as_deref(), &headers)?;
+
+            if let Some(authority) = authority {
+                headers.set("host", authority);
+            }
+        }
+
+        message.headers = headers;
+        Ok(message)
+    }
+
+    /// Holds a request's `Host` field to its `:authority` pseudo-header.
+    ///
+    /// RFC 9113 §8.3.1 and RFC 9114 §4.3.1: a request whose `:scheme` has a
+    /// mandatory authority component — `http` and `https` among them — must
+    /// carry `:authority` or `Host`; where both are present they must name the
+    /// same authority, and RFC 9113 has a server treat one that does not as
+    /// malformed. Otherwise the `Host` would be quietly replaced, and a
+    /// proxy or access check that read one of the two would act on a
+    /// different authority than the one the request is served for. More than
+    /// one `Host` is refused as RFC 9112 §3.2 refuses it, since there is no
+    /// telling which one the sender meant; so is a `Host` that is not an
+    /// authority at all, such as an empty one, which RFC 9114 §4.3.1 forbids.
+    ///
+    /// The two are compared as RFC 3986 §6.2.2.1 and §6.2.3 normalise an
+    /// authority: the host without regard to case, and a port that is empty
+    /// or the scheme's default the same as no port.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] for any of the above.
+    pub fn check_host(scheme: Option<&str>, authority: Option<&str>, headers: &Headers) -> Result<(), Error> {
+        let mut hosts = headers.get_all("host");
+        let host = hosts.next();
+
+        if hosts.next().is_some() {
+            return Err(Error::Protocol("Host is repeated".into()));
+        }
+
+        if let Some(host) = host
+            && !Self::is_authority(host)
+        {
+            return Err(Error::Protocol(format!("Host {host:?} is not an authority")));
+        }
+
+        match (authority, host) {
+            (Some(authority), Some(host)) if !Self::same_authority(scheme, authority, host) => {
+                Err(Error::Protocol(format!("Host {host:?} differs from :authority {authority:?}")))
+            }
+            (None, None) if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) => {
+                Err(Error::Protocol("request carries neither :authority nor Host".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether two authorities name the same host and port under `scheme`,
+    /// normalised as RFC 3986 §6.2.2.1 and §6.2.3 describe; see
+    /// [`Fields::check_host`].
+    pub fn same_authority(scheme: Option<&str>, left: &str, right: &str) -> bool {
+        let default = match scheme {
+            Some(scheme) if scheme.eq_ignore_ascii_case("http") => Some("80"),
+            Some(scheme) if scheme.eq_ignore_ascii_case("https") => Some("443"),
+            _ => None,
+        };
+
+        let normalise = |authority: &str| -> (String, Option<String>) {
+            // The port follows the last colon outside an IPv6 literal's brackets.
+            let split = match authority.rfind(':') {
+                Some(colon) if !authority[colon..].contains(']') => Some(colon),
+                _ => None,
+            };
+            let (host, port) = match split {
+                Some(colon) => (&authority[..colon], Some(&authority[colon + 1..])),
+                None => (authority, None),
+            };
+            let port = port.filter(|port| !port.is_empty() && Some(*port) != default);
+            (host.to_ascii_lowercase(), port.map(str::to_owned))
+        };
+
+        normalise(left) == normalise(right)
+    }
+}

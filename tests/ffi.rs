@@ -14,38 +14,39 @@ use std::ffi::c_void;
 use std::ptr;
 
 use soyokaze::ffi::api::client::{
-    soyokaze_client_fetch, soyokaze_client_free, soyokaze_client_get, soyokaze_client_new, ClientConfig,
+    soyokaze_client_free, soyokaze_client_send, soyokaze_client_get, soyokaze_client_new, ClientConfig,
 };
-use soyokaze::ffi::models::soyokaze_limits_default;
+use soyokaze::ffi::types::soyokaze_limits_default;
 use soyokaze::ffi::errors::{
     soyokaze_error_free, soyokaze_error_message, soyokaze_error_status, soyokaze_status_message, ErrorHandle, Status,
 };
-use soyokaze::ffi::models::{
+use soyokaze::ffi::types::{
     soyokaze_message_append_header, soyokaze_message_body, soyokaze_message_body_len, soyokaze_message_free,
     soyokaze_message_header, soyokaze_message_header_count, soyokaze_message_header_name, soyokaze_message_header_value,
-    soyokaze_message_insert_header, soyokaze_message_is_request, soyokaze_message_is_response, soyokaze_message_method,
+    soyokaze_message_set_header, soyokaze_message_is_request, soyokaze_message_is_response, soyokaze_message_method,
     soyokaze_message_remove_header, soyokaze_message_request, soyokaze_message_response, soyokaze_message_set_body_data,
     soyokaze_message_set_body_file, soyokaze_message_set_body_text, soyokaze_message_status_code, soyokaze_message_target,
-    soyokaze_message_accepted, soyokaze_message_client, soyokaze_message_compress, soyokaze_message_compressed,
+    soyokaze_message_accepted, soyokaze_message_client, soyokaze_message_compress, soyokaze_message_is_compressed,
     soyokaze_message_compression, soyokaze_message_body_inline, soyokaze_message_decompress,
     soyokaze_message_set_compression, soyokaze_message_version, soyokaze_url_authority, soyokaze_url_free, soyokaze_url_host, soyokaze_url_parse,
-    soyokaze_url_port, soyokaze_url_scheme, soyokaze_url_secure, soyokaze_url_target, Port, PortKind,
+    soyokaze_url_port, soyokaze_url_scheme, soyokaze_url_is_secure, soyokaze_url_target, Port, PortKind,
 };
 use soyokaze::ffi::api::server::{
     soyokaze_server_free, soyokaze_server_handle_close, soyokaze_server_handle_port, soyokaze_server_new,
     soyokaze_server_serve,
 };
-use soyokaze::ffi::responses::soyokaze_response_with_body;
+use soyokaze::ffi::responses::soyokaze_response_new;
+use soyokaze::ffi::api::server::HandlerCallbacks;
 use soyokaze::ffi::tls::{soyokaze_tls_config_default, TLSConfig};
 use soyokaze::ffi::{
     soyokaze_buffer_free, soyokaze_runtime_free, soyokaze_runtime_new, soyokaze_version, Buffer, Runtime, Slice,
 };
-use soyokaze::ffi::helpers::compression::{
+use soyokaze::ffi::codecs::compression::{
     soyokaze_compression_accepted_field, soyokaze_compression_coding, soyokaze_compression_count,
     soyokaze_compression_decode, soyokaze_compression_encode, soyokaze_compression_name, soyokaze_compression_parse,
 };
-use soyokaze::helpers::compression::Compression;
-use soyokaze::models::{Message, Method, Version};
+use soyokaze::codecs::compression::Compression;
+use soyokaze::types::{Message, Method, Version};
 
 /// The pointer and length a call takes text as.
 fn text(value: &str) -> (*const u8, usize) {
@@ -110,7 +111,7 @@ fn a_null_error_reads_as_invalid_rather_than_faulting() {
 #[test]
 fn a_stream_failure_carries_the_stream_it_names_and_the_code_to_reset_it_by() {
     use soyokaze::ffi::errors::{soyokaze_error_code, soyokaze_error_stream_id, ErrorHandle};
-    use soyokaze::models::StreamID;
+    use soyokaze::types::StreamID;
 
     let failure = soyokaze::Error::stream(StreamID(9), 0x0105, "the peer sent a pseudo-header twice");
 
@@ -170,7 +171,7 @@ fn a_url_is_taken_apart_into_the_pieces_a_request_needs() {
     assert_eq!(read(unsafe { soyokaze_url_host(url) }), Some(&b"example.test"[..]));
     assert_eq!(read(unsafe { soyokaze_url_target(url) }), Some(&b"/a/b?q=1"[..]));
     assert_eq!(unsafe { soyokaze_url_port(url) }, 8443);
-    assert!(unsafe { soyokaze_url_secure(url) });
+    assert!(unsafe { soyokaze_url_is_secure(url) });
     assert_eq!(take(unsafe { soyokaze_url_authority(url) }), b"example.test:8443");
 
     unsafe { soyokaze_url_free(url) };
@@ -216,7 +217,7 @@ fn a_null_url_reads_as_absent_throughout() {
     assert!(unsafe { soyokaze_url_host(ptr::null()) }.is_absent());
     assert!(unsafe { soyokaze_url_target(ptr::null()) }.is_absent());
     assert_eq!(unsafe { soyokaze_url_port(ptr::null()) }, 0);
-    assert!(!unsafe { soyokaze_url_secure(ptr::null()) });
+    assert!(!unsafe { soyokaze_url_is_secure(ptr::null()) });
     assert!(take(unsafe { soyokaze_url_authority(ptr::null()) }).is_empty());
     unsafe { soyokaze_url_free(ptr::null_mut()) };
 }
@@ -266,7 +267,7 @@ fn appending_keeps_every_field_and_inserting_keeps_one() {
     assert_eq!(read(unsafe { soyokaze_message_header(response, name, name_len) }), Some(&b"a=1"[..]));
 
     let (replacement, replacement_len) = text("c=3");
-    assert!(unsafe { soyokaze_message_insert_header(response, name, name_len, replacement, replacement_len) });
+    assert!(unsafe { soyokaze_message_set_header(response, name, name_len, replacement, replacement_len) });
     assert_eq!(unsafe { soyokaze_message_header_count(response) }, 1, "inserting must drop what was there");
     assert_eq!(read(unsafe { soyokaze_message_header(response, name, name_len) }), Some(&b"c=3"[..]));
 
@@ -331,7 +332,7 @@ fn a_null_message_is_refused_rather_than_dereferenced() {
     let (value, value_len) = text("y");
 
     assert!(!unsafe { soyokaze_message_append_header(ptr::null_mut(), name, name_len, value, value_len) });
-    assert!(!unsafe { soyokaze_message_insert_header(ptr::null_mut(), name, name_len, value, value_len) });
+    assert!(!unsafe { soyokaze_message_set_header(ptr::null_mut(), name, name_len, value, value_len) });
     assert!(!unsafe { soyokaze_message_remove_header(ptr::null_mut(), name, name_len) });
     assert!(!unsafe { soyokaze_message_set_body_data(ptr::null_mut(), value, value_len) });
     assert_eq!(unsafe { soyokaze_message_header_count(ptr::null()) }, 0);
@@ -482,16 +483,26 @@ extern "C" fn echo(context: *mut c_void, request: *mut Message) -> *mut Message 
     let seen = unsafe { &*(context as *const std::sync::atomic::AtomicUsize) };
     seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-    let version = unsafe { soyokaze_message_version(request) };
     let target = read(unsafe { soyokaze_message_target(request) }).unwrap_or_default().to_vec();
     unsafe { soyokaze_message_free(request) };
 
-    let response = unsafe { soyokaze_response_with_body(200, version as i32, target.as_ptr(), target.len()) };
+    let response = unsafe { soyokaze_response_new(200, target.as_ptr(), target.len()) };
     let (name, name_len) = text("x-answered-by");
     let (value, value_len) = text("callback");
     unsafe { soyokaze_message_append_header(response, name, name_len, value, value_len) };
 
     response
+}
+
+/// The handler a test serves: `on_request`, with WebSockets accepted and
+/// run by `on_websocket` when one is given.
+fn handler(on_request: soyokaze::ffi::api::server::OnRequest, on_websocket: Option<soyokaze::ffi::api::server::OnWebSocket>, context: *mut c_void) -> HandlerCallbacks {
+    HandlerCallbacks { context, on_request: Some(on_request), accept_websocket: on_websocket.map(|_| accept_every as soyokaze::ffi::api::server::AcceptWebSocket), on_websocket }
+}
+
+/// Accepts every WebSocket upgrade.
+extern "C" fn accept_every(_context: *mut c_void, _request: *const Message) -> bool {
+    true
 }
 
 /// Answers nothing, which the library turns into a bare `500`.
@@ -510,7 +521,7 @@ fn serve(runtime: *mut Runtime, handler: soyokaze::ffi::api::server::OnRequest, 
     let mut handle = ptr::null_mut();
     let mut error: *mut ErrorHandle = ptr::null_mut();
 
-    let status = unsafe { soyokaze_server_serve(runtime, server, Some(handler), None, context, &port, 1, &mut handle, &mut error) };
+    let status = unsafe { soyokaze_server_serve(runtime, server, &self::handler(handler, None, context), &port, 1, &mut handle, &mut error) };
     assert_eq!(status, Status::Ok, "the server did not bind");
     assert!(!handle.is_null());
 
@@ -537,7 +548,7 @@ fn a_request_crosses_to_the_callback_and_its_answer_crosses_back() {
 
     let mut response = ptr::null_mut();
     let mut error: *mut ErrorHandle = ptr::null_mut();
-    let status = unsafe { soyokaze_client_fetch(runtime, client, Method::GET as i32, url_data, url_len, request, &mut response, &mut error) };
+    let status = unsafe { soyokaze_client_send(runtime, client, request, &mut response, &mut error) };
 
     assert_eq!(status, Status::Ok, "the exchange failed");
     assert!(!response.is_null());
@@ -553,7 +564,7 @@ fn a_request_crosses_to_the_callback_and_its_answer_crosses_back() {
 
     unsafe { soyokaze_message_free(response) };
     unsafe { soyokaze_client_free(client) };
-    unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) };
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) }, Status::Ok);
     unsafe { soyokaze_server_free(server) };
     unsafe { soyokaze_runtime_free(runtime) };
 }
@@ -575,7 +586,7 @@ fn a_callback_that_answers_nothing_yields_a_bare_failure() {
 
     unsafe { soyokaze_message_free(response) };
     unsafe { soyokaze_client_free(client) };
-    unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) };
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) }, Status::Ok);
     unsafe { soyokaze_server_free(server) };
     unsafe { soyokaze_runtime_free(runtime) };
 }
@@ -609,7 +620,7 @@ fn several_requests_go_over_one_server_in_turn() {
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 4);
 
     unsafe { soyokaze_client_free(client) };
-    unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) };
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) }, Status::Ok);
     unsafe { soyokaze_server_free(server) };
     unsafe { soyokaze_runtime_free(runtime) };
 }
@@ -622,7 +633,7 @@ fn a_port_that_names_nothing_usable_is_refused() {
     let port = Port { kind: PortKind::UDS as i32, number: 0, path: ptr::null(), path_len: 0 };
     let mut handle = ptr::null_mut();
 
-    let status = unsafe { soyokaze_server_serve(runtime, server, Some(echo), None, ptr::null_mut(), &port, 1, &mut handle, ptr::null_mut()) };
+    let status = unsafe { soyokaze_server_serve(runtime, server, &handler(echo, None, ptr::null_mut()), &port, 1, &mut handle, ptr::null_mut()) };
 
     assert_eq!(status, Status::Invalid, "a Unix port with no path names nothing");
     assert!(handle.is_null());
@@ -632,9 +643,9 @@ fn a_port_that_names_nothing_usable_is_refused() {
 }
 
 #[test]
-fn closing_a_null_handle_does_nothing() {
+fn closing_a_null_handle_is_refused() {
     let runtime = soyokaze_runtime_new(1);
-    unsafe { soyokaze_server_handle_close(runtime, ptr::null_mut(), 0.0) };
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, ptr::null_mut(), 0.0) }, Status::Invalid);
     assert_eq!(unsafe { soyokaze_server_handle_port(ptr::null()) }, 0);
     unsafe { soyokaze_server_free(ptr::null_mut()) };
     unsafe { soyokaze_runtime_free(runtime) };
@@ -648,15 +659,15 @@ fn the_default_limits_cross_field_for_field() {
     assert_eq!(limits.max_message_size, reference.max_message_size);
     assert_eq!(limits.max_header_count, reference.max_header_count);
     assert_eq!(limits.read_timeout, reference.read_timeout);
-    assert_eq!(limits.ws_max_fragments, reference.ws_max_fragments);
+    assert_eq!(limits.websocket_max_fragments, reference.websocket_max_fragments);
     assert_eq!(limits.max_hsts_entries, reference.max_hsts_entries);
     assert_eq!(limits.parse(), reference, "the round trip through C loses nothing");
 }
 
 #[test]
 fn trailers_mirror_headers_on_a_message() {
-    use soyokaze::ffi::models::{
-        soyokaze_message_append_trailer, soyokaze_message_insert_trailer, soyokaze_message_remove_trailer,
+    use soyokaze::ffi::types::{
+        soyokaze_message_append_trailer, soyokaze_message_set_trailer, soyokaze_message_remove_trailer,
         soyokaze_message_trailer, soyokaze_message_trailer_count, soyokaze_message_trailer_name,
         soyokaze_message_trailer_value,
     };
@@ -675,7 +686,7 @@ fn trailers_mirror_headers_on_a_message() {
     assert_eq!(read(unsafe { soyokaze_message_trailer_value(message, 1) }), Some(&b"def"[..]));
 
     let (replacement, replacement_len) = text("ghi");
-    assert!(unsafe { soyokaze_message_insert_trailer(message, name, name_len, replacement, replacement_len) });
+    assert!(unsafe { soyokaze_message_set_trailer(message, name, name_len, replacement, replacement_len) });
     assert_eq!(unsafe { soyokaze_message_trailer_count(message) }, 1, "inserting must drop what was there");
 
     assert!(unsafe { soyokaze_message_remove_trailer(message, name, name_len) });
@@ -686,7 +697,7 @@ fn trailers_mirror_headers_on_a_message() {
 
 #[test]
 fn the_connection_facts_read_as_absent_until_a_connection_sets_them() {
-    use soyokaze::ffi::models::{
+    use soyokaze::ffi::types::{
         soyokaze_message_connection_id, soyokaze_message_early_data, soyokaze_message_quic,
         soyokaze_message_quic_version, soyokaze_message_set_secure, soyokaze_message_set_stream_id,
         soyokaze_message_stream_id, soyokaze_message_tls, soyokaze_message_tls_cipher, soyokaze_message_tls_group,
@@ -711,14 +722,14 @@ fn the_connection_facts_read_as_absent_until_a_connection_sets_them() {
     assert_eq!(unsafe { soyokaze_message_stream_id(message) }, -1);
 
     assert!(unsafe { soyokaze_message_set_secure(message, true) });
-    assert!(unsafe { soyokaze::ffi::models::soyokaze_message_secure(message) });
+    assert!(unsafe { soyokaze::ffi::types::soyokaze_message_secure(message) });
 
     unsafe { soyokaze_message_free(message) };
 }
 
 #[test]
 fn the_connection_facts_cross_as_the_wire_codes_the_handshake_settled() {
-    use soyokaze::ffi::models::{
+    use soyokaze::ffi::types::{
         soyokaze_message_early_data, soyokaze_message_quic, soyokaze_message_quic_version, soyokaze_message_secure,
         soyokaze_message_tls, soyokaze_message_tls_cipher, soyokaze_message_tls_group, soyokaze_message_tls_version,
     };
@@ -765,8 +776,208 @@ fn the_connection_facts_cross_as_the_wire_codes_the_handshake_settled() {
 }
 
 #[test]
+fn closing_without_a_runtime_is_refused_and_leaves_the_handle_with_the_caller() {
+    let runtime = soyokaze_runtime_new(1);
+    let server = unsafe { soyokaze_server_new(ptr::null()) };
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let context = &seen as *const _ as *mut c_void;
+
+    let port = Port { kind: PortKind::TCP as i32, number: 0, path: ptr::null(), path_len: 0 };
+    let mut handle = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_server_serve(runtime, server, &handler(echo, None, context), &port, 1, &mut handle, ptr::null_mut()) }, Status::Ok);
+    let bound = unsafe { soyokaze_server_handle_port(handle) };
+
+    // Without a runtime nothing can stop the server, so the handle must not
+    // be freed: it is still the only way to reach it.
+    assert_eq!(unsafe { soyokaze_server_handle_close(ptr::null(), handle, 0.0) }, Status::Invalid);
+    assert_eq!(unsafe { soyokaze_server_handle_port(handle) }, bound, "the refused handle is still the caller's to use");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", bound)).is_ok(), "the server is still listening");
+
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) }, Status::Ok);
+    unsafe { soyokaze_server_free(server) };
+    unsafe { soyokaze_runtime_free(runtime) };
+}
+
+#[test]
+fn binding_or_sharing_a_socket_with_nowhere_to_put_it_is_refused() {
+    use soyokaze::ffi::api::server::{soyokaze_raw_socket_free, soyokaze_raw_socket_share, soyokaze_server_open};
+
+    let server = unsafe { soyokaze_server_new(ptr::null()) };
+    let port = Port { kind: PortKind::TCP as i32, number: 0, path: ptr::null(), path_len: 0 };
+
+    let mut error: *mut ErrorHandle = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_server_open(server, &port, ptr::null_mut(), &mut error) }, Status::Invalid);
+    assert_eq!(unsafe { soyokaze_error_status(error) }, Status::Invalid);
+    unsafe { soyokaze_error_free(error) };
+
+    let mut socket = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_server_open(server, &port, &mut socket, ptr::null_mut()) }, Status::Ok);
+    assert!(!socket.is_null());
+    assert_eq!(unsafe { soyokaze_raw_socket_share(socket, ptr::null_mut(), ptr::null_mut()) }, Status::Invalid);
+
+    let mut shared = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_raw_socket_share(socket, &mut shared, ptr::null_mut()) }, Status::Ok);
+    assert!(!shared.is_null());
+
+    unsafe { soyokaze_raw_socket_free(shared) };
+    unsafe { soyokaze_raw_socket_free(socket) };
+    unsafe { soyokaze_server_free(server) };
+}
+
+#[test]
+fn materialize_takes_the_runtime_first_and_reads_a_file_body_into_memory() {
+    use soyokaze::ffi::types::soyokaze_message_materialize;
+
+    let runtime = soyokaze_runtime_new(1);
+    let message = soyokaze_message_response(200, Version::V1_1 as i32);
+    let (path, path_len) = text("tests/ffi.rs");
+    assert!(unsafe { soyokaze_message_set_body_file(message, path, path_len) });
+    assert_eq!(unsafe { soyokaze_message_body_len(message) }, -1);
+
+    assert_eq!(unsafe { soyokaze_message_materialize(runtime, message, ptr::null_mut()) }, Status::Ok);
+    assert_eq!(unsafe { soyokaze_message_body_len(message) }, std::fs::metadata("tests/ffi.rs").unwrap().len() as i64);
+    assert_eq!(unsafe { soyokaze_message_materialize(ptr::null(), message, ptr::null_mut()) }, Status::Invalid);
+
+    unsafe { soyokaze_message_free(message) };
+    unsafe { soyokaze_runtime_free(runtime) };
+}
+
+#[test]
+fn a_body_arriving_from_a_peer_is_read_a_piece_at_a_time_and_ends_with_its_trailers() {
+    use soyokaze::body::{BodyFeed, BodySignal};
+    use soyokaze::ffi::types::soyokaze_message_next_body_piece;
+    use soyokaze::types::{Body, BodyStream, Headers, Message, StreamID};
+
+    let runtime = soyokaze_runtime_new(1);
+
+    let (feed, incoming) = BodyFeed::channel(StreamID(1), BodySignal::new(), None);
+    let mut response = Message::response(200, soyokaze::types::Version::V2_0);
+    response.body = Some(Body::Stream(BodyStream::incoming(incoming)));
+    let message: *mut Message = Box::into_raw(Box::new(response));
+
+    feed.push(bytes::Bytes::from_static(b"first"));
+    let producer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        feed.push(bytes::Bytes::from_static(b"second"));
+        feed.finish(Some(Headers::from([("x-checksum", "done")])));
+    });
+
+    let mut pieces = Vec::new();
+    loop {
+        let mut out = Buffer::EMPTY;
+        let mut ended = false;
+        assert_eq!(unsafe { soyokaze_message_next_body_piece(runtime, message, &mut out, &mut ended, ptr::null_mut()) }, Status::Ok);
+
+        if ended {
+            assert_eq!(out.len, 0, "the end carries no octets");
+            break;
+        }
+
+        pieces.push(unsafe { std::slice::from_raw_parts(out.data, out.len) }.to_vec());
+        unsafe { soyokaze_buffer_free(out) };
+    }
+
+    producer.join().expect("the producer panicked");
+    assert_eq!(pieces, vec![b"first".to_vec(), b"second".to_vec()], "every piece, in order, as it arrived");
+
+    let trailers = unsafe { &*message }.trailers.clone();
+    assert_eq!(trailers.as_ref().and_then(|trailers| trailers.get("x-checksum")), Some("done"), "the trailer section comes with the end");
+
+    let mut out = Buffer::EMPTY;
+    let mut ended = false;
+    assert_eq!(unsafe { soyokaze_message_next_body_piece(ptr::null(), message, &mut out, &mut ended, ptr::null_mut()) }, Status::Invalid);
+
+    unsafe { soyokaze_message_free(message) };
+    unsafe { soyokaze_runtime_free(runtime) };
+}
+
+#[test]
+fn an_owned_handle_is_freed_exactly_once_whether_or_not_it_is_handed_over() {
+    use soyokaze::ffi::Owned;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    struct Counted;
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Dropped without being handed over — as a closure a shutting-down
+    // runtime never ran drops what it carried — it is freed.
+    drop(Owned::new(Counted));
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+
+    // Handed over, it is not freed until the receiver frees it.
+    let handle = Owned::new(Counted).into_raw();
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+    unsafe { Owned::free(handle) };
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 2);
+
+    // Taken back out, the value is the caller's, and dropping it is the one
+    // free.
+    let taken = unsafe { Owned::from_raw(Owned::new(Counted).into_raw()) }.take();
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 2);
+    drop(taken);
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 3);
+
+    assert!(unsafe { Owned::<Counted>::from_raw(ptr::null_mut()) }.take().is_none());
+    unsafe { Owned::<Counted>::free(ptr::null_mut()) };
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 3);
+}
+
+/// Asserts that a `#[repr(C)]` struct has the size, alignment and field
+/// offsets its `include/soyokaze.h` declaration has on a 64-bit target.
+///
+/// `tests/ffi.c` asserts the same numbers of the header's own declarations,
+/// so between them the two sides are held to one layout: a field added,
+/// moved, widened or renamed on one side alone fails one of the two.
+macro_rules! layout {
+    ($type:ty, $size:expr, $align:expr, { $($field:ident: $offset:expr),* $(,)? }) => {
+        assert_eq!(std::mem::size_of::<$type>(), $size, concat!("the size of ", stringify!($type)));
+        assert_eq!(std::mem::align_of::<$type>(), $align, concat!("the alignment of ", stringify!($type)));
+        $(assert_eq!(std::mem::offset_of!($type, $field), $offset, concat!("the offset of ", stringify!($type), ".", stringify!($field)));)*
+    };
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
+    layout!(soyokaze::ffi::Slice, 16, 8, { data: 0, len: 8 });
+    layout!(soyokaze::ffi::Buffer, 24, 8, { data: 0, len: 8, capacity: 16 });
+    layout!(soyokaze::ffi::types::Port, 24, 8, { kind: 0, number: 4, path: 8, path_len: 16 });
+    layout!(soyokaze::ffi::types::Limits, 256, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, read_chunk_size: 48, stream_chunk_size: 56, idle_capacity: 64, max_pending_handshakes: 72, handshake_timeout: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112, inline_body_size: 120, max_concurrent_streams: 128, max_connection_buffer_size: 136, max_premature_resets: 144, max_encoder_table_size: 152, max_idle_frames: 160, output_high_water: 168, max_requests_per_connection: 176, qpack_block_timeout: 184, qpack_feedback_delay: 192, qpack_feedback_timeout: 200, max_peer_uni_streams: 208, max_outstanding_sections: 212, max_blocked_streams: 216, tunnel_backlog: 220, command_backlog: 224, websocket_linger_timeout: 232, websocket_max_fragments: 240, max_cookies: 244, max_cookies_per_domain: 248, max_hsts_entries: 252 });
+    layout!(soyokaze::ffi::api::gate::Rate, 16, 8, { period: 0, count: 8 });
+    layout!(soyokaze::ffi::api::server::Rate, 16, 8, { period: 0, count: 8 });
+    layout!(soyokaze::ffi::cookies::StoredCookie, 88, 8, { name: 0, value: 16, domain: 32, host_only: 48, path: 56, secure: 72, expires_in: 80 });
+    layout!(soyokaze::ffi::hsts::HSTSPolicy, 16, 8, { max_age: 0, include_subdomains: 8, preload: 9 });
+    layout!(soyokaze::ffi::tls::TLSConfig, 56, 8, { ciphers: 0, groups: 16, signature_algorithms: 32, prefer_server_ciphers: 48, session_tickets: 49, early_data: 50, certificate_compression: 51, minimum_version: 52 });
+    layout!(soyokaze::ffi::tls::Security, 32, 8, { secure: 0, early_data: 1, tls: 2, tls_version: 4, tls_group: 8, tls_cipher: 12, quic: 16, quic_version: 24 });
+    layout!(soyokaze::ffi::tls::ECHEntry, 32, 8, { host: 0, config_list: 16 });
+    layout!(soyokaze::ffi::api::client::ClientLimits, 264, 8, { message: 0, connection_timeout: 256 });
+    layout!(soyokaze::ffi::api::client::ClientConfig, 96, 8, { versions: 0, version_count: 8, limits: 16, secure: 24, cookies: 25, hsts: 26, roots: 32, root_count: 40, tls: 48, ech: 56, ech_count: 64, max_informational_responses: 72, request_timeout: 80, connection_attempt_delay: 88 });
+    layout!(soyokaze::ffi::websocket::FrameHead, 24, 8, { fin: 0, opcode: 1, masked: 2, mask: 3, start: 8, length: 16 });
+    layout!(soyokaze::ffi::websocket::WebSocketLimits, 56, 8, { max_message_size: 0, websocket_max_fragments: 8, websocket_linger_timeout: 16, read_timeout: 24, write_timeout: 32, read_chunk_size: 40, idle_capacity: 48 });
+    layout!(soyokaze::ffi::api::server::HandlerCallbacks, 32, 8, { context: 0, on_request: 8, accept_websocket: 16, on_websocket: 24 });
+    layout!(soyokaze::ffi::api::server::ServerLimits, 304, 8, { message: 0, backlog: 256, max_connections: 260, max_connections_per_ip: 264, max_connection_rate: 272, rate_count: 280, max_connection_history: 288, worker_stack_size: 296 });
+    layout!(soyokaze::ffi::api::server::ServerConfig, 144, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136 });
+    layout!(soyokaze::ffi::versions::h1::H1Limits, 120, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, inline_body_size: 48, max_concurrent_streams: 56, read_chunk_size: 64, stream_chunk_size: 72, idle_capacity: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112 });
+    layout!(soyokaze::ffi::versions::h2::H2Limits, 128, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_headers_size: 24, max_header_count: 32, max_concurrent_streams: 36, max_connection_buffer_size: 40, max_premature_resets: 48, max_idle_frames: 52, output_high_water: 56, max_encoder_table_size: 64, read_chunk_size: 72, stream_chunk_size: 80, idle_capacity: 88, read_timeout: 96, write_timeout: 104, receive_timeout: 112, send_timeout: 120 });
+    layout!(soyokaze::ffi::versions::h2::Header, 24, 8, { length: 0, kind: 4, flags: 8, stream_id: 16 });
+    layout!(soyokaze::ffi::versions::h2::Parameter, 8, 4, { id: 0, value: 4 });
+    layout!(soyokaze::ffi::versions::h2::H2Settings, 40, 8, { header_table_size: 0, enable_push: 4, max_concurrent_streams: 8, initial_window_size: 16, max_frame_size: 20, max_header_list_size: 24, enable_connect_protocol: 32 });
+    layout!(soyokaze::ffi::versions::h3::H3Limits, 152, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_headers_size: 24, max_header_count: 32, max_concurrent_streams: 36, max_connection_buffer_size: 40, max_premature_resets: 48, max_requests_per_connection: 56, max_encoder_table_size: 64, qpack_block_timeout: 72, qpack_feedback_delay: 80, qpack_feedback_timeout: 88, max_peer_uni_streams: 96, max_outstanding_sections: 100, max_blocked_streams: 104, tunnel_backlog: 108, command_backlog: 112, stream_chunk_size: 120, idle_capacity: 128, receive_timeout: 136, send_timeout: 144 });
+    layout!(soyokaze::ffi::versions::h3::Parameter, 16, 8, { id: 0, value: 8 });
+    layout!(soyokaze::ffi::versions::h3::H3Settings, 32, 8, { qpack_max_table_capacity: 0, qpack_blocked_streams: 8, max_field_section_size: 16, enable_connect_protocol: 24 });
+    layout!(soyokaze::ffi::codecs::huffman::Symbol, 8, 4, { code: 0, length: 4 });
+    layout!(soyokaze::ffi::codecs::huffman::Transition, 4, 2, { next: 0, symbol: 2, flags: 3 });
+    layout!(soyokaze::ffi::codecs::fields::Field, 32, 8, { name: 0, value: 16 });
+}
+
+#[test]
 fn every_role_crosses_as_the_number_the_header_gives_it() {
-    use soyokaze::models::Role;
+    use soyokaze::types::Role;
 
     assert_eq!(Role::build(Role::UserAgent), 0);
     assert_eq!(Role::build(Role::Origin), 1);
@@ -774,7 +985,7 @@ fn every_role_crosses_as_the_number_the_header_gives_it() {
     assert_eq!(Role::build(Role::Gateway), 3);
     assert_eq!(Role::build(Role::Tunnel), 4, "a tunnel is neither a client nor a server, and must not read as one");
 
-    let numbers: Vec<u32> = [Role::UserAgent, Role::Origin, Role::Proxy, Role::Gateway, Role::Tunnel]
+    let numbers: Vec<i32> = [Role::UserAgent, Role::Origin, Role::Proxy, Role::Gateway, Role::Tunnel]
         .into_iter()
         .map(Role::build)
         .collect();
@@ -788,19 +999,18 @@ fn every_role_crosses_as_the_number_the_header_gives_it() {
 #[test]
 fn each_response_constructor_sets_its_content_type() {
     use soyokaze::ffi::responses::{
-        soyokaze_response_content, soyokaze_response_file, soyokaze_response_html, soyokaze_response_json,
-        soyokaze_response_markdown, soyokaze_response_redirect, soyokaze_response_text,
+        soyokaze_file_response, soyokaze_html_response, soyokaze_json_response, soyokaze_markdown_response,
+        soyokaze_plain_text_response, soyokaze_redirect_response,
     };
 
     let (content, content_len) = text("payload");
     let (kind, kind_len) = text("content-type");
 
-    let cases: [(*mut Message, &[u8]); 5] = [
-        (unsafe { soyokaze_response_text(content, content_len, Version::V1_1 as i32) }, b"text/plain"),
-        (unsafe { soyokaze_response_html(content, content_len, Version::V1_1 as i32) }, b"text/html"),
-        (unsafe { soyokaze_response_markdown(content, content_len, Version::V1_1 as i32) }, b"text/markdown"),
-        (unsafe { soyokaze_response_json(content, content_len, Version::V1_1 as i32) }, b"application/json"),
-        (unsafe { soyokaze_response_content(kind, kind_len, content, content_len, Version::V1_1 as i32) }, b"content-type"),
+    let cases: [(*mut Message, &[u8]); 4] = [
+        (unsafe { soyokaze_plain_text_response(content, content_len) }, b"text/plain; charset=utf-8"),
+        (unsafe { soyokaze_html_response(content, content_len) }, b"text/html; charset=utf-8"),
+        (unsafe { soyokaze_markdown_response(content, content_len) }, b"text/markdown; charset=utf-8"),
+        (unsafe { soyokaze_json_response(content, content_len) }, b"application/json"),
     ];
 
     for (response, expected) in cases {
@@ -810,16 +1020,20 @@ fn each_response_constructor_sets_its_content_type() {
     }
 
     let (path, path_len) = text("style.css");
-    let file = unsafe { soyokaze_response_file(path, path_len, Version::V1_1 as i32) };
+    let file = unsafe { soyokaze_file_response(path, path_len) };
     assert_eq!(read(unsafe { soyokaze_message_header(file, kind, kind_len) }), Some(&b"text/css"[..]));
     unsafe { soyokaze_message_free(file) };
 
     let (target, target_len) = text("/elsewhere");
-    let redirect = unsafe { soyokaze_response_redirect(target, target_len, Version::V1_1 as i32) };
+    let redirect = unsafe { soyokaze_redirect_response(target, target_len) };
     assert_eq!(unsafe { soyokaze_message_status_code(redirect) }, 307);
     let (location, location_len) = text("location");
     assert_eq!(read(unsafe { soyokaze_message_header(redirect, location, location_len) }), Some(&b"/elsewhere"[..]));
     unsafe { soyokaze_message_free(redirect) };
+
+    assert!(unsafe { soyokaze_plain_text_response(ptr::null(), 0) }.is_null(), "a null text is refused");
+    let invalid = [0xffu8, 0xfe];
+    assert!(unsafe { soyokaze_plain_text_response(invalid.as_ptr(), invalid.len()) }.is_null(), "text that is not UTF-8 is refused");
 }
 
 #[test]
@@ -896,7 +1110,7 @@ fn a_setcookie_value_that_could_break_out_is_refused() {
 
     let mut built = Buffer::EMPTY;
     let mut error: *mut ErrorHandle = ptr::null_mut();
-    assert_eq!(unsafe { soyokaze_setcookie_build(cookie, &mut built, &mut error) }, Status::Protocol);
+    assert_eq!(unsafe { soyokaze_setcookie_build(cookie, &mut built, &mut error) }, Status::Invalid);
     assert!(!error.is_null());
 
     unsafe { soyokaze_error_free(error) };
@@ -936,7 +1150,7 @@ fn a_jar_returns_matching_cookies_and_a_zero_age_deletes() {
 fn an_hsts_policy_and_store_follow_rfc_6797() {
     use soyokaze::ffi::hsts::{
         soyokaze_hsts_policy_build, soyokaze_hsts_policy_parse, soyokaze_hsts_store_free, soyokaze_hsts_store_learn,
-        soyokaze_hsts_store_new, soyokaze_hsts_store_prune, soyokaze_hsts_store_secure, HSTSPolicy,
+        soyokaze_hsts_store_new, soyokaze_hsts_store_prune, soyokaze_hsts_store_is_known_host, HSTSPolicy,
     };
 
     let (value, value_len) = text("max-age=31536000; includeSubDomains");
@@ -955,27 +1169,27 @@ fn an_hsts_policy_and_store_follow_rfc_6797() {
     let (sub, sub_len) = text("sub.example.test");
 
     assert!(unsafe { soyokaze_hsts_store_learn(store, host, host_len, value, value_len, true) });
-    assert!(unsafe { soyokaze_hsts_store_secure(store, host, host_len) });
-    assert!(unsafe { soyokaze_hsts_store_secure(store, sub, sub_len) }, "includeSubDomains covers children");
+    assert!(unsafe { soyokaze_hsts_store_is_known_host(store, host, host_len) });
+    assert!(unsafe { soyokaze_hsts_store_is_known_host(store, sub, sub_len) }, "includeSubDomains covers children");
 
     let (plain, plain_len) = text("plain.test");
     assert!(unsafe { soyokaze_hsts_store_learn(store, plain, plain_len, value, value_len, false) });
-    assert!(!unsafe { soyokaze_hsts_store_secure(store, plain, plain_len) }, "a policy over plaintext is ignored");
+    assert!(!unsafe { soyokaze_hsts_store_is_known_host(store, plain, plain_len) }, "a policy over plaintext is ignored");
 
     let (expiring, expiring_len) = text("max-age=1");
     let (brief, brief_len) = text("brief.test");
     assert!(unsafe { soyokaze_hsts_store_learn(store, brief, brief_len, expiring, expiring_len, true) });
     unsafe { soyokaze_hsts_store_prune(store) };
-    assert!(unsafe { soyokaze_hsts_store_secure(store, brief, brief_len) }, "an unexpired entry survives a prune");
-    assert!(unsafe { soyokaze_hsts_store_secure(store, host, host_len) });
+    assert!(unsafe { soyokaze_hsts_store_is_known_host(store, brief, brief_len) }, "an unexpired entry survives a prune");
+    assert!(unsafe { soyokaze_hsts_store_is_known_host(store, host, host_len) });
 
     unsafe { soyokaze_hsts_store_free(store) };
 }
 
 #[test]
 fn base64_sha1_and_huffman_match_their_rfcs() {
-    use soyokaze::ffi::helpers::base64::{soyokaze_base64_decode, soyokaze_base64_encode};
-    use soyokaze::ffi::helpers::huffman::{soyokaze_huffman_decode, soyokaze_huffman_encode};
+    use soyokaze::ffi::codecs::base64::{soyokaze_base64_decode, soyokaze_base64_encode};
+    use soyokaze::ffi::codecs::huffman::{soyokaze_huffman_decode, soyokaze_huffman_encode};
     use soyokaze::ffi::helpers::sha1::soyokaze_sha1;
 
     let (data, data_len) = text("foobar");
@@ -1010,10 +1224,10 @@ fn base64_sha1_and_huffman_match_their_rfcs() {
 
 #[test]
 fn hpack_round_trips_a_section_through_its_dynamic_tables() {
-    use soyokaze::ffi::helpers::fields::{
+    use soyokaze::ffi::codecs::fields::{
         soyokaze_fields_count, soyokaze_fields_free, soyokaze_fields_name, soyokaze_fields_value, Field,
     };
-    use soyokaze::ffi::helpers::hpack::{
+    use soyokaze::ffi::codecs::hpack::{
         soyokaze_hpack_decode, soyokaze_hpack_decoder_free, soyokaze_hpack_decoder_new, soyokaze_hpack_encode,
         soyokaze_hpack_encoder_free, soyokaze_hpack_encoder_new,
     };
@@ -1057,8 +1271,8 @@ fn hpack_round_trips_a_section_through_its_dynamic_tables() {
 
 #[test]
 fn qpack_round_trips_with_its_instruction_streams() {
-    use soyokaze::ffi::helpers::fields::{soyokaze_fields_count, soyokaze_fields_free, Field};
-    use soyokaze::ffi::helpers::qpack::{
+    use soyokaze::ffi::codecs::fields::{soyokaze_fields_count, soyokaze_fields_free, Field};
+    use soyokaze::ffi::codecs::qpack::{
         soyokaze_qpack_decode, soyokaze_qpack_decoder_free, soyokaze_qpack_decoder_new,
         soyokaze_qpack_decoder_on_encoder_instructions, soyokaze_qpack_decoder_set_max_capacity, soyokaze_qpack_encode,
         soyokaze_qpack_encoder_free, soyokaze_qpack_encoder_new, soyokaze_qpack_encoder_on_decoder_instructions,
@@ -1195,7 +1409,7 @@ fn a_cluster_answers_and_reports_its_workers() {
 
     let mut cluster = ptr::null_mut();
     let status = unsafe {
-        soyokaze_server_run(server, Some(echo), None, &seen as *const _ as *mut c_void, &port, 1, 2, &mut cluster, ptr::null_mut())
+        soyokaze_server_run(server, &handler(echo, None, &seen as *const _ as *mut c_void), &port, 1, 2, &mut cluster, ptr::null_mut())
     };
     assert_eq!(status, Status::Ok, "the cluster did not start");
     assert_eq!(unsafe { soyokaze_cluster_workers(cluster) }, 2);
@@ -1221,7 +1435,11 @@ fn a_cluster_answers_and_reports_its_workers() {
 }
 
 /// Echoes one message back uppercased and closes, from the server side.
-extern "C" fn uppercase(_context: *mut c_void, socket: *mut soyokaze::ffi::websocket::WebSocket) {
+extern "C" fn uppercase(_context: *mut c_void, socket: *mut soyokaze::ffi::websocket::WebSocket, request: *mut Message) {
+    let target = read(unsafe { soyokaze_message_target(request) }).unwrap_or_default().to_vec();
+    unsafe { soyokaze_message_free(request) };
+    assert_eq!(target, b"/chat", "the request that asked for the socket comes with it");
+
     use soyokaze::ffi::websocket::{
         soyokaze_websocket_close, soyokaze_websocket_free, soyokaze_websocket_receive_message,
         soyokaze_websocket_send_message,
@@ -1254,7 +1472,7 @@ fn a_websocket_crosses_from_the_client_to_the_server_callback_and_back() {
 
     let mut handle = ptr::null_mut();
     let status = unsafe {
-        soyokaze_server_serve(runtime, server, Some(echo), Some(uppercase), ptr::null_mut(), &port, 1, &mut handle, ptr::null_mut())
+        soyokaze_server_serve(runtime, server, &handler(echo, Some(uppercase), ptr::null_mut()), &port, 1, &mut handle, ptr::null_mut())
     };
     assert_eq!(status, Status::Ok);
 
@@ -1293,7 +1511,7 @@ fn a_websocket_crosses_from_the_client_to_the_server_callback_and_back() {
     unsafe { soyokaze_websocket_free(socket) };
 
     unsafe { soyokaze_client_free(client) };
-    unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) };
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) }, Status::Ok);
     unsafe { soyokaze_server_free(server) };
     unsafe { soyokaze_runtime_free(runtime) };
 }
@@ -1344,7 +1562,7 @@ fn a_connection_exposes_the_raw_exchange() {
     unsafe { soyokaze::ffi::api::client::soyokaze_connection_close(runtime, connection) };
     unsafe { soyokaze::ffi::api::client::soyokaze_connection_free(connection) };
     unsafe { soyokaze_client_free(client) };
-    unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) };
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) }, Status::Ok);
     unsafe { soyokaze_server_free(server) };
     unsafe { soyokaze_runtime_free(runtime) };
 }
@@ -1428,7 +1646,7 @@ fn a_message_carries_its_coding_and_the_address_it_came_from() {
     unsafe { soyokaze_buffer_free(client) };
 
     assert_eq!(unsafe { soyokaze_message_compression(message) }, -1);
-    assert!(!unsafe { soyokaze_message_compressed(message) });
+    assert!(!unsafe { soyokaze_message_is_compressed(message) });
     assert_eq!(unsafe { soyokaze_message_accepted(message) }, -1);
 
     assert!(unsafe { soyokaze_message_set_compression(message, Compression::Brotli as i32) });
@@ -1457,7 +1675,7 @@ fn a_message_codes_and_uncodes_its_own_body() {
     assert!(unsafe { soyokaze_message_set_compression(message, Compression::Gzip as i32) });
 
     assert_eq!(unsafe { soyokaze_message_compress(message, -1, ptr::null_mut()) }, Status::Ok);
-    assert!(unsafe { soyokaze_message_compressed(message) });
+    assert!(unsafe { soyokaze_message_is_compressed(message) });
     assert!(unsafe { soyokaze_message_body_len(message) } < body.len() as i64);
 
     let mut error: *mut ErrorHandle = ptr::null_mut();
@@ -1466,7 +1684,7 @@ fn a_message_codes_and_uncodes_its_own_body() {
     unsafe { soyokaze_error_free(error) };
 
     assert_eq!(unsafe { soyokaze_message_decompress(message, 1 << 20, ptr::null_mut()) }, Status::Ok);
-    assert!(!unsafe { soyokaze_message_compressed(message) });
+    assert!(!unsafe { soyokaze_message_is_compressed(message) });
     assert_eq!(read(unsafe { soyokaze_message_body_inline(message) }), Some(&body[..]));
 
     unsafe { soyokaze_message_free(message) };
@@ -1483,9 +1701,9 @@ fn the_default_limits_bound_a_decoded_body_separately() {
 
 #[test]
 fn a_number_that_names_no_enumeration_value_is_refused() {
-    use soyokaze::ffi::models::{
+    use soyokaze::ffi::types::{
         soyokaze_header_case_from_version, soyokaze_message_free, soyokaze_message_new, soyokaze_message_request,
-        soyokaze_method_idempotent, soyokaze_method_name, soyokaze_method_safe, soyokaze_role_is_client,
+        soyokaze_method_is_idempotent, soyokaze_method_name, soyokaze_method_is_safe, soyokaze_role_is_client,
         soyokaze_role_is_server, soyokaze_version_alpn, soyokaze_version_major, soyokaze_version_name,
     };
 
@@ -1500,8 +1718,8 @@ fn a_number_that_names_no_enumeration_value_is_refused() {
 
     for code in [9i32, 200, -1, i32::MAX] {
         assert!(read(soyokaze_method_name(code)).is_none(), "method {code} names none");
-        assert!(!soyokaze_method_safe(code));
-        assert!(!soyokaze_method_idempotent(code));
+        assert!(!soyokaze_method_is_safe(code));
+        assert!(!soyokaze_method_is_idempotent(code));
     }
 
     for code in [5i32, 99, -1, i32::MAX] {
@@ -1532,7 +1750,7 @@ fn a_number_that_names_no_enumeration_value_is_refused() {
 
 #[test]
 fn a_port_whose_kind_names_nothing_carries_nothing() {
-    use soyokaze::ffi::models::{soyokaze_port_carries, soyokaze_port_transport};
+    use soyokaze::ffi::types::{soyokaze_port_carries, soyokaze_port_transport};
 
     let port = Port { kind: 99, number: 8080, path: ptr::null(), path_len: 0 };
 
@@ -1542,8 +1760,8 @@ fn a_port_whose_kind_names_nothing_carries_nothing() {
 
 #[test]
 fn an_empty_buffer_comes_back_with_a_null_pointer() {
-    use soyokaze::ffi::helpers::huffman::soyokaze_huffman_encode;
-    use soyokaze::ffi::helpers::qpack::{soyokaze_qpack_encoder_free, soyokaze_qpack_encoder_new, soyokaze_qpack_encoder_take_stream};
+    use soyokaze::ffi::codecs::huffman::soyokaze_huffman_encode;
+    use soyokaze::ffi::codecs::qpack::{soyokaze_qpack_encoder_free, soyokaze_qpack_encoder_new, soyokaze_qpack_encoder_take_stream};
 
     let buffer = unsafe { soyokaze_huffman_encode(ptr::null(), 0) };
     assert!(buffer.data.is_null(), "a buffer holding nothing says so with a null pointer, as the header states");
@@ -1558,7 +1776,7 @@ fn an_empty_buffer_comes_back_with_a_null_pointer() {
 
 #[test]
 fn a_prefix_no_representation_uses_is_refused() {
-    use soyokaze::ffi::helpers::fields::{
+    use soyokaze::ffi::codecs::fields::{
         soyokaze_string_decode, soyokaze_string_encode, soyokaze_string_encode_shorter, soyokaze_string_max_prefix_bits,
     };
 
@@ -1581,7 +1799,7 @@ fn a_prefix_no_representation_uses_is_refused() {
 
 #[test]
 fn asking_for_more_room_than_a_section_could_hold_is_not_an_allocation() {
-    use soyokaze::ffi::models::{soyokaze_headers_free, soyokaze_headers_len, soyokaze_headers_with_capacity};
+    use soyokaze::ffi::types::{soyokaze_headers_free, soyokaze_headers_len, soyokaze_headers_with_capacity};
 
     let headers = soyokaze_headers_with_capacity(usize::MAX);
     assert!(!headers.is_null(), "room is an optimisation, so an outsized ask is taken as the ceiling");
@@ -1606,8 +1824,8 @@ fn a_word_read_past_the_end_reads_nothing() {
 
 #[test]
 fn a_version_array_holding_a_number_that_names_no_version_is_refused_whole() {
-    use soyokaze::ffi::models::{soyokaze_alpn_negotiated, soyokaze_alpn_select, soyokaze_alpn_wire, soyokaze_port_offers};
-    use soyokaze::ffi::protocol::quic::soyokaze_quic_handshake_negotiated;
+    use soyokaze::ffi::types::{soyokaze_alpn_negotiated, soyokaze_alpn_select, soyokaze_alpn_wire, soyokaze_port_offers};
+    use soyokaze::ffi::versions::quic::soyokaze_quic_handshake_negotiated;
 
     // The header promises that an enumeration value it does not name is
     // refused rather than acted on, and that holds for every entry of an
@@ -1637,8 +1855,8 @@ fn a_version_array_holding_a_number_that_names_no_version_is_refused_whole() {
 
 #[test]
 fn a_frame_kind_that_names_no_kind_is_refused_rather_than_taken_for_one() {
-    use soyokaze::ffi::protocol::h2::{soyokaze_h2_frame_type_streamed, soyokaze_h2_header_encode, Header};
-    use soyokaze::ffi::protocol::h3::soyokaze_h3_stream_kind_code;
+    use soyokaze::ffi::versions::h2::{soyokaze_h2_frame_type_streamed, soyokaze_h2_header_encode, Header};
+    use soyokaze::ffi::versions::h3::soyokaze_h3_stream_kind_code;
 
     assert_eq!(soyokaze_h2_frame_type_streamed(0x0), 1, "DATA must name a stream (RFC 9113 §6.1)");
     assert_eq!(soyokaze_h2_frame_type_streamed(0x4), 0, "SETTINGS must not (RFC 9113 §6.5)");
@@ -1656,7 +1874,7 @@ fn a_frame_kind_that_names_no_kind_is_refused_rather_than_taken_for_one() {
 
 #[test]
 fn an_http2_frame_longer_than_its_length_field_is_refused() {
-    use soyokaze::ffi::protocol::h2::{
+    use soyokaze::ffi::versions::h2::{
         soyokaze_h2_frame_continuation, soyokaze_h2_frame_data, soyokaze_h2_frame_encode, soyokaze_h2_frame_free, soyokaze_h2_frame_goaway,
         soyokaze_h2_frame_headers, soyokaze_h2_frame_push_promise, soyokaze_h2_header_encode, Header,
     };
@@ -1688,8 +1906,8 @@ fn an_http2_frame_longer_than_its_length_field_is_refused() {
 #[test]
 fn a_settings_array_that_is_null_carries_nothing_whatever_its_count() {
     use soyokaze::ffi::api::gate::{soyokaze_gate_free, soyokaze_gate_new};
-    use soyokaze::ffi::protocol::h2::{soyokaze_h2_frame_free, soyokaze_h2_frame_parameter_count, soyokaze_h2_frame_settings};
-    use soyokaze::ffi::protocol::h3::{soyokaze_h3_frame_free, soyokaze_h3_frame_parameter_count, soyokaze_h3_frame_settings};
+    use soyokaze::ffi::versions::h2::{soyokaze_h2_frame_free, soyokaze_h2_frame_parameter_count, soyokaze_h2_frame_settings};
+    use soyokaze::ffi::versions::h3::{soyokaze_h3_frame_free, soyokaze_h3_frame_parameter_count, soyokaze_h3_frame_settings};
 
     let h2 = unsafe { soyokaze_h2_frame_settings(false, ptr::null(), usize::MAX) };
     assert!(!h2.is_null());
@@ -1708,11 +1926,11 @@ fn a_settings_array_that_is_null_carries_nothing_whatever_its_count() {
 
 #[test]
 fn an_http3_number_past_the_variable_length_integer_is_refused() {
-    use soyokaze::ffi::protocol::h3::{
+    use soyokaze::ffi::versions::h3::{
         soyokaze_h3_frame_cancel_push, soyokaze_h3_frame_free, soyokaze_h3_frame_goaway, soyokaze_h3_frame_max_push_id,
         soyokaze_h3_frame_push_promise, soyokaze_h3_frame_settings, Parameter,
     };
-    use soyokaze::ffi::protocol::quic::soyokaze_varint_encode;
+    use soyokaze::ffi::versions::quic::soyokaze_varint_encode;
 
     // RFC 9000 §16: a variable-length integer holds at most 2^62-1.
     const MAXIMUM: u64 = (1 << 62) - 1;
@@ -1738,7 +1956,7 @@ fn an_http3_number_past_the_variable_length_integer_is_refused() {
 
 #[test]
 fn a_queue_refused_for_a_null_entry_consumes_nothing() {
-    use soyokaze::ffi::helpers::qpack::{
+    use soyokaze::ffi::codecs::qpack::{
         soyokaze_qpack_decoder_free, soyokaze_qpack_decoder_instruction_encode, soyokaze_qpack_decoder_instruction_free,
         soyokaze_qpack_decoder_instruction_insert_count_increment, soyokaze_qpack_decoder_new, soyokaze_qpack_decoder_queue,
         soyokaze_qpack_encoder_free, soyokaze_qpack_encoder_instruction_duplicate, soyokaze_qpack_encoder_instruction_encode,
@@ -1767,7 +1985,7 @@ fn a_queue_refused_for_a_null_entry_consumes_nothing() {
 
 #[test]
 fn a_search_offset_past_the_data_starts_the_search_over() {
-    use soyokaze::ffi::protocol::h1::soyokaze_h1_field_block_end;
+    use soyokaze::ffi::versions::h1::soyokaze_h1_field_block_end;
 
     let data = b"host: a\r\n\r\n";
     let (mut searched, mut fields_end, mut section_end) = (usize::MAX, 0, 0);
@@ -1786,13 +2004,17 @@ fn a_server_without_a_request_callback_is_refused() {
     let server = unsafe { soyokaze_server_new(ptr::null()) };
     let port = Port { kind: PortKind::TCP as i32, number: 0, path: ptr::null(), path_len: 0 };
 
-    let mut handle = ptr::null_mut();
-    assert_eq!(unsafe { soyokaze_server_serve(runtime, server, None, None, ptr::null_mut(), &port, 1, &mut handle, ptr::null_mut()) }, Status::Invalid);
-    assert!(handle.is_null());
+    let without = HandlerCallbacks { context: ptr::null_mut(), on_request: None, accept_websocket: None, on_websocket: None };
 
-    let mut cluster = ptr::null_mut();
-    assert_eq!(unsafe { soyokaze_server_run(server, None, None, ptr::null_mut(), &port, 1, 1, &mut cluster, ptr::null_mut()) }, Status::Invalid);
-    assert!(cluster.is_null());
+    for callbacks in [ptr::null(), &without as *const HandlerCallbacks] {
+        let mut handle = ptr::null_mut();
+        assert_eq!(unsafe { soyokaze_server_serve(runtime, server, callbacks, &port, 1, &mut handle, ptr::null_mut()) }, Status::Invalid);
+        assert!(handle.is_null());
+
+        let mut cluster = ptr::null_mut();
+        assert_eq!(unsafe { soyokaze_server_run(server, callbacks, &port, 1, 1, &mut cluster, ptr::null_mut()) }, Status::Invalid);
+        assert!(cluster.is_null());
+    }
 
     unsafe { soyokaze_server_free(server) };
     unsafe { soyokaze_runtime_free(runtime) };
@@ -1800,7 +2022,7 @@ fn a_server_without_a_request_callback_is_refused() {
 
 #[test]
 fn a_lowercase_append_refuses_a_name_with_uppercase_in_it() {
-    use soyokaze::ffi::models::{soyokaze_headers_append_lowercase, soyokaze_headers_free, soyokaze_headers_len, soyokaze_headers_new};
+    use soyokaze::ffi::types::{soyokaze_headers_append_lowercase, soyokaze_headers_free, soyokaze_headers_len, soyokaze_headers_new};
     use soyokaze::ffi::helpers::scan::soyokaze_scan_holds_less;
 
     let headers = soyokaze_headers_new();
@@ -1882,7 +2104,7 @@ fn no_callback_is_counted_once_its_server_has_closed() {
     unsafe { soyokaze_message_free(response) };
 
     unsafe { soyokaze_client_free(client) };
-    unsafe { soyokaze_server_handle_close(runtime, handle, -1.0) };
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, -1.0) }, Status::Ok);
     unsafe { soyokaze_server_free(server) };
 
     // Other tests run servers alongside this one, so the count is only
@@ -1903,9 +2125,8 @@ extern "C" fn held(context: *mut c_void, request: *mut Message) -> *mut Message 
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
-    let version = unsafe { soyokaze_message_version(request) };
     unsafe { soyokaze_message_free(request) };
-    unsafe { soyokaze_response_with_body(200, version as i32, ptr::null(), 0) }
+    unsafe { soyokaze_response_new(200, ptr::null(), 0) }
 }
 
 /// Each server counts its own callbacks, and the count outlives the handle:
@@ -1941,7 +2162,7 @@ fn callbacks_are_counted_per_server_past_the_close() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
-    unsafe { soyokaze_server_handle_close(runtime, busy, 0.1) };
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, busy, 0.1) }, Status::Ok);
     assert_eq!(unsafe { soyokaze_callback_count_in_flight(busy_count) }, 1, "a callback still running after a close under a deadline is still counted");
     assert_eq!(unsafe { soyokaze_callback_count_in_flight(idle_count) }, 0, "another server's callbacks are not this one's");
 
@@ -1956,7 +2177,7 @@ fn callbacks_are_counted_per_server_past_the_close() {
     unsafe { soyokaze_callback_count_free(busy_count) };
     unsafe { soyokaze_callback_count_free(idle_count) };
     unsafe { soyokaze_callback_count_in_flight(ptr::null()) };
-    unsafe { soyokaze_server_handle_close(runtime, idle, 1.0) };
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, idle, 1.0) }, Status::Ok);
     unsafe { soyokaze_server_free(busy_server) };
     unsafe { soyokaze_server_free(idle_server) };
     unsafe { soyokaze_runtime_free(runtime) };
@@ -2011,4 +2232,120 @@ fn newer_config_fields_read_zero_as_their_default() {
     assert_eq!(unsafe { tls.parse() }.expect("parses").minimum_version, soyokaze::tls::TLSVersion::V1_2);
     tls.minimum_version = 0x0304;
     assert_eq!(unsafe { tls.parse() }.expect("parses").minimum_version, soyokaze::tls::TLSVersion::V1_3);
+}
+
+mod streaming {
+    //! A body a C caller feeds a piece at a time, and the file server.
+
+    use super::*;
+    use soyokaze::ffi::types::{
+        soyokaze_body_sender_abort, soyokaze_body_sender_free, soyokaze_body_sender_send, soyokaze_message_body_kind,
+        soyokaze_message_set_body_channel, BodyKind,
+    };
+    use soyokaze::ffi::responses::soyokaze_file_response_serve;
+    use soyokaze::types::Body;
+
+    /// The message a handle stands for, taken back from the C side.
+    fn adopt(message: *mut Message) -> Message {
+        *unsafe { Box::from_raw(message) }
+    }
+
+    #[test]
+    fn pieces_fed_from_another_thread_make_up_the_body() {
+        let response = unsafe { soyokaze_response_new(200, ptr::null(), 0) };
+        let sender = unsafe { soyokaze_message_set_body_channel(response, 2, -1) };
+        assert!(!sender.is_null());
+        assert_eq!(unsafe { soyokaze_message_body_kind(response) }, BodyKind::Stream);
+        assert_eq!(unsafe { soyokaze_message_body_len(response) }, -1, "a stream of unknown length has none to report");
+
+        let address = sender as usize;
+        let producer = std::thread::spawn(move || {
+            let sender = address as *mut soyokaze::types::BodySender;
+            for piece in [&b"one "[..], b"two ", b"three"] {
+                let status = unsafe { soyokaze_body_sender_send(sender, piece.as_ptr(), piece.len(), ptr::null_mut()) };
+                assert_eq!(status, Status::Ok);
+            }
+            unsafe { soyokaze_body_sender_free(sender) };
+        });
+
+        let message = adopt(response);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("no runtime");
+        let body = runtime.block_on(message.body.expect("the body went missing").into_bytes()).expect("the stream did not read");
+        producer.join().expect("the producer panicked");
+
+        assert_eq!(&body[..], b"one two three");
+    }
+
+    #[test]
+    fn an_aborted_body_fails_rather_than_ending() {
+        let response = unsafe { soyokaze_response_new(200, ptr::null(), 0) };
+        let sender = unsafe { soyokaze_message_set_body_channel(response, 1, -1) };
+
+        let address = sender as usize;
+        let producer = std::thread::spawn(move || {
+            let sender = address as *mut soyokaze::types::BodySender;
+            let piece = b"partial";
+            assert_eq!(unsafe { soyokaze_body_sender_send(sender, piece.as_ptr(), piece.len(), ptr::null_mut()) }, Status::Ok);
+            let (reason, reason_len) = text("the producer failed");
+            unsafe { soyokaze_body_sender_abort(sender, reason, reason_len) };
+        });
+
+        let message = adopt(response);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("no runtime");
+        let read = runtime.block_on(message.body.expect("the body went missing").into_bytes());
+        producer.join().expect("the producer panicked");
+
+        assert!(read.is_err(), "an aborted body must not read as complete");
+    }
+
+    #[test]
+    fn a_stream_nobody_reads_reports_closed() {
+        let response = unsafe { soyokaze_response_new(200, ptr::null(), 0) };
+        let sender = unsafe { soyokaze_message_set_body_channel(response, 1, -1) };
+        unsafe { soyokaze_message_free(response) };
+
+        let mut error: *mut ErrorHandle = ptr::null_mut();
+        let piece = b"lost";
+        let status = unsafe { soyokaze_body_sender_send(sender, piece.as_ptr(), piece.len(), &mut error) };
+        assert_eq!(status, Status::Closed, "a producer must learn that nothing will read what it sends");
+        unsafe { soyokaze_error_free(error) };
+        unsafe { soyokaze_body_sender_free(sender) };
+    }
+
+    #[test]
+    fn null_handles_are_refused() {
+        assert!(unsafe { soyokaze_message_set_body_channel(ptr::null_mut(), 1, -1) }.is_null());
+        assert_eq!(unsafe { soyokaze_body_sender_send(ptr::null(), ptr::null(), 0, ptr::null_mut()) }, Status::Invalid);
+        unsafe { soyokaze_body_sender_free(ptr::null_mut()) };
+        unsafe { soyokaze_body_sender_abort(ptr::null_mut(), ptr::null(), 0) };
+    }
+
+    #[test]
+    fn the_file_server_answers_a_range() {
+        let path = std::env::temp_dir().join(format!("soyokaze-ffi-serve-{}", std::process::id()));
+        std::fs::write(&path, b"0123456789").expect("the fixture did not write");
+        let path_text = path.to_string_lossy().into_owned();
+
+        let runtime = soyokaze_runtime_new(1);
+        let (target, target_len) = text("/file");
+        let request = unsafe { soyokaze_message_request(Method::GET as i32, target, target_len, Version::V1_1 as i32) };
+        let (name, name_len) = text("range");
+        let (value, value_len) = text("bytes=2-4");
+        assert!(unsafe { soyokaze_message_append_header(request, name, name_len, value, value_len) });
+
+        let (file, file_len) = text(&path_text);
+        let response = unsafe { soyokaze_file_response_serve(runtime, request, file, file_len) };
+        assert!(!response.is_null());
+
+        let response = adopt(response);
+        assert_eq!(response.status_code, Some(206));
+        assert_eq!(response.headers.get("content-range"), Some("bytes 2-4/10"));
+        assert!(matches!(response.body, Some(Body::Stream(_))), "the file must be streamed, not read in");
+
+        assert!(unsafe { soyokaze_file_response_serve(runtime, ptr::null(), file, file_len) }.is_null());
+
+        unsafe { soyokaze_message_free(request) };
+        unsafe { soyokaze_runtime_free(runtime) };
+        let _ = std::fs::remove_file(&path);
+    }
 }

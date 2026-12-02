@@ -162,7 +162,7 @@ the timeout in turn.
   the reader returns the peer's answer from `receive_message`, or waits for it
   in `WebSocketReader::linger`. `WebSocketReader::close` (and the unsplit
   `close`) does both, then shuts the transport down, as before.
-- `WebSocketLimits::linger()` turns `ws_linger_timeout` into a `Duration`
+- `WebSocketLimits::linger()` turns `websocket_linger_timeout` into a `Duration`
   without panicking on a negative, NaN or infinite value
   (`Duration::from_secs_f64` panics on the latter two).
 
@@ -238,7 +238,7 @@ violation `receive` and `receive_message` detect goes through it:
 |---|---|
 | reserved bits or opcodes, a control frame over 125 octets or fragmented, a frame masked the wrong way, a continuation with no message, a message inside a message, a one-octet close payload, a close code that may not be sent | 1002 |
 | text, or a close reason, that is not UTF-8 | 1007 |
-| a frame or message past `max_message_size`, more fragments than `ws_max_fragments` | 1009 |
+| a frame or message past `max_message_size`, more fragments than `websocket_max_fragments` | 1009 |
 
 A timeout, an I/O failure or the transport ending are not violations by the
 peer, and send nothing. Once the transport is shut down (`CloseState::shut_down`),
@@ -259,7 +259,7 @@ RFC 6455 §8.1: an endpoint fails the connection *as soon as* text is not
 valid UTF-8. The whole message used to be checked once reassembled, so a
 message whose second fragment broke it was accepted until the last fragment
 came (Autobahn 6.4.x "NON-STRICT"). `receive` now checks text — a `Text`
-frame and the continuations of a text message — with a `Utf8Validator`:
+frame and the continuations of a text message — with a `UTF8Validator`:
 
 - per frame, as each arrives;
 - and within a frame still arriving: `FrameHead::peek` reads the header
@@ -268,7 +268,7 @@ frame and the continuations of a text message — with a `Utf8Validator`:
   (the key rotated to the offset), and fed to the validator. The buffer itself
   is left masked, since `Frame::take` unmasks it when the frame is whole.
 
-`Utf8Validator` carries up to three octets of a code point split at a
+`UTF8Validator` carries up to three octets of a code point split at a
 boundary; `std::str::from_utf8`'s `error_len()` tells "invalid" (`Some`) from
 "incomplete at the end" (`None`). The standard library rejects at the first
 octet that cannot lead to a valid sequence — `F4 90` (past U+10FFFF) and
@@ -281,7 +281,7 @@ Rejected: re-validating the reassembled buffer from the start on each
 fragment (quadratic on many-fragment messages), and validating in place in
 the receive buffer (it would have to be unmasked twice).
 
-### `ws_max_fragments` is `u32`
+### `websocket_max_fragments` is `u32`
 
 Autobahn 9.3.1 and 9.4.1 send 4 MiB in 64-octet fragments: 65 536 frames,
 one more than a `u16` ceiling could ever allow. Refusing them with 1009 is a
@@ -289,7 +289,7 @@ legitimate answer (§10.4 lets an endpoint limit fragmentation), but a limit
 that cannot be raised to fit a legitimate sender is a defect of the type,
 not a policy. The field was first kept at `u16` to avoid an ABI change; once
 that was accepted it was widened to `u32` in all four places — `Limits`
-(`src/models.rs`), `WebSocketLimits`, the C mirrors `soyokaze_limits_t` and
+(`src/types.rs`), `WebSocketLimits`, the C mirrors `soyokaze_limits_t` and
 `soyokaze_websocket_limits_t`, and the Python `ctypes` structures — with a
 note in the header's conventions that a widened field moves the ones after
 it.
@@ -307,8 +307,17 @@ and a server that relies on ambient credentials (cookies) must check it, or
 any site can open a socket as the user (cross-site WebSocket hijacking).
 §4.2.2 says to answer a refused origin with 403.
 
-- `Handshake::origin_allowed(request, allowed, absent)` is the check itself,
-  usable on its own (and from C as `soyokaze_websocket_origin_allowed`).
+- `Handshake::origin_allowed(headers, allowed, absent)` is the check itself,
+  usable on its own (and from C as `soyokaze_websocket_origin_allowed`). It
+  takes the request's field section rather than a `Message`, so that it can
+  be called on a `Request` inside `Handler::accept_websocket`.
+- `Handler::accept_websocket(request)` decides, per request, whether an
+  upgrade is accepted at all, and is `false` by default, so a handler that
+  never meant to speak WebSocket never does. It is where an application checks
+  `Origin` and cookies itself, in every language: the C handler struct
+  (`soyokaze_handler_t`) carries an `accept_websocket` callback and the Python
+  `Handler` the same method, which is what closed the gap that C and Python
+  servers could not restrict the origin. See `.docs/api.md`.
 - `Handshake::forbidden(request, version)` builds the 403, on the request's
   stream for HTTP/2 and HTTP/3.
 - `Origins { allowed, absent }` set as `WebSocketLimits::origins` is applied
@@ -337,8 +346,7 @@ Choices:
   callback (heavier, and not `Copy` either).
 - The C `soyokaze_websocket_limits_t` does not carry the list: changing that
   struct would change the ABI and the Python mirror of it. C and Python
-  servers built on the library's accept loop therefore cannot set it yet; see
-  below.
+  servers check the origin in `accept_websocket` instead.
 
 ## Handshake and framing checks
 

@@ -1,11 +1,9 @@
-"""The codecs and utilities the protocol implementations share.
+"""Small general-purpose pieces the rest of the package leans on.
 
-Each module wraps its namesake in the crate's ``helpers``: :mod:`huffman`,
-:mod:`hpack` and :mod:`qpack` are the field compression formats, over the
-shared vocabulary in :mod:`fields`; :mod:`compression` is the other kind, the
-content codings a body is carried in; :mod:`base64` and :mod:`sha1` are what
-the WebSocket handshake needs; and :mod:`text`, :mod:`scan` and :mod:`sync` are
-the small pieces the parsers lean on.
+Each module wraps its namesake in the crate's ``helpers``: :mod:`text` is the
+string type fields are held in, :mod:`scan` searches and checks octets,
+:mod:`sync` holds locking and deadline utilities, and :mod:`sha1` is the digest
+the WebSocket handshake needs.
 """
 
-from . import base64, compression, fields, hpack, huffman, qpack, scan, sha1, sync, text
+from . import scan, sha1, sync, text

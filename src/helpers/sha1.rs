@@ -35,16 +35,16 @@ pub const SCHEDULE: usize = 16;
 
 /// An in-progress SHA-1 hash.
 ///
-/// Feed it with [`Sha1::update`] as many times as needed, then consume it with
-/// [`Sha1::finish`]. For a single buffer, [`sha1`] does both in one call.
-pub struct Sha1 {
+/// Feed it with [`SHA1::update`] as many times as needed, then consume it with
+/// [`SHA1::finish`]. For a single buffer, [`sha1`] does both in one call.
+pub struct SHA1 {
     state: [u32; 5],
     block: [u8; BLOCK_SIZE],
     filled: usize,
     length: u64,
 }
 
-impl Sha1 {
+impl SHA1 {
     /// A hash over nothing yet.
     pub fn new() -> Self {
         Self { state: INITIAL_STATE, block: [0; BLOCK_SIZE], filled: 0, length: 0 }
@@ -75,12 +75,11 @@ impl Sha1 {
             self.filled = 0;
         }
 
-        let mut blocks = input.chunks_exact(BLOCK_SIZE);
-        for block in &mut blocks {
-            self.compress(block.try_into().expect("a block is a block"));
+        let (blocks, rest) = input.as_chunks::<BLOCK_SIZE>();
+        for block in blocks {
+            self.compress(block);
         }
 
-        let rest = blocks.remainder();
         self.block[..rest.len()].copy_from_slice(rest);
         self.filled = rest.len();
     }
@@ -129,7 +128,7 @@ impl Sha1 {
 
     /// Mixes one full block into the state.
     ///
-    /// [`Sha1::update`] calls this as blocks fill; it is rarely useful on its own.
+    /// [`SHA1::update`] calls this as blocks fill; it is rarely useful on its own.
     pub fn compress(&mut self, block: &[u8; BLOCK_SIZE]) {
         let mut words = [0u32; SCHEDULE];
         for (index, word) in words.iter_mut().enumerate() {
@@ -174,7 +173,7 @@ impl Sha1 {
     }
 }
 
-impl Default for Sha1 {
+impl Default for SHA1 {
     fn default() -> Self {
         Self::new()
     }
@@ -182,7 +181,7 @@ impl Default for Sha1 {
 
 /// The SHA-1 digest of one buffer.
 pub fn sha1(input: &[u8]) -> [u8; DIGEST_SIZE] {
-    let mut hash = Sha1::new();
+    let mut hash = SHA1::new();
     hash.update(input);
     hash.finish()
 }

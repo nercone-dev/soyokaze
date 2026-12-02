@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use soyokaze::cookies::{self, StoredCookie};
-use soyokaze::models::URL;
+use soyokaze::types::URL;
 use soyokaze::{Cookie, CookieJar, SameSite, SetCookie};
 
 fn url(text: &str) -> URL {
@@ -38,16 +38,16 @@ fn parses_a_set_cookie_header() {
     assert_eq!(cookie.max_age, Some(3600));
     assert_eq!(cookie.domain.as_deref(), Some("example.test"));
     assert_eq!(cookie.path.as_deref(), Some("/app"));
-    assert!(cookie.secure && cookie.httponly);
-    assert_eq!(cookie.samesite, Some(SameSite::Lax));
+    assert!(cookie.secure && cookie.http_only);
+    assert_eq!(cookie.same_site, Some(SameSite::Lax));
 }
 
 #[test]
 fn set_cookie_attributes_are_case_insensitive() {
     let cookie = SetCookie::parse("a=1; SECURE; httponly; samesite=STRICT").expect("a Set-Cookie did not parse");
 
-    assert!(cookie.secure && cookie.httponly);
-    assert_eq!(cookie.samesite, Some(SameSite::Strict));
+    assert!(cookie.secure && cookie.http_only);
+    assert_eq!(cookie.same_site, Some(SameSite::Strict));
 }
 
 #[test]
@@ -74,8 +74,8 @@ fn builds_a_set_cookie_header() {
     cookie.domain = Some("example.test".to_owned());
     cookie.path = Some("/".to_owned());
     cookie.secure = true;
-    cookie.httponly = true;
-    cookie.samesite = Some(SameSite::None);
+    cookie.http_only = true;
+    cookie.same_site = Some(SameSite::None);
 
     assert_eq!(
         cookie.build().ok().as_deref(),
@@ -370,7 +370,7 @@ fn domain_matching_follows_the_dot_boundary() {
 
 #[test]
 fn a_jar_that_may_hold_nothing_holds_nothing() {
-    let limits = soyokaze::models::Limits { max_cookies: 0, ..soyokaze::models::Limits::default() };
+    let limits = soyokaze::types::Limits { max_cookies: 0, ..soyokaze::types::Limits::default() };
     let jar = CookieJar::new().with_limits(limits);
     let now = Instant::now();
 
@@ -598,7 +598,7 @@ fn punycode_encodes_the_specification_samples() {
         ("公司", "55qx5d"),
         ("bücher", "bcher-kva"),
     ] {
-        assert_eq!(soyokaze::helpers::punycode::Punycode::encode(unicode).as_deref(), Some(encoded), "{unicode}");
+        assert_eq!(soyokaze::codecs::punycode::Punycode::encode(unicode).as_deref(), Some(encoded), "{unicode}");
     }
 }
 
@@ -724,4 +724,100 @@ fn a_domain_with_a_root_dot_is_refused() {
 
     jar.learn(&url("http://www.example.com./"), &["c=d; Domain=example.com."], now);
     assert_eq!(jar.cookie(&url("http://other.example.com./"), now), None);
+}
+
+// ------------------------------------------------- RFC 6265 details
+
+#[test]
+fn a_cookie_name_outside_us_ascii_is_not_a_token() {
+    // RFC 6265 §4.1.1: cookie-name is a token, which RFC 2616 §2.2 builds from
+    // CHAR, the US-ASCII octets 0 to 127. No octet of 0x80 or above is one.
+    assert!(SetCookie::new("caf\u{e9}", "1").build().is_err());
+    assert!(SetCookie::new("\u{3042}", "1").build().is_err());
+    assert!(SetCookie::new("plain-token_1", "1").build().is_ok());
+}
+
+#[test]
+fn a_cookie_value_loses_one_balanced_pair_of_quotes_and_no_more() {
+    // RFC 6265 §4.1.1: cookie-value = *cookie-octet / ( DQUOTE *cookie-octet DQUOTE ).
+    // The quotes come as one pair around the value; a lone quote is not that
+    // form, and is left in place rather than taken for half of a pair.
+    let cookie = Cookie::parse("a=\"x\"; b=\"open; c=close\"; d=\"\"y\"\"; e=\"");
+
+    assert_eq!(cookie.get("a"), Some("x"));
+    assert_eq!(cookie.get("b"), Some("\"open"));
+    assert_eq!(cookie.get("c"), Some("close\""));
+    assert_eq!(cookie.get("d"), Some("\"y\""), "only the outer pair wraps the value");
+    assert_eq!(cookie.get("e"), Some("\""));
+}
+
+#[test]
+fn a_per_domain_ceiling_of_zero_stores_nothing() {
+    let jar = CookieJar::new().with_limits(soyokaze::CookieLimits { max_cookies: 10, max_cookies_per_domain: 0 });
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    jar.learn(&target, &["a=1", "b=2"], now);
+
+    assert_eq!(jar.cookie(&target, now), None, "no domain may hold a single cookie");
+    assert!(jar.entries.lock().expect("poisoned").is_empty());
+}
+
+#[test]
+fn a_per_domain_ceiling_is_never_exceeded() {
+    let jar = CookieJar::new().with_limits(soyokaze::CookieLimits { max_cookies: 10, max_cookies_per_domain: 2 });
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    jar.learn(&target, &["a=1", "b=2", "c=3"], now);
+
+    assert_eq!(jar.cookie(&target, now).as_deref(), Some("b=2; c=3"), "the oldest gives way");
+}
+
+#[test]
+fn a_replaced_cookie_keeps_the_creation_time_of_the_old_one() {
+    // RFC 6265 §5.3 step 11.3: the new cookie takes the old one's
+    // creation-time; §5.4 step 2: among equal path lengths, earlier
+    // creation-times are sent first.
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    jar.learn(&target, &["a=1", "b=1"], now);
+    jar.learn(&target, &["a=2"], now);
+
+    assert_eq!(jar.cookie(&target, now).as_deref(), Some("a=2; b=1"));
+}
+
+#[test]
+fn a_replacement_takes_no_room_from_other_cookies() {
+    // RFC 6265 §5.3 step 11.4: the old cookie is removed, so replacing one
+    // with the store at its ceiling must not evict anything else.
+    let jar = CookieJar::new().with_limits(soyokaze::CookieLimits { max_cookies: 2, max_cookies_per_domain: 2 });
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    jar.learn(&target, &["a=1", "b=1", "b=2"], now);
+
+    assert_eq!(jar.cookie(&target, now).as_deref(), Some("a=1; b=2"));
+}
+
+#[test]
+fn only_one_leading_dot_is_dropped_from_a_domain() {
+    // RFC 6265 §5.2.3: a leading "." is dropped from the attribute value, the
+    // one character and no more.
+    let now = Instant::now();
+    let host = url("https://www.example.test/");
+    let sibling = url("https://api.example.test/");
+
+    let jar = CookieJar::new();
+    jar.learn(&host, &["a=1; Domain=.example.test"], now);
+    assert_eq!(jar.cookie(&sibling, now).as_deref(), Some("a=1"), "one dot is the same as none");
+
+    // ".example.test" is then the cookie-domain, which www.example.test does
+    // not domain-match (§5.1.3), so §5.3 step 6 ignores the cookie.
+    let jar = CookieJar::new();
+    jar.learn(&host, &["b=1; Domain=..example.test"], now);
+    assert_eq!(jar.cookie(&host, now), None);
+    assert_eq!(jar.cookie(&sibling, now), None);
 }

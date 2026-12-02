@@ -4,10 +4,12 @@ The one thing the crate's ``api::common`` holds: the versions a client offers
 and a server accepts when nothing narrows them, newest first.
 """
 
-from ..ffi import library
-from ..models import Version
+from typing import Tuple
 
-VERSIONS = tuple(
+from ..ffi import library
+from ..types import Version
+
+VERSIONS: Tuple[Version, ...] = tuple(
     Version(library.soyokaze_versions_at(index))
     for index in range(library.soyokaze_versions_count())
 )

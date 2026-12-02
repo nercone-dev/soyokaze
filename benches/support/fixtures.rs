@@ -9,8 +9,8 @@
 
 use bytes::Bytes;
 
-use soyokaze::helpers::fields::HeaderField;
-use soyokaze::models::{Body, Headers, HeaderCase, Message, Method, Version};
+use soyokaze::codecs::fields::HeaderField;
+use soyokaze::types::{Body, Headers, HeaderCase, Message, Method, Version};
 
 /// The shapes, sizes and counts every benchmark walks.
 pub struct Fixtures;
@@ -38,7 +38,7 @@ impl Fixtures {
     /// asked to hold more than it will hold reports the cost of what it kept
     /// and says nothing about the count on the axis.
     ///
-    /// [`Limits`]: soyokaze::models::Limits
+    /// [`Limits`]: soyokaze::types::Limits
     pub const STORED: &'static [usize] = &[1, 8, 64, 256, 2048];
 
     /// The counts a curve over cookies for one origin is taken at.
@@ -155,7 +155,7 @@ impl Section {
             None => Message::request(Method::GET, "/assets/app.7f3c9a2b.module.js", version),
         };
 
-        message.headers = Some(self.headers());
+        message.headers = self.headers();
         message.security.secure = true;
         message
     }

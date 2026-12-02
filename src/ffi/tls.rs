@@ -147,13 +147,8 @@ pub unsafe extern "C" fn soyokaze_identity_from_pkcs12(data: *const u8, data_len
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
-    match Identity::from_pkcs12(data, passphrase) {
-        Ok(identity) => {
-            unsafe { *out = Box::into_raw(Box::new(identity)) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = Identity::from_pkcs12(data, passphrase);
+    unsafe { ErrorHandle::complete(out, error, result.map(|identity| Box::into_raw(Box::new(identity)))) }
 }
 
 /// Releases an [`Identity`].
@@ -167,9 +162,7 @@ pub unsafe extern "C" fn soyokaze_identity_from_pkcs12(data: *const u8, data_len
 /// `soyokaze_identity_from_pkcs12` and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_identity_free(identity: *mut Identity) {
-    if !identity.is_null() {
-        drop(unsafe { Box::from_raw(identity) });
-    }
+    unsafe { crate::ffi::Owned::free(identity) }
 }
 
 /// Generates a fresh X25519 key pair and the config that publishes it.
@@ -196,20 +189,17 @@ pub unsafe extern "C" fn soyokaze_ech_keys_generate(public_name: *const u8, publ
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
 
-    match ECHKeys::generate(public_name, config_id) {
-        Ok(keys) => {
-            unsafe { *out = Box::into_raw(Box::new(keys)) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = ECHKeys::generate(public_name, config_id);
+    unsafe { ErrorHandle::complete(out, error, result.map(|keys| Box::into_raw(Box::new(keys)))) }
 }
 
 /// Rebuilds ECH keys from a stored config and private key.
 ///
 /// This is how a server keeps offering the same config across restarts:
 /// persist `soyokaze_ech_keys_config` and `soyokaze_ech_keys_private_key`, and
-/// hand them back here. Returns null when an argument is null.
+/// hand them back here. Returns null when an argument is null, or when
+/// `config` is longer than an `ECHConfigList` can carry, so
+/// [`soyokaze_ech_keys_config_list`] can always publish what this returns.
 ///
 /// # Safety
 ///
@@ -220,6 +210,10 @@ pub unsafe extern "C" fn soyokaze_ech_keys_new(config: *const u8, config_len: us
     let (Some(config), Some(private_key)) = (unsafe { Slice::borrow(config, config_len) }, unsafe { Slice::borrow(private_key, private_key_len) }) else {
         return std::ptr::null_mut();
     };
+
+    if u16::try_from(config.len()).is_err() {
+        return std::ptr::null_mut();
+    }
 
     Box::into_raw(Box::new(ECHKeys { config: config.to_vec(), private_key: private_key.to_vec() }))
 }
@@ -232,9 +226,7 @@ pub unsafe extern "C" fn soyokaze_ech_keys_new(config: *const u8, config_len: us
 /// `soyokaze_ech_keys_new` and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_ech_keys_free(keys: *mut ECHKeys) {
-    if !keys.is_null() {
-        drop(unsafe { Box::from_raw(keys) });
-    }
+    unsafe { crate::ffi::Owned::free(keys) }
 }
 
 /// The raw ECHConfig, borrowed from `keys`.
@@ -268,7 +260,7 @@ pub unsafe extern "C" fn soyokaze_ech_keys_private_key(keys: *const ECHKeys) -> 
 /// The config wrapped as a one-entry `ECHConfigList`, owned by the caller.
 ///
 /// This is what goes in a client configuration's ECH entry, and what a server
-/// publishes in DNS.
+/// publishes in DNS. Empty when `keys` is null.
 ///
 /// # Safety
 ///
@@ -276,7 +268,9 @@ pub unsafe extern "C" fn soyokaze_ech_keys_private_key(keys: *const ECHKeys) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_ech_keys_config_list(keys: *const ECHKeys) -> Buffer {
     match unsafe { keys.as_ref() } {
-        Some(keys) => Buffer::new(keys.config_list()),
+        // `soyokaze_ech_keys_new` refuses a config the list cannot carry, so
+        // the list always builds; an empty buffer stands for the impossible.
+        Some(keys) => keys.config_list().map_or(Buffer::EMPTY, Buffer::new),
         None => Buffer::EMPTY,
     }
 }
@@ -299,13 +293,8 @@ pub unsafe extern "C" fn soyokaze_ech_config_list_parse(data: *const u8, data_le
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
-    match ECHConfigList::parse(data) {
-        Ok(list) => {
-            unsafe { *out = Box::into_raw(Box::new(list)) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = ECHConfigList::parse(data);
+    unsafe { ErrorHandle::complete(out, error, result.map(|list| Box::into_raw(Box::new(list)))) }
 }
 
 /// Releases an [`ECHConfigList`].
@@ -316,9 +305,7 @@ pub unsafe extern "C" fn soyokaze_ech_config_list_parse(data: *const u8, data_le
 /// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_ech_config_list_free(list: *mut ECHConfigList) {
-    if !list.is_null() {
-        drop(unsafe { Box::from_raw(list) });
-    }
+    unsafe { crate::ffi::Owned::free(list) }
 }
 
 /// How many configurations the list holds.
@@ -574,7 +561,7 @@ pub extern "C" fn soyokaze_security_quic(quic_version: i64) -> Security {
 /// `security` must either be null or point to a readable [`Security`], and
 /// `message` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_security_apply(security: *const Security, message: *mut crate::models::Message) -> bool {
+pub unsafe extern "C" fn soyokaze_security_apply(security: *const Security, message: *mut crate::types::Message) -> bool {
     let (Some(security), Some(message)) = (unsafe { security.as_ref() }, unsafe { message.as_mut() }) else {
         return false;
     };
@@ -592,7 +579,7 @@ pub unsafe extern "C" fn soyokaze_security_apply(security: *const Security, mess
 ///
 /// `message` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_security(message: *const crate::models::Message) -> Security {
+pub unsafe extern "C" fn soyokaze_message_security(message: *const crate::types::Message) -> Security {
     match unsafe { message.as_ref() } {
         Some(message) => Security::build(&message.security),
         None => Security::build(&crate::tls::Security::default()),

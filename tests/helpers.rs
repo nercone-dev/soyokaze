@@ -2,13 +2,13 @@ mod harness;
 
 use std::time::{Duration, Instant};
 
-use soyokaze::helpers::base64::{self, DecodeError};
+use soyokaze::codecs::base64::{self, DecodeError};
 use soyokaze::hsts::{HSTSPolicy, HSTSStore};
 use soyokaze::helpers::scan;
-use soyokaze::helpers::sha1::{self, Sha1};
-use soyokaze::models::{Headers, Message, Version};
-use soyokaze::protocol::common::Fields;
-use soyokaze::protocol::h1;
+use soyokaze::helpers::sha1::{self, SHA1};
+use soyokaze::types::{Headers, Message, Version};
+use soyokaze::versions::common::Fields;
+use soyokaze::versions::h1;
 use soyokaze::DateCache;
 
 const VECTORS: &[(&[u8], &str)] = &[
@@ -90,7 +90,7 @@ fn sha1_is_indifferent_to_how_the_input_arrives() {
     let expected = sha1::sha1(&input);
 
     for chunk in [1usize, 7, 63, 64, 65, 128] {
-        let mut hash = Sha1::new();
+        let mut hash = SHA1::new();
         for part in input.chunks(chunk) {
             hash.update(part);
         }
@@ -135,16 +135,45 @@ fn hsts_refuses_a_header_with_no_usable_max_age() {
     assert_eq!(HSTSPolicy::parse("max-age=1; max-age=2"), None);
 }
 
+/// RFC 6797 §6.1: a directive value is `token / quoted-string`, and §6.1
+/// item 4 has the UA ignore a field that does not follow that syntax. A quote
+/// with no partner is neither a token (DQUOTE is not a tchar) nor a
+/// quoted-string, and only one pair of quotes wraps a quoted-string.
+#[test]
+fn hsts_refuses_a_max_age_with_unbalanced_quotes() {
+    assert_eq!(HSTSPolicy::parse("max-age=\"600").map(|policy| policy.max_age), None);
+    assert_eq!(HSTSPolicy::parse("max-age=600\"").map(|policy| policy.max_age), None);
+    assert_eq!(HSTSPolicy::parse("max-age=\"\"600\"\"").map(|policy| policy.max_age), None);
+    assert_eq!(HSTSPolicy::parse("max-age=\"").map(|policy| policy.max_age), None);
+    assert_eq!(HSTSPolicy::parse("max-age=\"\"").map(|policy| policy.max_age), None);
+    assert_eq!(HSTSPolicy::parse("max-age=\"600\"").map(|policy| policy.max_age), Some(600), "one pair is a quoted-string");
+}
+
+/// RFC 6797 §8.1 item 2: a UA that receives a valid STS field over a secure
+/// transport caches the host as a Known HSTS Host. A lifetime longer than the
+/// clock can reach is still a valid policy, so it must be kept, never dropped.
+#[test]
+fn hsts_keeps_a_policy_whose_expiry_the_clock_cannot_reach() {
+    let now = Instant::now();
+
+    assert!(HSTSStore::deadline(now, Duration::MAX) > now, "an unreachable expiry is shortened, not lost");
+    assert_eq!(HSTSStore::deadline(now, Duration::from_secs(10)), now + Duration::from_secs(10));
+
+    let store = HSTSStore::new();
+    store.learn("example.test", &format!("max-age={}", u64::MAX), true, now);
+    assert!(store.is_known_host("example.test", now + Duration::from_secs(365 * 24 * 60 * 60)));
+}
+
 #[test]
 fn hsts_is_only_learned_over_a_secure_connection() {
     let store = HSTSStore::new();
     let now = Instant::now();
 
     store.learn("example.test", "max-age=600", false, now);
-    assert!(!store.secure("example.test", now));
+    assert!(!store.is_known_host("example.test", now));
 
     store.learn("example.test", "max-age=600", true, now);
-    assert!(store.secure("example.test", now));
+    assert!(store.is_known_host("example.test", now));
 }
 
 #[test]
@@ -153,11 +182,11 @@ fn hsts_covers_subdomains_only_when_asked() {
     let now = Instant::now();
 
     store.learn("example.test", "max-age=600", true, now);
-    assert!(!store.secure("api.example.test", now));
+    assert!(!store.is_known_host("api.example.test", now));
 
     store.learn("other.test", "max-age=600; includeSubDomains", true, now);
-    assert!(store.secure("api.other.test", now));
-    assert!(!store.secure("notother.test", now));
+    assert!(store.is_known_host("api.other.test", now));
+    assert!(!store.is_known_host("notother.test", now));
 }
 
 #[test]
@@ -166,12 +195,12 @@ fn hsts_forgets_an_expired_or_withdrawn_policy() {
     let now = Instant::now();
 
     store.learn("example.test", "max-age=60", true, now);
-    assert!(store.secure("example.test", now));
-    assert!(!store.secure("example.test", now + Duration::from_secs(61)));
+    assert!(store.is_known_host("example.test", now));
+    assert!(!store.is_known_host("example.test", now + Duration::from_secs(61)));
 
     store.learn("other.test", "max-age=60", true, now);
     store.learn("other.test", "max-age=0", true, now);
-    assert!(!store.secure("other.test", now));
+    assert!(!store.is_known_host("other.test", now));
 }
 
 #[test]
@@ -183,8 +212,8 @@ fn hsts_prunes_expired_entries_and_keeps_live_ones() {
     store.learn("lasting.test", "max-age=600", true, now);
 
     store.prune(now + Duration::from_secs(61));
-    assert!(!store.secure("brief.test", now));
-    assert!(store.secure("lasting.test", now));
+    assert!(!store.is_known_host("brief.test", now));
+    assert!(store.is_known_host("lasting.test", now));
 }
 
 /// RFC 6797 section 8.3: a host is covered by a congruent match against a
@@ -201,30 +230,30 @@ fn hsts_matches_a_host_congruently_or_by_a_superdomain_that_asked() {
     store.learn("brief.test", "max-age=60; includeSubDomains", true, now);
 
     // A congruent match, whether or not the policy covers subdomains.
-    assert!(store.secure("alone.test", now), "a congruent match was refused");
-    assert!(store.secure("covered.test", now), "a congruent match was refused");
+    assert!(store.is_known_host("alone.test", now), "a congruent match was refused");
+    assert!(store.is_known_host("covered.test", now), "a congruent match was refused");
 
     // A superdomain match, at every depth, when the policy covers subdomains.
-    assert!(store.secure("api.covered.test", now), "a superdomain match was refused");
-    assert!(store.secure("a.b.c.d.covered.test", now), "a deep superdomain match was refused");
+    assert!(store.is_known_host("api.covered.test", now), "a superdomain match was refused");
+    assert!(store.is_known_host("a.b.c.d.covered.test", now), "a deep superdomain match was refused");
 
     // A superdomain match when the policy does not cover subdomains.
-    assert!(!store.secure("api.alone.test", now), "a policy leaked to a subdomain");
-    assert!(!store.secure("a.b.api.alone.test", now), "a policy leaked to a subdomain");
+    assert!(!store.is_known_host("api.alone.test", now), "a policy leaked to a subdomain");
+    assert!(!store.is_known_host("a.b.api.alone.test", now), "a policy leaked to a subdomain");
 
     // Matching is by label, so a shared suffix is not a superdomain.
-    assert!(!store.secure("notcovered.test", now), "a suffix was read as a superdomain");
-    assert!(!store.secure("test", now), "a parent label was read as a match");
-    assert!(!store.secure("covered.test.example", now), "a subdomain was read as a superdomain");
+    assert!(!store.is_known_host("notcovered.test", now), "a suffix was read as a superdomain");
+    assert!(!store.is_known_host("test", now), "a parent label was read as a match");
+    assert!(!store.is_known_host("covered.test.example", now), "a subdomain was read as a superdomain");
 
     // A host no policy names at all.
-    assert!(!store.secure("unrelated.example", now), "an unnamed host was called secure");
+    assert!(!store.is_known_host("unrelated.example", now), "an unnamed host was called secure");
 
     // An expired policy matches nothing, congruently or as a superdomain.
     let later = now + Duration::from_secs(61);
-    assert!(!store.secure("brief.test", later), "an expired policy still matched congruently");
-    assert!(!store.secure("api.brief.test", later), "an expired policy still matched a subdomain");
-    assert!(store.secure("covered.test", later), "a live policy was dropped with an expired one");
+    assert!(!store.is_known_host("brief.test", later), "an expired policy still matched congruently");
+    assert!(!store.is_known_host("api.brief.test", later), "an expired policy still matched a subdomain");
+    assert!(store.is_known_host("covered.test", later), "a live policy was dropped with an expired one");
 }
 
 /// RFC 6797 section 8.2: host names are canonicalized before they are matched,
@@ -236,9 +265,9 @@ fn hsts_matches_a_host_however_it_was_written() {
 
     store.learn("Example.Test.", "max-age=600; includeSubDomains", true, now);
 
-    assert!(store.secure("example.test", now), "a stored name was not canonicalized");
-    assert!(store.secure("EXAMPLE.TEST", now), "a queried name was not canonicalized");
-    assert!(store.secure("API.Example.Test.", now), "a queried subdomain was not canonicalized");
+    assert!(store.is_known_host("example.test", now), "a stored name was not canonicalized");
+    assert!(store.is_known_host("EXAMPLE.TEST", now), "a queried name was not canonicalized");
+    assert!(store.is_known_host("API.Example.Test.", now), "a queried subdomain was not canonicalized");
 }
 
 #[test]
@@ -249,8 +278,8 @@ fn hsts_never_applies_to_an_address_literal() {
     store.learn("127.0.0.1", "max-age=600", true, now);
     store.learn("[::1]", "max-age=600", true, now);
 
-    assert!(!store.secure("127.0.0.1", now));
-    assert!(!store.secure("::1", now));
+    assert!(!store.is_known_host("127.0.0.1", now));
+    assert!(!store.is_known_host("::1", now));
     assert_eq!(HSTSStore::normalize("192.0.2.1"), None);
     assert_eq!(HSTSStore::normalize("Example.Test."), Some("example.test".to_owned()));
 }
@@ -280,7 +309,7 @@ fn a_response_gains_a_date_and_a_server_field() {
 
     response.finalize_response(&cache, None);
 
-    let headers = response.headers.as_ref().expect("the response lost its fields");
+    let headers = &response.headers;
     assert!(headers.contains("date"));
     assert_eq!(headers.get("server"), Some("Soyokaze"));
 }
@@ -294,11 +323,11 @@ fn finalizing_leaves_fields_the_handler_already_set() {
     headers.append("server", "something-else");
 
     let mut response = Message::response(200, Version::V1_1);
-    response.headers = Some(headers);
+    response.headers = headers;
 
     response.finalize_response(&cache, None);
 
-    let headers = response.headers.as_ref().expect("the response lost its fields");
+    let headers = &response.headers;
     assert_eq!(headers.get("date"), Some("Thu, 01 Jan 1970 00:00:00 GMT"));
     assert_eq!(headers.get("server"), Some("something-else"));
     assert_eq!(headers.get_all("date").count(), 1);
@@ -311,7 +340,7 @@ fn an_informational_response_is_left_alone() {
 
     response.finalize_response(&cache, None);
 
-    let headers = response.headers.as_ref().expect("the response lost its fields");
+    let headers = &response.headers;
     assert!(!headers.contains("date"), "an informational response must not carry a Date");
 }
 
@@ -322,13 +351,13 @@ fn hsts_is_only_advertised_on_a_secure_response() {
 
     let mut plain = Message::response(200, Version::V1_1);
     plain.finalize_response(&cache, Some(&policy));
-    assert!(!plain.headers.as_ref().is_some_and(|headers| headers.contains("strict-transport-security")));
+    assert!(!plain.headers.contains("strict-transport-security"));
 
     let mut secure = Message::response(200, Version::V1_1);
     secure.security.secure = true;
     secure.finalize_response(&cache, Some(&policy));
     assert_eq!(
-        secure.headers.as_ref().and_then(|headers| headers.get("strict-transport-security")),
+        secure.headers.get("strict-transport-security"),
         Some("max-age=600"),
     );
 }
@@ -339,7 +368,7 @@ fn a_request_gains_the_authority_it_was_dialled_with() {
     let mut request = Message::request(soyokaze::Method::GET, "/", Version::V1_1);
     request.finalize_request(Some("example.test:8443"));
     assert_eq!(
-        request.headers.as_ref().and_then(|headers| headers.get("host")),
+        request.headers.get("host"),
         Some("example.test:8443"),
         "an HTTP/1.1 request must carry the authority it was dialled with",
     );
@@ -364,10 +393,10 @@ fn a_request_gains_the_authority_it_was_dialled_with() {
 
     // Nothing the caller set is overwritten.
     let mut chosen = Message::request(soyokaze::Method::GET, "/", Version::V1_1);
-    chosen.headers.get_or_insert_with(Headers::new).append("host", "chosen.test");
+    chosen.headers.append("host", "chosen.test");
     chosen.finalize_request(Some("example.test"));
     assert_eq!(
-        chosen.headers.as_ref().and_then(|headers| headers.get("host")),
+        chosen.headers.get("host"),
         Some("chosen.test"),
         "an authority the caller set must not be replaced",
     );
@@ -376,7 +405,7 @@ fn a_request_gains_the_authority_it_was_dialled_with() {
     let mut response = Message::response(200, Version::V1_1);
     response.finalize_request(Some("example.test"));
     assert!(
-        !response.headers.as_ref().is_some_and(|headers| headers.contains("host")),
+        !response.headers.contains("host"),
         "a response must not gain an authority",
     );
 }
@@ -408,8 +437,8 @@ fn an_expired_hsts_entry_makes_room_for_a_new_one() {
     let later = now + Duration::from_secs(2);
     store.learn("fresh.test", "max-age=31536000", true, later);
 
-    assert!(store.secure("fresh.test", later), "the newest policy was not kept");
-    assert!(!store.secure("host0.test", later), "an expired policy still applies");
+    assert!(store.is_known_host("fresh.test", later), "the newest policy was not kept");
+    assert!(!store.is_known_host("host0.test", later), "an expired policy still applies");
 }
 
 #[test]
@@ -420,7 +449,7 @@ fn an_unreachable_hsts_expiry_does_not_overflow_the_clock() {
     store.learn("example.test", &format!("max-age={}", i64::MAX), true, now);
     store.learn("other.test", "max-age=31536000", true, now);
 
-    assert!(store.secure("other.test", now), "an unreachable expiry disturbed the store");
+    assert!(store.is_known_host("other.test", now), "an unreachable expiry disturbed the store");
 }
 
 #[test]
@@ -560,7 +589,7 @@ fn the_octet_class_check_agrees_with_a_byte_at_a_time_reading() {
 
 #[tokio::test]
 async fn how_much_room_a_read_is_given_follows_the_limit_it_was_configured_with() {
-    use soyokaze::protocol::common::Buffer;
+    use soyokaze::versions::common::Buffer;
 
     // Each read is measured on a fresh buffer, so what is seen is the room the
     // read was given rather than whatever capacity a grown buffer happened to
@@ -723,10 +752,10 @@ fn an_hsts_max_age_too_large_to_represent_is_clamped_not_dropped() {
     let now = std::time::Instant::now();
 
     store.learn("example.test", "max-age=9223372036854775807", true, now);
-    assert!(store.secure("example.test", now), "a huge max-age must still protect the host");
+    assert!(store.is_known_host("example.test", now), "a huge max-age must still protect the host");
 
     store.learn("other.test", "max-age=99999999999999999999999999", true, now);
-    assert!(store.secure("other.test", now));
+    assert!(store.is_known_host("other.test", now));
 }
 
 #[test]
@@ -739,7 +768,7 @@ fn a_full_hsts_store_evicts_from_the_crowded_domain_first() {
         store.learn(&format!("x{index}.evil.test"), "max-age=31536000", true, now);
     }
 
-    assert!(store.secure("bank.test", now), "one party's subdomains must not push out another host's policy");
+    assert!(store.is_known_host("bank.test", now), "one party's subdomains must not push out another host's policy");
 }
 
 #[test]
@@ -751,7 +780,7 @@ fn hsts_refuses_a_repeated_directive() {
 
 #[test]
 fn gzip_decoding_reads_every_member_and_refuses_trailing_garbage() {
-    use soyokaze::helpers::compression::Compression;
+    use soyokaze::codecs::compression::Compression;
 
     // RFC 1952 §2.2: a gzip file is a series of members.
     let mut both = Compression::Gzip.encode(b"AAAA").expect("encoding failed").to_vec();
@@ -765,7 +794,7 @@ fn gzip_decoding_reads_every_member_and_refuses_trailing_garbage() {
 
 #[test]
 fn deflate_decoding_reads_zlib_and_raw_streams() {
-    use soyokaze::helpers::compression::Compression;
+    use soyokaze::codecs::compression::Compression;
     use std::io::Write;
 
     let zlib = Compression::Deflate.encode(b"hello").expect("encoding failed");
@@ -779,7 +808,7 @@ fn deflate_decoding_reads_zlib_and_raw_streams() {
 
 #[test]
 fn zstd_decoding_refuses_a_window_over_eight_mebibytes() {
-    use soyokaze::helpers::compression::Compression;
+    use soyokaze::codecs::compression::Compression;
 
     // RFC 9659 §3: a zstd content coding window is at most 8 MB.
     let large = zstd::bulk::Compressor::new(19)

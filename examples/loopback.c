@@ -20,12 +20,9 @@
 /* Answers every request with a greeting taken from its target.
  *
  * The callback takes the request over, so it frees it, and what it returns is
- * taken over by the library. The response needs no stream id: the library
- * stamps it with the request's own, which is what the Rust example does by
- * hand. */
+ * taken over by the library, which frames it in the request's version. */
 static soyokaze_message_t *greet(void *context, soyokaze_message_t *request) {
     soyokaze_slice_t target = soyokaze_message_target(request);
-    soyokaze_version_t version = soyokaze_message_version(request);
 
     const uint8_t *name = target.data;
     size_t name_len = target.len;
@@ -51,7 +48,7 @@ static soyokaze_message_t *greet(void *context, soyokaze_message_t *request) {
 
     soyokaze_message_free(request);
 
-    return soyokaze_response_text((const uint8_t *)greeting, greeting_len, version);
+    return soyokaze_plain_text_response((const uint8_t *)greeting, greeting_len);
 }
 
 static int fail(const char *what, soyokaze_error_t *error) {
@@ -76,7 +73,10 @@ int main(void) {
     soyokaze_server_handle_t *handle = NULL;
     soyokaze_error_t *error = NULL;
 
-    if (soyokaze_server_serve(runtime, server, greet, NULL, NULL, &port, 1, &handle, &error) != SOYOKAZE_OK) {
+    /* The C form of a Rust Handler: only on_request is needed. */
+    soyokaze_handler_t handler = {NULL, greet, NULL, NULL};
+
+    if (soyokaze_server_serve(runtime, server, &handler, &port, 1, &handle, &error) != SOYOKAZE_OK) {
         return fail("serve", error);
     }
 

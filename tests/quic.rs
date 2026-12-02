@@ -1,29 +1,17 @@
 use bytes::Bytes;
 
-use soyokaze::models::{Body, ConnectionID, Message, Method, Port, Version};
-use soyokaze::protocol::base::{AnyConnection, Connection};
-use soyokaze::models::Limits;
+use soyokaze::types::{Body, ConnectionID, Message, Method, Port, Version};
+use soyokaze::versions::connection::Connection;
+use soyokaze::types::Limits;
 use soyokaze::websocket::{CloseCode, Opcode};
-use soyokaze::{Client, ClientConfig, Compression, Handler, Identity, Server, ServerConfig};
+use soyokaze::{Client, ClientConfig, Compression, Handler, Identity, Request, Response, Server, ServerConfig};
 
 #[derive(Clone)]
 struct Echo;
 
 impl Handler for Echo {
-    async fn on_connection(&self, connection: AnyConnection) {
-        let mut connection = connection;
-
-        while let Ok(request) = connection.receive().await {
-            let mut response = Message::response(200, connection.version());
-            response.stream_id = request.stream_id;
-            response.body = Some(Body::Data(Bytes::from_static(b"Hello, World!")));
-
-            if connection.send(response).await.is_err() {
-                break;
-            }
-        }
-
-        connection.close().await;
+    async fn on_request(&self, _request: Request) -> Response {
+        Response::new(200).with_body(Bytes::from_static(b"Hello, World!"))
     }
 }
 
@@ -97,22 +85,26 @@ fn many_requests_share_one_quic_connection() {
 struct Tunnel;
 
 impl Handler for Tunnel {
-    async fn on_connection(&self, connection: AnyConnection) {
-        let mut connection = connection;
+    async fn on_request(&self, _request: Request) -> Response {
+        Response::new(400)
+    }
 
-        let Ok(request) = connection.receive().await else {
-            return;
-        };
+    async fn accept_websocket(&self, _request: &Request) -> bool {
+        true
+    }
 
-        let Ok(mut socket) = connection.accept_websocket(&request, soyokaze::Limits::default()).await else {
-            return;
-        };
+    async fn on_websocket(&self, socket: soyokaze::WebSocketConnection, _request: Request) {
+        let mut socket = socket;
 
-        while let Ok((opcode, payload)) = socket.receive_message().await {
-            if opcode == Opcode::Close || socket.send_message(opcode, payload.to_vec()).await.is_err() {
+        while let Ok(Some(message)) = socket.read().await {
+            if socket.write(message).await.is_err() {
                 break;
             }
         }
+    }
+
+    fn websocket_limits(&self) -> soyokaze::WebSocketLimits {
+        soyokaze::Limits::default().into()
     }
 }
 
@@ -259,23 +251,10 @@ fn a_connection_is_wound_down_at_its_request_ceiling() {
 struct Reflector;
 
 impl Handler for Reflector {
-    async fn on_connection(&self, connection: AnyConnection) {
-        let mut connection = connection;
+    async fn on_request(&self, request: Request) -> Response {
+        let seen = request.client.map_or_else(|| "none".to_owned(), |client| client.to_string());
 
-        while let Ok(request) = connection.receive().await {
-            let seen = request.client.map_or_else(|| "none".to_owned(), |client| client.to_string());
-
-            let mut response = Message::response(200, connection.version());
-            response.stream_id = request.stream_id;
-            response.body = Some(Body::Data(Bytes::from(format!("{seen}|{}", "x".repeat(8192)))));
-            response.compression = Some(Compression::Auto);
-
-            if connection.send(response).await.is_err() {
-                break;
-            }
-        }
-
-        connection.close().await;
+        Response::new(200).with_body(format!("{seen}|{}", "x".repeat(8192))).with_compression(Compression::Auto)
     }
 }
 
@@ -318,8 +297,8 @@ fn an_http_3_exchange_is_compressed_and_names_the_peer() {
 
         assert_eq!(response.status_code, Some(200));
         assert_eq!(response.compression, Some(Compression::Zstd), "the answer must come back in the coding the request permitted");
-        assert!(!response.compressed(), "a decoded body must carry no Content-Encoding");
-        assert_eq!(response.headers.as_ref().and_then(|headers| headers.get("vary")), Some("Accept-Encoding"));
+        assert!(!response.is_compressed(), "a decoded body must carry no Content-Encoding");
+        assert_eq!(response.headers.get("vary"), Some("Accept-Encoding"));
         assert_eq!(response.client, None, "a response names no access source");
 
         let body = response.body.as_ref().and_then(Body::inline).expect("the answer carried no body");
@@ -426,7 +405,7 @@ fn a_quic_dial_refuses_to_leak_a_name_configured_for_ech() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
     runtime.block_on(async move {
         let mut config = ClientConfig { versions: vec![Version::V3_0], ..ClientConfig::default() };
-        config.ech.insert("localhost".to_owned(), keys.config_list());
+        config.ech.insert("localhost".to_owned(), keys.config_list().expect("the config fits a list"));
         let client = Client::new(config);
 
         let id = ConnectionID(Bytes::from_static(b"test"));
@@ -440,7 +419,7 @@ fn a_quic_dial_refuses_to_leak_a_name_configured_for_ech() {
 /// that it arrived early (RFC 9114 §10.9, RFC 8470).
 #[test]
 fn quic_settings_carry_the_handshake_deadline_and_refuse_early_data() {
-    let config = soyokaze::protocol::quic::QUICConfig {
+    let config = soyokaze::versions::quic::QUICConfig {
         versions: vec![Version::V3_0],
         idle_timeout: 30.0,
         handshake_timeout: 2.5,
@@ -453,7 +432,7 @@ fn quic_settings_carry_the_handshake_deadline_and_refuse_early_data() {
     assert!(!settings.enable_early_data, "0-RTT must stay off");
     assert_eq!(settings.initial_max_streams_bidi, 0);
 
-    let unbounded = soyokaze::protocol::quic::QUICConfig { handshake_timeout: 0.0, ..config };
+    let unbounded = soyokaze::versions::quic::QUICConfig { handshake_timeout: 0.0, ..config };
     assert_eq!(unbounded.settings().handshake_timeout, None, "zero means no deadline");
 }
 
@@ -502,8 +481,10 @@ fn a_request_without_a_stream_is_matched_to_its_own_response() {
         let id = ConnectionID(Bytes::from_static(b"test"));
         let mut connection = client.connect_quic("localhost", port, id, "localhost").await.expect("no connection");
 
-        let opened = connection.open().await.expect("a stream must open");
-        assert!(opened.is_some(), "HTTP/3 opens a stream ahead of sending");
+        let opened = match &mut connection {
+            soyokaze::versions::AnyConnection::H3(h3) => Some(h3.open().await.expect("a stream must open")),
+            _ => panic!("the connection is not HTTP/3"),
+        };
 
         let mut earlier = Message::request(Method::GET, "/earlier", Version::V3_0);
         earlier.stream_id = opened;

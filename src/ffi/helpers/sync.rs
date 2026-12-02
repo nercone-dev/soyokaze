@@ -7,7 +7,7 @@
 //! is — crosses here, so a caller filling in a [`Limits`] reads the same rules
 //! the crate does.
 //!
-//! [`Limits`]: crate::models::Limits
+//! [`Limits`]: crate::types::Limits
 //!
 //! [`Lock`] has no counterpart here: it hands back a guard, which is a Rust
 //! lifetime and nothing a C caller could hold.
@@ -19,7 +19,7 @@
 /// Zero, negative and non-finite values all disable the timeout, which is what
 /// the [`Limits`] fields are documented to do.
 ///
-/// [`Limits`]: crate::models::Limits
+/// [`Limits`]: crate::types::Limits
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_timeout_armed(seconds: f64) -> bool {
     crate::helpers::sync::Timeout::armed(seconds)

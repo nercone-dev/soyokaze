@@ -7,44 +7,81 @@ a handshake answer that selects any extension is refused.
 
 ## Accepting
 
-The default `Handler::on_connection` hands every valid upgrade request to
-`Handler::on_websocket`, and answers an invalid one with `426`. Override
-`on_websocket` to run the socket:
+A `Handler` accepts a WebSocket in two steps: `accept_websocket(request)`
+decides, and `on_websocket(websocket, request)` runs the socket. Upgrades are
+refused by default, and a refused one reaches `on_request` like any other
+request. `read()` returns the next whole message — text or binary — or nothing
+once the socket has closed, and `write()` sends one:
 
 ```rust
-use soyokaze::protocol::base::Transport;
-use soyokaze::websocket::{CloseCode, WebSocketConnection};
+use soyokaze::websocket::CloseCode;
+use soyokaze::{Handler, Request, Response, WebSocketConnection};
 
 struct Echo;
 
-impl soyokaze::Handler for Echo {
-    async fn on_websocket(&self, mut socket: WebSocketConnection<Box<dyn Transport>>) {
-        while let Ok((opcode, payload)) = socket.receive_message().await {
-            if socket.send_message(opcode, payload.to_vec()).await.is_err() {
+impl Handler for Echo {
+    async fn on_request(&self, _request: Request) -> Response {
+        Response::new(404)
+    }
+
+    async fn accept_websocket(&self, request: &Request) -> bool {
+        request.path() == "/echo"
+    }
+
+    async fn on_websocket(&self, mut websocket: WebSocketConnection, _request: Request) {
+        while let Ok(Some(message)) = websocket.read().await {
+            if websocket.write(message).await.is_err() {
                 break;
             }
         }
 
-        socket.close(CloseCode::Normal, "").await;
+        websocket.close(CloseCode::Normal, "").await;
     }
 }
 ```
 
-A handler that overrides `on_connection` upgrades a request itself with
-`Handshake::requested(&request)` and `Handshake::answer(connection, &request,
-limits)`.
+```python
+from soyokaze import Handler, Request, Response, WebSocketConnection
 
-In Python, pass `on_websocket=` to `Server.serve` or `Server.run`; see
-`python/examples/websocket_loopback.py`. In C, pass the WebSocket callback to
-`soyokaze_server_serve`; see `examples/websocket_loopback.c`.
+class Echo(Handler):
+    async def on_request(self, request: Request) -> Response:
+        return Response(404)
+
+    async def accept_websocket(self, request: Request) -> bool:
+        return request.path() == "/echo"
+
+    async def on_websocket(self, websocket: WebSocketConnection, request: Request) -> None:
+        while (message := await websocket.read()) is not None:
+            await websocket.write(message)
+```
+
+A message is `WebSocketMessage::Text(String)` or `WebSocketMessage::Binary(Bytes)`
+in Rust and `str` or `bytes` in Python. The frame-level calls
+(`send_message(opcode, payload)`, `receive_message()`, `send(frame)`,
+`receive()`) remain for code that needs the opcode or single frames.
+
+`accept_websocket` is where to check the request's `Origin` and cookies; see
+[Restricting the origin](#restricting-the-origin). The socket is closed when
+`on_websocket` returns, if it is not already.
+
+In C, the handler is a `soyokaze_handler_t` whose `accept_websocket` and
+`on_websocket` callbacks play the same parts; see
+`examples/websocket_loopback.c`.
 
 ## Opening
 
 ```rust
-let mut socket = client.websocket("wss://example.com/chat").await?;
-socket.send_message(Opcode::Text, b"hello".to_vec()).await?;
-let (opcode, payload) = socket.receive_message().await?;
-socket.close(CloseCode::Normal, "").await;
+let mut websocket = client.websocket("wss://example.com/chat").await?;
+websocket.write("hello").await?;
+let reply = websocket.read().await?;
+websocket.close(CloseCode::Normal, "").await;
+```
+
+```python
+websocket = await client.websocket("wss://example.com/chat")
+await websocket.write("hello")
+reply = await websocket.read()
+await websocket.close()
 ```
 
 `Client::websocket` applies HSTS to the URL, opens a connection as
@@ -70,12 +107,15 @@ else goes out, so the peer never sees half a frame.
 - Only one close frame is ever sent, even when both ends close at once, and
   nothing is sent after it: a later `send` returns `Error::Closed`, and a ping
   that crosses the close is not answered.
-- `close` waits up to `ws_linger_timeout` (10 s) for the peer to answer the
+- `close` waits up to `websocket_linger_timeout` (10 s) for the peer to answer the
   close.
 - When one task closes (`writer.send_close`, or `close()` in C and Python) while
   another is receiving, the receive returns the peer's answer as a close
   message. In Python, a receive still waiting when `close()` returns is made to
   give up.
+- A server socket that `Handler::on_websocket` returns without closing is
+  closed then with 1000 and shut down. The peer's answering close is not
+  waited for, since the handler took the receiving half with it.
 - When the peer breaks the protocol, the socket sends the close code that names
   the fault before the receive returns its error: 1002 for broken framing or a
   forbidden close code, 1007 for text or a close reason that is not UTF-8, 1009
@@ -100,10 +140,11 @@ else goes out, so the peer never sees half a frame.
 | Field | Default |
 |---|---|
 | `max_message_size` | 64 MiB |
-| `ws_max_fragments` | 4096 frames per message |
-| `ws_linger_timeout` | 10 s |
+| `websocket_max_fragments` | 4096 frames per message |
+| `websocket_linger_timeout` | 10 s |
 | `read_timeout`, `write_timeout` | 30 s each; `write_timeout` applies to each frame |
 | `origins` | `None` (any origin) |
+| `subprotocols` | none |
 
 A server sets them by overriding `Handler::websocket_limits`. To pass on the
 limits the server was configured with, convert them:
@@ -112,8 +153,11 @@ limits the server was configured with, convert them:
 ## Restricting the origin
 
 A browser lets any page open a WebSocket to any server, and sends the page's
-origin in `Origin` (RFC 6455 §10.2). If cross-site pages must not connect, set
-`WebSocketLimits::origins`:
+origin in `Origin` (RFC 6455 §10.2). If cross-site pages must not connect,
+refuse them in `accept_websocket` — `Handshake::origin_allowed` /
+`Handshake.origin_allowed` checks a request against a list — or set
+`WebSocketLimits::origins`, which answers any other origin with
+`403 Forbidden`:
 
 ```rust
 use soyokaze::websocket::{Origins, WebSocketLimits};
@@ -125,8 +169,6 @@ impl soyokaze::Handler for Chat {
 }
 ```
 
-A handshake from any other origin is answered `403 Forbidden`.
-
 - List origins as browsers send them: scheme, host, and a port only when it is
   not the default. Matching ignores ASCII case. `null` accepts the opaque origin
   a sandboxed page sends.
@@ -136,9 +178,34 @@ A handshake from any other origin is answered `403 Forbidden`.
 
 The default is no restriction.
 
-The C and Python servers cannot restrict the origin yet: when a WebSocket
-callback is given, `soyokaze_server_serve` / `Server.serve` accept every valid
-upgrade before any of your code sees the request. Code that drives the
-handshake itself can run the same check with
-`soyokaze_websocket_origin_allowed` / `Handshake.origin_allowed` and build the
-refusal with `soyokaze_websocket_forbidden` / `Handshake.forbidden`.
+In Python and C, check the origin in `accept_websocket`; an upgrade it refuses
+reaches `on_request`, which can answer `403`.
+
+## Subprotocols
+
+`WebSocketLimits::subprotocols` lists the subprotocols this end speaks, most
+preferred first (RFC 6455 §1.9). A client offers them all in
+`Sec-WebSocket-Protocol` and fails the handshake if the server selects one it
+did not offer (RFC 6455 §4.1). A server selects the first of its own list that
+the client offered, or none. Both ends read the outcome from
+`WebSocketConnection::subprotocol`. Names are compared exactly.
+
+The C and Python handshake functions offer and select no subprotocol, so their
+`verify_*_response` calls refuse an answer that names one.
+
+## Refusals
+
+A server answers a handshake it cannot accept with:
+
+- 426 Upgrade Required and `Sec-WebSocket-Version: 13` when the request offers
+  another WebSocket version, or none (RFC 6455 §4.2.2, §4.4);
+- 400 Bad Request when it offers version 13 but is otherwise malformed, such as
+  having no `Sec-WebSocket-Key` (RFC 6455 §4.2.1);
+- 403 Forbidden for an origin `origins` does not permit.
+
+## HTTP/2 and HTTP/3
+
+A client sends the extended `CONNECT` only after the server's SETTINGS allow it
+with `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441 §3, RFC 9220 §3). It waits up
+to `read_timeout` for that, then fails with a protocol error (HTTP/2) or a
+timeout (HTTP/3, when no SETTINGS arrived).

@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::errors::Error;
-use crate::helpers::punycode::Punycode;
+use crate::codecs::punycode::Punycode;
 use crate::helpers::sync::Lock;
-use crate::models::{Limits, URL};
+use crate::types::{Limits, URL};
 
 /// The `SameSite` attribute of a cookie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +55,12 @@ pub struct Cookie {
 }
 
 impl Cookie {
-    /// Whether an octet is a separator, and so cannot appear in a token.
+    /// Whether an octet is a separator or a control, and so cannot appear in
+    /// a token.
+    ///
+    /// A token is US-ASCII (RFC 6265 §4.1.1, by way of RFC 2616 §2.2), so an
+    /// octet of 0x80 or above cannot appear in one either, though it is not a
+    /// separator; [`SetCookie::build`] refuses both.
     pub fn is_separator(byte: u8) -> bool {
         byte <= 0x20 || byte == 0x7f || b"()<>@,;:\\\"/[]?={}".contains(&byte)
     }
@@ -72,8 +77,9 @@ impl Cookie {
     /// Reads a `Cookie` field value.
     ///
     /// Pairs with no `=`, and pairs with an empty name, are skipped; where a
-    /// name repeats, the first pair wins. A value wrapped in double quotes is
-    /// unwrapped. Parsing never fails — a malformed field yields whatever
+    /// name repeats, the first pair wins. A value wrapped in a pair of double
+    /// quotes (RFC 6265 §4.1.1) loses that one pair; a quote with no partner
+    /// is kept as part of the value. Parsing never fails — a malformed field yields whatever
     /// pairs could be read from it.
     pub fn parse(value: &str) -> Self {
         let mut cookie = Self::new();
@@ -88,7 +94,9 @@ impl Cookie {
                 continue;
             }
 
-            cookie.pairs.push((name.to_owned(), raw.trim().trim_matches('"').to_owned()));
+            let raw = raw.trim();
+            let value = raw.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')).unwrap_or(raw);
+            cookie.pairs.push((name.to_owned(), value.to_owned()));
         }
 
         cookie
@@ -118,9 +126,9 @@ pub struct SetCookie {
     /// The `Secure` attribute, which confines the cookie to secure transports.
     pub secure: bool,
     /// The `HttpOnly` attribute, which hides the cookie from scripts.
-    pub httponly: bool,
+    pub http_only: bool,
     /// The `SameSite` attribute.
-    pub samesite: Option<SameSite>,
+    pub same_site: Option<SameSite>,
 }
 
 impl SetCookie {
@@ -134,9 +142,18 @@ impl SetCookie {
             domain: None,
             path: None,
             secure: false,
-            httponly: false,
-            samesite: None,
+            http_only: false,
+            same_site: None,
         }
+    }
+
+    /// The same cookie, turned into one that tells the client to drop it.
+    ///
+    /// The value is emptied and `Max-Age=0` replaces any lifetime. The name,
+    /// domain and path are kept, since they have to match those the cookie was
+    /// stored under for the deletion to reach it (RFC 6265bis §5.7).
+    pub fn expired(self) -> Self {
+        Self { value: String::new(), expires: None, max_age: Some(0), ..self }
     }
 
     /// The most octets a cookie's name and value may take together, per
@@ -211,8 +228,8 @@ impl SetCookie {
                 "domain" => cookie.domain = Some(raw.to_owned()),
                 "path" => cookie.path = Some(raw.to_owned()),
                 "secure" => cookie.secure = true,
-                "httponly" => cookie.httponly = true,
-                "samesite" => cookie.samesite = SameSite::parse(raw),
+                "httponly" => cookie.http_only = true,
+                "samesite" => cookie.same_site = SameSite::parse(raw),
                 _ => {}
             }
         }
@@ -371,31 +388,31 @@ impl SetCookie {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the name is not a token, when the
+    /// Returns [`Error::Invalid`] when the name is not a token, when the
     /// value carries an octet that would let it break out of the field —
     /// whitespace, a quote, a comma, a semicolon, a backslash, or anything
     /// outside printable ASCII — or when `Expires`, `Domain` or `Path` is not
     /// [`SetCookie::is_attribute_value`], which would let it smuggle in
     /// attributes of its own (`Path=/; Domain=elsewhere`).
     pub fn build(&self) -> Result<String, Error> {
-        if self.name.is_empty() || self.name.bytes().any(Cookie::is_separator) {
-            return Err(Error::Protocol(format!("cookie name {:?} is not a token", self.name)));
+        if self.name.is_empty() || self.name.bytes().any(|byte| !byte.is_ascii() || Cookie::is_separator(byte)) {
+            return Err(Error::Invalid(format!("cookie name {:?} is not a token", self.name)));
         }
 
         if self.value.bytes().any(|byte| !(0x21..=0x7e).contains(&byte) || b" \",;\\".contains(&byte)) {
-            return Err(Error::Protocol(format!("cookie value of {:?} carries a forbidden octet", self.name)));
+            return Err(Error::Invalid(format!("cookie value of {:?} carries a forbidden octet", self.name)));
         }
 
         for (attribute, value) in [("Expires", &self.expires), ("Domain", &self.domain), ("Path", &self.path)] {
             if let Some(value) = value
                 && !Self::is_attribute_value(value)
             {
-                return Err(Error::Protocol(format!("cookie {attribute} of {:?} carries a forbidden octet", self.name)));
+                return Err(Error::Invalid(format!("cookie {attribute} of {:?} carries a forbidden octet", self.name)));
             }
         }
 
         if self.domain.as_deref().is_some_and(|domain| domain.contains(' ')) {
-            return Err(Error::Protocol(format!("cookie Domain of {:?} carries whitespace", self.name)));
+            return Err(Error::Invalid(format!("cookie Domain of {:?} carries whitespace", self.name)));
         }
 
         let mut out = format!("{}={}", self.name, self.value);
@@ -420,12 +437,12 @@ impl SetCookie {
             out.push_str("; Secure");
         }
 
-        if self.httponly {
+        if self.http_only {
             out.push_str("; HttpOnly");
         }
 
-        if let Some(samesite) = self.samesite {
-            out.push_str(&format!("; SameSite={}", samesite.as_str()));
+        if let Some(same_site) = self.same_site {
+            out.push_str(&format!("; SameSite={}", same_site.as_str()));
         }
 
         Ok(out)
@@ -697,13 +714,19 @@ impl StoredCookie {
     ///   refused, which is what stops a server setting cookies for hosts
     ///   that are not its own.
     ///
+    /// One leading dot is dropped from `Domain`, as RFC 6265 §5.2.3 says;
+    /// a second one stays, and leaves a domain no host matches.
+    ///
     /// A `Domain` ending in the root dot is refused too. `com.` names the
     /// same zone as `com`, but carries a dot, so it would pass the
     /// single-label rule, and its empty last label matches no public suffix
     /// rule; taking it would let any host under `com.` set a cookie for all
     /// of them.
     pub fn scope(host: &str, attribute: Option<&str>, suffixes: &dyn PublicSuffixes) -> Option<(String, bool)> {
-        let domain = attribute.map(|domain| domain.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|domain| !domain.is_empty());
+        let domain = attribute
+            .map(|domain| domain.trim())
+            .map(|domain| domain.strip_prefix('.').unwrap_or(domain).to_ascii_lowercase())
+            .filter(|domain| !domain.is_empty());
 
         let Some(domain) = domain else {
             return Some((host.to_owned(), true));
@@ -742,7 +765,7 @@ impl StoredCookie {
             return false;
         }
 
-        if self.secure && !url.secure() {
+        if self.secure && !url.is_secure() {
             return false;
         }
 
@@ -830,16 +853,22 @@ impl std::fmt::Debug for CookieJar {
 impl CookieJar {
     /// Makes room for one more cookie in `domain`.
     ///
-    /// Drops the oldest cookie for the domain when it is at
+    /// Drops the oldest cookies for the domain until it is under
     /// [`CookieLimits::max_cookies_per_domain`], and then the oldest cookies
     /// overall until the jar is under [`CookieLimits::max_cookies`]. A ceiling
-    /// of zero empties the jar and keeps nothing, rather than looking for one
-    /// more entry to drop than there are.
+    /// of zero empties the domain or the jar and keeps nothing, rather than
+    /// looking for one more entry to drop than there are; whether anything may
+    /// be stored after that is [`CookieJar::holds`].
     pub fn evict(entries: &mut Vec<StoredCookie>, domain: &str, limits: &CookieLimits) {
-        if entries.iter().filter(|stored| stored.domain == domain).count() >= limits.max_cookies_per_domain as usize
-            && let Some(oldest) = entries.iter().position(|stored| stored.domain == domain)
-        {
-            entries.remove(oldest);
+        let held = entries.iter().filter(|stored| stored.domain == domain).count();
+        let room = (limits.max_cookies_per_domain as usize).saturating_sub(1);
+        if held > room {
+            let mut excess = held - room;
+            entries.retain(|stored| {
+                let oldest = excess > 0 && stored.domain == domain;
+                excess -= usize::from(oldest);
+                !oldest
+            });
         }
 
         // Drop the oldest entries in one pass rather than one shift per entry.
@@ -852,10 +881,11 @@ impl CookieJar {
 
     /// Whether the jar may hold anything at all.
     ///
-    /// A [`CookieLimits::max_cookies`] of zero turns the jar off: nothing is
-    /// stored, so nothing is ever sent back.
+    /// A [`CookieLimits::max_cookies`] or [`CookieLimits::max_cookies_per_domain`]
+    /// of zero turns the jar off: no domain may hold a cookie, so nothing is
+    /// stored, and nothing is ever sent back.
     pub fn holds(limits: &CookieLimits) -> bool {
-        limits.max_cookies > 0
+        limits.max_cookies > 0 && limits.max_cookies_per_domain > 0
     }
 
     /// An empty jar with the default [`CookieLimits`], refusing only
@@ -916,8 +946,12 @@ impl CookieJar {
 
     /// Takes in the `Set-Cookie` values a response for `url` carried.
     ///
-    /// A cookie replaces any it shares a name, domain and path with. One whose
-    /// `Max-Age` or `Expires` has already passed deletes rather than stores.
+    /// A cookie replaces any it shares a name, domain and path with, and takes
+    /// over its creation time (RFC 6265 §5.3 step 11.3), which the jar keeps
+    /// as the order of its entries: the new one goes where the old one was,
+    /// and is sent in the same place among cookies of equal path length. One
+    /// whose `Max-Age` or `Expires` has already passed deletes rather than
+    /// stores.
     /// Values that do not parse, ones whose `Domain` names a host the response
     /// did not come from or a public suffix (see [`StoredCookie::scope`] and
     /// [`CookieJar::suffixes`]), and ones a response of
@@ -926,7 +960,7 @@ impl CookieJar {
     /// whole batch.
     pub fn learn(&self, url: &URL, values: &[&str], now: Instant) {
         let host = url.host.to_ascii_lowercase();
-        let secure_origin = url.secure();
+        let secure_origin = url.is_secure();
         let wall = Self::wall_clock();
         let suffixes = self.suffixes();
         let mut entries = Lock::on(&self.entries);
@@ -956,20 +990,16 @@ impl CookieJar {
             let expired = lifetime.is_some_and(|seconds| seconds <= 0);
             let expires = lifetime.and_then(|seconds| now.checked_add(Duration::from_secs(seconds.max(0) as u64)));
 
-            entries.retain(|stored| !(stored.name == cookie.name && stored.domain == domain && stored.path == path));
+            let old = entries.iter().position(|stored| stored.name == cookie.name && stored.domain == domain && stored.path == path);
 
-            if expired {
+            if expired || !Self::holds(&self.limits) {
+                if let Some(old) = old {
+                    entries.remove(old);
+                }
                 continue;
             }
 
-            if !Self::holds(&self.limits) {
-                continue;
-            }
-
-            entries.retain(|stored| !stored.expires.is_some_and(|expiry| expiry <= now));
-            Self::evict(&mut entries, &domain, &self.limits);
-
-            entries.push(StoredCookie {
+            let stored = StoredCookie {
                 name: cookie.name,
                 value: cookie.value,
                 domain,
@@ -977,7 +1007,17 @@ impl CookieJar {
                 path,
                 secure: cookie.secure,
                 expires,
-            });
+            };
+
+            // Replacing takes up no more room than the old cookie did.
+            if let Some(old) = old {
+                entries[old] = stored;
+                continue;
+            }
+
+            entries.retain(|stored| !stored.expires.is_some_and(|expiry| expiry <= now));
+            Self::evict(&mut entries, &stored.domain, &self.limits);
+            entries.push(stored);
         }
     }
 

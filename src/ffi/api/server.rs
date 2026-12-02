@@ -3,22 +3,22 @@
 //! [`soyokaze_server_serve`] binds every port and returns as soon as they are
 //! bound; the accept loops keep running on the runtime.
 //! [`soyokaze_server_run`] spreads the same work across worker threads, each
-//! with its own runtime, the way [`Server::run`] does. Each request is handed
-//! to the [`OnRequest`] callback, which answers it, and each accepted
-//! WebSocket to the [`OnWebSocket`] callback, when one was given.
+//! with its own runtime, the way [`Server::run`] does. Both take a
+//! [`HandlerCallbacks`], the C form of the [`Handler`] trait: each request is
+//! handed to its [`OnRequest`] callback, each WebSocket upgrade to
+//! [`AcceptWebSocket`], and each accepted WebSocket to [`OnWebSocket`].
 
 use crate::api::cluster::Cluster;
-use crate::api::server::{Handler, Server, ServerHandle, Shutdown};
-use crate::ffi::SendPtr;
-use crate::ffi::models::Limits;
+use crate::api::server::{Handler, Server, ServerHandle};
+use crate::ffi::{Owned, SendPtr};
+use crate::ffi::types::Limits;
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::hsts::HSTSPolicy;
-use crate::ffi::models::Port;
+use crate::ffi::types::Port;
 use crate::ffi::tls::TLSConfig;
 use crate::ffi::websocket::WebSocket;
 use crate::ffi::{Runtime, Slice};
-use crate::models::{Message, Version};
-use crate::protocol::base::{AnyConnection, Connection, Transport};
+use crate::types::{Message, Request, Response, Version};
 use crate::tls::{ECHKeys, Identity};
 
 /// Answers one request.
@@ -35,24 +35,52 @@ pub type OnRequest = extern "C" fn(context: *mut std::ffi::c_void, request: *mut
 
 /// Runs one accepted WebSocket to completion.
 ///
-/// Called with whatever `context` [`soyokaze_server_serve`] was given, and
-/// with a socket the callback takes ownership of — it drives it with the
-/// `soyokaze_websocket_` calls and frees it with `soyokaze_websocket_free`.
-/// The callback runs on its own blocking thread, so it may block as long as
-/// the connection lives.
-pub type OnWebSocket = extern "C" fn(context: *mut std::ffi::c_void, socket: *mut WebSocket);
+/// Called with whatever `context` the handler carries, with a socket the
+/// callback takes ownership of — it drives it with the `soyokaze_websocket_`
+/// calls and frees it with `soyokaze_websocket_free` — and with the request
+/// that asked for it, which the callback takes ownership of as well and frees
+/// with `soyokaze_message_free`. The callback runs on its own blocking
+/// thread, so it may block as long as the connection lives.
+pub type OnWebSocket = extern "C" fn(context: *mut std::ffi::c_void, socket: *mut WebSocket, request: *mut Message);
 
-/// A [`Handler`] that answers each request through a C callback.
+/// Decides whether to accept a WebSocket upgrade.
 ///
-/// Holds `context` untouched and hands it back on every call, which is how a C
-/// caller reaches its own state from inside the callback. WebSocket upgrades
-/// are routed to `on_websocket` when one was given, and are otherwise handed
-/// to `on_request` like any other request.
+/// Called with whatever `context` the handler carries, and with the request
+/// asking for it, borrowed for the length of the call. Returning `true`
+/// accepts it and hands the socket to [`OnWebSocket`]; `false` hands the
+/// request to [`OnRequest`] like any other. Runs on a blocking thread.
+pub type AcceptWebSocket = extern "C" fn(context: *mut std::ffi::c_void, request: *const Message) -> bool;
+
+/// A server's handler, from C: the counterpart of the [`Handler`] trait,
+/// one callback per method.
+///
+/// `on_request` is required. `accept_websocket` and `on_websocket` go
+/// together: with both, each upgrade is offered to `accept_websocket`, and
+/// one it accepts is run by `on_websocket`; with either null, no upgrade is
+/// ever accepted and every request goes to `on_request` — the same default a
+/// Rust handler has. `context` is handed back untouched on every call, which
+/// is how a C caller reaches its own state; it is reached from more than one
+/// thread at a time.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HandlerCallbacks {
+    /// What every callback is given alongside its argument.
+    pub context: *mut std::ffi::c_void,
+    /// Answers each request.
+    pub on_request: Option<OnRequest>,
+    /// Decides whether to accept each WebSocket upgrade.
+    pub accept_websocket: Option<AcceptWebSocket>,
+    /// Runs each accepted WebSocket.
+    pub on_websocket: Option<OnWebSocket>,
+}
+
+/// A [`Handler`] that answers through the callbacks of a
+/// [`HandlerCallbacks`].
 pub struct CallbackHandler {
     /// The callback each request is handed to.
     pub on_request: OnRequest,
-    /// The callback each accepted WebSocket is handed to, if any.
-    pub on_websocket: Option<OnWebSocket>,
+    /// The callbacks that accept and run WebSockets, when both were given.
+    pub websocket: Option<(AcceptWebSocket, OnWebSocket)>,
     /// What the callbacks are given alongside their argument.
     pub context: *mut std::ffi::c_void,
     /// The ceilings an accepted WebSocket holds itself to.
@@ -61,37 +89,29 @@ pub struct CallbackHandler {
     pub callbacks: std::sync::Arc<CallbackCount>,
 }
 
+impl CallbackHandler {
+    /// The handler a C caller's callbacks describe, or `None` when
+    /// `callbacks` is null or names no `on_request`.
+    ///
+    /// # Safety
+    ///
+    /// `callbacks` must either be null or point to a readable
+    /// [`HandlerCallbacks`].
+    pub unsafe fn of(callbacks: *const HandlerCallbacks, limits: crate::websocket::WebSocketLimits, count: &std::sync::Arc<CallbackCount>) -> Option<Self> {
+        let callbacks = unsafe { callbacks.as_ref() }?;
+
+        Some(Self {
+            on_request: callbacks.on_request?,
+            websocket: callbacks.accept_websocket.zip(callbacks.on_websocket),
+            context: callbacks.context,
+            limits,
+            callbacks: std::sync::Arc::clone(count),
+        })
+    }
+}
+
 unsafe impl Send for CallbackHandler {}
 unsafe impl Sync for CallbackHandler {}
-
-/// A [`Message`] handle a callback handed back, owned until it is taken.
-///
-/// The callback runs on a blocking thread, which nothing can cancel, so the
-/// task that waits for it may be dropped while it is still running — when a
-/// server is wound down under a deadline, most of all. What the callback
-/// returned would then be a pointer nobody holds; wrapping it in something
-/// that frees on drop is what makes the response go with the wait.
-pub struct Answered(pub *mut Message);
-
-unsafe impl Send for Answered {}
-
-impl Answered {
-    /// Takes the message out, leaving nothing to free.
-    pub fn take(mut self) -> Option<Message> {
-        let handle = std::ptr::NonNull::new(self.0)?;
-        self.0 = std::ptr::null_mut();
-
-        Some(*unsafe { Box::from_raw(handle.as_ptr()) })
-    }
-}
-
-impl Drop for Answered {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            drop(unsafe { Box::from_raw(self.0) });
-        }
-    }
-}
 
 /// How many callbacks of one server are queued or running.
 ///
@@ -120,8 +140,8 @@ impl CallbackCount {
 
     /// Hands a reference to C, to be released with
     /// [`soyokaze_callback_count_free`].
-    pub fn into_raw(count: &std::sync::Arc<Self>) -> *const Self {
-        std::sync::Arc::into_raw(std::sync::Arc::clone(count))
+    pub fn into_raw(count: &std::sync::Arc<Self>) -> *mut Self {
+        std::sync::Arc::into_raw(std::sync::Arc::clone(count)).cast_mut()
     }
 }
 
@@ -192,9 +212,9 @@ pub unsafe extern "C" fn soyokaze_callback_count_in_flight(count: *const Callbac
 /// [`soyokaze_server_handle_callbacks`] or `soyokaze_cluster_callbacks` and
 /// not have been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_callback_count_free(count: *const CallbackCount) {
+pub unsafe extern "C" fn soyokaze_callback_count_free(count: *mut CallbackCount) {
     if !count.is_null() {
-        drop(unsafe { std::sync::Arc::from_raw(count) });
+        drop(unsafe { std::sync::Arc::from_raw(count.cast_const()) });
     }
 }
 
@@ -215,96 +235,83 @@ pub struct CountedServerHandle {
 ///
 /// `handle` must either be null or be a handle that has not been closed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_callbacks(handle: *const CountedServerHandle) -> *const CallbackCount {
-    unsafe { handle.as_ref() }.map_or(std::ptr::null(), |handle| CallbackCount::into_raw(&handle.callbacks))
+pub unsafe extern "C" fn soyokaze_server_handle_callbacks(handle: *const CountedServerHandle) -> *mut CallbackCount {
+    unsafe { handle.as_ref() }.map_or(std::ptr::null_mut(), |handle| CallbackCount::into_raw(&handle.callbacks))
 }
 
-impl CallbackHandler {
-    pub async fn answer(&self, request: Message, version: Version) -> Message {
-        let stream_id = request.stream_id;
+impl Handler for CallbackHandler {
+    /// Hands the request to `on_request` on a blocking thread, and takes the
+    /// message it returns as the response; a null, or a message that is not
+    /// a response, answers with a bare `500`.
+    async fn on_request(&self, request: Request) -> Response {
         let callback = self.on_request;
+        // The request and the answer travel as `Owned`: the callback runs on a
+        // blocking thread, which nothing can cancel, so either side of it may
+        // be dropped instead of reached — the closure, by a runtime shutting
+        // down before it ran; the answer, by a server wound down under a
+        // deadline while it ran — and what is dropped is then freed.
         let context = SendPtr(self.context);
-        let request = SendPtr(Box::into_raw(Box::new(request)));
+        let request = Owned::new(Message::from(request));
         let counted = InFlight::enter(&self.callbacks);
 
         let answered = tokio::task::spawn_blocking(move || {
             let (context, request, _counted) = (context, request, counted);
-            Answered(callback(context.0, request.0))
+            unsafe { Owned::from_raw(callback(context.0, request.into_raw())) }
         })
         .await;
 
-        let mut response = match answered.ok().and_then(Answered::take) {
-            Some(response) => response,
-            None => Message::response(500, version),
+        answered.ok().and_then(Owned::take).and_then(|message| Response::try_from(message).ok()).unwrap_or_else(|| Response::new(500))
+    }
+
+    /// Asks `accept_websocket` on a blocking thread, with a copy of the
+    /// request's head that the callback borrows for the call.
+    async fn accept_websocket(&self, request: &Request) -> bool {
+        let Some((accept, _)) = self.websocket else {
+            return false;
         };
 
-        response.stream_id = stream_id;
-        response
-    }
-}
+        // The callback reads the copy through the message calls, some of
+        // which take a mutable pointer; the copy is the call's alone.
+        let mut copy = Message::request(request.method, request.target.clone(), request.version);
+        copy.headers = request.headers.clone();
+        copy.client = request.client;
+        copy.connection_id = request.connection_id.clone();
+        copy.security = request.security;
 
-impl Handler for CallbackHandler {
-    async fn on_connection(&self, connection: AnyConnection) {
-        let mut connection = connection;
-        let version = connection.version();
-        let mut shutdown = Shutdown::current();
+        let context = SendPtr(self.context);
+        let counted = InFlight::enter(&self.callbacks);
 
-        loop {
-            // A failure confined to one stream (a peer resetting it) leaves the
-            // connection's other streams untouched, as in the Rust default
-            // handler; anything else, or the shutdown signal, ends it.
-            let request = match Shutdown::receive(&mut shutdown, &mut connection).await {
-                Some(Ok(request)) => request,
-                Some(Err(crate::errors::Error::Stream { .. })) => continue,
-                _ => break,
-            };
-
-            if self.on_websocket.is_some() && crate::websocket::Handshake::requested(&request) {
-                match crate::websocket::Handshake::answer(connection, &request, self.limits).await {
-                    crate::websocket::Answer::Accepted(socket) => {
-                        self.on_websocket(socket).await;
-                        return;
-                    }
-                    crate::websocket::Answer::Refused(kept) => {
-                        connection = kept;
-                        continue;
-                    }
-                    crate::websocket::Answer::Failed => return,
-                }
-            }
-
-            let mut response = self.answer(request, version).await;
-            let closing = Shutdown::conclude(shutdown.as_ref(), &mut response);
-
-            if connection.send(response).await.is_err() {
-                break;
-            }
-
-            if closing || !connection.reusable() {
-                break;
-            }
-        }
-
-        connection.close().await;
+        tokio::task::spawn_blocking(move || {
+            let (context, _counted) = (context, counted);
+            accept(context.0, &mut copy as *mut Message as *const Message)
+        })
+        .await
+        .unwrap_or(false)
     }
 
-    async fn on_websocket(&self, socket: crate::websocket::WebSocketConnection<Box<dyn Transport>>) {
-        let Some(callback) = self.on_websocket else {
+    async fn on_websocket(&self, socket: crate::websocket::WebSocketConnection, request: Request) {
+        let Some((_, callback)) = self.websocket else {
             let mut socket = socket;
             socket.close(crate::websocket::CloseCode::InternalError, "WebSocket is not configured").await;
             return;
         };
 
+        // As in `on_request`: a closure that never runs frees both handles.
         let handle = tokio::runtime::Handle::current();
-        let socket = SendPtr(WebSocket::into_raw(socket, handle));
+        let socket = unsafe { Owned::from_raw(WebSocket::into_raw(socket, handle)) };
+        let request = Owned::new(Message::from(request));
         let context = SendPtr(self.context);
         let counted = InFlight::enter(&self.callbacks);
 
         let _ = tokio::task::spawn_blocking(move || {
-            let (context, socket, _counted) = (context, socket, counted);
-            callback(context.0, socket.0)
+            let (context, socket, request, _counted) = (context, socket, request, counted);
+            callback(context.0, socket.into_raw(), request.into_raw())
         })
         .await;
+    }
+
+    fn websocket_limits(&self) -> crate::websocket::WebSocketLimits {
+        self.limits
     }
 }
 
@@ -601,31 +608,26 @@ pub unsafe extern "C" fn soyokaze_server_new(config: *const ServerConfig) -> *mu
 /// `server` must come from [`soyokaze_server_new`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_server_free(server: *mut Server) {
-    if !server.is_null() {
-        drop(unsafe { Box::from_raw(server) });
-    }
+    unsafe { Owned::free(server) }
 }
 
 /// Binds every port and starts serving.
 ///
 /// Returns as soon as the ports are bound; the accept loops keep running on
-/// `runtime`, which must outlive the returned handle. Every request is handed
-/// to `on_request` along with `context`, and every accepted WebSocket to
-/// `on_websocket` when it is not null — a null `on_websocket` hands upgrade
-/// requests to `on_request` like any other. A null `on_request` is refused
-/// with [`Status::Invalid`]: every request needs an answer.
-///
-/// `context` is passed between threads, so whatever it points at has to stand
-/// being reached from more than one at a time.
+/// `runtime`, which must outlive the returned handle. Requests and WebSockets
+/// are handed to the callbacks of `handler`, which is copied; see
+/// [`HandlerCallbacks`]. A null `handler`, or one without `on_request`, is
+/// refused with [`Status::Invalid`]: every request needs an answer.
 ///
 /// # Safety
 ///
-/// `runtime` and `server` must be handles that have not been freed, `ports`
-/// must point to `port_count` readable [`Port`] values whose own pointers are
-/// valid, and `out` must be writable.
+/// `runtime` and `server` must be handles that have not been freed,
+/// `handler` must either be null or point to a readable [`HandlerCallbacks`],
+/// `ports` must point to `port_count` readable [`Port`] values whose own
+/// pointers are valid, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_serve(runtime: *mut Runtime, server: *const Server, on_request: Option<OnRequest>, on_websocket: Option<OnWebSocket>, context: *mut std::ffi::c_void, ports: *const Port, port_count: usize, out: *mut *mut CountedServerHandle, error: *mut *mut ErrorHandle,) -> Status {
-    let (Some(runtime), Some(server), Some(on_request)) = (unsafe { runtime.as_ref() }, unsafe { server.as_ref() }, on_request) else {
+pub unsafe extern "C" fn soyokaze_server_serve(runtime: *const Runtime, server: *const Server, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, out: *mut *mut CountedServerHandle, error: *mut *mut ErrorHandle,) -> Status {
+    let (Some(runtime), Some(server)) = (unsafe { runtime.as_ref() }, unsafe { server.as_ref() }) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
@@ -638,15 +640,12 @@ pub unsafe extern "C" fn soyokaze_server_serve(runtime: *mut Runtime, server: *c
     };
 
     let callbacks = CallbackCount::new();
-    let handler = CallbackHandler { on_request, on_websocket, context, limits: server.config.limits.message.into(), callbacks: callbacks.clone() };
+    let Some(handler) = (unsafe { CallbackHandler::of(handler, server.config.limits.message.into(), &callbacks) }) else {
+        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+    };
 
-    match runtime.0.block_on(server.serve(handler, &bound)) {
-        Ok(handle) => {
-            unsafe { *out = Box::into_raw(Box::new(CountedServerHandle { handle, callbacks })) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = runtime.0.block_on(server.serve(handler, &bound));
+    unsafe { ErrorHandle::complete(out, error, result.map(|handle| Box::into_raw(Box::new(CountedServerHandle { handle, callbacks })))) }
 }
 
 /// The port the first listener actually bound.
@@ -695,42 +694,50 @@ pub unsafe extern "C" fn soyokaze_server_handle_port_at(handle: *const CountedSe
 /// [`soyokaze_server_handle_callbacks`] first to learn when they are done.
 ///
 /// `timeout` bounds the wait in seconds; connections still running when it
-/// passes are aborted. A negative `timeout` waits as long as it takes. The
-/// handle is consumed either way — the caller must not free it.
+/// passes are aborted. A negative `timeout` waits as long as it takes. On
+/// [`Status::Ok`] the handle is consumed — the caller must not free it.
+///
+/// A null `runtime` or `handle` is refused with [`Status::Invalid`] and
+/// nothing is consumed. Without a runtime the server cannot be closed, and
+/// freeing its handle anyway would leave it serving with nothing left to stop
+/// it.
 ///
 /// # Safety
 ///
-/// `runtime` must be a handle that has not been freed, and `handle` must be one
-/// the caller owns and has not freed.
+/// `runtime` must either be null or be a handle that has not been freed, and
+/// `handle` must either be null or be one the caller owns and has not freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: *mut Runtime, handle: *mut CountedServerHandle, timeout: f64) {
-    if handle.is_null() {
-        return;
-    }
+pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: *const Runtime, handle: *mut CountedServerHandle, timeout: f64) -> Status {
+    // Checked before the handle is taken: taking it is what frees it.
+    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+        return Status::Invalid;
+    };
 
-    let handle = unsafe { Box::from_raw(handle) }.handle;
+    let Some(handle) = unsafe { Owned::from_raw(handle) }.take() else {
+        return Status::Invalid;
+    };
 
-    if let Some(runtime) = unsafe { runtime.as_ref() } {
-        runtime.0.block_on(handle.close((timeout >= 0.0).then_some(timeout)));
-    }
+    runtime.0.block_on(handle.handle.close((timeout >= 0.0).then_some(timeout)));
+    Status::Ok
 }
 
 /// Runs the server across several threads, each with its own runtime.
 ///
 /// The multi-worker counterpart of [`soyokaze_server_serve`]: no runtime is
 /// passed in, because each worker brings its own, and the callbacks are the
-/// same, and a null `on_request` is refused as it is there. A `workers` of
+/// same, and a handler without `on_request` is refused as it is there. A `workers` of
 /// zero takes one per core. Returns once every worker is ready, so a bind
 /// failure surfaces here.
 ///
 /// # Safety
 ///
-/// `server` must be a handle that has not been freed, `ports` must point to
+/// `server` must be a handle that has not been freed, `handler` must either
+/// be null or point to a readable [`HandlerCallbacks`], `ports` must point to
 /// `port_count` readable [`Port`] values whose own pointers are valid, and
 /// `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_run(server: *const Server, on_request: Option<OnRequest>, on_websocket: Option<OnWebSocket>, context: *mut std::ffi::c_void, ports: *const Port, port_count: usize, workers: u32, out: *mut *mut crate::ffi::api::cluster::CountedCluster, error: *mut *mut ErrorHandle,) -> Status {
-    let (Some(server), Some(on_request)) = (unsafe { server.as_ref() }, on_request) else {
+pub unsafe extern "C" fn soyokaze_server_run(server: *const Server, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, workers: u32, out: *mut *mut crate::ffi::api::cluster::CountedCluster, error: *mut *mut ErrorHandle,) -> Status {
+    let Some(server) = (unsafe { server.as_ref() }) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
@@ -748,15 +755,12 @@ pub unsafe extern "C" fn soyokaze_server_run(server: *const Server, on_request: 
     };
 
     let callbacks = CallbackCount::new();
-    let handler = CallbackHandler { on_request, on_websocket, context, limits: server.config.limits.message.into(), callbacks: callbacks.clone() };
+    let Some(handler) = (unsafe { CallbackHandler::of(handler, server.config.limits.message.into(), &callbacks) }) else {
+        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+    };
 
-    match server.run(handler, &bound, workers) {
-        Ok(cluster) => {
-            unsafe { *out = Box::into_raw(Box::new(crate::ffi::api::cluster::CountedCluster { cluster, callbacks })) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = server.run(handler, &bound, workers);
+    unsafe { ErrorHandle::complete(out, error, result.map(|cluster| Box::into_raw(Box::new(crate::ffi::api::cluster::CountedCluster { cluster, callbacks })))) }
 }
 
 /// A bound socket that no runtime has adopted yet.
@@ -771,28 +775,27 @@ pub use crate::api::server::RawSocket;
 ///
 /// The socket is bound and, for a stream port, listening, but nothing accepts
 /// from it until a server adopts it. Freed with
-/// [`soyokaze_raw_socket_free`].
+/// [`soyokaze_raw_socket_free`]. A null `out` is refused with
+/// [`Status::Invalid`] before anything is bound, as every call that hands a
+/// handle back refuses one.
 ///
 /// # Safety
 ///
-/// `server` must either be null or be a handle that has not been freed, and
-/// `target` must point to a readable [`Port`].
+/// `server` must either be null or be a handle that has not been freed,
+/// `target` must point to a readable [`Port`], and `out` must either be null
+/// or be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_server_open(server: *const Server, target: *const Port, out: *mut *mut RawSocket, error: *mut *mut ErrorHandle) -> Status {
     let (Some(server), Some(target)) = (unsafe { server.as_ref() }, unsafe { target.as_ref() }.and_then(|target| unsafe { target.parse() })) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
-    match server.open(&target) {
-        Ok(socket) => {
-            if !out.is_null() {
-                unsafe { *out = Box::into_raw(Box::new(socket)) };
-            }
-
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+    if out.is_null() {
+        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
+
+    let result = server.open(&target);
+    unsafe { ErrorHandle::complete(out, error, result.map(|socket| Box::into_raw(Box::new(socket)))) }
 }
 
 /// Releases a [`RawSocket`], closing it.
@@ -803,9 +806,7 @@ pub unsafe extern "C" fn soyokaze_server_open(server: *const Server, target: *co
 /// [`soyokaze_raw_socket_share`], and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_raw_socket_free(socket: *mut RawSocket) {
-    if !socket.is_null() {
-        drop(unsafe { Box::from_raw(socket) });
-    }
+    unsafe { Owned::free(socket) }
 }
 
 /// The address the socket is bound to, as text, owned by the caller.
@@ -837,27 +838,25 @@ pub unsafe extern "C" fn soyokaze_raw_socket_port(socket: *const RawSocket) -> u
 /// Duplicates the descriptor, so several workers may accept from one socket.
 ///
 /// This is the fallback when `SO_REUSEPORT` is off, and the only way for a
-/// Unix socket, which cannot be bound twice.
+/// Unix socket, which cannot be bound twice. A null `out` is refused with
+/// [`Status::Invalid`] before anything is duplicated.
 ///
 /// # Safety
 ///
-/// As [`soyokaze_raw_socket_address`].
+/// As [`soyokaze_raw_socket_address`], and `out` must either be null or be
+/// writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_raw_socket_share(socket: *const RawSocket, out: *mut *mut RawSocket, error: *mut *mut ErrorHandle) -> Status {
     let Some(socket) = (unsafe { socket.as_ref() }) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
-    match socket.share() {
-        Ok(shared) => {
-            if !out.is_null() {
-                unsafe { *out = Box::into_raw(Box::new(shared)) };
-            }
-
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+    if out.is_null() {
+        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
+
+    let result = socket.share();
+    unsafe { ErrorHandle::complete(out, error, result.map(|shared| Box::into_raw(Box::new(shared)))) }
 }
 
 /// The descriptor underneath, for a caller handing the socket elsewhere.

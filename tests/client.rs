@@ -1,6 +1,6 @@
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use soyokaze::models::{Message, Method, Port, Version};
+use soyokaze::types::{Message, Method, Port, Version};
 use soyokaze::{Client, ClientConfig};
 
 /// A plaintext origin on a kernel-chosen port that reads one request head and

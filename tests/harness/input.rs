@@ -1,4 +1,4 @@
-use soyokaze::helpers::fields::HeaderField;
+use soyokaze::codecs::fields::HeaderField;
 
 pub const NAMES: &[&str] = &[
     ":method",

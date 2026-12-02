@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use soyokaze::api::gate::Gate;
-use soyokaze::models::{Port, Version};
+use soyokaze::types::{Port, Version};
 use soyokaze::{Client, ClientConfig, Cluster, Server, ServerConfig, ServerLimits};
 
 use support::load::{Certificate, Responder};
@@ -145,9 +145,9 @@ fn configuring() {
     let certificate = Certificate::localhost();
 
     let mut group = Group::new("api configuration");
-    group.time("ClientConfig::default", || ClientConfig::default());
-    group.time("ServerConfig::default", || ServerConfig::default());
-    group.time("ServerLimits::default", || ServerLimits::default());
+    group.time("ClientConfig::default", ClientConfig::default);
+    group.time("ServerConfig::default", ServerConfig::default);
+    group.time("ServerLimits::default", ServerLimits::default);
     group.time("ServerLimits::gate", || black_box(&ServerLimits::default()).gate());
 
     group.time("Client::new (plaintext)", || {

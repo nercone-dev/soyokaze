@@ -7,7 +7,7 @@
 //!
 //! # Layout
 //!
-//! The modules mirror the crate they wrap: [`models`] carries [`URL`] and
+//! The modules mirror the crate they wrap: [`types`] carries [`URL`] and
 //! [`Message`], [`errors`] carries [`Error`] across the boundary, [`cookies`]
 //! carries the cookie types, [`hsts`] the HSTS policy,
 //! [`responses`] the response constructors,
@@ -18,8 +18,8 @@
 //! the crate's async surface into blocking calls.
 //!
 //! [`Error`]: crate::errors::Error
-//! [`URL`]: crate::models::URL
-//! [`Message`]: crate::models::Message
+//! [`URL`]: crate::types::URL
+//! [`Message`]: crate::types::Message
 //!
 //! # Conventions
 //!
@@ -46,7 +46,7 @@
 //!   while another call on the same handle is running — it is how a call that
 //!   is waiting on the peer is made to give up.
 
-pub mod models;
+pub mod types;
 pub mod errors;
 pub mod cookies;
 pub mod hsts;
@@ -72,10 +72,10 @@ pub mod api {
     pub mod cluster;
 }
 
-pub mod protocol {
+pub mod versions {
     //! One connection type per HTTP version, over a shared vocabulary, from C.
     //!
-    //! Each module wraps its namesake in [`crate::protocol`]. What crosses is
+    //! Each module wraps its namesake in [`crate::versions`]. What crosses is
     //! the wire format each version is written in — frames, field sections,
     //! start lines, chunks — rather than the connections themselves, which are
     //! reached through [`crate::ffi::api`] as one kind of handle whichever
@@ -88,21 +88,28 @@ pub mod protocol {
     pub mod h3;
 }
 
-pub mod helpers {
-    //! The codecs and utilities the protocol implementations share, from C.
+pub mod codecs {
+    //! The codecs, from C.
     //!
-    //! Each module wraps its namesake in [`crate::helpers`].
+    //! Each module wraps its namesake in [`crate::codecs`].
 
     pub mod base64;
-    pub mod scan;
-    pub mod text;
-    pub mod sha1;
-    pub mod sync;
     pub mod huffman;
     pub mod fields;
     pub mod hpack;
     pub mod qpack;
     pub mod compression;
+}
+
+pub mod helpers {
+    //! The small general-purpose pieces, from C.
+    //!
+    //! Each module wraps its namesake in [`crate::helpers`].
+
+    pub mod scan;
+    pub mod text;
+    pub mod sha1;
+    pub mod sync;
 }
 
 pub use errors::Status;
@@ -237,11 +244,74 @@ pub extern "C" fn soyokaze_version() -> Slice {
 
 /// A raw pointer wrapped so a spawned task may carry it.
 ///
-/// The C caller already promised, by handing the pointer to a server that
-/// reaches it from many threads, that this is sound.
+/// For a pointer this library does not own — a callback's `context`. The C
+/// caller already promised, by handing the pointer to a server that reaches
+/// it from many threads, that this is sound. A pointer this library does own
+/// travels as an [`Owned`] instead, so it is freed if it never arrives.
 pub struct SendPtr<T: ?Sized>(pub *mut T);
 
 unsafe impl<T: ?Sized> Send for SendPtr<T> {}
+
+/// A boxed value on its way to or from C, freed if nobody takes it.
+///
+/// Every handle this library hands out is a [`Box`] turned into a raw
+/// pointer, and each `_free` call turns it back with [`Owned::free`]. In
+/// between, a handle that has to cross a point where it may be dropped
+/// instead of delivered — a closure queued on a blocking thread that a
+/// runtime shutting down never runs, or a task waiting for a callback that
+/// is dropped under a deadline — is carried as one of these, so dropping it
+/// frees the handle rather than leaking it.
+pub struct Owned<T>(*mut T);
+
+unsafe impl<T: Send> Send for Owned<T> {}
+
+impl<T> Owned<T> {
+    /// Boxes `value`.
+    pub fn new(value: T) -> Self {
+        Self(Box::into_raw(Box::new(value)))
+    }
+
+    /// Takes over a handle C handed back; a null handle holds nothing.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must either be null or come from `Box::into_raw` and be owned
+    /// by no one else.
+    pub unsafe fn from_raw(handle: *mut T) -> Self {
+        Self(handle)
+    }
+
+    /// Hands the handle to C, which then owns it.
+    pub fn into_raw(self) -> *mut T {
+        let handle = self.0;
+        std::mem::forget(self);
+        handle
+    }
+
+    /// The value, unboxed, or `None` when the handle was null.
+    pub fn take(self) -> Option<T> {
+        let handle = std::ptr::NonNull::new(self.into_raw())?;
+        Some(*unsafe { Box::from_raw(handle.as_ptr()) })
+    }
+
+    /// Releases a handle `Box::into_raw` handed out, which is what every
+    /// `_free` call does. A null handle frees nothing.
+    ///
+    /// # Safety
+    ///
+    /// As [`Owned::from_raw`].
+    pub unsafe fn free(handle: *mut T) {
+        drop(unsafe { Self::from_raw(handle) });
+    }
+}
+
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            drop(unsafe { Box::from_raw(self.0) });
+        }
+    }
+}
 
 /// A flag one thread raises to make another thread's blocking call give up.
 ///
@@ -311,6 +381,10 @@ impl Interrupt {
 /// one of these. It is multi-threaded, so work a call leaves running — the
 /// accept loops [`api::server::soyokaze_server_serve`] starts, most of all —
 /// keeps running after that call returns.
+///
+/// Every call that runs on one takes it through a const pointer, since it is
+/// only ever reached shared: any number of calls, from any threads, may use
+/// one runtime at once. Only [`soyokaze_runtime_free`] must have it to itself.
 pub struct Runtime(pub tokio::runtime::Runtime);
 
 /// Builds a [`Runtime`] with `workers` threads, or one thread per core when
@@ -339,7 +413,5 @@ pub extern "C" fn soyokaze_runtime_new(workers: u32) -> *mut Runtime {
 /// `runtime` must come from [`soyokaze_runtime_new`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_runtime_free(runtime: *mut Runtime) {
-    if !runtime.is_null() {
-        drop(unsafe { Box::from_raw(runtime) });
-    }
+    unsafe { Owned::free(runtime) }
 }

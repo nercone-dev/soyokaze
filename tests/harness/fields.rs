@@ -1,5 +1,5 @@
 use soyokaze::helpers::scan;
-use soyokaze::protocol::h1;
+use soyokaze::versions::h1;
 
 pub fn check(data: &[u8]) {
     classifier(data);

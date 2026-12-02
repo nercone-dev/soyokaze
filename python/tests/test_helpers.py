@@ -4,7 +4,8 @@ import pytest
 
 import soyokaze
 from soyokaze import hsts
-from soyokaze.helpers import base64, hpack, huffman, qpack, sha1
+from soyokaze.codecs import base64, hpack, huffman, qpack
+from soyokaze.helpers import sha1
 
 def test_base64_round_trips_and_matches_rfc_4648():
     assert base64.encode(b"") == ""
@@ -101,16 +102,16 @@ def test_hsts_store_remembers_and_withdraws():
     store = hsts.HSTSStore()
 
     store.learn("example.test", "max-age=60; includeSubDomains", secure=True)
-    assert store.secure("example.test")
-    assert store.secure("sub.example.test"), "includeSubDomains covers children"
-    assert not store.secure("other.test")
+    assert store.is_known_host("example.test")
+    assert store.is_known_host("sub.example.test"), "includeSubDomains covers children"
+    assert not store.is_known_host("other.test")
 
     store.learn("plain.test", "max-age=60", secure=False)
-    assert not store.secure("plain.test"), "a policy over plaintext could be injected and is ignored"
+    assert not store.is_known_host("plain.test"), "a policy over plaintext could be injected and is ignored"
 
     store.learn("example.test", "max-age=0", secure=True)
-    assert not store.secure("example.test"), "max-age=0 withdraws"
+    assert not store.is_known_host("example.test"), "max-age=0 withdraws"
 
     store.learn("kept.test", "max-age=60", secure=True)
     store.prune()
-    assert store.secure("kept.test"), "an unexpired entry survives a prune"
+    assert store.is_known_host("kept.test"), "an unexpired entry survives a prune"

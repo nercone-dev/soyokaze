@@ -1,4 +1,4 @@
-use soyokaze::helpers::huffman;
+use soyokaze::codecs::huffman;
 
 pub fn check(data: &[u8]) {
     decode(data);

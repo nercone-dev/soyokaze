@@ -1,5 +1,5 @@
-use soyokaze::helpers::fields::HeaderField;
-use soyokaze::helpers::qpack::{self, Decoder, DecoderInstruction, DynamicTable, Encoder, EncoderInstruction, Error};
+use soyokaze::codecs::fields::HeaderField;
+use soyokaze::codecs::qpack::{self, Decoder, DecoderInstruction, DynamicTable, Encoder, EncoderInstruction, Error};
 
 fn field(name: &str, value: &str) -> HeaderField {
     HeaderField::new(name, value)
@@ -48,8 +48,8 @@ fn finds_a_full_static_match_before_a_name_only_one() {
 fn absolute_indices_count_up_from_the_first_insert() {
     let mut table = DynamicTable::new(Decoder::DEFAULT_MAX_CAPACITY);
 
-    assert_eq!(table.insert(field("first", "1")), 0);
-    assert_eq!(table.insert(field("second", "2")), 1);
+    assert_eq!(table.insert(field("first", "1")), Some(0));
+    assert_eq!(table.insert(field("second", "2")), Some(1));
 
     assert_eq!(table.get(0), Some(&field("first", "1")));
     assert_eq!(table.get(1), Some(&field("second", "2")));
@@ -1008,4 +1008,184 @@ fn a_field_received_with_the_n_bit_is_forwarded_with_it() {
     assert!(stream.is_empty());
     assert_eq!(block[2] & 0xf0, 0x30, "{block:02x?}");
     assert_eq!(next.decode(0, &block), Ok((decoded, None)));
+}
+
+/// An index as large as the wire can carry addresses nothing; adding one to it
+/// must not wrap round onto an entry that is there.
+#[test]
+fn an_index_at_the_top_of_the_integer_range_addresses_nothing() {
+    let mut table = DynamicTable::new(4096);
+    for value in ["0", "1", "2", "3"] {
+        table.insert(field("x-entry", value));
+    }
+
+    assert_eq!(table.get(u64::MAX), None);
+    assert_eq!(table.relative(u64::MAX), None);
+    assert_eq!(table.indexed(2, u64::MAX), None);
+    assert_eq!(table.indexed(u64::MAX, u64::MAX), None);
+    assert_eq!(table.post_base(u64::MAX, u64::MAX), None);
+
+    let mut decoder = Decoder::new();
+    decoder.on_encoder_instruction(EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }).expect("the capacity was refused");
+    for value in ["0", "1", "2", "3"] {
+        decoder.on_encoder_instruction(EncoderInstruction::InsertWithLiteralName { name: b"x-entry".to_vec(), value: value.as_bytes().to_vec() }).expect("the insertion was refused");
+    }
+
+    assert!(matches!(decoder.apply(EncoderInstruction::Duplicate { index: u64::MAX }), Err(Error::IndexOutOfRange(_))));
+    assert!(matches!(decoder.apply(EncoderInstruction::InsertWithNameReference { from_static: false, name_index: u64::MAX, value: Vec::new() }), Err(Error::IndexOutOfRange(_))));
+    assert!(decoder.resolve(false, 2, u64::MAX).is_err());
+    assert!(decoder.resolve_name(false, 2, u64::MAX).is_err());
+
+    // Required Insert Count 4 (encoded 5 against 4096 / 32 = 128 entries),
+    // Base 4 - 1 - 1 = 2, then an indexed field line with the largest index.
+    let mut block = vec![0x05, 0x81];
+    soyokaze::codecs::fields::Integer::encode(&mut block, u64::MAX, 6, 0x80);
+    assert!(matches!(decoder.decode(0, &block), Err(Error::IndexOutOfRange(_))));
+}
+
+#[test]
+fn a_static_index_past_the_address_space_addresses_nothing() {
+    let decoder = Decoder::new();
+
+    for index in [99, u32::MAX as u64 + 1, u32::MAX as u64 + 18, u64::MAX] {
+        assert_eq!(qpack::StaticTable::get(index), None, "{index}");
+        assert_eq!(decoder.resolve(true, 0, index), Err(Error::IndexOutOfRange(index)));
+        assert_eq!(decoder.resolve_name(true, 0, index), Err(Error::IndexOutOfRange(index)));
+    }
+}
+
+#[test]
+fn a_capacity_too_large_for_the_address_space_is_refused() {
+    for capacity in [u32::MAX as u64 + 1, u64::MAX] {
+        let mut instruction = Vec::new();
+        soyokaze::codecs::fields::Integer::encode(&mut instruction, capacity, 5, 0x20);
+
+        // Refused whether the address space can hold the number or not:
+        // either way it is past any ceiling a decoder advertised.
+        let mut decoder = Decoder::new();
+        assert_eq!(decoder.on_encoder_stream(&instruction), Err(Error::InvalidCapacityUpdate), "{capacity}");
+    }
+}
+
+/// RFC 9204 §2.1.1: an entry is evictable only once its insertion has been
+/// acknowledged and nothing in flight references it, and the encoder MUST NOT
+/// evict one that is not.
+#[test]
+fn an_unacknowledged_insertion_is_not_evicted() {
+    let first = field("x-first", "1");
+    let second = field("x-other", "2");
+
+    let mut encoder = Encoder::new();
+    encoder.set_capacity_limit(first.size());
+    let mut decoder = Decoder::new();
+    let update = encoder.set_max_capacity(Decoder::DEFAULT_MAX_CAPACITY).expect("the table was not sized");
+    decoder.on_encoder_instruction(update).expect("the capacity was refused");
+
+    let (block, stream) = section(&mut encoder, 0, std::slice::from_ref(&first));
+    assert_eq!(encoder.dynamic_table().inserted_count(), 1);
+    assert_eq!(encoder.evictable(), 0, "an unacknowledged insertion counts as evictable");
+
+    // The table holds one entry, whose insertion is not acknowledged yet:
+    // making room for another would evict it.
+    let (_, unsent) = section(&mut encoder, 4, std::slice::from_ref(&second));
+    assert_eq!(encoder.dynamic_table().inserted_count(), 1, "an unacknowledged entry was evicted");
+    assert!(unsent.is_empty(), "an insertion that evicts an unacknowledged entry was queued");
+    assert_eq!(encoder.dynamic_table().get(0), Some(&first));
+
+    // Once the peer has the entry and nothing references it, it may go.
+    decoder.on_encoder_stream(&stream).expect("the decoder refused the encoder stream");
+    decoder.decode(0, &block).expect("the section did not decode");
+    let answers = decoder.take_decoder_stream();
+    encoder.on_decoder_stream(&answers).expect("the encoder refused the decoder stream");
+    assert_eq!(encoder.evictable(), 1);
+
+    let (_, stream) = section(&mut encoder, 8, std::slice::from_ref(&second));
+    assert_eq!(encoder.dynamic_table().inserted_count(), 2);
+    assert!(!stream.is_empty());
+    decoder.on_encoder_stream(&stream).expect("the decoder refused the insertion");
+    assert_eq!(decoder.dynamic_table().get(1), Some(&second));
+}
+
+/// RFC 9204 §3.2.2 and §4.3.1: lowering the capacity MUST NOT evict an entry
+/// that is not evictable. The table stops where those entries begin, and
+/// reaches the target once they are acknowledged.
+#[test]
+fn a_lower_capacity_stops_short_of_entries_that_are_not_evictable() {
+    let (mut encoder, mut decoder) = paired();
+    let entry = field("x-kept", "value");
+
+    let (block, stream) = section(&mut encoder, 0, std::slice::from_ref(&entry));
+    assert_eq!(encoder.dynamic_table().len(), 1);
+
+    let instruction = encoder.set_capacity_limit(0).expect("the capacity did not move at all");
+    assert_eq!(instruction, EncoderInstruction::SetDynamicTableCapacity { capacity: entry.size() });
+    assert_eq!(encoder.dynamic_table().len(), 1, "an unacknowledged entry was evicted");
+    assert_eq!(encoder.target_capacity(), 0);
+
+    let mut stream = stream;
+    instruction.encode_into(&mut stream);
+    exchange(&mut encoder, &mut decoder, &stream);
+    decoder.decode(0, &block).expect("the section did not decode");
+    let answers = decoder.take_decoder_stream();
+    encoder.on_decoder_stream(&answers).expect("the encoder refused the decoder stream");
+
+    // Nothing is inserted while the table is above the target; the next
+    // attempt finishes the shrink instead.
+    let (_, stream) = section(&mut encoder, 4, &[field("x-new", "1")]);
+    assert_eq!(encoder.dynamic_table().capacity(), 0);
+    assert!(encoder.dynamic_table().is_empty());
+    decoder.on_encoder_stream(&stream).expect("the decoder refused the encoder stream");
+    assert_eq!(decoder.dynamic_table().capacity(), 0);
+    assert_eq!(decoder.dynamic_table().inserted_count(), 1);
+}
+
+/// `reference` answers what `encode` writes: a field that is not indexable is
+/// never named by a full index, even when the static table holds it whole.
+#[test]
+fn the_reference_offered_is_the_one_encoded() {
+    let (mut encoder, _) = paired();
+
+    let sensitive = field("authorization", "");
+    let (static_index, exact) = qpack::StaticTable::find(&sensitive).expect("authorization is in the static table");
+    assert!(exact);
+    assert_eq!(encoder.reference(&sensitive), Some((true, static_index, false)));
+
+    let never = field(":method", "GET").with_never_indexed(true);
+    assert!(matches!(encoder.reference(&never), Some((true, _, false))));
+
+    // An entry inserted but not acknowledged is not referenced.
+    let plain = field("x-plain", "1");
+    section(&mut encoder, 0, std::slice::from_ref(&plain));
+    assert_eq!(encoder.reference(&plain), None);
+
+    // With the dynamic table out of use, only the static table is offered.
+    encoder.set_max_outstanding_sections(0);
+    assert_eq!(encoder.select(&field("x-new", "2")), (None, false));
+}
+
+/// The decoder's ceiling bounds what the encoder may ask for; it does not
+/// resize the table, which only the encoder does (RFC 9204 §3.2.2).
+#[test]
+fn the_decoders_ceiling_leaves_the_table_to_the_encoder() {
+    let mut decoder = Decoder::new();
+    decoder.on_encoder_instruction(EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }).expect("the capacity was refused");
+    decoder.on_encoder_instruction(EncoderInstruction::InsertWithLiteralName { name: b"x-a".to_vec(), value: b"1".to_vec() }).expect("the insertion was refused");
+
+    decoder.set_max_capacity(0);
+    assert_eq!(decoder.dynamic_table().capacity(), 4096);
+    assert_eq!(decoder.dynamic_table().len(), 1);
+    assert_eq!(decoder.apply(EncoderInstruction::SetDynamicTableCapacity { capacity: 64 }), Err(Error::InvalidCapacityUpdate));
+}
+
+/// RFC 9204 §3.2.2: an entry larger than the table is an error, so a table
+/// refuses it and keeps what it held.
+#[test]
+fn an_entry_larger_than_the_table_is_refused_without_evicting() {
+    let mut table = DynamicTable::new(HeaderField::OVERHEAD + 2);
+    assert_eq!(table.insert(field("a", "1")), Some(0));
+
+    assert_eq!(table.insert(field("too-long", "for this table")), None);
+    assert_eq!(table.len(), 1);
+    assert_eq!(table.inserted_count(), 1);
+    assert_eq!(table.get(0), Some(&field("a", "1")));
 }

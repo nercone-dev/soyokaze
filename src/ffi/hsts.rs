@@ -8,7 +8,7 @@
 
 use std::time::Instant;
 
-use crate::ffi::models::Limits;
+use crate::ffi::types::Limits;
 use crate::ffi::{Buffer, Slice};
 use crate::hsts::HSTSStore;
 
@@ -146,12 +146,12 @@ pub unsafe extern "C" fn soyokaze_hsts_store_learn(store: *const HSTSStore, host
 /// `store` must either be null or be a handle that has not been freed, and
 /// `host` must point to `host_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hsts_store_secure(store: *const HSTSStore, host: *const u8, host_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_hsts_store_is_known_host(store: *const HSTSStore, host: *const u8, host_len: usize) -> bool {
     let (Some(store), Some(host)) = (unsafe { store.as_ref() }, unsafe { Slice::borrow_text(host, host_len) }) else {
         return false;
     };
 
-    store.secure(host, Instant::now())
+    store.is_known_host(host, Instant::now())
 }
 
 /// Drops every entry that has expired.

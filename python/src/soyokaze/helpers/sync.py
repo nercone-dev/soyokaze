@@ -6,7 +6,7 @@ is what a deadline that passed reports. The crate's ``Lock`` has no counterpart
 here: it hands back a guard, which is a Rust lifetime and nothing these bindings
 could hold.
 
-:class:`Limits`: soyokaze.models.Limits
+:class:`Limits`: soyokaze.types.Limits
 """
 
 from ..errors import TimeoutError
@@ -22,7 +22,7 @@ class Elapsed(TimeoutError):
 class Timeout:
     """The deadlines the :class:`Limits` fields describe.
 
-    :class:`Limits`: soyokaze.models.Limits
+    :class:`Limits`: soyokaze.types.Limits
     """
 
     @classmethod

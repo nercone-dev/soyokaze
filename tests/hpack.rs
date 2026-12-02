@@ -1,5 +1,5 @@
-use soyokaze::helpers::fields::{HeaderField, Integer};
-use soyokaze::helpers::hpack::{Decoder, DynamicTable, Encoder, Error, StaticTable};
+use soyokaze::codecs::fields::{HeaderField, Integer};
+use soyokaze::codecs::hpack::{Decoder, DynamicTable, Encoder, Error, StaticTable};
 
 fn field(name: &str, value: &str) -> HeaderField {
     HeaderField::new(name, value)
@@ -416,4 +416,70 @@ fn a_sensitive_field_is_never_indexed_unmarked() {
     let block = Encoder::new().encode(&[field("cookie", "")]);
     assert_eq!(block[0], 0x1f, "{block:02x?}");
     assert_eq!(block[1], 32 - 15, "{block:02x?}");
+}
+
+/// RFC 7541 §4.2: only the encoder changes the table's size. A lower ceiling
+/// leaves the table as it is, and the first block after has to open with a
+/// size update that brings it under.
+#[test]
+fn a_lower_ceiling_waits_for_the_encoders_size_update() {
+    let mut decoder = Decoder::new();
+    decoder.decode(&literal_with_indexing("x-a", "1")).expect("the literal did not decode");
+
+    decoder.set_max_capacity(0);
+    assert_eq!(decoder.max_capacity(), 0);
+    assert_eq!(decoder.dynamic_table().capacity(), DynamicTable::DEFAULT_CAPACITY, "the decoder resized the table on its own");
+    assert_eq!(decoder.dynamic_table().len(), 1, "the decoder evicted an entry the encoder still holds");
+
+    assert_eq!(decoder.decode(&[0x82]), Err(Error::MissingCapacityUpdate));
+
+    let mut block = Vec::new();
+    Integer::encode(&mut block, 0, 5, 0x20);
+    block.push(0x82);
+    assert_eq!(decoder.decode(&block), Ok(vec![field(":method", "GET")]));
+    assert_eq!(decoder.dynamic_table().capacity(), 0);
+    assert!(decoder.dynamic_table().is_empty());
+}
+
+#[test]
+fn a_ceiling_at_or_above_the_table_needs_no_size_update() {
+    let mut decoder = Decoder::new();
+    decoder.set_max_capacity(8192);
+
+    assert_eq!(decoder.decode(&[0x82]), Ok(vec![field(":method", "GET")]));
+}
+
+#[test]
+fn a_size_update_too_large_for_the_address_space_is_refused() {
+    let mut decoder = Decoder::new();
+
+    for capacity in [u32::MAX as u64 + 1, u64::MAX] {
+        let mut block = Vec::new();
+        Integer::encode(&mut block, capacity, 5, 0x20);
+        assert_eq!(decoder.decode(&block), Err(Error::InvalidCapacityUpdate), "{capacity}");
+    }
+}
+
+#[test]
+fn a_literal_decodes_to_text_whatever_its_octets() {
+    // Huffman and raw, ASCII and not: the decoded text is what the octets
+    // say, with an invalid UTF-8 sequence replaced rather than trusted.
+    let mut decoder = Decoder::new();
+    let mut block = vec![0x00, 0x01, b'a', 0x02, 0xc3, 0xa9];
+    block.extend_from_slice(&[0x00, 0x01, b'b', 0x01, 0xff]);
+
+    let decoded = decoder.decode(&block).expect("the block did not decode");
+    assert_eq!(decoded, vec![field("a", "é"), field("b", "\u{fffd}")]);
+}
+
+/// RFC 7541 §4.4: an entry larger than the table empties it and is not an
+/// error.
+#[test]
+fn an_entry_larger_than_the_table_empties_it() {
+    let mut table = DynamicTable::new(HeaderField::OVERHEAD + 2);
+    table.insert(field("a", "1"));
+
+    table.insert(field("too-long", "for this table"));
+    assert!(table.is_empty());
+    assert_eq!(table.size(), 0);
 }

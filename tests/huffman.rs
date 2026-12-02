@@ -1,4 +1,4 @@
-use soyokaze::helpers::huffman::{self, Branch, DecodeError, DecodeTable, EOS};
+use soyokaze::codecs::huffman::{self, Branch, DecodeError, DecodeTable, EOS};
 
 const VECTORS: &[(&str, &[u8])] = &[
     ("www.example.com", &[0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]),

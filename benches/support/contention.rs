@@ -35,11 +35,11 @@ impl Contention {
     /// The body is shared rather than cloned, so what the threads contend over
     /// is one structure and not one apiece.
     pub fn measure<T>(budget: Budget, threads: usize, body: impl Fn() -> T + Sync) -> Self {
-        let alone = Samples::measure(budget, || body());
+        let alone = Samples::measure(budget, &body);
         let threads = threads.max(1);
 
         let together = std::thread::scope(|scope| {
-            let running: Vec<_> = (0..threads).map(|_| scope.spawn(|| Samples::measure(budget, || body()))).collect();
+            let running: Vec<_> = (0..threads).map(|_| scope.spawn(|| Samples::measure(budget, &body))).collect();
 
             let mut merged = Samples::default();
             for thread in running {

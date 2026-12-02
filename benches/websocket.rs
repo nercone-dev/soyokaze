@@ -22,7 +22,7 @@ use std::hint::black_box;
 use bytes::{Bytes, BytesMut};
 use tokio::io::AsyncWriteExt;
 
-use soyokaze::models::{ConnectionID, Limits, Role, Version};
+use soyokaze::types::{ConnectionID, Limits, Role, Version};
 use soyokaze::websocket::{CloseCode, Connect, Frame, FrameHead, Handshake, Opcode, Upgrade, WebSocketConnection};
 
 use support::{Fixtures, Group, Payload};
@@ -135,7 +135,7 @@ fn masking() {
 fn handshake() {
     let mut group = Group::new("websocket handshake");
     group.time("Upgrade::accept_key", || Upgrade::accept_key(black_box(KEY)));
-    group.time("Upgrade::nonce", || Upgrade::nonce());
+    group.time("Upgrade::nonce", Upgrade::nonce);
     group.time("Upgrade::request", || Upgrade::request(black_box("www.example.com"), "/socket", KEY, Version::V1_1));
     group.time("Upgrade::response", || Upgrade::response(black_box(KEY), Version::V1_1));
 
@@ -146,7 +146,7 @@ fn handshake() {
     group.time("Handshake::refusal", || Handshake::refusal(black_box(&request), Version::V1_1));
 
     let response = Upgrade::response(KEY, Version::V1_1);
-    group.time("Upgrade::verify_response", || Upgrade::verify_response(black_box(&response), KEY));
+    group.time("Upgrade::verify_response", || Upgrade::verify_response(black_box(&response), KEY, &[]));
 
     let plain = soyokaze::Message::request(soyokaze::Method::GET, "/index.html", Version::V1_1);
     group.time("Handshake::requested (a plain request)", || Handshake::requested(black_box(&plain)));
@@ -163,7 +163,7 @@ fn handshake() {
         group.time(&format!("Handshake::requested ({version})"), || Handshake::requested(black_box(&request)));
 
         let response = Connect::response(version);
-        group.time(&format!("Connect::verify_response ({version})"), || Connect::verify_response(black_box(&response)));
+        group.time(&format!("Connect::verify_response ({version})"), || Connect::verify_response(black_box(&response), &[]));
     }
 }
 

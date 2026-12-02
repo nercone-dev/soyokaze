@@ -16,26 +16,21 @@ The bindings locate the shared library through, in order: the `SOYOKAZE_LIBRARY`
 
 ## Usage
 
+The names and shape are the Rust crate's: `Request`, `Response`, `Headers`, `PlainTextResponse` and the other ready-made responses, a `Handler`, a `Server` and a `Client`.
+
 ```python
 import asyncio
-import soyokaze
+from soyokaze import Client, PlainTextResponse, Port, Request, Response, Server
+
+async def hello(request: Request) -> Response:
+    return PlainTextResponse(f"Hello from {request.path()}!")
 
 async def main():
-    client = soyokaze.Client()
-    response = await client.get("https://example.com/")
-    print(response.status_code)
+    async with await Server().serve(hello, [Port.TCP(8080)]) as handle:
+        response = await Client().get(f"http://127.0.0.1:{handle.port}/soyokaze")
+        print(response.status_code, await response.text())
 
 asyncio.run(main())
-```
-
-```python
-async def hello(request):
-    return soyokaze.Message.text("Hello!", request.version)
-
-async def main():
-    server = soyokaze.Server()
-    async with await server.serve(hello, [soyokaze.Port.TCP(8080)]):
-        await asyncio.Event().wait()
 ```
 
 See the [Python guide](https://github.com/nercone-dev/soyokaze/blob/main/docs/python.md) for handlers, WebSockets, cancellation and errors.

@@ -8,7 +8,7 @@ server builds one to send, a client parses one it received — and
 import ctypes
 
 from . import ffi
-from .models import Limits
+from .types import Limits
 from .errors import ProtocolError
 from .ffi import library
 
@@ -90,10 +90,10 @@ class HSTSStore:
         host, header = ffi.Library.encoded(host), ffi.Library.encoded(header)
         library.soyokaze_hsts_store_learn(self.handle, host, len(host), header, len(header), secure)
 
-    def secure(self, host):
+    def is_known_host(self, host):
         """Whether ``host`` must be reached over TLS."""
         encoded = ffi.Library.encoded(host)
-        return library.soyokaze_hsts_store_secure(self.handle, encoded, len(encoded))
+        return library.soyokaze_hsts_store_is_known_host(self.handle, encoded, len(encoded))
 
     @classmethod
     def normalize(cls, host):

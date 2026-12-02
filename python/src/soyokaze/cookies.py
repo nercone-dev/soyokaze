@@ -12,7 +12,7 @@ import os
 from typing import Union
 
 from . import ffi
-from .models import Limits
+from .types import Limits
 from .errors import Error, InvalidError
 from .ffi import library
 
@@ -37,8 +37,8 @@ class SameSite(enum.IntEnum):
         The name is matched case-insensitively, as the attribute is written.
         """
         name = ffi.Library.encoded(name)
-        samesite = library.soyokaze_samesite_parse(name, len(name))
-        return None if samesite < 0 else cls(samesite)
+        same_site = library.soyokaze_samesite_parse(name, len(name))
+        return None if same_site < 0 else cls(same_site)
 
     def __str__(self):
         return self.as_str()
@@ -241,23 +241,40 @@ class SetCookie:
         library.soyokaze_setcookie_set_secure(self.handle, value)
 
     @property
-    def httponly(self):
+    def http_only(self):
         """The ``HttpOnly`` attribute, which hides the cookie from scripts."""
         return library.soyokaze_setcookie_httponly(self.handle)
 
-    @httponly.setter
-    def httponly(self, value):
+    @http_only.setter
+    def http_only(self, value):
         library.soyokaze_setcookie_set_httponly(self.handle, value)
 
     @property
-    def samesite(self):
+    def same_site(self):
         """The ``SameSite`` attribute, or ``None``."""
         code = library.soyokaze_setcookie_samesite(self.handle)
         return None if code < 0 else SameSite(code)
 
-    @samesite.setter
-    def samesite(self, value):
+    @same_site.setter
+    def same_site(self, value):
         library.soyokaze_setcookie_set_samesite(self.handle, -1 if value is None else int(SameSite(value)))
+
+    def expired(self) -> "SetCookie":
+        """The same cookie, turned into one that tells the client to drop it.
+
+        The value is emptied and ``Max-Age=0`` replaces any lifetime. The
+        name, domain and path are kept, since they have to match those the
+        cookie was stored under for the deletion to reach it (RFC 6265bis
+        §5.7). ``self`` is left as it is.
+        """
+        cookie = SetCookie(self.name, "")
+        cookie.max_age = 0
+        cookie.domain = self.domain
+        cookie.path = self.path
+        cookie.secure = self.secure
+        cookie.http_only = self.http_only
+        cookie.same_site = self.same_site
+        return cookie
 
     def build(self):
         """Writes the cookie out as a ``Set-Cookie`` field value."""

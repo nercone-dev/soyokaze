@@ -15,21 +15,23 @@ import tempfile
 import pytest
 
 import soyokaze
-from soyokaze import Client, ClientConfig, Compression, Limits, Message, Method, Port, Server, ServerConfig, ServerLimits, URL, Version
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-async def echo(request):
+from soyokaze import Client, ClientConfig, Compression, Handler, Limits, Message, Method, PlainTextResponse, Port, Request, Response, Server, ServerConfig, ServerHandle, ServerLimits, URL, Version
+
+async def echo(request: Request) -> Response:
     """Answers with the request's own target, so the round trip proves the
     request reached the handler intact."""
-    response = Message.text(request.target or "")
-    response.insert_header("x-answered-by", "python")
-    if request.header("x-probe") is not None:
-        response.insert_header("x-probe-echo", request.header("x-probe"))
+    response = PlainTextResponse(request.target).with_header("x-answered-by", "python")
+    probe = request.headers.get("x-probe")
+    if probe is not None:
+        response.headers.set("x-probe-echo", probe)
     return response
 
-async def serve(handler=echo, on_websocket=None, config=None):
+async def serve(handler: Any = echo, config: Optional[ServerConfig] = None) -> Tuple[Server, ServerHandle, str]:
     """A server on a kernel-chosen port, and the origin to reach it by."""
     server = Server(config)
-    handle = await server.serve(handler, [Port.TCP(0)], on_websocket=on_websocket)
+    handle = await server.serve(handler, [Port.TCP(0)])
     assert handle.port != 0, "a port of zero must report the one the kernel chose"
     return server, handle, f"http://127.0.0.1:{handle.port}"
 
@@ -37,55 +39,66 @@ async def test_a_request_crosses_to_the_handler_and_its_answer_crosses_back():
     server, handle, origin = await serve()
     async with handle:
         client = Client()
-        response = await client.fetch(Method.GET, f"{origin}/hello", headers=[("x-probe", "sent")])
+        response = await client.send(Request(Method.GET, f"{origin}/hello", headers=[("x-probe", "sent")]))
 
         assert response.status_code == 200
-        assert response.header("x-answered-by") == "python"
-        assert response.header("x-probe-echo") == "sent"
-        assert await response.body() == b"/hello"
+        assert response.headers.get("x-answered-by") == "python"
+        assert response.headers.get("x-probe-echo") == "sent"
+        assert await response.bytes() == b"/hello"
 
 async def test_every_shorthand_reaches_the_server():
     seen = []
 
-    async def record(request):
-        seen.append((request.method, await request.body()))
-        return Message.text("ok")
+    async def record(request: Request) -> Response:
+        seen.append((request.method, await request.bytes()))
+        return PlainTextResponse("ok")
 
     server, handle, origin = await serve(record)
     try:
         client = Client()
-        await client.get(f"{origin}/")
-        await client.head(f"{origin}/")
-        await client.post(f"{origin}/", b"data")
-        await client.put(f"{origin}/", "text")
-        await client.delete(f"{origin}/")
+        answers = [
+            await client.get(f"{origin}/"),
+            await client.head(f"{origin}/"),
+            await client.post(f"{origin}/", b"data"),
+            await client.put(f"{origin}/", "text"),
+            await client.patch(f"{origin}/", b"patch"),
+            await client.delete(f"{origin}/"),
+            await client.options(f"{origin}/"),
+        ]
 
-        assert [method for method, body in seen] == [Method.GET, Method.HEAD, Method.POST, Method.PUT, Method.DELETE]
+        assert [method for method, body in seen] == [Method.GET, Method.HEAD, Method.POST, Method.PUT, Method.PATCH, Method.DELETE, Method.OPTIONS]
         assert seen[2][1] == b"data"
-        assert seen[3][1] == b"text"
+        assert seen[3][1] == b"text", "a str body goes out as its UTF-8 octets"
+        assert seen[4][1] == b"patch"
+        assert all(isinstance(answer, Response) and answer.status_code == 200 for answer in answers), "every shorthand returns a Response"
+        assert await answers[0].text() == "ok"
+        # RFC 9110 §9.3.2: the response to HEAD carries no content.
+        assert await answers[1].bytes() == b""
     finally:
         await handle.close(5)
 
 async def test_a_plain_handler_is_served_without_ever_reaching_the_loop():
     """A handler that waits for nothing need not be a coroutine function."""
 
-    def synchronous(request):
-        return Message.text("plain")
+    def synchronous(request: Request) -> Response:
+        return PlainTextResponse("plain")
 
     server, handle, origin = await serve(synchronous)
     try:
-        assert await (await Client().get(f"{origin}/")).body() == b"plain"
+        assert await (await Client().get(f"{origin}/")).bytes() == b"plain"
     finally:
         await handle.close(5)
 
 async def test_a_handler_that_raises_answers_with_a_bare_500(capsys):
-    async def broken(request):
+    async def broken(request: Request) -> Response:
         raise ValueError("deliberate")
 
     server, handle, origin = await serve(broken)
     try:
         response = await Client().get(f"{origin}/")
+        # RFC 9110 §15.6.1: an unexpected condition the server could not get past.
         assert response.status_code == 500
+        assert b"deliberate" not in await response.bytes(), "the error text must not reach the peer"
         assert "deliberate" in capsys.readouterr().err, "the traceback must not vanish"
     finally:
         await handle.close(5)
@@ -102,6 +115,7 @@ async def test_several_messages_go_over_one_connection():
             for index in range(3):
                 response = await client.request(connection, Message.request(Method.GET, f"/turn/{index}"))
                 assert await response.body() == f"/turn/{index}".encode()
+                assert Response.from_message(response).status_code == 200
                 assert connection.reusable()
     finally:
         await handle.close(5)
@@ -110,11 +124,11 @@ async def test_requests_awaited_together_do_not_wait_for_one_another():
     """The point of the migration: the loop is free while a request is in flight."""
     started = asyncio.Event()
 
-    async def slow(request):
-        if request.target == "/slow":
+    async def slow(request: Request) -> Response:
+        if request.path() == "/slow":
             started.set()
             await asyncio.sleep(0.2)
-        return Message.text(request.target or "")
+        return PlainTextResponse(request.target)
 
     server, handle, origin = await serve(slow)
     try:
@@ -123,9 +137,9 @@ async def test_requests_awaited_together_do_not_wait_for_one_another():
         await asyncio.wait_for(started.wait(), 5)
 
         quick = await asyncio.wait_for(client.get(f"{origin}/quick"), 5)
-        assert await quick.body() == b"/quick", "a second request must not queue behind the first"
+        assert await quick.bytes() == b"/quick", "a second request must not queue behind the first"
 
-        assert await (await slow_request).body() == b"/slow"
+        assert await (await slow_request).bytes() == b"/slow"
     finally:
         await handle.close(5)
 
@@ -138,6 +152,7 @@ async def test_send_and_receive_expose_the_raw_exchange():
             response = await connection.receive()
             assert response.status_code == 200
             assert await response.body() == b"/raw"
+            assert response.client is None, "a response names no access source"
     finally:
         await handle.close(5)
 
@@ -159,18 +174,25 @@ async def test_the_cluster_spreads_the_same_server_across_workers():
         assert cluster.port != 0
 
         response = await Client().get(f"http://127.0.0.1:{cluster.port}/clustered")
-        assert await response.body() == b"/clustered"
+        assert await response.bytes() == b"/clustered"
 
 async def test_the_websocket_callback_runs_the_socket_both_ways():
     received = []
 
-    async def on_websocket(socket):
-        opcode, payload = await socket.receive_message()
-        received.append((opcode, payload))
-        await socket.send_message(opcode, payload.decode().upper())
-        await socket.close(soyokaze.CloseCode.NORMAL, "done")
+    class Upper(Handler):
+        async def on_request(self, request: Request) -> Response:
+            return Response(404)
 
-    server, handle, origin = await serve(on_websocket=on_websocket)
+        def accept_websocket(self, request: Request) -> bool:
+            return True
+
+        async def on_websocket(self, socket: soyokaze.WebSocketConnection, request: Request) -> None:
+            opcode, payload = await socket.receive_message()
+            received.append((opcode, payload))
+            await socket.send_message(opcode, payload.decode().upper())
+            await socket.close(soyokaze.CloseCode.NORMAL, "done")
+
+    server, handle, origin = await serve(Upper())
     try:
         client = Client()
         socket = await client.websocket(f"ws://127.0.0.1:{handle.port}/chat")
@@ -187,12 +209,12 @@ async def test_the_websocket_callback_runs_the_socket_both_ways():
         await handle.close(5)
 
 async def test_the_client_keeps_cookies_across_requests():
-    async def set_then_expect(request):
-        response = Message.text("ok")
-        if request.target == "/set":
+    async def set_then_expect(request: Request) -> Response:
+        response = PlainTextResponse("ok")
+        if request.path() == "/set":
             response.set_cookie(soyokaze.SetCookie("sid", "abc"))
         else:
-            response.insert_header("x-got-cookie", request.header("cookie") or "none")
+            response.headers.set("x-got-cookie", request.headers.get("cookie") or "none")
         return response
 
     server, handle, origin = await serve(set_then_expect)
@@ -200,12 +222,12 @@ async def test_the_client_keeps_cookies_across_requests():
         client = Client()
         await client.get(f"{origin}/set")
         response = await client.get(f"{origin}/again")
-        assert response.header("x-got-cookie") == "sid=abc"
+        assert response.headers.get("x-got-cookie") == "sid=abc"
 
         stateless = Client(ClientConfig(cookies=False))
         await stateless.get(f"{origin}/set")
         response = await stateless.get(f"{origin}/again")
-        assert response.header("x-got-cookie") == "none"
+        assert response.headers.get("x-got-cookie") == "none"
     finally:
         await handle.close(5)
 
@@ -221,13 +243,10 @@ async def test_a_served_response_is_compressed_when_the_request_accepts_it():
     body = "a" * 8192
     seen = {}
 
-    async def compressing(request):
-        seen["accept"] = request.header("accept-encoding")
+    async def compressing(request: Request) -> Response:
+        seen["accept"] = request.headers.get("accept-encoding")
         seen["client"] = request.client
-
-        response = Message.text(body)
-        response.compression = Compression.AUTO
-        return response
+        return PlainTextResponse(body).with_compression(Compression.AUTO)
 
     server, handle, origin = await serve(compressing)
     async with handle:
@@ -240,32 +259,32 @@ async def test_a_served_response_is_compressed_when_the_request_accepts_it():
         # The answer comes back decoded, with the field that named the coding
         # gone and the coding it arrived in still reported.
         assert response.compression is Compression.ZSTD
-        assert not response.compressed()
-        assert response.header("content-encoding") is None
-        assert response.header("vary") == "Accept-Encoding"
-        assert (await response.body()).decode() == body
+        assert not Compression.encoded(response.headers)
+        assert response.headers.get("content-encoding") is None
+        # RFC 9110 §12.5.5: a response chosen by Accept-Encoding says it varies on it.
+        assert response.headers.get("vary") == "Accept-Encoding"
+        assert await response.text() == body
 
 async def test_a_request_that_accepts_nothing_is_answered_uncoded():
-    async def compressing(request):
-        response = Message.text("a" * 8192)
-        response.compression = Compression.AUTO
-        return response
+    async def compressing(request: Request) -> Response:
+        return PlainTextResponse("a" * 8192).with_compression(Compression.AUTO)
 
     server, handle, origin = await serve(compressing)
     async with handle:
         client = Client()
-        response = await client.fetch(Method.GET, f"{origin}/", headers=[("accept-encoding", "identity")])
+        response = await client.send(Request(Method.GET, f"{origin}/").with_header("accept-encoding", "identity"))
 
+        # RFC 9110 §12.5.3: "identity" alone accepts no content coding.
         assert response.compression is None, "a peer that accepts nothing gets the body as it stands"
-        assert not response.compressed()
-        assert response.header("content-length") == "8192"
+        assert not Compression.encoded(response.headers)
+        assert response.headers.get("content-length") == "8192"
 
 async def test_the_handler_sees_the_address_the_request_came_from():
     seen = {}
 
-    async def record(request):
+    async def record(request: Request) -> Response:
         seen["client"] = request.client
-        return Message.text("ok")
+        return PlainTextResponse("ok")
 
     server, handle, origin = await serve(record)
     async with handle:
@@ -275,14 +294,6 @@ async def test_the_handler_sees_the_address_the_request_came_from():
     address = seen["client"]
     assert address is not None, "a handler must be told where the request came from"
     assert address.rsplit(":", 1)[-1].isdigit(), f"{address!r} must carry the port the peer dialled from"
-
-async def test_a_response_a_client_receives_names_no_access_source():
-    server, handle, origin = await serve()
-    async with handle:
-        client = Client()
-        response = await client.get(f"{origin}/")
-
-        assert response.client is None, "a response names no access source"
 
 async def serve_uds(name, config=None):
     """A server on a Unix socket of its own, and the path it listens at."""

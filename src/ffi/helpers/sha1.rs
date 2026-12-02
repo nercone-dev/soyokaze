@@ -4,13 +4,13 @@
 //! [`crate::helpers::sha1`] notes; it is not a general-purpose hash to build
 //! anything new on.
 //!
-//! [`soyokaze_sha1`] hashes an input in one call, and [`Sha1`] is the same
+//! [`soyokaze_sha1`] hashes an input in one call, and [`SHA1`] is the same
 //! hash driven a block at a time, for an input that does not sit in memory
 //! whole.
 
 use crate::ffi::{Buffer, Slice};
 
-pub use crate::helpers::sha1::Sha1;
+pub use crate::helpers::sha1::SHA1;
 
 /// How many octets one compression block holds.
 #[unsafe(no_mangle)]
@@ -53,19 +53,19 @@ pub unsafe extern "C" fn soyokaze_sha1(data: *const u8, data_len: usize) -> Buff
     Buffer::new(crate::helpers::sha1::sha1(data).to_vec())
 }
 
-/// Builds a [`Sha1`] with nothing fed in yet.
+/// Builds a [`SHA1`] with nothing fed in yet.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_sha1_new() -> *mut Sha1 {
-    Box::into_raw(Box::new(Sha1::new()))
+pub extern "C" fn soyokaze_sha1_new() -> *mut SHA1 {
+    Box::into_raw(Box::new(SHA1::new()))
 }
 
-/// Releases a [`Sha1`].
+/// Releases a [`SHA1`].
 ///
 /// # Safety
 ///
 /// `hash` must come from [`soyokaze_sha1_new`] and not have been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_sha1_free(hash: *mut Sha1) {
+pub unsafe extern "C" fn soyokaze_sha1_free(hash: *mut SHA1) {
     if !hash.is_null() {
         drop(unsafe { Box::from_raw(hash) });
     }
@@ -78,7 +78,7 @@ pub unsafe extern "C" fn soyokaze_sha1_free(hash: *mut Sha1) {
 /// `hash` must either be null or be a handle that has not been freed, and
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_sha1_update(hash: *mut Sha1, data: *const u8, data_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_sha1_update(hash: *mut SHA1, data: *const u8, data_len: usize) -> bool {
     let (Some(hash), Some(data)) = (unsafe { hash.as_mut() }, unsafe { Slice::borrow(data, data_len) }) else {
         return false;
     };
@@ -100,7 +100,7 @@ pub unsafe extern "C" fn soyokaze_sha1_update(hash: *mut Sha1, data: *const u8, 
 /// `hash` must either be null or be a handle that has not been freed, and
 /// `block` must either be null or point to `block_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_sha1_compress(hash: *mut Sha1, block: *const u8, block_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_sha1_compress(hash: *mut SHA1, block: *const u8, block_len: usize) -> bool {
     let (Some(hash), Some(block)) = (unsafe { hash.as_mut() }, unsafe { Slice::borrow(block, block_len) }) else {
         return false;
     };
@@ -123,7 +123,7 @@ pub unsafe extern "C" fn soyokaze_sha1_compress(hash: *mut Sha1, block: *const u
 /// `hash` must come from [`soyokaze_sha1_new`] and not have been freed, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_sha1_finish(hash: *mut Sha1, out: *mut Buffer) -> bool {
+pub unsafe extern "C" fn soyokaze_sha1_finish(hash: *mut SHA1, out: *mut Buffer) -> bool {
     if hash.is_null() {
         return false;
     }

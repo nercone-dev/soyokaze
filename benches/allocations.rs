@@ -30,17 +30,17 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use soyokaze::cookies::{Cookie, SetCookie};
-use soyokaze::helpers::compression::Compression;
-use soyokaze::helpers::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
-use soyokaze::helpers::qpack::{Decoder as QpackDecoder, Encoder as QpackEncoder};
+use soyokaze::codecs::compression::Compression;
+use soyokaze::codecs::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
+use soyokaze::codecs::qpack::{Decoder as QpackDecoder, Encoder as QpackEncoder};
 use soyokaze::helpers::text::Text;
-use soyokaze::helpers::{base64, huffman};
-use soyokaze::models::{Body, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Role, StreamID, URL, Version};
-use soyokaze::protocol::base::Connection;
-use soyokaze::protocol::common;
-use soyokaze::protocol::h1::{self, H1Connection};
-use soyokaze::protocol::h2::H2Connection;
-use soyokaze::protocol::h3::{Frame as H3Frame, H3Session, Settings};
+use soyokaze::codecs::{base64, huffman};
+use soyokaze::types::{Body, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Role, StreamID, URL, Version};
+use soyokaze::versions::connection::Connection;
+use soyokaze::versions::common;
+use soyokaze::versions::h1::{self, H1Connection};
+use soyokaze::versions::h2::H2Connection;
+use soyokaze::versions::h3::{Frame as H3Frame, H3Session, Settings};
 use soyokaze::websocket::{Frame as WsFrame, Opcode};
 
 use support::{Counter, Group, Payload, Section, Wire};
@@ -99,7 +99,7 @@ fn vocabulary() {
 
     group.footprint("Message::request", ROUNDS, |_| Message::request(Method::GET, "/assets/app.7f3c9a2b.module.js", Version::V1_1));
     group.footprint("Message::response", ROUNDS, |_| Message::response(200, Version::V1_1));
-    group.footprint("Message::text (13 B)", ROUNDS, |_| Message::text("Hello, World!", Version::V1_1));
+    group.footprint("PlainTextResponse::new (13 B)", ROUNDS, |_| soyokaze::PlainTextResponse::new("Hello, World!"));
 
     group.footprint("Headers::append (8 fields)", ROUNDS, |_| {
         let mut held = Headers::with_capacity(8);
@@ -297,13 +297,10 @@ fn connection_cycles() {
 
     for (name, depth) in [("one request at a time", 1usize), ("16 in flight at once", 16)] {
         let (client_io, server_io) = tokio::io::duplex(1 << 20);
-        let mut client = H2Connection::new(client_io, Role::UserAgent, id(), Limits::default());
-        let mut server = H2Connection::new(server_io, Role::Origin, id(), Limits::default());
-
-        runtime.block_on(async {
-            let (dialled, accepted) = tokio::join!(client.start(), server.start());
-            dialled.expect("the client did not start");
-            accepted.expect("the server did not start");
+        // A connection runs on a task of its own, so it is built inside the
+        // runtime that drives it.
+        let (mut client, mut server) = runtime.block_on(async {
+            (H2Connection::new(client_io, Role::UserAgent, id(), Limits::default()), H2Connection::new(server_io, Role::Origin, id(), Limits::default()))
         });
 
         group.footprint(name, CYCLES, |_| {
@@ -311,7 +308,7 @@ fn connection_cycles() {
                 let asking = async {
                     for _ in 0..depth {
                         let mut request = Message::request(Method::GET, "/assets/app.7f3c9a2b.module.js", Version::V2_0);
-                        request.headers = Some(fields.clone());
+                        request.headers = fields.clone();
                         client.send(request).await.expect("the request did not go out");
                     }
                 };

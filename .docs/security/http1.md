@@ -3,7 +3,7 @@
 Why HTTP/1.x framing, `Host` handling and response matching work the way
 they do, and what was considered and not done.
 
-All in `src/protocol/h1.rs`. The theme is the same throughout: HTTP/1.x has no
+All in `src/versions/h1.rs`. The theme is the same throughout: HTTP/1.x has no
 length prefix on a message, so anything two implementations read differently —
 where a message ends, which host it is for, which request a response answers —
 lets one byte stream be read as two different conversations (request smuggling,
@@ -68,7 +68,7 @@ by definition nothing can follow it.
 digits), rather than through `URL::is_host`, which admits octets such as `"`,
 `<` and `\` that are not in the grammar. Userinfo in an absolute-form target is
 refused (RFC 9110 §4.2.4 asks recipients to treat it as an error).
-`Authority` arguably belongs beside `URL` in `models.rs`; it lives in `h1.rs`
+`Authority` arguably belongs beside `URL` in `types.rs`; it lives in `h1.rs`
 only because this change was limited to that file.
 
 Absolute form is told apart from authority form by `://`: `host:443` is a

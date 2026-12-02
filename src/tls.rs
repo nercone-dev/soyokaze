@@ -10,7 +10,7 @@
 //! cipher suite that every message crossing the connection is then stamped
 //! with.
 //!
-//! [`ALPN::negotiated`]: crate::models::ALPN::negotiated
+//! [`ALPN::negotiated`]: crate::types::ALPN::negotiated
 //!
 //! How a context is tuned beyond its identity and roots — cipher suites,
 //! groups, signature algorithms, session tickets, early data and certificate
@@ -43,7 +43,7 @@ use boring::x509::X509;
 use foreign_types::{ForeignType, ForeignTypeRef};
 
 use crate::errors::Error;
-use crate::models::{ALPN, Message, Version};
+use crate::types::{ALPN, Message, Version};
 
 /// A TLS protocol version, as the two-octet code that appears on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -882,12 +882,39 @@ impl CertificateCompressor for ZlibCertificateCompressor {
 /// of the two, and the key in PKCS#8, PKCS#1 or SEC1 either way round. Each
 /// side reads only the PEM sections that are its own, so a combined file may
 /// be given as both the chain and the key.
-#[derive(Debug, Clone)]
+///
+/// Its [`Debug`] form leaves the key out, and the key is wiped from memory
+/// when the identity drops, as [`TicketKey`]'s are, so a log line or a freed
+/// page does not carry the secret further than it has to go.
+#[derive(Clone)]
 pub struct Identity {
     /// The chain, leaf first, then whatever intermediates are needed.
     pub certificates: Vec<Vec<u8>>,
     /// The private key.
     pub key: Vec<u8>,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity").field("certificates", &self.certificates).field("key", &"[redacted]").finish()
+    }
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        Secret::cleanse(&mut self.key);
+    }
+}
+
+/// Wiping secret bytes before their memory is given back.
+pub struct Secret;
+
+impl Secret {
+    /// Overwrites `bytes` with zeroes in a way the compiler may not optimise
+    /// out, as BoringSSL's `OPENSSL_cleanse` promises.
+    pub fn cleanse(bytes: &mut [u8]) {
+        unsafe { boring_sys::OPENSSL_cleanse(bytes.as_mut_ptr().cast(), bytes.len()) };
+    }
 }
 
 impl Identity {
@@ -1098,12 +1125,27 @@ impl ECHConfigList {
 /// The config is what a client needs in order to encrypt its ClientHello; the
 /// private key is what the server decrypts it with. Publish
 /// [`ECHKeys::config_list`] where clients can reach it.
-#[derive(Debug, Clone)]
+///
+/// Like [`Identity`], its [`Debug`] form leaves the private key out and the
+/// key is wiped from memory when the keys drop.
+#[derive(Clone)]
 pub struct ECHKeys {
     /// One ECHConfig: version(2) || length(2) || contents.
     pub config: Vec<u8>,
     /// The raw X25519 HPKE private key (32 bytes).
     pub private_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for ECHKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ECHKeys").field("config", &self.config).field("private_key", &"[redacted]").finish()
+    }
+}
+
+impl Drop for ECHKeys {
+    fn drop(&mut self) {
+        Secret::cleanse(&mut self.private_key);
+    }
 }
 
 impl ECHKeys {
@@ -1117,6 +1159,12 @@ impl ECHKeys {
     /// The name length clients pad to, so the real name's size leaks nothing.
     pub const MAXIMUM_NAME_LENGTH: u8 = 64;
 
+    /// The longest `public_name` an ECHConfig can carry.
+    ///
+    /// The name is written behind a one-octet length, so nothing longer can be
+    /// described at all.
+    pub const MAXIMUM_PUBLIC_NAME: usize = u8::MAX as usize;
+
     /// Generates a fresh X25519 key pair and the config that publishes it.
     ///
     /// `public_name` is what a watcher sees instead of the real server name,
@@ -1124,12 +1172,6 @@ impl ECHKeys {
     /// client that fails ECH falls back to it. `config_id` lets a server tell
     /// its own configs apart while rotating them.
     ///
-    /// The longest `public_name` an ECHConfig can carry.
-    ///
-    /// The name is written behind a one-octet length, so nothing longer can be
-    /// described at all.
-    pub const MAXIMUM_PUBLIC_NAME: usize = u8::MAX as usize;
-
     /// # Errors
     ///
     /// As [`ECHKeys::encode`].
@@ -1138,7 +1180,9 @@ impl ECHKeys {
         let mut private = [0u8; 32];
         unsafe { boring_sys::X25519_keypair(public.as_mut_ptr(), private.as_mut_ptr()) };
 
-        Ok(Self { config: Self::encode(public_name, config_id, &public)?, private_key: private.to_vec() })
+        let keys = Self::encode(public_name, config_id, &public).map(|config| Self { config, private_key: private.to_vec() });
+        Secret::cleanse(&mut private);
+        keys
     }
 
     /// Builds one ECHConfig around a public key.
@@ -1191,11 +1235,22 @@ impl ECHKeys {
     ///
     /// This is what a client puts in [`ClientConfig::ech`].
     ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when [`ECHKeys::config`] is longer than the
+    /// list's two-octet length can describe. [`ECHKeys::encode`] never builds
+    /// such a config, but the field is public, and a length cut down to 16
+    /// bits would publish a list every client misreads.
+    ///
     /// [`ClientConfig::ech`]: crate::api::client::ClientConfig::ech
-    pub fn config_list(&self) -> Vec<u8> {
-        let mut list = (self.config.len() as u16).to_be_bytes().to_vec();
+    pub fn config_list(&self) -> Result<Vec<u8>, Error> {
+        let Ok(length) = u16::try_from(self.config.len()) else {
+            return Err(Error::Invalid(format!("an ECHConfig of {} octets does not fit an ECHConfigList", self.config.len())));
+        };
+
+        let mut list = length.to_be_bytes().to_vec();
         list.extend_from_slice(&self.config);
-        list
+        Ok(list)
     }
 
     /// Installs the keys on a context, so the server can decrypt an inner

@@ -1,35 +1,81 @@
 //! An HTTP/1, HTTP/2 and HTTP/3 library.
 //!
-//! Soyokaze speaks all three versions of HTTP through one set of types. A
-//! [`Message`] carries a request or a response regardless of the version that
-//! framed it, and every connection implements [`protocol::base::Connection`],
-//! so code written against the trait works unchanged over HTTP/1.1, HTTP/2 and
-//! HTTP/3.
+//! Soyokaze speaks all three versions of HTTP through one set of types, and
+//! the version a connection negotiated never has to be named by the code
+//! using it.
+//!
+//! # Getting started
+//!
+//! Serve:
+//!
+//! ```no_run
+//! use soyokaze::{PlainTextResponse, Port, Request, Response, Server};
+//!
+//! async fn hello(request: Request) -> Response {
+//!     PlainTextResponse::new(format!("Hello from {}!", request.path()))
+//! }
+//!
+//! # async fn example() -> Result<(), soyokaze::Error> {
+//! let handle = Server::default().serve(hello, &[Port::TCP(8080)]).await?;
+//! # handle.close(None).await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Fetch:
+//!
+//! ```no_run
+//! # async fn example() -> Result<(), soyokaze::Error> {
+//! let client = soyokaze::Client::default();
+//! let mut response = client.get("https://example.com/").await?;
+//!
+//! let text = response.text().await?;
+//! println!("{} {text}", response.status_code);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # The application layer
+//!
+//! What a program usually touches, with the same names and the same shape in
+//! the Python bindings:
+//!
+//! - [`Request`] and [`Response`], with their [`Headers`] and [`Body`];
+//! - the ready-made responses in [`responses`] — [`PlainTextResponse`],
+//!   [`HTMLResponse`], [`MarkdownResponse`], [`JSONResponse`],
+//!   [`FileResponse`] and [`RedirectResponse`];
+//! - [`Handler`], which answers requests and runs WebSockets, and [`Server`],
+//!   which serves one; any `async fn(Request) -> Response` is a handler too;
+//! - [`Client`], which sends a [`Request`] and returns the [`Response`];
+//! - [`WebSocketConnection`], read and written a whole
+//!   [`WebSocketMessage`] at a time.
 //!
 //! # Layers
 //!
-//! The crate is arranged in layers, each usable on its own, and each module
-//! standing alone as a library for exactly its own concern:
+//! Underneath, the crate is arranged in layers, each usable on its own, and
+//! each module standing alone as a library for exactly its own concern:
 //!
-//! - [`helpers`] holds the codecs the versions share — [`helpers::huffman`],
-//!   [`helpers::hpack`] for HTTP/2 and [`helpers::qpack`] for HTTP/3, over
-//!   the shared vocabulary in [`helpers::fields`] — plus the small pieces
-//!   ([`helpers::base64`], [`helpers::sha1`], [`helpers::text`],
-//!   [`helpers::scan`], [`helpers::sync`]) everything else leans on. Nothing
-//!   here knows about connections or transports.
-//! - [`models`] is the vocabulary: [`Message`], [`Headers`], [`Version`],
-//!   [`Port`], [`Limits`]. [`tls`] holds the TLS side of it — [`Security`]
-//!   and the BoringSSL contexts — and [`cookies`], [`hsts`], [`responses`]
-//!   and [`finalizer`] each hold one message-level concern.
-//! - [`protocol`] holds one connection type per version — [`protocol::h1`],
-//!   [`protocol::h2`] and [`protocol::h3`] — implementing the traits in
-//!   [`protocol::base`] over the shared vocabulary in [`protocol::common`].
+//! - [`helpers`] holds the codecs the versions share — [`codecs::huffman`],
+//!   [`codecs::hpack`] for HTTP/2 and [`codecs::qpack`] for HTTP/3, over
+//!   the shared vocabulary in [`codecs::fields`] — plus the small pieces
+//!   ([`codecs::base64`], [`helpers::sha1`], [`codecs::percent`],
+//!   [`helpers::text`], [`helpers::scan`], [`helpers::sync`]) everything else
+//!   leans on. Nothing here knows about connections or transports.
+//! - [`types`] is the vocabulary: [`Message`] — the type every connection
+//!   sends and receives, of which [`Request`] and [`Response`] are the
+//!   application's view — [`Headers`], [`Version`], [`Port`], [`Limits`].
+//!   [`tls`] holds the TLS side of it — [`Security`] and the BoringSSL
+//!   contexts — and [`cookies`], [`hsts`], [`responses`] and [`finalizer`]
+//!   each hold one message-level concern.
+//! - [`versions`] holds one connection type per version — [`versions::h1`],
+//!   [`versions::h2`] and [`versions::h3`] — implementing the traits in
+//!   [`versions::connection`] over the shared vocabulary in [`versions::common`].
 //!   Each binary version keeps its wire format in a module of its own
-//!   ([`protocol::h2::frames`], [`protocol::h3::frames`]), which encodes and
+//!   ([`versions::h2::frames`], [`versions::h3::frames`]), which encodes and
 //!   decodes frames and knows nothing of connections, exactly as
-//!   [`helpers::hpack`] and [`helpers::qpack`] do for field compression.
-//!   [`protocol::quic`] is the seam QUIC is consumed through, the transport
-//!   counterpart of [`protocol::base::Transport`], and [`protocol::handler`]
+//!   [`codecs::hpack`] and [`codecs::qpack`] do for field compression.
+//!   [`versions::quic`] is the seam QUIC is consumed through, the transport
+//!   counterpart of [`versions::connection::Transport`], and [`versions::negotiation`]
 //!   bridges each transport into a connection the same way. A higher layer
 //!   drives a lower one exactly the way an outside caller would.
 //! - [`api`] holds the entry points: [`Client`] dials an origin, [`Server`]
@@ -43,47 +89,17 @@
 //! each pair shares the shape of its counterpart, and version-specific
 //! connections are drop-in replacements for one another wherever the protocol
 //! itself does not force a difference. Prefer naming the base type
-//! ([`protocol::base::Connection`], [`AnyConnection`]) over a concrete
+//! ([`versions::connection::Connection`], [`AnyConnection`]) over a concrete
 //! version wherever a choice exists. Nothing keys on a version where the
 //! transport is the real question: a port carries whichever versions run over
 //! its transport, per [`Port::carries`], so a new version slots in without
 //! touching the routing.
 //!
-//! # Getting started
-//!
-//! Fetch a resource:
-//!
-//! ```no_run
-//! # async fn example() -> Result<(), soyokaze::Error> {
-//! let client = soyokaze::Client::default();
-//! let response = client.get("https://example.com/").await?;
-//!
-//! println!("{:?}", response.status_code);
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! Serve one:
-//!
-//! ```no_run
-//! # async fn example() -> Result<(), soyokaze::Error> {
-//! use soyokaze::{Port, Server};
-//!
-//! struct Echo;
-//! impl soyokaze::Handler for Echo {}
-//!
-//! let server = Server::default();
-//! let handle = server.serve(Echo, &[Port::TCP(8080)]).await?;
-//!
-//! handle.close(None).await;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! [`AnyConnection`]: protocol::base::AnyConnection
+//! [`AnyConnection`]: versions::connection::AnyConnection
 
 pub mod ffi;
-pub mod models;
+pub mod types;
+pub mod body;
 pub mod errors;
 pub mod cookies;
 pub mod hsts;
@@ -107,64 +123,77 @@ pub mod api {
     pub mod cluster;
 }
 
-pub mod protocol {
+pub mod versions {
     //! One connection type per HTTP version, over a shared vocabulary.
     //!
-    //! [`common`] holds what every version shares, [`base`] holds what a
+    //! [`common`] holds what every version shares, [`connection`] holds what a
     //! connection is before any version makes it concrete, [`quic`] is the
-    //! seam QUIC is consumed through, [`handler`] bridges each transport into
-    //! a connection, and [`h1`], [`h2`] and [`h3`] each implement one version.
+    //! seam QUIC is consumed through, [`negotiation`] turns an accepted
+    //! transport into a connection, and [`h1`], [`h2`] and [`h3`] each
+    //! implement one version.
 
     pub mod common;
-    pub mod base;
+    pub mod connection;
     pub mod quic;
-    pub mod handler;
+    pub mod negotiation;
     pub mod h1;
     pub mod h2;
     pub mod h3;
 
-    pub use base::{AnyConnection, Connection, Stream, Transport};
-    pub use handler::{Incoming, Negotiation};
+    pub use connection::{AnyConnection, Connection, Stream, Transport};
+    pub use negotiation::{Incoming, Negotiation};
     pub use quic::{QUICDialer, QUICListener, QUICTransport};
     pub use h1::{H1Connection, H1Limits};
     pub use h2::{H2Connection, H2Limits};
     pub use h3::{H3Connection, H3Limits};
 }
 
-pub mod helpers {
-    //! The codecs and utilities the protocol implementations share.
+pub mod codecs {
+    //! Encoders and decoders, each a standalone library for one format.
     //!
     //! [`huffman`], [`hpack`] and [`qpack`] are the field compression formats,
-    //! over the shared vocabulary in [`fields`]; [`compression`] is the other
-    //! kind, the content codings a body is carried in; [`base64`] and [`sha1`]
-    //! are what the WebSocket handshake needs; [`punycode`] is how a host
-    //! label outside ASCII is written; and [`text`], [`scan`] and [`sync`]
-    //! are small pieces the parsers lean on.
+    //! over the field vocabulary in [`fields`]; [`compression`] holds the
+    //! content codings a body is carried in; [`base64`], [`percent`] and
+    //! [`punycode`] are the text encodings URLs and the WebSocket handshake
+    //! use; and [`date`] reads and writes the HTTP date format.
 
     pub mod base64;
-    pub mod scan;
-    pub mod text;
-    pub mod sha1;
-    pub mod sync;
-    pub mod huffman;
+    pub mod percent;
     pub mod punycode;
+    pub mod huffman;
     pub mod fields;
+    pub mod table;
     pub mod hpack;
     pub mod qpack;
     pub mod compression;
+    pub mod date;
+}
+
+pub mod helpers {
+    //! Small general-purpose pieces the rest of the crate leans on.
+    //!
+    //! [`text`] is the string type fields are held in, [`scan`] searches and
+    //! checks octets a word at a time, [`sync`] holds locking and deadline
+    //! utilities, and [`sha1`] is the digest the WebSocket handshake needs.
+
+    pub mod scan;
+    pub mod text;
+    pub mod sync;
+    pub mod sha1;
 }
 
 pub use errors::Error;
-pub use models::{ALPN, Body, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Port, Role, StreamID, TransportKind, URL, Version};
+pub use types::{ALPN, Body, BodyReader, BodySender, BodyStream, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Port, Request, Response, Role, StreamID, TransportKind, URL, Version};
 pub use cookies::{Cookie, CookieJar, CookieLimits, PublicSuffixList, PublicSuffixes, SameSite, SetCookie, SingleLabel};
 pub use finalizer::{DateCache, RequestFinalizer, ResponseFinalizer};
+pub use responses::{ByteRange, EntityTag, FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status};
 pub use api::common::VERSIONS;
 pub use api::client::{Client, ClientConfig, ClientLimits};
-pub use api::server::{Handler, RawSocket, Server, ServerConfig, ServerLimits};
+pub use api::server::{Handler, RawSocket, Server, ServerConfig, ServerHandle, ServerLimits};
 pub use api::gate::{Gate, Permit};
 pub use api::cluster::Cluster;
 pub use tls::{ECHConfig, ECHConfigList, ECHKeys, ECHStatus, Format, Identity, Security, TLSCipher, TLSGroup, TLSVersion};
 pub use hsts::{HSTSLimits, HSTSPolicy, HSTSStore};
-pub use helpers::compression::Compression;
+pub use codecs::compression::Compression;
 pub use helpers::text::Text;
-pub use websocket::{WebSocketConnection, WebSocketLimits};
+pub use websocket::{WebSocketConnection, WebSocketLimits, WebSocketMessage};

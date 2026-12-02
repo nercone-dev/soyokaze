@@ -1,18 +1,18 @@
 //! Dialling an origin and issuing requests, from C.
 //!
-//! [`soyokaze_client_fetch`] and its shorthands each dial, exchange one
+//! [`soyokaze_client_send`] and [`soyokaze_client_get`] each dial, exchange one
 //! message, and close. [`soyokaze_client_open`] hands back the connection
 //! instead, so several messages may go over one.
 
 use crate::api::client::Client;
-use crate::ffi::models::Limits;
+use crate::ffi::types::Limits;
 use crate::ffi::errors::{ErrorHandle, Status};
-use crate::ffi::models::Port;
+use crate::ffi::types::Port;
 use crate::ffi::tls::{ECHEntry, TLSConfig};
 use crate::ffi::websocket::WebSocket;
-use crate::ffi::{Buffer, Interrupt, Runtime, Slice};
-use crate::models::{Message, Method, Role, URL, Version};
-use crate::protocol::base::{AnyConnection, Connection};
+use crate::ffi::{Buffer, Interrupt, Owned, Runtime, Slice};
+use crate::types::{Message, Method, Request, Role, URL, Version};
+use crate::versions::connection::{AnyConnection, Connection};
 
 /// An open connection, as a C caller holds it.
 ///
@@ -285,35 +285,26 @@ pub unsafe extern "C" fn soyokaze_client_new(config: *const ClientConfig) -> *mu
 /// `client` must come from [`soyokaze_client_new`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_client_free(client: *mut Client) {
-    if !client.is_null() {
-        drop(unsafe { Box::from_raw(client) });
-    }
+    unsafe { Owned::free(client) }
 }
 
-/// Makes one request and hands back the response.
+/// Sends one request and hands back the response: [`Client::send`].
 ///
-/// Dials, exchanges, and closes. HSTS is applied to the URL first; `Host` and
-/// `Cookie` are filled in unless `request` already carries them; and any
-/// `Set-Cookie` and `Strict-Transport-Security` on the response are taken into
-/// the client's state. Redirects are not followed.
-///
-/// `request` may be null. When it is not, its field section and body are used
-/// for the request and the handle is consumed — the caller must not free it.
+/// `request` is a request message whose target is the absolute URL to fetch;
+/// it is consumed whatever happens — the caller must not free it. A null
+/// `request`, or a message that is not a request, is refused with
+/// [`Status::Invalid`].
 ///
 /// # Safety
 ///
-/// `runtime` and `client` must be handles that have not been freed, `url` must
-/// point to `url_len` readable octets, `request` must either be null or be a
-/// message handle the caller owns, and `out` must be writable.
+/// `runtime` and `client` must be handles that have not been freed, `request`
+/// must either be null or be a message handle the caller owns, and `out` must
+/// be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_fetch(runtime: *mut Runtime, client: *const Client, method: i32, url: *const u8, url_len: usize, request: *mut Message, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_client_send(runtime: *const Runtime, client: *const Client, request: *mut Message, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
     let request = (!request.is_null()).then(|| *unsafe { Box::from_raw(request) });
 
-    let Some(method) = Method::from_code(method) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
-    };
-
-    let (Some(runtime), Some(client), Some(url)) = (unsafe { runtime.as_ref() }, unsafe { client.as_ref() }, unsafe { Slice::borrow_text(url, url_len) })
+    let (Some(runtime), Some(client), Some(request)) = (unsafe { runtime.as_ref() }, unsafe { client.as_ref() }, request.and_then(|message| Request::try_from(message).ok()))
     else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
@@ -322,68 +313,24 @@ pub unsafe extern "C" fn soyokaze_client_fetch(runtime: *mut Runtime, client: *c
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
 
-    let (headers, body) = match request {
-        Some(request) => (request.headers, request.body),
-        None => (None, None),
+    let result = runtime.0.block_on(client.send(request));
+    unsafe { ErrorHandle::complete(out, error, result.map(|response| Box::into_raw(Box::new(Message::from(response))))) }
+}
+
+/// A `GET` of `url`: [`Client::get`].
+///
+/// # Safety
+///
+/// `runtime` and `client` must be handles that have not been freed, `url` must
+/// point to `url_len` readable octets, and `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_client_get(runtime: *const Runtime, client: *const Client, url: *const u8, url_len: usize, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
+    let Some(url) = (unsafe { Slice::borrow_text(url, url_len) }) else {
+        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
-    match runtime.0.block_on(client.fetch(method, url, headers, body)) {
-        Ok(response) => {
-            unsafe { *out = Box::into_raw(Box::new(response)) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
-}
-
-/// A `GET`; see [`soyokaze_client_fetch`].
-///
-/// # Safety
-///
-/// As [`soyokaze_client_fetch`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_get(runtime: *mut Runtime, client: *const Client, url: *const u8, url_len: usize, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
-    unsafe { soyokaze_client_fetch(runtime, client, Method::GET as i32, url, url_len, std::ptr::null_mut(), out, error) }
-}
-
-/// A `HEAD`; see [`soyokaze_client_fetch`].
-///
-/// # Safety
-///
-/// As [`soyokaze_client_fetch`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_head(runtime: *mut Runtime, client: *const Client, url: *const u8, url_len: usize, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
-    unsafe { soyokaze_client_fetch(runtime, client, Method::HEAD as i32, url, url_len, std::ptr::null_mut(), out, error) }
-}
-
-/// A `POST`; see [`soyokaze_client_fetch`].
-///
-/// # Safety
-///
-/// As [`soyokaze_client_fetch`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_post(runtime: *mut Runtime, client: *const Client, url: *const u8, url_len: usize, request: *mut Message, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
-    unsafe { soyokaze_client_fetch(runtime, client, Method::POST as i32, url, url_len, request, out, error) }
-}
-
-/// A `PUT`; see [`soyokaze_client_fetch`].
-///
-/// # Safety
-///
-/// As [`soyokaze_client_fetch`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_put(runtime: *mut Runtime, client: *const Client, url: *const u8, url_len: usize, request: *mut Message, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
-    unsafe { soyokaze_client_fetch(runtime, client, Method::PUT as i32, url, url_len, request, out, error) }
-}
-
-/// A `DELETE`; see [`soyokaze_client_fetch`].
-///
-/// # Safety
-///
-/// As [`soyokaze_client_fetch`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_delete(runtime: *mut Runtime, client: *const Client, url: *const u8, url_len: usize, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
-    unsafe { soyokaze_client_fetch(runtime, client, Method::DELETE as i32, url, url_len, std::ptr::null_mut(), out, error) }
+    let request = Box::into_raw(Box::new(Message::from(Request::new(Method::GET, url))));
+    unsafe { soyokaze_client_send(runtime, client, request, out, error) }
 }
 
 /// Opens a connection for a URL, taking the transport from its scheme.
@@ -393,7 +340,7 @@ pub unsafe extern "C" fn soyokaze_client_delete(runtime: *mut Runtime, client: *
 /// `runtime`, `client` and `url` must be handles that have not been freed, and
 /// `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_open(runtime: *mut Runtime, client: *const Client, url: *const URL, out: *mut *mut ConnectionHandle, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_client_open(runtime: *const Runtime, client: *const Client, url: *const URL, out: *mut *mut ConnectionHandle, error: *mut *mut ErrorHandle) -> Status {
     let (Some(runtime), Some(client), Some(url)) = (unsafe { runtime.as_ref() }, unsafe { client.as_ref() }, unsafe { url.as_ref() })
     else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
@@ -403,13 +350,8 @@ pub unsafe extern "C" fn soyokaze_client_open(runtime: *mut Runtime, client: *co
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
 
-    match runtime.0.block_on(client.open(url)) {
-        Ok(connection) => {
-            unsafe { *out = ConnectionHandle::into_raw(connection) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = runtime.0.block_on(client.open(url));
+    unsafe { ErrorHandle::complete(out, error, result.map(ConnectionHandle::into_raw)) }
 }
 
 /// Opens a connection to a host on a given port.
@@ -422,7 +364,7 @@ pub unsafe extern "C" fn soyokaze_client_open(runtime: *mut Runtime, client: *co
 /// point to `host_len` readable octets, `port` must point to a readable [`Port`]
 /// whose own pointers are valid, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_connect(runtime: *mut Runtime, client: *const Client, host: *const u8, host_len: usize, port: *const Port, out: *mut *mut ConnectionHandle, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_client_connect(runtime: *const Runtime, client: *const Client, host: *const u8, host_len: usize, port: *const Port, out: *mut *mut ConnectionHandle, error: *mut *mut ErrorHandle) -> Status {
     let (Some(runtime), Some(client), Some(host), Some(port)) = (
         unsafe { runtime.as_ref() },
         unsafe { client.as_ref() },
@@ -440,13 +382,8 @@ pub unsafe extern "C" fn soyokaze_client_connect(runtime: *mut Runtime, client: 
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
 
-    match runtime.0.block_on(client.connect(host, port)) {
-        Ok(connection) => {
-            unsafe { *out = ConnectionHandle::into_raw(connection) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = runtime.0.block_on(client.connect(host, port));
+    unsafe { ErrorHandle::complete(out, error, result.map(ConnectionHandle::into_raw)) }
 }
 
 /// Sends a request over an open connection and waits for the response.
@@ -460,7 +397,7 @@ pub unsafe extern "C" fn soyokaze_client_connect(runtime: *mut Runtime, client: 
 /// `runtime`, `client`, `connection` and `request` must be handles that have not
 /// been freed, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_request(runtime: *mut Runtime, client: *const Client, connection: *mut ConnectionHandle, request: *mut Message, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_client_request(runtime: *const Runtime, client: *const Client, connection: *mut ConnectionHandle, request: *mut Message, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
     if request.is_null() {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
@@ -476,13 +413,8 @@ pub unsafe extern "C" fn soyokaze_client_request(runtime: *mut Runtime, client: 
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
 
-    match runtime.0.block_on(interrupt.guard(client.request(connection, request))) {
-        Ok(response) => {
-            unsafe { *out = Box::into_raw(Box::new(response)) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = runtime.0.block_on(interrupt.guard(client.request(connection, request)));
+    unsafe { ErrorHandle::complete(out, error, result.map(|response| Box::into_raw(Box::new(response)))) }
 }
 
 /// Opens a WebSocket connection.
@@ -497,7 +429,7 @@ pub unsafe extern "C" fn soyokaze_client_request(runtime: *mut Runtime, client: 
 /// `runtime` and `client` must be handles that have not been freed, `url`
 /// must point to `url_len` readable octets, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_websocket(runtime: *mut Runtime, client: *const Client, url: *const u8, url_len: usize, out: *mut *mut WebSocket, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_client_websocket(runtime: *const Runtime, client: *const Client, url: *const u8, url_len: usize, out: *mut *mut WebSocket, error: *mut *mut ErrorHandle) -> Status {
     let (Some(runtime), Some(client), Some(url)) = (unsafe { runtime.as_ref() }, unsafe { client.as_ref() }, unsafe { Slice::borrow_text(url, url_len) })
     else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
@@ -507,13 +439,8 @@ pub unsafe extern "C" fn soyokaze_client_websocket(runtime: *mut Runtime, client
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
 
-    match runtime.0.block_on(client.websocket(url)) {
-        Ok(connection) => {
-            unsafe { *out = WebSocket::into_raw(connection, runtime.0.handle().clone()) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = runtime.0.block_on(client.websocket(url));
+    unsafe { ErrorHandle::complete(out, error, result.map(|connection| WebSocket::into_raw(connection, runtime.0.handle().clone()))) }
 }
 
 /// The version the connection settled on.
@@ -538,7 +465,7 @@ pub unsafe extern "C" fn soyokaze_connection_version(connection: *const Connecti
 ///
 /// As [`soyokaze_connection_version`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_connection_role(connection: *const ConnectionHandle) -> u32 {
+pub unsafe extern "C" fn soyokaze_connection_role(connection: *const ConnectionHandle) -> i32 {
     match unsafe { ConnectionHandle::connection(connection) } {
         Some(connection) => Role::build(connection.role()),
         None => Role::build(Role::UserAgent),
@@ -592,7 +519,7 @@ pub unsafe extern "C" fn soyokaze_connection_client(connection: *const Connectio
 /// `runtime` and `connection` must be handles that have not been freed, and
 /// `message` must be a message handle the caller owns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_connection_send(runtime: *mut Runtime, connection: *mut ConnectionHandle, message: *mut Message, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_connection_send(runtime: *const Runtime, connection: *mut ConnectionHandle, message: *mut Message, error: *mut *mut ErrorHandle) -> Status {
     if message.is_null() {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
@@ -603,10 +530,8 @@ pub unsafe extern "C" fn soyokaze_connection_send(runtime: *mut Runtime, connect
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
-    match runtime.0.block_on(interrupt.guard(connection.send(message))) {
-        Ok(()) => Status::Ok,
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = runtime.0.block_on(interrupt.guard(connection.send(message)));
+    unsafe { ErrorHandle::conclude(error, result) }
 }
 
 /// Receives the next message from an open connection.
@@ -620,7 +545,7 @@ pub unsafe extern "C" fn soyokaze_connection_send(runtime: *mut Runtime, connect
 /// `runtime` and `connection` must be handles that have not been freed, and
 /// `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_connection_receive(runtime: *mut Runtime, connection: *mut ConnectionHandle, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_connection_receive(runtime: *const Runtime, connection: *mut ConnectionHandle, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
     let (Some(runtime), Some((connection, interrupt))) = (unsafe { runtime.as_ref() }, unsafe { ConnectionHandle::parts(connection) }) else {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
@@ -629,13 +554,8 @@ pub unsafe extern "C" fn soyokaze_connection_receive(runtime: *mut Runtime, conn
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
 
-    match runtime.0.block_on(interrupt.guard(connection.receive())) {
-        Ok(message) => {
-            unsafe { *out = Box::into_raw(Box::new(message)) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = runtime.0.block_on(interrupt.guard(connection.receive()));
+    unsafe { ErrorHandle::complete(out, error, result.map(|message| Box::into_raw(Box::new(message)))) }
 }
 
 /// Opens a WebSocket over an already-open connection and takes it over.
@@ -652,7 +572,7 @@ pub unsafe extern "C" fn soyokaze_connection_receive(runtime: *mut Runtime, conn
 /// number of readable octets, `limits` must be null or readable, and `out`
 /// must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_connection_open_websocket(runtime: *mut Runtime, connection: *mut ConnectionHandle, authority: *const u8, authority_len: usize, target: *const u8, target_len: usize, limits: *const crate::ffi::models::Limits, out: *mut *mut WebSocket, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_connection_open_websocket(runtime: *const Runtime, connection: *mut ConnectionHandle, authority: *const u8, authority_len: usize, target: *const u8, target_len: usize, limits: *const crate::ffi::types::Limits, out: *mut *mut WebSocket, error: *mut *mut ErrorHandle) -> Status {
     if connection.is_null() {
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
@@ -671,15 +591,10 @@ pub unsafe extern "C" fn soyokaze_connection_open_websocket(runtime: *mut Runtim
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     }
 
-    let limits = unsafe { crate::ffi::models::Limits::or_default(limits) };
+    let limits = unsafe { crate::ffi::types::Limits::or_default(limits) };
 
-    match runtime.0.block_on(interrupt.guard(connection.open_websocket(authority, target, limits))) {
-        Ok(socket) => {
-            unsafe { *out = WebSocket::into_raw(socket, runtime.0.handle().clone()) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    let result = runtime.0.block_on(interrupt.guard(connection.open_websocket(authority, target, limits)));
+    unsafe { ErrorHandle::complete(out, error, result.map(|socket| WebSocket::into_raw(socket, runtime.0.handle().clone()))) }
 }
 
 /// Whether another message may go over the connection.
@@ -701,7 +616,7 @@ pub unsafe extern "C" fn soyokaze_connection_reusable(connection: *const Connect
 ///
 /// `runtime` and `connection` must be handles that have not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_connection_close(runtime: *mut Runtime, connection: *mut ConnectionHandle) {
+pub unsafe extern "C" fn soyokaze_connection_close(runtime: *const Runtime, connection: *mut ConnectionHandle) {
     if let (Some(runtime), Some((connection, _))) = (unsafe { runtime.as_ref() }, unsafe { ConnectionHandle::parts(connection) }) {
         runtime.0.block_on(connection.close());
     }
@@ -739,9 +654,7 @@ pub unsafe extern "C" fn soyokaze_connection_interrupt(connection: *const Connec
 /// `connection` must be a handle the caller owns and has not freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_connection_free(connection: *mut ConnectionHandle) {
-    if !connection.is_null() {
-        drop(unsafe { Box::from_raw(connection) });
-    }
+    unsafe { Owned::free(connection) }
 }
 
 /// The connection identifier a client would give a connection to `host` on

@@ -1,12 +1,12 @@
 use bytes::BytesMut;
 
-use soyokaze::helpers::compression::Compression;
-use soyokaze::helpers::fields::HeaderField;
-use soyokaze::helpers::qpack::{self, DecoderInstruction, Encoder, EncoderInstruction};
-use soyokaze::models::Limits;
-use soyokaze::models::{Body, ConnectionID, Headers, Message, Method, Role, StreamID, Version};
-use soyokaze::protocol::h3::{self, Frame, FrameType, H3Connection, H3Session, H3Worker, Settings, StreamKind};
-use soyokaze::protocol::quic;
+use soyokaze::codecs::compression::Compression;
+use soyokaze::codecs::fields::HeaderField;
+use soyokaze::codecs::qpack::{self, DecoderInstruction, Encoder, EncoderInstruction};
+use soyokaze::types::Limits;
+use soyokaze::types::{Body, ConnectionID, Headers, Message, Method, Role, StreamID, Version};
+use soyokaze::versions::h3::{self, Frame, FrameType, H3Connection, H3Session, H3Worker, Settings, StreamKind};
+use soyokaze::versions::quic;
 use soyokaze::Error;
 
 fn limits() -> Limits {
@@ -434,7 +434,7 @@ fn settings_that_name_no_table_capacity_leave_the_encoder_shut() {
     assert!(session.take_encoder_out().is_empty(), "a silent peer permits no dynamic table");
 
     let mut response = Message::response(200, Version::V3_0);
-    response.headers.get_or_insert_with(Headers::new).insert("x-request-id", "0123456789abcdef");
+    response.headers.set("x-request-id", "0123456789abcdef");
     session.encode_message(StreamID(0), &mut response).expect("the response did not encode");
 
     assert!(session.take_encoder_out().is_empty(), "the encoder inserted into a table it was never granted");
@@ -649,7 +649,7 @@ fn referencing(stream: StreamID) -> H3Session {
     let mut session = server();
 
     let mut response = Message::response(200, Version::V3_0);
-    response.headers.get_or_insert_with(Headers::new).append("x-trace", "abc");
+    response.headers.append("x-trace", "abc");
 
     session.encode_message(stream, &mut response).expect("the response did not encode");
     let inserted = session.encoder.dynamic_table().inserted_count();
@@ -947,20 +947,24 @@ fn a_connection_reports_the_settings_it_advertised() {
 
 #[test]
 fn goaway_on_the_control_stream_is_recorded_and_never_grows() {
+    // At a server, a client's GOAWAY carries a push identifier (RFC 9114
+    // §5.2). Push is never enabled, so it winds nothing down, but it is still
+    // held to never growing.
     let mut session = server();
-    assert_eq!(session.goaway, None, "no GOAWAY has arrived yet");
+    assert_eq!(session.goaway_received, None, "no GOAWAY has arrived yet");
 
     session.on_control_bytes(&Frame::GoAway { id: 64 }.encode()).expect("GOAWAY was refused");
-    assert_eq!(session.goaway, Some(64));
+    assert_eq!(session.goaway_received, Some(64));
+    assert_eq!(session.goaway, None, "a client's GOAWAY says nothing about the requests a server answers");
 
     // RFC 9114 §5.2: an endpoint may send several GOAWAYs with shrinking
     // identifiers, and one larger than before is a connection error of type
     // H3_ID_ERROR.
     session.on_control_bytes(&Frame::GoAway { id: 32 }.encode()).expect("a shrinking GOAWAY was refused");
-    assert_eq!(session.goaway, Some(32));
+    assert_eq!(session.goaway_received, Some(32));
 
     assert!(session.on_control_bytes(&Frame::GoAway { id: 128 }.encode()).is_err(), "a growing GOAWAY was accepted");
-    assert_eq!(session.goaway, Some(32), "a growing identifier must not widen what the peer already gave up");
+    assert_eq!(session.goaway_received, Some(32), "a growing identifier must not widen what the peer already gave up");
     assert_eq!(session.closing, Some(h3::Code::ID_ERROR));
 }
 
@@ -1049,7 +1053,7 @@ fn a_server_compresses_a_response_in_the_coding_the_request_accepted() {
         let (response, wire) = answered(Some(accept), Some(Compression::Auto));
 
         assert_eq!(response.compression, Some(expected), "{accept:?} must be answered with {expected}");
-        assert!(response.compressed(), "the response that goes out names its coding");
+        assert!(response.is_compressed(), "the response that goes out names its coding");
         assert!(wire.len() < 8192, "{accept:?} framed {} octets, which is the identity body", wire.len());
 
         let encoded = response.body.as_ref().and_then(Body::inline).expect("the body went missing");
@@ -1063,7 +1067,7 @@ fn a_server_sends_the_body_as_it_stands_when_the_request_accepted_nothing() {
         let (response, _) = answered(accept, Some(Compression::Auto));
 
         assert_eq!(response.compression, None, "{accept:?} permits no coding");
-        assert!(!response.compressed());
+        assert!(!response.is_compressed());
         assert_eq!(response.body, Some(Body::Data(payload())));
     }
 }
@@ -1073,7 +1077,7 @@ fn an_explicit_coding_is_applied_whatever_the_peer_accepts() {
     let (response, _) = answered(Some("gzip"), Some(Compression::Brotli));
 
     assert_eq!(response.compression, Some(Compression::Brotli), "a caller that named a coding gets it");
-    assert_eq!(response.headers.as_ref().and_then(|headers| headers.get("content-encoding")), Some("br"));
+    assert_eq!(response.headers.get("content-encoding"), Some("br"));
 }
 
 /// RFC 9110 §12.5.5: a response that varies on Accept-Encoding must say so.
@@ -1081,7 +1085,7 @@ fn an_explicit_coding_is_applied_whatever_the_peer_accepts() {
 fn a_response_coded_from_accept_encoding_carries_vary() {
     let (response, _) = answered(Some("zstd"), Some(Compression::Auto));
 
-    assert_eq!(response.headers.as_ref().and_then(|headers| headers.get("vary")), Some("Accept-Encoding"));
+    assert_eq!(response.headers.get("vary"), Some("Accept-Encoding"));
 }
 
 #[test]
@@ -1119,7 +1123,7 @@ fn response_wire(fields: &[HeaderField], body: &[u8]) -> Vec<u8> {
 /// client has the content coding taken off a response.
 #[tokio::test]
 async fn a_received_body_arrives_decoded_with_no_content_encoding_left() {
-    let (mut connection, mut worker) = H3Connection::pair(client());
+    let (connection, mut worker) = H3Connection::pair(client());
     let stream_id = worker.session.open();
 
     let coded = Compression::Gzip.encode(&payload()).expect("the fixture did not encode");
@@ -1131,9 +1135,9 @@ async fn a_received_body_arrives_decoded_with_no_content_encoding_left() {
     let message = connection.receive_message().await.expect("the response did not arrive");
 
     assert_eq!(message.compression, Some(Compression::Gzip), "the handle must say what came off the body");
-    assert!(!message.compressed(), "a decoded body must carry no Content-Encoding");
+    assert!(!message.is_compressed(), "a decoded body must carry no Content-Encoding");
     assert_eq!(message.body, Some(Body::Data(payload())));
-    assert_eq!(message.headers.as_ref().and_then(|headers| headers.get("content-length")), Some("8192"));
+    assert_eq!(message.headers.get("content-length"), Some("8192"));
 }
 
 #[tokio::test]
@@ -1142,7 +1146,7 @@ async fn a_received_body_past_the_decoded_ceiling_is_refused() {
     let mut session = H3Session::new(Role::UserAgent, id(), ceiling);
     session.on_control_bytes(&Frame::Settings(Settings::default().parameters()).encode()).expect("the peer settings were refused");
 
-    let (mut connection, mut worker) = H3Connection::pair(session);
+    let (connection, mut worker) = H3Connection::pair(session);
     let stream_id = worker.session.open();
 
     let bomb = Compression::Gzip.encode(&vec![0u8; 1024 * 1024]).expect("the fixture did not encode");
@@ -1159,7 +1163,7 @@ async fn a_received_body_past_the_decoded_ceiling_is_refused() {
 /// let every client make the server inflate a small body into a large one.
 #[tokio::test]
 async fn a_server_leaves_a_request_body_coded() {
-    let (mut connection, mut worker) = H3Connection::pair(server());
+    let (connection, mut worker) = H3Connection::pair(server());
     let mut encoder = Encoder::new();
 
     let coded = Compression::Gzip.encode(&payload()).expect("the fixture did not encode");
@@ -1175,7 +1179,7 @@ async fn a_server_leaves_a_request_body_coded() {
     worker.deliver_ready();
 
     let message = connection.receive_message().await.expect("the request did not arrive");
-    assert!(message.compressed(), "the request still names its coding");
+    assert!(message.is_compressed(), "the request still names its coding");
     assert_eq!(message.body, Some(Body::Data(coded)));
 }
 
@@ -1186,7 +1190,7 @@ fn auto_never_compresses_a_client_request() {
     let mut session = H3Session::new(Role::UserAgent, id(), limits());
 
     let mut automatic = Message::request(Method::POST, "/submit", Version::V3_0);
-    automatic.headers = Some(Headers::new());
+    automatic.headers = Headers::new();
     automatic.body = Some(Body::Data(payload()));
     automatic.compression = Some(Compression::Auto);
 
@@ -1195,7 +1199,7 @@ fn auto_never_compresses_a_client_request() {
     assert_eq!(automatic.body, Some(Body::Data(payload())));
 
     let mut named = Message::request(Method::POST, "/submit", Version::V3_0);
-    named.headers = Some(Headers::new());
+    named.headers = Headers::new();
     named.body = Some(Body::Data(payload()));
     named.compression = Some(Compression::Zstd);
 
@@ -1312,7 +1316,7 @@ fn a_path_that_would_write_a_second_request_line_is_refused() {
 
 #[test]
 fn only_the_commands_that_frame_octets_wait_for_room() {
-    use soyokaze::protocol::h3::H3Command;
+    use soyokaze::versions::h3::H3Command;
 
     assert!(H3Command::Send(Message::response(200, Version::V3_0)).buffers());
     assert!(H3Command::WriteEncoder(bytes::Bytes::from_static(b"x")).buffers());
@@ -1326,6 +1330,10 @@ fn only_the_commands_that_frame_octets_wait_for_room() {
 
 // ------------------------------------------------------------ RFC 9114 / 9204
 
+/// What one read of a scripted stream gives back: octets and FIN, or a
+/// reset code.
+type ScriptedRead = Result<(Vec<u8>, bool), u64>;
+
 /// A transport that records what is done to it and reads back what a test
 /// scripted, for driving a worker without a QUIC connection underneath.
 #[derive(Default)]
@@ -1337,7 +1345,7 @@ struct Wire {
     /// Streams this end stopped reading, with the code.
     stopped: Vec<(u64, u64)>,
     /// What each stream reads back: octets and FIN, or a reset code.
-    reads: std::collections::HashMap<u64, std::collections::VecDeque<Result<(Vec<u8>, bool), u64>>>,
+    reads: std::collections::HashMap<u64, std::collections::VecDeque<ScriptedRead>>,
     /// Whether QUIC refuses to take any write, as a peer granting no credit makes it.
     blocked: bool,
 }
@@ -1407,7 +1415,7 @@ fn uni(kind: StreamKind) -> Vec<u8> {
 /// tunnel was claimed included, and what the tunnel writes goes out framed.
 #[test]
 fn a_claimed_tunnel_relays_data_payloads_and_frames_what_it_writes() {
-    use soyokaze::protocol::h3::H3Command;
+    use soyokaze::versions::h3::H3Command;
 
     let (_connection, mut worker) = H3Connection::pair(server());
     let mut wire = Wire::default();
@@ -1480,10 +1488,9 @@ fn a_body_must_carry_out_its_content_length() {
 fn a_content_length_must_name_one_length() {
     // RFC 9110 §8.6 lets a recipient either fold "5, 5" into 5 or refuse it,
     // so only identical repeated fields are required to be accepted here.
-    for fields in [vec![length("5"), length("5")]] {
-        let (_, outcome) = sent_with(&fields, b"hello", true);
-        outcome.unwrap_or_else(|error| panic!("{fields:?} names one length, but was refused: {error:?}"));
-    }
+    let fields = vec![length("5"), length("5")];
+    let (_, outcome) = sent_with(&fields, b"hello", true);
+    outcome.unwrap_or_else(|error| panic!("{fields:?} names one length, but was refused: {error:?}"));
 
     for fields in [vec![length("5, 6")], vec![length("5"), length("6")], vec![length("five")], vec![length("-5")], vec![length("")]] {
         let (_, outcome) = sent_with(&fields, b"hello", true);
@@ -1497,7 +1504,7 @@ fn asking(method: Method) -> (H3Session, StreamID) {
     let stream_id = session.open();
 
     let mut request = Message::request(method, "/", Version::V3_0);
-    request.headers.get_or_insert_with(Headers::new).insert("host", "example.test");
+    request.headers.set("host", "example.test");
     session.encode_message(stream_id, &mut request).expect("the request did not encode");
 
     (session, stream_id)
@@ -1772,7 +1779,7 @@ fn a_client_refuses_a_bidirectional_stream_from_the_server() {
 /// believing its buffer is full.
 #[test]
 fn a_reset_stream_gives_back_its_unsent_octets() {
-    use soyokaze::protocol::h3::H3Command;
+    use soyokaze::versions::h3::H3Command;
 
     let (_connection, mut worker) = H3Connection::pair(server());
     let mut wire = Wire { blocked: true, ..Wire::default() };
@@ -1794,9 +1801,9 @@ fn a_reset_stream_gives_back_its_unsent_octets() {
 /// bring the stream's state back.
 #[test]
 fn a_message_for_a_stream_that_is_gone_is_dropped() {
-    use soyokaze::protocol::h3::{H3Command, H3Event};
+    use soyokaze::versions::h3::{H3Command, H3Event};
 
-    let (mut connection, mut worker) = H3Connection::pair(server());
+    let (connection, mut worker) = H3Connection::pair(server());
     let mut wire = Wire::default();
 
     let mut response = Message::response(200, Version::V3_0);
@@ -1805,7 +1812,8 @@ fn a_message_for_a_stream_that_is_gone_is_dropped() {
 
     assert!(worker.session.streams.is_empty(), "the stream was brought back");
     assert!(wire.sent.is_empty() && worker.outbound.is_empty(), "octets were framed for a stream that is gone");
-    assert!(matches!(connection.events.try_recv(), Ok(H3Event::Failed(Error::Stream { .. }))), "the caller was not told");
+    let told = connection.events.try_lock().expect("nothing else holds the events").try_recv();
+    assert!(matches!(told, Ok(H3Event::Failed(Error::Stream { .. }))), "the caller was not told");
 }
 
 /// Bodies that have completed but not been handed over still count against
@@ -1856,10 +1864,10 @@ fn a_forbidden_trailer_is_refused_before_anything_is_encoded() {
     let stream_id = session.open();
 
     let mut request = Message::request(Method::POST, "/", Version::V3_0);
-    request.headers.get_or_insert_with(Headers::new).insert("host", "example.test");
+    request.headers.set("host", "example.test");
     request.body = Some(Body::Data(bytes::Bytes::from_static(b"x")));
     let mut trailers = Headers::new();
-    trailers.insert("content-length", "1");
+    trailers.set("content-length", "1");
     request.trailers = Some(trailers);
 
     let mut out = BytesMut::new();
@@ -1978,4 +1986,131 @@ fn held_feedback_never_outgrows_the_connection_buffer() {
     worker.drain_side_channels(&mut wire).expect("the side channels failed");
     assert!(worker.session.decoder.decoder_stream().is_empty(), "feedback past the buffer limit was held");
     assert!(!written(&wire, 11).is_empty());
+}
+
+// ------------------------------------------- the request's authority (§4.3.1)
+
+/// Fields beyond the pseudo-headers, and the `:authority`, if any.
+type Authored<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>);
+
+fn request_with(extra: &[(&str, &str)], authority: Option<&str>) -> Vec<HeaderField> {
+    let mut fields = vec![HeaderField::new(":method", "GET"), HeaderField::new(":scheme", "https"), HeaderField::new(":path", "/")];
+    if let Some(authority) = authority {
+        fields.push(HeaderField::new(":authority", authority));
+    }
+    fields.extend(extra.iter().map(|(name, value)| HeaderField::new(*name, *value)));
+    fields
+}
+
+/// Whether a request arriving on a fresh server session is refused.
+fn refused_by_a_session(fields: &[HeaderField]) -> bool {
+    let mut session = server();
+    let mut encoder = Encoder::new();
+    let (block, _) = section(&mut encoder, 0, fields);
+    session.on_stream_bytes(StreamID(0), &Frame::Headers(block.into()).encode(), true).is_err() || session.take_ready().is_none()
+}
+
+/// RFC 9114 §4.3.1 (and RFC 9113 §8.3.1 alike, which shares the rule through
+/// `Fields::into_message`): an `https` request carries `:authority` or
+/// `Host`; when both are present they name the same authority; neither may
+/// be empty.
+#[test]
+fn a_request_holds_host_to_its_authority() {
+    use soyokaze::versions::common::Fields;
+
+    let accepted: &[Authored] = &[
+        (&[], Some("example.test")),
+        (&[("host", "example.test")], None),
+        (&[("host", "example.test")], Some("example.test")),
+        (&[("host", "EXAMPLE.test")], Some("example.test")),
+        (&[("host", "example.test:443")], Some("example.test")),
+    ];
+    let refused: &[Authored] = &[
+        (&[], None),
+        (&[("host", "other.test")], Some("example.test")),
+        (&[("host", "example.test:8443")], Some("example.test")),
+        (&[("host", "example.test"), ("host", "example.test")], None),
+        (&[("host", "example.test"), ("host", "other.test")], None),
+        (&[("host", "")], None),
+    ];
+
+    for version in [Version::V2_0, Version::V3_0] {
+        for (extra, authority) in accepted {
+            let message = Fields::into_message(request_with(extra, *authority), version)
+                .unwrap_or_else(|error| panic!("{version}: {extra:?} with {authority:?} was refused: {error}"));
+            assert_eq!(message.headers.get_all("host").count(), 1, "{version}: one Host is kept");
+        }
+        for (extra, authority) in refused {
+            assert!(Fields::into_message(request_with(extra, *authority), version).is_err(), "{version}: {extra:?} with {authority:?}");
+        }
+    }
+
+    assert!(!refused_by_a_session(&request_with(&[("host", "example.test")], Some("example.test"))));
+    assert!(refused_by_a_session(&request_with(&[("host", "other.test")], Some("example.test"))));
+    assert!(refused_by_a_session(&request_with(&[], None)));
+}
+
+/// RFC 9110 §8.6: identical Content-Length values in a list, or across
+/// repeated lines, are that one value; differing ones are an error. RFC 9114
+/// §4.1.2 then holds the body to it.
+#[test]
+fn a_content_length_list_of_one_value_frames_the_body() {
+    use soyokaze::versions::common::Fields;
+
+    for version in [Version::V2_0, Version::V3_0] {
+        let listed = request_with(&[("content-length", "5, 5")], Some("example.test"));
+        let message = Fields::into_message(listed, version).expect("a list of one value must be accepted");
+        assert_eq!(Fields::content_length(&message.headers).ok(), Some(Some(5)));
+
+        let repeated = request_with(&[("content-length", "5"), ("content-length", "5")], Some("example.test"));
+        let message = Fields::into_message(repeated, version).expect("repeats of one value must be accepted");
+        assert_eq!(Fields::content_length(&message.headers).ok(), Some(Some(5)));
+
+        let differing = request_with(&[("content-length", "5, 6")], Some("example.test"));
+        let message = Fields::into_message(differing, version).expect("the section itself is well formed");
+        assert!(Fields::content_length(&message.headers).is_err());
+    }
+
+    let mut session = server();
+    let mut encoder = Encoder::new();
+    let mut fields = request_with(&[("content-length", "5, 5")], Some("example.test"));
+    fields[0] = HeaderField::new(":method", "POST");
+    let (block, _) = section(&mut encoder, 0, &fields);
+    let mut bytes = Frame::Headers(block.into()).encode();
+    bytes.extend_from_slice(&Frame::Data(bytes::Bytes::from_static(b"hello")).encode());
+    session.on_stream_bytes(StreamID(0), &bytes, true).expect("a body of the declared length must be accepted");
+    assert!(session.take_ready().is_some());
+}
+
+// ----------------------------------------------------------- the handle side
+
+/// RFC 9114 §6.1: HTTP/3 has no server-initiated bidirectional streams, so a
+/// server's message that names no stream is the caller's mistake, refused
+/// before it reaches the wire.
+#[tokio::test]
+async fn a_server_refuses_to_send_on_a_stream_it_would_have_to_open() {
+    let (connection, _worker) = H3Connection::pair(server());
+
+    let sent = connection.send_message(Message::response(200, Version::V3_0)).await;
+    assert!(matches!(sent, Err(Error::Invalid(_))), "got {sent:?}");
+    assert!(matches!(connection.open().await, Err(Error::Invalid(_))));
+}
+
+/// RFC 9220 §3 has a client wait for the server's SETTINGS before an
+/// extended CONNECT, so the handle learns them as they arrive.
+#[tokio::test]
+async fn a_handle_learns_the_peer_settings_as_they_arrive() {
+    let mut session = H3Session::new(Role::UserAgent, id(), limits());
+    let (connection, _worker) = H3Connection::pair(H3Session::new(Role::UserAgent, id(), limits()));
+    let pending = tokio::time::timeout(std::time::Duration::from_millis(50), connection.settings_remote()).await;
+    assert!(pending.is_err(), "nothing has arrived yet");
+
+    let announced = session.settings_announced.subscribe();
+    let advertised = Settings { enable_connect_protocol: true, ..Settings::default() };
+    session.on_control_bytes(&Frame::Settings(advertised.parameters()).encode()).expect("the peer settings were refused");
+    assert!(announced.borrow().is_some_and(|settings| settings.enable_connect_protocol));
+
+    let (connection, _worker) = H3Connection::pair(session);
+    let settings = connection.settings_remote().await.expect("the settings already arrived");
+    assert!(settings.enable_connect_protocol);
 }

@@ -13,9 +13,6 @@ requires-python = ">=3.10"
 [project.urls]
 Repository = "https://github.com/nercone-dev/soyokaze/"
 
-[tool.setuptools.packages.find]
-include = ["soyokaze*"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

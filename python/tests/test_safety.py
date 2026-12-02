@@ -19,12 +19,12 @@ from typing import List, Tuple
 import pytest
 
 import soyokaze
-from soyokaze import Client, ClientConfig, InvalidError, Limits, Message, Method, Port, Server, Version
+from soyokaze import Client, ClientConfig, InvalidError, Limits, Message, Method, PlainTextResponse, Port, Request, Response, Server, Version
 from soyokaze.api.cluster import Callbacks
-from soyokaze.helpers import qpack
+from soyokaze.codecs import qpack
 from soyokaze.helpers.text import Text
-from soyokaze.models import Headers
-from soyokaze.protocol import h2, h3, quic
+from soyokaze.types import Headers
+from soyokaze.versions import h2, h3, quic
 
 class Silent:
     """A TCP peer that accepts one connection and says nothing until told to."""
@@ -111,8 +111,8 @@ async def test_closing_a_connection_makes_a_waiting_receive_give_up():
         peer.close()
 
 async def test_calls_on_one_connection_awaited_together_go_one_after_another():
-    async def answer(request: Message) -> Message:
-        return Message.text(request.target or "")
+    async def answer(request: Request) -> Response:
+        return PlainTextResponse(request.target)
 
     server = Server()
     handle = await server.serve(answer, [Port.TCP(0)])
@@ -121,8 +121,8 @@ async def test_calls_on_one_connection_awaited_together_go_one_after_another():
         connection = await client.connect("127.0.0.1", Port.TCP(handle.port))
 
         first, second = Message.request(Method.GET, "/one"), Message.request(Method.GET, "/two")
-        first.insert_header("host", "127.0.0.1")
-        second.insert_header("host", "127.0.0.1")
+        first.set_header("host", "127.0.0.1")
+        second.set_header("host", "127.0.0.1")
 
         # Both sends and both receives are in flight at once. The library
         # lets one call at a time change a connection, so these must be
@@ -134,8 +134,8 @@ async def test_calls_on_one_connection_awaited_together_go_one_after_another():
         await handle.close(5)
 
 async def test_a_dropped_server_handle_keeps_answering():
-    async def answer(request: Message) -> Message:
-        return Message.text("still here")
+    async def answer(request: Request) -> Response:
+        return PlainTextResponse("still here")
 
     server = Server()
     handle = await server.serve(answer, [Port.TCP(0)])
@@ -149,11 +149,11 @@ async def test_a_dropped_server_handle_keeps_answering():
 
     client = Client(ClientConfig(secure=False))
     response = await client.get(f"http://127.0.0.1:{port}/")
-    assert await response.body() == b"still here"
+    assert await response.bytes() == b"still here"
 
 async def test_a_closed_server_lets_its_callbacks_go():
-    async def answer(request: Message) -> Message:
-        return Message.text("ok")
+    async def answer(request: Request) -> Response:
+        return PlainTextResponse("ok")
 
     held = Callbacks.held()
     server = Server()
@@ -174,8 +174,8 @@ async def test_a_closed_server_lets_its_callbacks_go():
     assert Callbacks.held() <= held
 
 async def test_a_websocket_over_a_connection_takes_limits_without_losing_the_connection():
-    async def answer(request: Message) -> Message:
-        return Message.text("not a websocket")
+    async def answer(request: Request) -> Response:
+        return PlainTextResponse("not a websocket")
 
     server = Server()
     handle = await server.serve(answer, [Port.TCP(0)])
@@ -194,29 +194,31 @@ async def test_a_websocket_over_a_connection_takes_limits_without_losing_the_con
     finally:
         await handle.close(5)
 
-def test_a_borrowed_header_view_follows_its_message_and_refuses_once_it_is_consumed():
+def test_a_header_copy_survives_its_message_being_consumed():
     message = Message.request(Method.GET, "/")
+    message.append_header("x-one", "1")
     headers = message.headers
-    headers.append("x-one", "1")
-    assert message.header("x-one") == "1"
 
     message.take()
+    assert headers.get("x-one") == "1", "a copy owns its fields and reads on after the message is gone"
     with pytest.raises(InvalidError):
-        headers.get("x-one")
+        message.headers
     with pytest.raises(InvalidError):
-        message.trailers.len()
+        message.trailers
 
-def test_an_owned_header_section_is_still_its_own():
-    headers = Headers()
-    headers.append("x-one", "1")
-    assert headers.get("x-one") == "1"
-    assert Headers.with_capacity(1 << 60).is_empty()
+def test_a_built_native_section_is_freed_once_however_often_it_is_released():
+    headers = Headers([("x-one", "1"), ("X-Two", "2")])
+    native = headers.build()
+    try:
+        assert Headers.read(native.peek()) == Headers([("x-one", "1"), ("x-two", "2")]), "a section crosses into the library and back unchanged"
+    finally:
+        native.release()
+    native.release()
 
-def test_a_lowercase_append_refuses_a_name_with_uppercase_in_it():
-    headers = Headers()
-    with pytest.raises(InvalidError):
-        headers.append_lowercase("X-One", "1")
-    assert headers.is_empty()
+    assert headers.get("x-one") == "1", "building leaves the Python section its own"
+
+def test_reading_a_null_native_section_reads_an_empty_one():
+    assert Headers.read(0).is_empty()
 
 def test_a_queue_with_a_consumed_instruction_consumes_nothing():
     encoder = qpack.Encoder()
@@ -272,12 +274,12 @@ async def test_a_closed_server_lets_its_callbacks_go_while_another_server_is_bus
     """One server's callbacks go once *its* callbacks are done, whatever another server is doing."""
     release = threading.Event()
 
-    def stuck(request: Message) -> Message:
+    def stuck(request: Request) -> Response:
         release.wait(10)
-        return Message.text("late")
+        return PlainTextResponse("late")
 
-    def answer(request: Message) -> Message:
-        return Message.text("ok")
+    def answer(request: Request) -> Response:
+        return PlainTextResponse("ok")
 
     busy = await Server().serve(stuck, [Port.TCP(0)])
     quiet = await Server().serve(answer, [Port.TCP(0)])
@@ -331,13 +333,136 @@ def test_new_configuration_fields_reach_the_library() -> None:
 async def test_a_server_bound_to_an_address_serves_on_it() -> None:
     from soyokaze.api.server import ServerConfig
 
-    def answer(request: Message) -> Message:
-        return Message.text("here")
+    def answer(request: Request) -> Response:
+        return PlainTextResponse("here")
 
     handle = await Server(ServerConfig(address="127.0.0.1")).serve(answer, [Port.TCP(0)])
     try:
         assert handle.addresses()[0].startswith("127.0.0.1:")
         response = await Client(ClientConfig(secure=False)).get(f"http://127.0.0.1:{handle.port}/")
-        assert await response.body() == b"here"
+        assert await response.bytes() == b"here"
     finally:
         await handle.close(5)
+
+def test_an_empty_slice_is_not_an_absent_one():
+    # A null pointer is what absent means at the C ABI, so an empty value
+    # must point somewhere.
+    empty = soyokaze.ffi.Slice.of(b"")
+    assert empty.data, "an empty value must not read as absent"
+    assert empty.len == 0
+    assert empty.bytes() == b""
+
+    absent = soyokaze.ffi.Slice.of(None)
+    assert not absent.data
+    assert absent.bytes() is None
+
+    assert soyokaze.ffi.Slice.of(b"ab").bytes() == b"ab"
+
+class Delayed:
+    """A library call that runs, records what it wrote through ``out``, and then lingers.
+
+    Wraps one ``soyokaze_`` function so that it returns only after a pause,
+    which leaves time to cancel the task awaiting it while the result is
+    already made: the moment a result could be lost.
+    """
+
+    def __init__(self, function, out_index: int, pause: float = 0.3) -> None:
+        self.function = function
+        self.out_index: int = out_index
+        self.pause: float = pause
+        self.produced: List[int] = []
+        self.returned = threading.Event()
+
+    def __call__(self, *arguments):
+        status = self.function(*arguments)
+        out = arguments[self.out_index]._obj.value
+        if status == 0 and out:
+            self.produced.append(out)
+        threading.Event().wait(self.pause)
+        self.returned.set()
+        return status
+
+class Freed:
+    """A ``_free`` function that records each pointer it is handed."""
+
+    def __init__(self, function) -> None:
+        self.function = function
+        self.pointers: List[int] = []
+
+    def __call__(self, pointer: int) -> None:
+        self.pointers.append(pointer)
+        self.function(pointer)
+
+async def settle(delayed: Delayed) -> None:
+    """Waits until the lingering call has returned and its result has been let go."""
+    while not delayed.returned.is_set():
+        await asyncio.sleep(0.01)
+    for _ in range(20):
+        await asyncio.sleep(0.02)
+        gc.collect()
+
+async def test_a_response_that_arrives_after_its_send_was_cancelled_is_freed(monkeypatch):
+    server = Server()
+    handle = await server.serve(lambda request: PlainTextResponse("late"), [Port.TCP(0)])
+    library = soyokaze.ffi.library
+    delayed = Delayed(library.soyokaze_client_send, 3)
+    freed = Freed(library.soyokaze_message_free)
+    monkeypatch.setattr(library, "soyokaze_client_send", delayed)
+    monkeypatch.setattr(library, "soyokaze_message_free", freed)
+    try:
+        task = asyncio.create_task(Client().get(f"http://127.0.0.1:{handle.port}/"))
+        while not delayed.produced:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await settle(delayed)
+        assert delayed.produced[0] in freed.pointers, "the response nobody received was never freed"
+    finally:
+        monkeypatch.undo()
+        await handle.close()
+
+async def test_a_connection_opened_after_its_connect_was_cancelled_is_freed(monkeypatch):
+    server = Server()
+    handle = await server.serve(lambda request: PlainTextResponse("unused"), [Port.TCP(0)])
+    library = soyokaze.ffi.library
+    delayed = Delayed(library.soyokaze_client_connect, 5)
+    freed = Freed(library.soyokaze_connection_free)
+    monkeypatch.setattr(library, "soyokaze_client_connect", delayed)
+    monkeypatch.setattr(library, "soyokaze_connection_free", freed)
+    try:
+        task = asyncio.create_task(Client(ClientConfig(secure=False)).connect("127.0.0.1", Port.TCP(handle.port)))
+        while not delayed.produced:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await settle(delayed)
+        assert delayed.produced[0] in freed.pointers, "the connection nobody received was never freed"
+    finally:
+        monkeypatch.undo()
+        await handle.close()
+
+async def test_a_server_started_after_its_serve_was_cancelled_is_closed(monkeypatch):
+    library = soyokaze.ffi.library
+    held = Callbacks.held()
+    delayed = Delayed(library.soyokaze_server_serve, 5)
+    monkeypatch.setattr(library, "soyokaze_server_serve", delayed)
+    try:
+        task = asyncio.create_task(Server().serve(lambda request: PlainTextResponse("orphan"), [Port.TCP(0)]))
+        while not delayed.produced:
+            await asyncio.sleep(0.01)
+        port = library.soyokaze_server_handle_port(delayed.produced[0])
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await settle(delayed)
+        for _ in range(100):
+            if Callbacks.held() <= held:
+                break
+            await asyncio.sleep(0.05)
+        assert Callbacks.held() <= held, "the orphaned server's callbacks were never released"
+        with pytest.raises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    finally:
+        monkeypatch.undo()

@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use soyokaze::models::{Body, Message, Method, Port, Version};
+use soyokaze::types::{Body, Message, Method, Port, Version};
 
 use crate::support::fixtures::Payload;
 

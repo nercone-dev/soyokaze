@@ -8,20 +8,21 @@ published — the same parts as the crate's ``tls`` module.
 
 import ctypes
 
-from typing import Optional
+from typing import Iterable, List, Optional, Sequence, Tuple, Union
 import enum
 
 from . import ffi
 from .errors import Error, InvalidError, TLSError
 from .ffi import library
+from .types import Message
 
-TLS_VERSION_1_3 = library.soyokaze_tls_version_1_3()
+TLS_VERSION_1_3: int = library.soyokaze_tls_version_1_3()
 """The one TLS version this library speaks, as its wire code."""
 
 class TLSVersion(int):
     """A TLS version, as its wire code."""
 
-    V1_3 = None
+    V1_3: "TLSVersion"
     """The one version this library offers or accepts."""
 
 class TLSCipher(int):
@@ -43,8 +44,10 @@ class Format(enum.IntEnum):
     DER = 0
     PEM = 1
 
+    SEQUENCE: int
+
     @classmethod
-    def of(cls, raw):
+    def of(cls, raw: Union[str, bytes]) -> "Format":
         """The format a blob is in, recognised from its contents.
 
         The first octet that is not whitespace decides it: DER starts with
@@ -54,7 +57,7 @@ class Format(enum.IntEnum):
         return cls(library.soyokaze_format_of(raw, len(raw)))
 
     @classmethod
-    def certificates(cls, raw):
+    def certificates(cls, raw: Union[str, bytes]) -> List[bytes]:
         """Every certificate in one blob, as DER, in the order they appear.
 
         Sections that are not certificates are skipped, so a file holding a
@@ -67,12 +70,12 @@ class Format(enum.IntEnum):
         return [library.soyokaze_format_certificate(raw, len(raw), index).take() for index in range(count)]
 
     @classmethod
-    def certificate_list(cls, blobs):
+    def certificate_list(cls, blobs: Iterable[Union[str, bytes]]) -> List[bytes]:
         """Every certificate across several blobs, in the order they were given."""
         return [certificate for blob in blobs for certificate in cls.certificates(blob)]
 
     @classmethod
-    def private_key(cls, raw):
+    def private_key(cls, raw: Union[str, bytes]) -> bytes:
         """The private key in a blob, as DER."""
         raw = ffi.Library.encoded(raw)
         key = library.soyokaze_format_private_key(raw, len(raw)).taken()
@@ -91,18 +94,18 @@ class Security:
     its session out.
     """
 
-    def __init__(self, secure=False, early_data=False, tls=False, tls_version=None, tls_group=None, tls_cipher=None, quic=False, quic_version=None):
-        self.secure = secure
-        self.early_data = early_data
-        self.tls = tls
-        self.tls_version = tls_version
-        self.tls_group = tls_group
-        self.tls_cipher = tls_cipher
-        self.quic = quic
-        self.quic_version = quic_version
+    def __init__(self, secure: bool = False, early_data: bool = False, tls: bool = False, tls_version: Optional[int] = None, tls_group: Optional[int] = None, tls_cipher: Optional[int] = None, quic: bool = False, quic_version: Optional[int] = None) -> None:
+        self.secure: bool = secure
+        self.early_data: bool = early_data
+        self.tls: bool = tls
+        self.tls_version: Optional[int] = tls_version
+        self.tls_group: Optional[int] = tls_group
+        self.tls_cipher: Optional[int] = tls_cipher
+        self.quic: bool = quic
+        self.quic_version: Optional[int] = quic_version
 
     @classmethod
-    def taken(cls, struct):
+    def taken(cls, struct: ffi.Security) -> "Security":
         """The :class:`Security` a ``soyokaze_security_t`` stands for."""
         return cls(
             struct.secure,
@@ -116,21 +119,21 @@ class Security:
         )
 
     @classmethod
-    def default(cls):
+    def default(cls) -> "Security":
         """What a plain connection reports: nothing negotiated at all."""
         return cls.taken(library.soyokaze_security_default())
 
     @classmethod
-    def quic_of(cls, quic_version=None):
+    def quic_of(cls, quic_version: Optional[int] = None) -> "Security":
         """What a QUIC connection reports."""
         return cls.taken(library.soyokaze_security_quic(-1 if quic_version is None else quic_version))
 
     @classmethod
-    def of(cls, message):
+    def of(cls, message: Message) -> "Security":
         """What a message's connection turned out to be underneath."""
         return cls.taken(library.soyokaze_message_security(message.handle))
 
-    def build(self):
+    def build(self) -> ffi.Security:
         """The ``soyokaze_security_t`` this stands for."""
         return ffi.Security(
             self.secure,
@@ -143,12 +146,12 @@ class Security:
             -1 if self.quic_version is None else int(self.quic_version),
         )
 
-    def apply(self, message):
+    def apply(self, message: Message) -> None:
         """Stamps what the transport turned out to be onto a message."""
         struct = self.build()
         library.soyokaze_security_apply(ctypes.byref(struct), message.handle)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"Security(secure={self.secure}, tls={self.tls}, quic={self.quic})"
 
 class TLSConfig:
@@ -166,23 +169,23 @@ class TLSConfig:
     context with it fails.
     """
 
-    def __init__(self, ciphers=None, groups=None, signature_algorithms=None, prefer_server_ciphers=False, session_tickets=True, early_data=False, certificate_compression=False, minimum_version: Optional[int] = None) -> None:
-        self.ciphers = ciphers
-        self.groups = groups
-        self.signature_algorithms = signature_algorithms
-        self.prefer_server_ciphers = prefer_server_ciphers
-        self.session_tickets = session_tickets
-        self.early_data = early_data
-        self.certificate_compression = certificate_compression
+    def __init__(self, ciphers: Optional[str] = None, groups: Optional[str] = None, signature_algorithms: Optional[str] = None, prefer_server_ciphers: bool = False, session_tickets: bool = True, early_data: bool = False, certificate_compression: bool = False, minimum_version: Optional[int] = None) -> None:
+        self.ciphers: Optional[str] = ciphers
+        self.groups: Optional[str] = groups
+        self.signature_algorithms: Optional[str] = signature_algorithms
+        self.prefer_server_ciphers: bool = prefer_server_ciphers
+        self.session_tickets: bool = session_tickets
+        self.early_data: bool = early_data
+        self.certificate_compression: bool = certificate_compression
         self.minimum_version: Optional[int] = minimum_version
 
-    def build(self):
+    def build(self) -> ffi.TLSConfig:
         """The ``soyokaze_tls_config_t`` this stands for.
 
         The struct keeps everything it points at alive on itself.
         """
         struct = library.soyokaze_tls_config_default()
-        keepalive = []
+        keepalive: List[ffi.Slice] = []
 
         for name in ("ciphers", "groups", "signature_algorithms"):
             value = getattr(self, name)
@@ -210,7 +213,7 @@ class Identity:
     is built from it.
     """
 
-    def __init__(self, certificates=None, key=None, handle=None):
+    def __init__(self, certificates: Optional[Sequence[Union[str, bytes]]] = None, key: Optional[Union[str, bytes]] = None, handle: Optional[Union[int, ctypes.c_void_p]] = None) -> None:
         if handle is None:
             blobs = [ffi.Library.encoded(certificate) for certificate in certificates]
             slices = [ffi.Slice.of(blob) for blob in blobs]
@@ -219,21 +222,21 @@ class Identity:
             handle = library.soyokaze_identity_new(array, len(slices), encoded, len(encoded))
             if not handle:
                 raise InvalidError("the chain or key was refused")
-        self.handle = handle
+        self.handle: Optional[Union[int, ctypes.c_void_p]] = handle
 
-    def __del__(self):
+    def __del__(self) -> None:
         if getattr(self, "handle", None):
             library.soyokaze_identity_free(self.handle)
             self.handle = None
 
-    def chain(self):
+    def chain(self) -> List[bytes]:
         """The certificate chain, as DER, in the order it was given."""
         count = library.soyokaze_identity_certificate_count(self.handle)
         if count < 0:
             raise TLSError("the chain holds no certificate that will parse")
         return [library.soyokaze_identity_certificate(self.handle, index).take() for index in range(count)]
 
-    def private_key(self):
+    def private_key(self) -> bytes:
         """The private key, as DER."""
         key = library.soyokaze_identity_private_key(self.handle).taken()
         if key is None:
@@ -241,7 +244,7 @@ class Identity:
         return key
 
     @classmethod
-    def from_pkcs12(cls, data, passphrase=""):
+    def from_pkcs12(cls, data: Union[str, bytes], passphrase: Union[str, bytes] = "") -> "Identity":
         """An identity from a PKCS#12 archive, as ``.p12`` and ``.pfx`` files carry."""
         handle = ctypes.c_void_p()
         error = Error.out()
@@ -253,40 +256,40 @@ class Identity:
 class ECHKeys:
     """A server's ECH key pair, and the config that publishes its public half."""
 
-    KEM_X25519_HKDF_SHA256 = library.soyokaze_ech_kem_x25519_hkdf_sha256()
+    KEM_X25519_HKDF_SHA256: int = library.soyokaze_ech_kem_x25519_hkdf_sha256()
     """The one key encapsulation mechanism this library generates keys for."""
 
-    KDF_HKDF_SHA256 = library.soyokaze_ech_kdf_hkdf_sha256()
+    KDF_HKDF_SHA256: int = library.soyokaze_ech_kdf_hkdf_sha256()
     """The one key derivation function this library offers."""
 
-    AEAD_AES_128_GCM = library.soyokaze_ech_aead_aes_128_gcm()
+    AEAD_AES_128_GCM: int = library.soyokaze_ech_aead_aes_128_gcm()
     """The one AEAD this library offers."""
 
-    MAXIMUM_NAME_LENGTH = library.soyokaze_ech_maximum_name_length()
+    MAXIMUM_NAME_LENGTH: int = library.soyokaze_ech_maximum_name_length()
     """How long a name a generated configuration says it can cover."""
 
     @classmethod
-    def encode(cls, public_name, config_id, public_key):
+    def encode(cls, public_name: Union[str, bytes], config_id: int, public_key: bytes) -> bytes:
         """The ECHConfig a public name, config identifier and public key spell out."""
         public_name, public_key = ffi.Library.encoded(public_name), ffi.Library.encoded(public_key)
         return library.soyokaze_ech_keys_encode(public_name, len(public_name), config_id, public_key, len(public_key)).take()
 
-    def __init__(self, config=None, private_key=None, handle=None):
+    def __init__(self, config: Optional[bytes] = None, private_key: Optional[bytes] = None, handle: Optional[Union[int, ctypes.c_void_p]] = None) -> None:
         """Keys rebuilt from a stored config and private key, or a wrapper."""
         if handle is None:
             config, private_key = ffi.Library.encoded(config), ffi.Library.encoded(private_key)
             handle = library.soyokaze_ech_keys_new(config, len(config), private_key, len(private_key))
             if not handle:
                 raise InvalidError("the config or key was refused")
-        self.handle = handle
+        self.handle: Optional[Union[int, ctypes.c_void_p]] = handle
 
-    def __del__(self):
+    def __del__(self) -> None:
         if getattr(self, "handle", None):
             library.soyokaze_ech_keys_free(self.handle)
             self.handle = None
 
     @classmethod
-    def generate(cls, public_name, config_id=0):
+    def generate(cls, public_name: Union[str, bytes], config_id: int = 0) -> "ECHKeys":
         """Generates a fresh X25519 key pair and the config that publishes it.
 
         ``public_name`` is what a watcher sees instead of the real server
@@ -299,16 +302,16 @@ class ECHKeys:
         return cls(handle=handle)
 
     @property
-    def config(self):
+    def config(self) -> Optional[bytes]:
         """The raw ECHConfig."""
         return library.soyokaze_ech_keys_config(self.handle).bytes()
 
     @property
-    def private_key(self):
+    def private_key(self) -> Optional[bytes]:
         """The raw X25519 private key. Handle with care: this is the secret half."""
         return library.soyokaze_ech_keys_private_key(self.handle).bytes()
 
-    def config_list(self):
+    def config_list(self) -> bytes:
         """The config wrapped as a one-entry ``ECHConfigList``, ready to publish.
 
         This is what goes in a client configuration's ECH mapping.
@@ -318,25 +321,25 @@ class ECHKeys:
 class ECHConfig:
     """One ECH configuration, as far as a client needs to read it."""
 
-    VERSION = library.soyokaze_ech_config_supported_version()
+    VERSION: int = library.soyokaze_ech_config_supported_version()
     """The version a configuration must carry to be understood."""
 
-    def __init__(self, version, public_name, maximum_name_length):
-        self.version = version
-        self.public_name = public_name
-        self.maximum_name_length = maximum_name_length
+    def __init__(self, version: int, public_name: Optional[str], maximum_name_length: int) -> None:
+        self.version: int = version
+        self.public_name: Optional[str] = public_name
+        self.maximum_name_length: int = maximum_name_length
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"ECHConfig({self.public_name!r})"
 
 class ECHConfigList:
     """A list of ECH configurations, as published for a host."""
 
-    def __init__(self, configs):
-        self.configs = configs
+    def __init__(self, configs: List[ECHConfig]) -> None:
+        self.configs: List[ECHConfig] = configs
 
     @classmethod
-    def entry(cls, handle, index):
+    def entry(cls, handle: ctypes.c_void_p, index: int) -> Tuple[int, Optional[str], int]:
         """The version, public name and padded name length of one entry."""
         version = library.soyokaze_ech_config_version(handle, index)
         public_name = library.soyokaze_ech_config_public_name(handle, index).text()
@@ -344,7 +347,7 @@ class ECHConfigList:
         return version, public_name, maximum_name_length
 
     @classmethod
-    def parse(cls, data):
+    def parse(cls, data: Union[str, bytes]) -> "ECHConfigList":
         """Parses a published ``ECHConfigList``.
 
         Configurations of other versions are skipped rather than rejected.

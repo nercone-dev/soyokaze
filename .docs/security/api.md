@@ -3,8 +3,8 @@
 This note records what the server, client, gate, TLS and QUIC code does about
 a set of audited defects, why it does it that way, and what was considered and
 rejected. It covers `src/api/server.rs`, `src/api/client.rs`,
-`src/api/gate.rs`, `src/tls.rs`, `src/protocol/quic.rs` and
-`src/protocol/handler.rs`.
+`src/api/gate.rs`, `src/tls.rs`, `src/versions/quic.rs` and
+`src/versions/negotiation.rs`.
 
 ## Accept failures never end a port (server.rs)
 
@@ -300,7 +300,7 @@ default prefix; the server itself uses `ServerConfig::gate`.
 
 - **Bind address.** `ServerConfig::address` (default `::`) chooses the address
   TCP and QUIC ports bind to; previously every port bound all interfaces.
-  `Port` lives in `models.rs`, so the address was added to the configuration
+  `Port` lives in `types.rs`, so the address was added to the configuration
   rather than to `Port::TCP`/`Port::QUIC`.
 - **Dual stack.** For the unspecified IPv6 address `IPV6_V6ONLY` is now cleared
   explicitly, instead of depending on the system default (which is `1` on some

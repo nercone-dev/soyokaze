@@ -1,15 +1,15 @@
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use soyokaze::models::Limits;
+use soyokaze::types::Limits;
 use soyokaze::hsts::HSTSPolicy;
-use soyokaze::models::{Body, ConnectionID, HeaderCase, Headers, Message, Method, Role, Version};
+use soyokaze::types::{Body, ConnectionID, HeaderCase, Headers, Message, Method, Role, Version};
 use soyokaze::tls::Security;
-use soyokaze::protocol::base::Connection;
-use soyokaze::protocol::common::Buffer;
-use soyokaze::protocol::h1::{self, BodyLength, H1Connection};
+use soyokaze::versions::connection::Connection;
+use soyokaze::versions::common::Buffer;
+use soyokaze::versions::h1::{self, BodyLength, H1Connection};
 use soyokaze::Error;
-use soyokaze::helpers::compression::Compression;
+use soyokaze::codecs::compression::Compression;
 use soyokaze::helpers::sync;
 use bytes::Bytes;
 
@@ -25,7 +25,7 @@ fn id() -> ConnectionID {
 /// request it sends carries the `Host` RFC 9112 §3.2 requires of HTTP/1.1.
 fn dialled<T>(transport: T, limits: impl Into<h1::H1Limits>) -> H1Connection<T>
 where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     H1Connection::new(transport, Role::UserAgent, id(), limits)
         .with_request_finalizer(soyokaze::finalizer::RequestFinalizer::new(Some("example.test")))
@@ -35,7 +35,7 @@ where
 /// RFC 9112 §9.3 has a client refuse a response that answers nothing.
 async fn ask<T>(client: &mut H1Connection<T>, method: Method)
 where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     client.send(Message::request(method, "/", Version::V1_1)).await.expect("the request did not send");
 }
@@ -322,7 +322,7 @@ fn with_headers(mut message: Message, fields: &[(&str, &str)]) -> Message {
     for (name, value) in fields {
         headers.append(*name, *value);
     }
-    message.headers = Some(headers);
+    message.headers = headers;
     message
 }
 
@@ -404,7 +404,7 @@ async fn a_request_and_response_cross_a_connection() {
     let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
 
     let mut request = Message::request(Method::POST, "/submit", Version::V1_1);
-    request.headers = Some(Headers::new());
+    request.headers = Headers::new();
     request.body = Some(Body::Text("hello".to_owned()));
 
     client.send(request).await.expect("the request did not send");
@@ -413,14 +413,14 @@ async fn a_request_and_response_cross_a_connection() {
     assert_eq!(received.method, Some(Method::POST));
     assert_eq!(received.target.as_deref(), Some("/submit"));
     assert_eq!(received.body, Some(Body::Data(bytes::Bytes::from_static(b"hello"))));
-    assert_eq!(received.headers.as_ref().and_then(|headers| headers.get("content-length")), Some("5"));
+    assert_eq!(received.headers.get("content-length"), Some("5"));
 
-    server.send(Message::text("thanks", Version::V1_1)).await.expect("the response did not send");
+    server.send(Message::from(soyokaze::PlainTextResponse::new("thanks"))).await.expect("the response did not send");
 
     let answer = client.receive().await.expect("the response did not arrive");
     assert_eq!(answer.status_code, Some(200));
     assert_eq!(answer.body, Some(Body::Data(bytes::Bytes::from_static(b"thanks"))));
-    assert!(answer.headers.as_ref().is_some_and(|headers| headers.contains("date")), "a server must send a Date");
+    assert!(answer.headers.contains("date"), "a server must send a Date");
 }
 
 #[tokio::test]
@@ -436,10 +436,10 @@ async fn a_configured_hsts_policy_rides_only_on_a_secure_transport() {
         client.send(Message::request(Method::GET, "/", Version::V1_1)).await.expect("the request did not send");
         server.receive().await.expect("the request did not arrive");
 
-        server.send(Message::text("ok", Version::V1_1)).await.expect("the response did not send");
+        server.send(Message::from(soyokaze::PlainTextResponse::new("ok"))).await.expect("the response did not send");
 
         let answer = client.receive().await.expect("the response did not arrive");
-        let policy = answer.headers.as_ref().and_then(|headers| headers.get("strict-transport-security"));
+        let policy = answer.headers.get("strict-transport-security");
 
         match secure {
             false => assert_eq!(policy, None, "a plaintext response must not advertise HSTS"),
@@ -493,7 +493,7 @@ async fn a_head_response_is_not_mistaken_for_a_body() {
     let mut client = dialled(client_pipe, limits());
 
     let mut request = Message::request(Method::HEAD, "/", Version::V1_1);
-    request.headers = Some(Headers::new());
+    request.headers = Headers::new();
     client.send(request).await.expect("the request did not send");
 
     let mut scratch = [0u8; 512];
@@ -512,7 +512,7 @@ async fn a_head_response_is_not_mistaken_for_a_body() {
 async fn a_head_of_line_limit_is_enforced() {
     let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
 
-    let limits = Limits { max_startline_size: 32, ..limits() };
+    let limits = Limits { max_start_line_size: 32, ..limits() };
     let mut client = dialled(client_pipe, limits);
 
     let long = format!("HTTP/1.1 200 {}\r\n\r\n", "x".repeat(64));
@@ -705,7 +705,9 @@ async fn a_large_message_does_not_leave_its_buffer_attached_to_the_connection() 
         client
     });
 
-    let received = server.receive().await.expect("the upload did not arrive");
+    // A large body arrives a piece at a time; it is read in before checking.
+    let mut received = server.receive().await.expect("the upload did not arrive");
+    received.collect_body(u64::MAX).await.expect("the upload did not arrive whole");
     assert_eq!(received.body.expect("the upload carried no body").len(), Some(2 * 1024 * 1024));
 
     let client = sending.await.expect("the sending task panicked");
@@ -738,7 +740,9 @@ async fn a_lowered_idle_capacity_is_honoured_when_buffers_are_reclaimed() {
         client
     });
 
-    let received = server.receive().await.expect("the upload did not arrive");
+    // A large body arrives a piece at a time; it is read in before checking.
+    let mut received = server.receive().await.expect("the upload did not arrive");
+    received.collect_body(u64::MAX).await.expect("the upload did not arrive whole");
     assert_eq!(received.body.expect("the upload carried no body").len(), Some(2 * 1024 * 1024));
 
     let client = sending.await.expect("the sending task panicked");
@@ -768,7 +772,7 @@ async fn a_large_chunked_message_does_not_leave_its_buffer_attached_to_the_conne
     headers.append("transfer-encoding", "chunked");
 
     let mut request = Message::request(Method::POST, "/upload", Version::V1_1);
-    request.headers = Some(headers);
+    request.headers = headers;
     request.body = Some(Body::Data(bytes::Bytes::from(vec![b'x'; 2 * 1024 * 1024])));
 
     let sending = tokio::spawn(async move {
@@ -776,7 +780,9 @@ async fn a_large_chunked_message_does_not_leave_its_buffer_attached_to_the_conne
         client
     });
 
-    let received = server.receive().await.expect("the upload did not arrive");
+    // A large body arrives a piece at a time; it is read in before checking.
+    let mut received = server.receive().await.expect("the upload did not arrive");
+    received.collect_body(u64::MAX).await.expect("the upload did not arrive whole");
     assert_eq!(received.body.expect("the upload carried no body").len(), Some(2 * 1024 * 1024));
 
     let client = sending.await.expect("the sending task panicked");
@@ -971,13 +977,13 @@ fn an_unknown_connection_token_is_ignored() {
 /// the module reads and can be used as the HTTP/1.x library it is.
 #[test]
 fn a_connection_takes_its_own_share_of_the_configured_limits() {
-    let configured = Limits { max_startline_size: 111, inline_body_size: 222, ..Limits::default() };
+    let configured = Limits { max_start_line_size: 111, inline_body_size: 222, ..Limits::default() };
     let (_client_pipe, server_pipe) = tokio::io::duplex(1024);
 
     let connection = H1Connection::new(server_pipe, Role::Origin, id(), configured);
     let limits = connection.limits();
 
-    assert_eq!(limits.max_startline_size, 111);
+    assert_eq!(limits.max_start_line_size, 111);
     assert_eq!(limits.inline_body_size, 222);
     assert_eq!(limits.max_message_size, configured.max_message_size, "the shared ceilings come across too");
 }
@@ -986,14 +992,14 @@ fn a_connection_takes_its_own_share_of_the_configured_limits() {
 fn the_protocol_limits_default_to_what_the_whole_limits_default_to() {
     let whole = Limits::default();
 
-    let h1 = soyokaze::protocol::H1Limits::default();
-    assert_eq!(h1.max_startline_size, whole.max_startline_size);
+    let h1 = soyokaze::versions::H1Limits::default();
+    assert_eq!(h1.max_start_line_size, whole.max_start_line_size);
     assert_eq!(h1.read_timeout, whole.read_timeout);
 
-    let h2 = soyokaze::protocol::H2Limits::default();
+    let h2 = soyokaze::versions::H2Limits::default();
     assert_eq!(h2.max_encoder_table_size, whole.max_encoder_table_size);
 
-    let h3 = soyokaze::protocol::H3Limits::default();
+    let h3 = soyokaze::versions::H3Limits::default();
     assert_eq!(h3.qpack_block_timeout, whole.qpack_block_timeout);
     assert_eq!(h3.qpack_feedback_delay, whole.qpack_feedback_delay);
     assert_eq!(h3.qpack_feedback_timeout, whole.qpack_feedback_timeout);
@@ -1025,7 +1031,7 @@ fn request(accept: Option<&str>) -> Message {
     let mut request = Message::request(Method::POST, "/submit", Version::V1_1);
 
     if let Some(accept) = accept {
-        request.headers.get_or_insert_with(Headers::new).append("accept-encoding", accept);
+        request.headers.append("accept-encoding", accept);
     }
 
     request
@@ -1049,7 +1055,7 @@ async fn a_server_compresses_a_response_in_the_coding_the_request_accepted() {
         let answer = client.receive().await.expect("the response did not arrive");
 
         assert_eq!(answer.compression, Some(expected), "{accept:?} must be answered with {expected}");
-        assert!(!answer.compressed(), "a decoded body must carry no Content-Encoding");
+        assert!(!answer.is_compressed(), "a decoded body must carry no Content-Encoding");
         assert_eq!(answer.body, Some(Body::Data(payload())), "the body must survive the round trip");
     }
 }
@@ -1070,7 +1076,7 @@ async fn a_server_sends_the_body_as_it_stands_when_the_request_accepted_nothing(
         let answer = client.receive().await.expect("the response did not arrive");
 
         assert_eq!(answer.compression, None, "{accept:?} permits no coding");
-        assert_eq!(answer.headers.as_ref().and_then(|headers| headers.get("content-length")), Some("8192"));
+        assert_eq!(answer.headers.get("content-length"), Some("8192"));
         assert_eq!(answer.body, Some(Body::Data(payload())));
     }
 }
@@ -1112,7 +1118,7 @@ async fn auto_never_compresses_a_client_request() {
     client.send(named).await.expect("the request did not send");
 
     let mut coded = server.receive().await.expect("the request did not arrive");
-    assert!(coded.compressed(), "a request coding the caller named is applied, and a server hands it over as it arrived");
+    assert!(coded.is_compressed(), "a request coding the caller named is applied, and a server hands it over as it arrived");
     assert_eq!(coded.compression, None, "nothing was decoded on the way in");
 
     coded.decompress(1 << 20).expect("the request body did not decode");
@@ -1168,7 +1174,7 @@ async fn a_response_to_head_carries_no_encoded_body() {
 
     assert_eq!(answer.body, None, "a response to HEAD carries no content");
     assert_eq!(answer.compression, None, "nothing was decoded, because nothing arrived");
-    assert!(answer.compressed(), "the fields still describe the coded representation a GET would return");
+    assert!(answer.is_compressed(), "the fields still describe the coded representation a GET would return");
 }
 
 #[tokio::test]
@@ -1188,7 +1194,7 @@ async fn a_message_a_client_receives_carries_no_client_address() {
 
     client.send(request(None)).await.expect("the request did not send");
     server.receive().await.expect("the request did not arrive");
-    server.send(Message::text("thanks", Version::V1_1)).await.expect("the response did not send");
+    server.send(Message::from(soyokaze::PlainTextResponse::new("thanks"))).await.expect("the response did not send");
 
     let answer = client.receive().await.expect("the response did not arrive");
     assert_eq!(answer.client, None, "a response names no access source");
@@ -1204,13 +1210,13 @@ async fn a_client_request_advertises_the_codings_it_decodes() {
     client.send(request(None)).await.expect("the request did not send");
 
     let received = server.receive().await.expect("the request did not arrive");
-    assert_eq!(received.headers.as_ref().and_then(|headers| headers.get("accept-encoding")), Some(Compression::ACCEPTED));
+    assert_eq!(received.headers.get("accept-encoding"), Some(Compression::ACCEPTED));
 
     let (mut client, mut server) = exchange();
     client.send(request(Some("gzip"))).await.expect("the request did not send");
 
     let chosen = server.receive().await.expect("the request did not arrive");
-    assert_eq!(chosen.headers.as_ref().and_then(|headers| headers.get("accept-encoding")), Some("gzip"), "what the caller chose is not replaced");
+    assert_eq!(chosen.headers.get("accept-encoding"), Some("gzip"), "what the caller chose is not replaced");
 }
 
 /// Each pipelined request is answered in the coding it asked for, which is only
@@ -1333,7 +1339,7 @@ async fn a_bodyless_response_framed_by_chunks_is_refused() {
     server.receive().await.expect("the request did not parse");
 
     let mut response = Message::response(204, Version::V1_1);
-    response.headers.get_or_insert_with(Headers::new).append("transfer-encoding", "chunked");
+    response.headers.append("transfer-encoding", "chunked");
     response.body = Some(Body::Text("BODY".repeat(8)));
 
     assert!(matches!(server.send(response).await, Err(Error::Protocol(_))), "a 204 framed by chunks must be refused");
@@ -1382,7 +1388,7 @@ fn a_start_line_refuses_a_target_that_would_write_a_second_one() {
 #[test]
 fn the_chunked_coding_may_not_be_applied_twice() {
     let mut message = Message::request(Method::POST, "/", Version::V1_1);
-    let headers = message.headers.get_or_insert_with(Headers::new);
+    let headers = &mut message.headers;
     headers.append("transfer-encoding", "chunked");
     headers.append("transfer-encoding", "chunked");
 
@@ -1395,7 +1401,7 @@ fn the_chunked_coding_may_not_be_applied_twice() {
 #[test]
 fn a_coding_after_chunked_is_refused_on_a_response_too() {
     let mut message = Message::response(200, Version::V1_1);
-    message.headers.get_or_insert_with(Headers::new).append("transfer-encoding", "chunked, gzip");
+    message.headers.append("transfer-encoding", "chunked, gzip");
 
     assert!(
         matches!(BodyLength::of(&message, None), Err(Error::Protocol(_))),
@@ -1593,7 +1599,10 @@ async fn a_response_delimited_by_close_ends_the_connection() {
     server_pipe.write_all(b"HTTP/1.1 200 OK\r\n\r\nuntil the end").await.expect("the fixture did not write");
     drop(server_pipe);
 
-    let response = client.receive().await.expect("the response did not arrive");
+    // A body that runs until the connection closes cannot be known whole
+    // until then, so it arrives a piece at a time and is read in here.
+    let mut response = client.receive().await.expect("the response did not arrive");
+    response.collect_body(u64::MAX).await.expect("the body did not arrive");
     assert_eq!(response.body, Some(Body::Data(Bytes::from_static(b"until the end"))));
     assert!(!client.reusable(), "a close-delimited response leaves no connection to reuse");
 }
@@ -1655,7 +1664,7 @@ async fn a_request_with_an_acceptable_host_is_received() {
 #[tokio::test]
 async fn an_absolute_form_target_replaces_the_host() {
     let request = accepted(b"GET http://origin.test:8080/path?q HTTP/1.1\r\nHost: other.test\r\n\r\n").await;
-    let hosts: Vec<&str> = request.headers.as_ref().map(|headers| headers.get_all("host").collect()).unwrap_or_default();
+    let hosts: Vec<&str> = request.headers.get_all("host").collect();
 
     assert_eq!(hosts, ["origin.test:8080"], "the target's authority must be the only host a handler can read");
 }
@@ -1742,7 +1751,7 @@ async fn a_forbidden_trailer_is_never_sent() {
     let (mut server, _peer) = answering(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await;
 
     let mut response = Message::response(200, Version::V1_1);
-    response.headers.get_or_insert_with(Headers::new).append("transfer-encoding", "chunked");
+    response.headers.append("transfer-encoding", "chunked");
     response.body = Some(Body::Data(Bytes::from_static(b"ok")));
 
     let mut trailers = Headers::new();
@@ -1774,7 +1783,7 @@ async fn a_server_does_not_decode_a_request_body() {
     request.extend_from_slice(&bomb);
 
     let received = accepted(&request).await;
-    assert!(received.compressed(), "the request still names its coding");
+    assert!(received.is_compressed(), "the request still names its coding");
     assert_eq!(received.compression, None, "nothing was decoded");
     assert_eq!(received.body.and_then(|body| body.len()), Some(bomb.len()), "the body arrives as it was sent");
 }
@@ -1915,7 +1924,7 @@ async fn a_response_that_says_close_closes_the_connection() {
     assert!(server.reusable());
 
     let mut response = Message::response(200, Version::V1_1);
-    response.headers.get_or_insert_with(Headers::new).append("connection", "close");
+    response.headers.append("connection", "close");
     server.send(response).await.expect("the response did not send");
 
     assert!(!server.reusable(), "a connection whose response said close must not read another request");
@@ -1926,14 +1935,14 @@ async fn a_response_that_says_close_closes_the_connection() {
 #[tokio::test]
 async fn an_http_1_0_request_that_asked_to_persist_is_told_it_does() {
     let (mut server, mut peer) = answering(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n").await;
-    server.send(Message::text("ok", Version::V1_1)).await.expect("the response did not send");
+    server.send(Message::from(soyokaze::PlainTextResponse::new("ok"))).await.expect("the response did not send");
 
     let wire = drained(&mut peer).await;
     assert!(wire.contains("Connection: keep-alive\r\n"), "an HTTP/1.0 client must be told the connection persists: {wire:?}");
     assert!(server.reusable());
 
     let (mut server, mut peer) = answering(b"GET / HTTP/1.0\r\n\r\n").await;
-    server.send(Message::text("ok", Version::V1_1)).await.expect("the response did not send");
+    server.send(Message::from(soyokaze::PlainTextResponse::new("ok"))).await.expect("the response did not send");
 
     let wire = drained(&mut peer).await;
     assert!(wire.contains("Connection: close\r\n"), "an HTTP/1.0 request that did not ask to persist is closed: {wire:?}");
@@ -1946,7 +1955,7 @@ async fn transfer_encoding_is_not_sent_to_http_1_0() {
     let (mut server, _peer) = answering(b"GET / HTTP/1.0\r\n\r\n").await;
 
     let mut response = Message::response(200, Version::V1_1);
-    response.headers.get_or_insert_with(Headers::new).append("transfer-encoding", "chunked");
+    response.headers.append("transfer-encoding", "chunked");
     response.body = Some(Body::Data(Bytes::from_static(b"ok")));
 
     assert!(matches!(server.send(response).await, Err(Error::Protocol(_))));
@@ -2013,7 +2022,7 @@ async fn a_large_chunked_body_arrives_whole() {
     let body = Bytes::from((0..2 * 1024 * 1024).map(|index| (index % 251) as u8).collect::<Vec<u8>>());
 
     let mut response = Message::response(200, Version::V1_1);
-    response.headers.get_or_insert_with(Headers::new).append("transfer-encoding", "chunked");
+    response.headers.append("transfer-encoding", "chunked");
     response.body = Some(Body::Data(body.clone()));
 
     let mut trailers = Headers::new();
@@ -2022,7 +2031,9 @@ async fn a_large_chunked_body_arrives_whole() {
 
     server.send(response).await.expect("the response did not send");
 
-    let answer = client.receive().await.expect("the response did not arrive");
+    // A large body arrives a piece at a time, its trailers after it.
+    let mut answer = client.receive().await.expect("the response did not arrive");
+    answer.collect_body(u64::MAX).await.expect("the body did not arrive whole");
     assert_eq!(answer.body, Some(Body::Data(body)));
     assert_eq!(answer.trailers.as_ref().and_then(|trailers| trailers.get("x-checksum")), Some("abc"));
     assert!(client.reusable(), "the response ended where its framing said");
@@ -2055,4 +2066,88 @@ fn an_expectation_other_than_continue_is_unmet() {
     assert!(h1::Expectation::unmet(Some(&other), Version::V1_1));
     assert!(!h1::Expectation::unmet(Some(&other), Version::V1_0), "HTTP/1.0 ignores Expect altogether");
     assert!(!h1::Expectation::unmet(None, Version::V1_1));
+}
+
+/// RFC 9112 §2.3 and RFC 9110 §2.5: a recipient SHOULD process a message of a
+/// higher minor version than it implements as the highest minor version it
+/// implements, so `HTTP/1.2` through `HTTP/1.9` read as HTTP/1.1; only another
+/// major version, or a version that is not `DIGIT "." DIGIT`, is refused.
+#[test]
+fn a_higher_minor_version_is_read_as_http_1_1() {
+    for minor in 2..=9 {
+        let line = format!("GET / HTTP/1.{minor}");
+        let request = h1::StartLine::parse(&line).unwrap_or_else(|error| panic!("{line:?} did not parse: {error}"));
+        assert_eq!(request.version, Version::V1_1, "{line:?}");
+        assert_ne!(h1::StartLine::error_status(&line), 505, "{line:?} is not an unsupported version");
+
+        let status = format!("HTTP/1.{minor} 200 OK");
+        assert_eq!(h1::StartLine::parse(&status).expect("a higher minor version must parse").version, Version::V1_1);
+    }
+
+    for line in ["GET / HTTP/2.0", "GET / HTTP/1.10", "GET / HTTP/1.x", "GET / HTTP/1."] {
+        assert!(h1::StartLine::parse(line).is_err(), "{line:?} should not parse");
+        assert_eq!(h1::StartLine::error_status(line), 505, "{line:?}");
+    }
+}
+
+/// A request line of a higher minor version is served, not answered with 505.
+#[tokio::test]
+async fn a_request_of_a_higher_minor_version_is_served() {
+    let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    client_pipe.write_all(b"GET / HTTP/1.2\r\nHost: example.test\r\n\r\n").await.expect("the fixture did not write");
+    let request = server.receive().await.expect("an HTTP/1.2 request must be received");
+    assert_eq!(request.version, Version::V1_1);
+}
+
+/// RFC 9110 §8.6: a recipient may take a Content-Length list of identical
+/// values as that value, and must treat one whose values differ as an
+/// unrecoverable error. Repeated field lines are the same list.
+#[test]
+fn a_content_length_list_of_one_value_is_that_value() {
+    let lines = with_headers(Message::request(Method::POST, "/", Version::V1_1), &[("content-length", "5"), ("content-length", "5")]);
+    assert_eq!(framing(&lines, None), Some(BodyLength::Fixed(5)));
+
+    let spaced = with_headers(Message::request(Method::POST, "/", Version::V1_1), &[("content-length", "5 ,\t5")]);
+    assert_eq!(framing(&spaced, None), Some(BodyLength::Fixed(5)));
+
+    for value in ["5, 6", "5,", ",5", "5, +5", "5, x"] {
+        let refused = with_headers(Message::request(Method::POST, "/", Version::V1_1), &[("content-length", value)]);
+        assert!(refuses_framing(&refused), "{value:?} must be refused");
+    }
+
+    let lines = with_headers(Message::request(Method::POST, "/", Version::V1_1), &[("content-length", "5"), ("content-length", "6")]);
+    assert!(refuses_framing(&lines));
+}
+
+/// RFC 9112 §6.3: a request to an HTTP/1.0 server cannot be ended by closing
+/// the connection and HTTP/1.0 has no chunked coding, so a stream of unknown
+/// length has to be measured before it goes out. Measuring must stop at the
+/// body ceiling rather than hold an endless stream in memory.
+#[tokio::test]
+async fn an_unmeasured_http_1_0_request_body_is_bounded() {
+    let (client_pipe, _server_pipe) = tokio::io::duplex(64 * 1024);
+    let limits = Limits { max_message_body_size: 1024, ..limits() };
+    let mut client = dialled(client_pipe, limits);
+
+    let endless = tokio::io::repeat(b'x');
+    let mut request = Message::request(Method::POST, "/", Version::V1_0);
+    request.body = Some(Body::Stream(soyokaze::types::BodyStream::new(endless, None)));
+
+    let sent = sync::Timeout::within(5.0, client.send(request)).await.expect("measuring an endless body must stop");
+    assert!(matches!(sent, Err(Error::Limit(_))), "expected a limit error, got {sent:?}");
+
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits);
+    let mut request = Message::request(Method::POST, "/", Version::V1_0);
+    request.body = Some(Body::Stream(soyokaze::types::BodyStream::new(&b"ten octets"[..], None)));
+    client.send(request).await.expect("a short body of unknown length must be measured and sent");
+    drop(client);
+
+    let mut sent = Vec::new();
+    server_pipe.read_to_end(&mut sent).await.expect("reading the request failed");
+    let sent = String::from_utf8(sent).expect("the request was not UTF-8").to_ascii_lowercase();
+    assert!(sent.contains("content-length: 10\r\n"), "the measured length must be declared: {sent:?}");
+    assert!(sent.ends_with("\r\n\r\nten octets"), "{sent:?}");
 }

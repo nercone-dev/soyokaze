@@ -12,8 +12,8 @@
 /// so both of these select the same thing:
 ///
 /// ```bash
-/// cargo bench --bench helpers -- hpack qpack
-/// SOYOKAZE_BENCH_ONLY="hpack qpack" cargo bench --bench helpers
+/// cargo bench --bench codecs -- hpack qpack
+/// SOYOKAZE_BENCH_ONLY="hpack qpack" cargo bench --bench codecs
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {

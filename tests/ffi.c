@@ -35,10 +35,9 @@ static soyokaze_message_t *on_request(void *context, soyokaze_message_t *request
         *seen = 1;
     }
 
-    soyokaze_version_t version = soyokaze_message_version(request);
     soyokaze_message_free(request);
 
-    soyokaze_message_t *response = soyokaze_response_with_body(200, version, LIT(BODY));
+    soyokaze_message_t *response = soyokaze_response_new(200, LIT(BODY));
     soyokaze_message_append_header(response, LIT("content-type"), LIT("text/plain"));
     return response;
 }
@@ -48,7 +47,7 @@ static void check_url(void) {
     assert(soyokaze_url_parse(LIT("https://example.test:8443/a/b?q=1"), &url, NULL) == SOYOKAZE_OK);
 
     assert(soyokaze_url_port(url) == 8443);
-    assert(soyokaze_url_secure(url));
+    assert(soyokaze_url_is_secure(url));
 
     soyokaze_slice_t host = soyokaze_url_host(url);
     assert(host.len == 12 && memcmp(host.data, "example.test", 12) == 0);
@@ -125,6 +124,264 @@ static void check_layouts(void) {
     assert(built.len == strlen("max-age=60; preload"));
     soyokaze_buffer_free(built);
 }
+
+/* Every struct that crosses the boundary, held to the size, alignment and
+ * field offsets `tests/ffi.rs` asserts of the Rust side on a 64-bit target —
+ * so a field added, moved, widened or renamed on one side alone fails one of
+ * the two. Checked when this file compiles. */
+#if UINTPTR_MAX == UINT64_MAX
+#define LAYOUT(type, size, align) \
+    _Static_assert(sizeof(type) == (size) && _Alignof(type) == (align), "the size or alignment of " #type " differs from the Rust side")
+#define OFFSET(type, field, offset) \
+    _Static_assert(offsetof(type, field) == (offset), "the offset of " #type "." #field " differs from the Rust side")
+
+LAYOUT(soyokaze_slice_t, 16, 8);
+OFFSET(soyokaze_slice_t, data, 0);
+OFFSET(soyokaze_slice_t, len, 8);
+LAYOUT(soyokaze_buffer_t, 24, 8);
+OFFSET(soyokaze_buffer_t, data, 0);
+OFFSET(soyokaze_buffer_t, len, 8);
+OFFSET(soyokaze_buffer_t, capacity, 16);
+LAYOUT(soyokaze_port_t, 24, 8);
+OFFSET(soyokaze_port_t, kind, 0);
+OFFSET(soyokaze_port_t, number, 4);
+OFFSET(soyokaze_port_t, path, 8);
+OFFSET(soyokaze_port_t, path_len, 16);
+LAYOUT(soyokaze_limits_t, 256, 8);
+OFFSET(soyokaze_limits_t, max_message_size, 0);
+OFFSET(soyokaze_limits_t, max_message_body_size, 8);
+OFFSET(soyokaze_limits_t, max_decompressed_body_size, 16);
+OFFSET(soyokaze_limits_t, max_start_line_size, 24);
+OFFSET(soyokaze_limits_t, max_headers_size, 32);
+OFFSET(soyokaze_limits_t, max_header_count, 40);
+OFFSET(soyokaze_limits_t, max_chunk_header_size, 44);
+OFFSET(soyokaze_limits_t, read_chunk_size, 48);
+OFFSET(soyokaze_limits_t, stream_chunk_size, 56);
+OFFSET(soyokaze_limits_t, idle_capacity, 64);
+OFFSET(soyokaze_limits_t, max_pending_handshakes, 72);
+OFFSET(soyokaze_limits_t, handshake_timeout, 80);
+OFFSET(soyokaze_limits_t, read_timeout, 88);
+OFFSET(soyokaze_limits_t, write_timeout, 96);
+OFFSET(soyokaze_limits_t, receive_timeout, 104);
+OFFSET(soyokaze_limits_t, send_timeout, 112);
+OFFSET(soyokaze_limits_t, inline_body_size, 120);
+OFFSET(soyokaze_limits_t, max_concurrent_streams, 128);
+OFFSET(soyokaze_limits_t, max_connection_buffer_size, 136);
+OFFSET(soyokaze_limits_t, max_premature_resets, 144);
+OFFSET(soyokaze_limits_t, max_encoder_table_size, 152);
+OFFSET(soyokaze_limits_t, max_idle_frames, 160);
+OFFSET(soyokaze_limits_t, output_high_water, 168);
+OFFSET(soyokaze_limits_t, max_requests_per_connection, 176);
+OFFSET(soyokaze_limits_t, qpack_block_timeout, 184);
+OFFSET(soyokaze_limits_t, qpack_feedback_delay, 192);
+OFFSET(soyokaze_limits_t, qpack_feedback_timeout, 200);
+OFFSET(soyokaze_limits_t, max_peer_uni_streams, 208);
+OFFSET(soyokaze_limits_t, max_outstanding_sections, 212);
+OFFSET(soyokaze_limits_t, max_blocked_streams, 216);
+OFFSET(soyokaze_limits_t, tunnel_backlog, 220);
+OFFSET(soyokaze_limits_t, command_backlog, 224);
+OFFSET(soyokaze_limits_t, websocket_linger_timeout, 232);
+OFFSET(soyokaze_limits_t, websocket_max_fragments, 240);
+OFFSET(soyokaze_limits_t, max_cookies, 244);
+OFFSET(soyokaze_limits_t, max_cookies_per_domain, 248);
+OFFSET(soyokaze_limits_t, max_hsts_entries, 252);
+LAYOUT(soyokaze_rate_t, 16, 8);
+OFFSET(soyokaze_rate_t, period, 0);
+OFFSET(soyokaze_rate_t, count, 8);
+LAYOUT(soyokaze_stored_cookie_t, 88, 8);
+OFFSET(soyokaze_stored_cookie_t, name, 0);
+OFFSET(soyokaze_stored_cookie_t, value, 16);
+OFFSET(soyokaze_stored_cookie_t, domain, 32);
+OFFSET(soyokaze_stored_cookie_t, host_only, 48);
+OFFSET(soyokaze_stored_cookie_t, path, 56);
+OFFSET(soyokaze_stored_cookie_t, secure, 72);
+OFFSET(soyokaze_stored_cookie_t, expires_in, 80);
+LAYOUT(soyokaze_hsts_policy_t, 16, 8);
+OFFSET(soyokaze_hsts_policy_t, max_age, 0);
+OFFSET(soyokaze_hsts_policy_t, include_subdomains, 8);
+OFFSET(soyokaze_hsts_policy_t, preload, 9);
+LAYOUT(soyokaze_tls_config_t, 56, 8);
+OFFSET(soyokaze_tls_config_t, ciphers, 0);
+OFFSET(soyokaze_tls_config_t, groups, 16);
+OFFSET(soyokaze_tls_config_t, signature_algorithms, 32);
+OFFSET(soyokaze_tls_config_t, prefer_server_ciphers, 48);
+OFFSET(soyokaze_tls_config_t, session_tickets, 49);
+OFFSET(soyokaze_tls_config_t, early_data, 50);
+OFFSET(soyokaze_tls_config_t, certificate_compression, 51);
+OFFSET(soyokaze_tls_config_t, minimum_version, 52);
+LAYOUT(soyokaze_security_t, 32, 8);
+OFFSET(soyokaze_security_t, secure, 0);
+OFFSET(soyokaze_security_t, early_data, 1);
+OFFSET(soyokaze_security_t, tls, 2);
+OFFSET(soyokaze_security_t, tls_version, 4);
+OFFSET(soyokaze_security_t, tls_group, 8);
+OFFSET(soyokaze_security_t, tls_cipher, 12);
+OFFSET(soyokaze_security_t, quic, 16);
+OFFSET(soyokaze_security_t, quic_version, 24);
+LAYOUT(soyokaze_ech_entry_t, 32, 8);
+OFFSET(soyokaze_ech_entry_t, host, 0);
+OFFSET(soyokaze_ech_entry_t, config_list, 16);
+LAYOUT(soyokaze_client_limits_t, 264, 8);
+OFFSET(soyokaze_client_limits_t, message, 0);
+OFFSET(soyokaze_client_limits_t, connection_timeout, 256);
+LAYOUT(soyokaze_client_config_t, 96, 8);
+OFFSET(soyokaze_client_config_t, versions, 0);
+OFFSET(soyokaze_client_config_t, version_count, 8);
+OFFSET(soyokaze_client_config_t, limits, 16);
+OFFSET(soyokaze_client_config_t, secure, 24);
+OFFSET(soyokaze_client_config_t, cookies, 25);
+OFFSET(soyokaze_client_config_t, hsts, 26);
+OFFSET(soyokaze_client_config_t, roots, 32);
+OFFSET(soyokaze_client_config_t, root_count, 40);
+OFFSET(soyokaze_client_config_t, tls, 48);
+OFFSET(soyokaze_client_config_t, ech, 56);
+OFFSET(soyokaze_client_config_t, ech_count, 64);
+OFFSET(soyokaze_client_config_t, max_informational_responses, 72);
+OFFSET(soyokaze_client_config_t, request_timeout, 80);
+OFFSET(soyokaze_client_config_t, connection_attempt_delay, 88);
+LAYOUT(soyokaze_websocket_frame_head_t, 24, 8);
+OFFSET(soyokaze_websocket_frame_head_t, fin, 0);
+OFFSET(soyokaze_websocket_frame_head_t, opcode, 1);
+OFFSET(soyokaze_websocket_frame_head_t, masked, 2);
+OFFSET(soyokaze_websocket_frame_head_t, mask, 3);
+OFFSET(soyokaze_websocket_frame_head_t, start, 8);
+OFFSET(soyokaze_websocket_frame_head_t, length, 16);
+LAYOUT(soyokaze_websocket_limits_t, 56, 8);
+OFFSET(soyokaze_websocket_limits_t, max_message_size, 0);
+OFFSET(soyokaze_websocket_limits_t, websocket_max_fragments, 8);
+OFFSET(soyokaze_websocket_limits_t, websocket_linger_timeout, 16);
+OFFSET(soyokaze_websocket_limits_t, read_timeout, 24);
+OFFSET(soyokaze_websocket_limits_t, write_timeout, 32);
+OFFSET(soyokaze_websocket_limits_t, read_chunk_size, 40);
+OFFSET(soyokaze_websocket_limits_t, idle_capacity, 48);
+LAYOUT(soyokaze_handler_t, 32, 8);
+OFFSET(soyokaze_handler_t, context, 0);
+OFFSET(soyokaze_handler_t, on_request, 8);
+OFFSET(soyokaze_handler_t, accept_websocket, 16);
+OFFSET(soyokaze_handler_t, on_websocket, 24);
+LAYOUT(soyokaze_server_limits_t, 304, 8);
+OFFSET(soyokaze_server_limits_t, message, 0);
+OFFSET(soyokaze_server_limits_t, backlog, 256);
+OFFSET(soyokaze_server_limits_t, max_connections, 260);
+OFFSET(soyokaze_server_limits_t, max_connections_per_ip, 264);
+OFFSET(soyokaze_server_limits_t, max_connection_rate, 272);
+OFFSET(soyokaze_server_limits_t, rate_count, 280);
+OFFSET(soyokaze_server_limits_t, max_connection_history, 288);
+OFFSET(soyokaze_server_limits_t, worker_stack_size, 296);
+LAYOUT(soyokaze_server_config_t, 144, 8);
+OFFSET(soyokaze_server_config_t, versions, 0);
+OFFSET(soyokaze_server_config_t, version_count, 8);
+OFFSET(soyokaze_server_config_t, limits, 16);
+OFFSET(soyokaze_server_config_t, identity, 24);
+OFFSET(soyokaze_server_config_t, certificate, 32);
+OFFSET(soyokaze_server_config_t, key, 48);
+OFFSET(soyokaze_server_config_t, tls, 64);
+OFFSET(soyokaze_server_config_t, ech, 72);
+OFFSET(soyokaze_server_config_t, hsts, 80);
+OFFSET(soyokaze_server_config_t, reuseport, 88);
+OFFSET(soyokaze_server_config_t, uds_mode, 92);
+OFFSET(soyokaze_server_config_t, address, 96);
+OFFSET(soyokaze_server_config_t, ipv6_prefix, 112);
+OFFSET(soyokaze_server_config_t, accept_backoff_initial, 120);
+OFFSET(soyokaze_server_config_t, accept_backoff_maximum, 128);
+OFFSET(soyokaze_server_config_t, ticket_rotation, 136);
+LAYOUT(soyokaze_h1_limits_t, 120, 8);
+OFFSET(soyokaze_h1_limits_t, max_message_size, 0);
+OFFSET(soyokaze_h1_limits_t, max_message_body_size, 8);
+OFFSET(soyokaze_h1_limits_t, max_decompressed_body_size, 16);
+OFFSET(soyokaze_h1_limits_t, max_start_line_size, 24);
+OFFSET(soyokaze_h1_limits_t, max_headers_size, 32);
+OFFSET(soyokaze_h1_limits_t, max_header_count, 40);
+OFFSET(soyokaze_h1_limits_t, max_chunk_header_size, 44);
+OFFSET(soyokaze_h1_limits_t, inline_body_size, 48);
+OFFSET(soyokaze_h1_limits_t, max_concurrent_streams, 56);
+OFFSET(soyokaze_h1_limits_t, read_chunk_size, 64);
+OFFSET(soyokaze_h1_limits_t, stream_chunk_size, 72);
+OFFSET(soyokaze_h1_limits_t, idle_capacity, 80);
+OFFSET(soyokaze_h1_limits_t, read_timeout, 88);
+OFFSET(soyokaze_h1_limits_t, write_timeout, 96);
+OFFSET(soyokaze_h1_limits_t, receive_timeout, 104);
+OFFSET(soyokaze_h1_limits_t, send_timeout, 112);
+LAYOUT(soyokaze_h2_limits_t, 128, 8);
+OFFSET(soyokaze_h2_limits_t, max_message_size, 0);
+OFFSET(soyokaze_h2_limits_t, max_message_body_size, 8);
+OFFSET(soyokaze_h2_limits_t, max_decompressed_body_size, 16);
+OFFSET(soyokaze_h2_limits_t, max_headers_size, 24);
+OFFSET(soyokaze_h2_limits_t, max_header_count, 32);
+OFFSET(soyokaze_h2_limits_t, max_concurrent_streams, 36);
+OFFSET(soyokaze_h2_limits_t, max_connection_buffer_size, 40);
+OFFSET(soyokaze_h2_limits_t, max_premature_resets, 48);
+OFFSET(soyokaze_h2_limits_t, max_idle_frames, 52);
+OFFSET(soyokaze_h2_limits_t, output_high_water, 56);
+OFFSET(soyokaze_h2_limits_t, max_encoder_table_size, 64);
+OFFSET(soyokaze_h2_limits_t, read_chunk_size, 72);
+OFFSET(soyokaze_h2_limits_t, stream_chunk_size, 80);
+OFFSET(soyokaze_h2_limits_t, idle_capacity, 88);
+OFFSET(soyokaze_h2_limits_t, read_timeout, 96);
+OFFSET(soyokaze_h2_limits_t, write_timeout, 104);
+OFFSET(soyokaze_h2_limits_t, receive_timeout, 112);
+OFFSET(soyokaze_h2_limits_t, send_timeout, 120);
+LAYOUT(soyokaze_h2_frame_header_t, 24, 8);
+OFFSET(soyokaze_h2_frame_header_t, length, 0);
+OFFSET(soyokaze_h2_frame_header_t, kind, 4);
+OFFSET(soyokaze_h2_frame_header_t, flags, 8);
+OFFSET(soyokaze_h2_frame_header_t, stream_id, 16);
+LAYOUT(soyokaze_h2_parameter_t, 8, 4);
+OFFSET(soyokaze_h2_parameter_t, id, 0);
+OFFSET(soyokaze_h2_parameter_t, value, 4);
+LAYOUT(soyokaze_h2_settings_t, 40, 8);
+OFFSET(soyokaze_h2_settings_t, header_table_size, 0);
+OFFSET(soyokaze_h2_settings_t, enable_push, 4);
+OFFSET(soyokaze_h2_settings_t, max_concurrent_streams, 8);
+OFFSET(soyokaze_h2_settings_t, initial_window_size, 16);
+OFFSET(soyokaze_h2_settings_t, max_frame_size, 20);
+OFFSET(soyokaze_h2_settings_t, max_header_list_size, 24);
+OFFSET(soyokaze_h2_settings_t, enable_connect_protocol, 32);
+LAYOUT(soyokaze_h3_limits_t, 152, 8);
+OFFSET(soyokaze_h3_limits_t, max_message_size, 0);
+OFFSET(soyokaze_h3_limits_t, max_message_body_size, 8);
+OFFSET(soyokaze_h3_limits_t, max_decompressed_body_size, 16);
+OFFSET(soyokaze_h3_limits_t, max_headers_size, 24);
+OFFSET(soyokaze_h3_limits_t, max_header_count, 32);
+OFFSET(soyokaze_h3_limits_t, max_concurrent_streams, 36);
+OFFSET(soyokaze_h3_limits_t, max_connection_buffer_size, 40);
+OFFSET(soyokaze_h3_limits_t, max_premature_resets, 48);
+OFFSET(soyokaze_h3_limits_t, max_requests_per_connection, 56);
+OFFSET(soyokaze_h3_limits_t, max_encoder_table_size, 64);
+OFFSET(soyokaze_h3_limits_t, qpack_block_timeout, 72);
+OFFSET(soyokaze_h3_limits_t, qpack_feedback_delay, 80);
+OFFSET(soyokaze_h3_limits_t, qpack_feedback_timeout, 88);
+OFFSET(soyokaze_h3_limits_t, max_peer_uni_streams, 96);
+OFFSET(soyokaze_h3_limits_t, max_outstanding_sections, 100);
+OFFSET(soyokaze_h3_limits_t, max_blocked_streams, 104);
+OFFSET(soyokaze_h3_limits_t, tunnel_backlog, 108);
+OFFSET(soyokaze_h3_limits_t, command_backlog, 112);
+OFFSET(soyokaze_h3_limits_t, stream_chunk_size, 120);
+OFFSET(soyokaze_h3_limits_t, idle_capacity, 128);
+OFFSET(soyokaze_h3_limits_t, receive_timeout, 136);
+OFFSET(soyokaze_h3_limits_t, send_timeout, 144);
+LAYOUT(soyokaze_h3_parameter_t, 16, 8);
+OFFSET(soyokaze_h3_parameter_t, id, 0);
+OFFSET(soyokaze_h3_parameter_t, value, 8);
+LAYOUT(soyokaze_h3_settings_t, 32, 8);
+OFFSET(soyokaze_h3_settings_t, qpack_max_table_capacity, 0);
+OFFSET(soyokaze_h3_settings_t, qpack_blocked_streams, 8);
+OFFSET(soyokaze_h3_settings_t, max_field_section_size, 16);
+OFFSET(soyokaze_h3_settings_t, enable_connect_protocol, 24);
+LAYOUT(soyokaze_huffman_symbol_t, 8, 4);
+OFFSET(soyokaze_huffman_symbol_t, code, 0);
+OFFSET(soyokaze_huffman_symbol_t, length, 4);
+LAYOUT(soyokaze_huffman_transition_t, 4, 2);
+OFFSET(soyokaze_huffman_transition_t, next, 0);
+OFFSET(soyokaze_huffman_transition_t, symbol, 2);
+OFFSET(soyokaze_huffman_transition_t, flags, 3);
+LAYOUT(soyokaze_field_t, 32, 8);
+OFFSET(soyokaze_field_t, name, 0);
+OFFSET(soyokaze_field_t, value, 16);
+
+#undef LAYOUT
+#undef OFFSET
+#endif
 
 /* The codecs, driven with soyokaze_field_t arrays built in C. */
 static void check_codecs(void) {
@@ -212,7 +469,7 @@ static void check_compression(void) {
     soyokaze_buffer_free(client);
 
     assert(soyokaze_message_compression(message) == -1);
-    assert(!soyokaze_message_compressed(message));
+    assert(!soyokaze_message_is_compressed(message));
     assert(soyokaze_message_accepted(message) == -1);
 
     assert(soyokaze_message_set_compression(message, SOYOKAZE_COMPRESSION_BROTLI));
@@ -227,10 +484,10 @@ static void check_compression(void) {
     assert(soyokaze_message_set_body_data(message, (const uint8_t *)body, strlen(body)));
     assert(soyokaze_message_set_compression(message, SOYOKAZE_COMPRESSION_ZSTD));
     assert(soyokaze_message_compress(message, -1, NULL) == SOYOKAZE_OK);
-    assert(soyokaze_message_compressed(message));
+    assert(soyokaze_message_is_compressed(message));
 
     assert(soyokaze_message_decompress(message, 1024, NULL) == SOYOKAZE_OK);
-    assert(!soyokaze_message_compressed(message));
+    assert(!soyokaze_message_is_compressed(message));
 
     soyokaze_slice_t inline_body = soyokaze_message_body_inline(message);
     assert(inline_body.len == strlen(body));
@@ -325,8 +582,30 @@ static void check_refusals(void) {
     soyokaze_runtime_t *runtime = soyokaze_runtime_new(1);
     soyokaze_port_t port = {SOYOKAZE_PORT_TCP, 0, NULL, 0};
     soyokaze_server_handle_t *handle = NULL;
-    assert(soyokaze_server_serve(runtime, server, NULL, NULL, NULL, &port, 1, &handle, NULL) == SOYOKAZE_INVALID);
+    assert(soyokaze_server_serve(runtime, server, NULL, &port, 1, &handle, NULL) == SOYOKAZE_INVALID);
     assert(handle == NULL);
+    soyokaze_handler_t without = {NULL, NULL, NULL, NULL};
+    assert(soyokaze_server_serve(runtime, server, &without, &port, 1, &handle, NULL) == SOYOKAZE_INVALID);
+    assert(handle == NULL);
+    assert(soyokaze_server_handle_close(runtime, NULL, 0.0) == SOYOKAZE_INVALID);
+
+    /* A call that hands a handle back refuses a NULL `out` rather than
+     * making the handle and dropping it. */
+    soyokaze_error_t *error = NULL;
+    assert(soyokaze_server_open(server, &port, NULL, &error) == SOYOKAZE_INVALID);
+    assert(soyokaze_error_status(error) == SOYOKAZE_INVALID);
+    soyokaze_error_free(error);
+    soyokaze_raw_socket_t *socket = NULL;
+    assert(soyokaze_server_open(server, &port, &socket, NULL) == SOYOKAZE_OK);
+    assert(soyokaze_raw_socket_share(socket, NULL, NULL) == SOYOKAZE_INVALID);
+    soyokaze_raw_socket_free(socket);
+
+    /* Like every call that runs on a runtime, materialize takes it first. */
+    soyokaze_message_t *message = soyokaze_response_new(200, LIT("inline"));
+    assert(soyokaze_message_materialize(runtime, message, NULL) == SOYOKAZE_OK);
+    assert(soyokaze_message_materialize(NULL, message, NULL) == SOYOKAZE_INVALID);
+    soyokaze_message_free(message);
+
     soyokaze_runtime_free(runtime);
     soyokaze_server_free(server);
 
@@ -360,7 +639,9 @@ int main(void) {
     soyokaze_server_handle_t *handle = NULL;
     soyokaze_error_t *error = NULL;
 
-    if (soyokaze_server_serve(runtime, server, on_request, NULL, &seen_header, &port, 1, &handle, &error) != SOYOKAZE_OK) {
+    soyokaze_handler_t handler = {&seen_header, on_request, NULL, NULL};
+
+    if (soyokaze_server_serve(runtime, server, &handler, &port, 1, &handle, &error) != SOYOKAZE_OK) {
         soyokaze_slice_t why = soyokaze_error_message(error);
         fprintf(stderr, "serve failed: %.*s\n", (int)why.len, why.data);
         return 1;
@@ -375,14 +656,14 @@ int main(void) {
     soyokaze_client_t *client = soyokaze_client_new(NULL);
     assert(client != NULL);
 
-    soyokaze_message_t *request = soyokaze_message_request(SOYOKAZE_GET, LIT("/hello"), SOYOKAZE_HTTP_1_1);
+    soyokaze_message_t *request = soyokaze_message_request(SOYOKAZE_GET, LIT(url), SOYOKAZE_HTTP_1_1);
     assert(request != NULL);
     assert(soyokaze_message_append_header(request, LIT("x-probe"), LIT("value")));
 
     soyokaze_message_t *response = NULL;
-    if (soyokaze_client_fetch(runtime, client, SOYOKAZE_GET, LIT(url), request, &response, &error) != SOYOKAZE_OK) {
+    if (soyokaze_client_send(runtime, client, request, &response, &error) != SOYOKAZE_OK) {
         soyokaze_slice_t why = soyokaze_error_message(error);
-        fprintf(stderr, "fetch failed: %.*s\n", (int)why.len, why.data);
+        fprintf(stderr, "send failed: %.*s\n", (int)why.len, why.data);
         return 1;
     }
 
@@ -415,7 +696,11 @@ int main(void) {
 
     soyokaze_message_free(response);
     soyokaze_client_free(client);
-    soyokaze_server_handle_close(runtime, handle, 5.0);
+    /* Without a runtime nothing could stop the server, so the handle is
+     * left with the caller rather than freed with the server running. */
+    assert(soyokaze_server_handle_close(NULL, handle, 5.0) == SOYOKAZE_INVALID);
+    assert(soyokaze_server_handle_port(handle) == bound);
+    assert(soyokaze_server_handle_close(runtime, handle, 5.0) == SOYOKAZE_OK);
     soyokaze_server_free(server);
     soyokaze_runtime_free(runtime);
 

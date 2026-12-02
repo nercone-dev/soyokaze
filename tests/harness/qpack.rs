@@ -1,5 +1,5 @@
-use soyokaze::helpers::fields::HeaderField;
-use soyokaze::helpers::qpack::{self, Decoder, DecoderInstruction, Encoder, EncoderInstruction};
+use soyokaze::codecs::fields::HeaderField;
+use soyokaze::codecs::qpack::{self, Decoder, DecoderInstruction, Encoder, EncoderInstruction};
 
 use super::input::Input;
 

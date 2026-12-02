@@ -3,7 +3,7 @@
 //! The one thing [`crate::api::common`] holds: the versions a client offers
 //! and a server accepts when nothing narrows them, newest first.
 
-use crate::models::Version;
+use crate::types::Version;
 
 /// How many versions are offered when nothing narrows them.
 #[unsafe(no_mangle)]

@@ -1,78 +1,274 @@
 # Server
 
-A `Server` binds ports and hands each accepted connection to a `Handler`.
+A `Server` binds ports and hands each request it receives to a `Handler`.
 Everything a server does is set in a `ServerConfig`; `Server::default()` takes
-every default.
+every default. The names below are the same in Rust and Python.
 
 ## Handlers
 
-`Handler` has three methods, all with defaults:
-
-- `on_connection(connection)` runs one connection to completion. The default
-  reads requests in a loop, answers each with a placeholder `200`, passes a
-  valid WebSocket upgrade to `on_websocket`, answers an invalid upgrade with
-  `426`, and stops when the server starts closing.
-- `on_websocket(socket)` runs one accepted WebSocket. The default closes it
-  with `1011`. See [WebSocket](websocket.md).
-- `websocket_limits()` returns the ceilings a WebSocket accepted by this
-  handler holds itself to. The default is `WebSocketLimits::default()`.
-
-A handler is shared between every connection, so it takes `&self` and must be
-`Send + Sync + 'static`.
-
-The connection a handler receives is an `AnyConnection`, the same type for
-HTTP/1.1, HTTP/2 and HTTP/3. Read requests with `receive()`, answer with
-`send()`, and stop when `reusable()` turns false:
+The simplest handler is a function that takes a `Request` and returns a
+`Response`:
 
 ```rust
-use soyokaze::Error;
-use soyokaze::models::Message;
-use soyokaze::protocol::base::{AnyConnection, Connection};
+use soyokaze::{PlainTextResponse, Port, Request, Response, Server};
 
-struct Greeter;
+async fn hello(request: Request) -> Response {
+    PlainTextResponse::new(format!("Hello, {}!", request.path()))
+}
 
-impl soyokaze::Handler for Greeter {
-    async fn on_connection(&self, mut connection: AnyConnection) {
-        loop {
-            let request = match connection.receive().await {
-                Ok(request) => request,
-                // One stream failed; the connection's other streams carry on.
-                Err(Error::Stream { .. }) => continue,
-                Err(_) => break,
-            };
+let handle = Server::default().serve(hello, &[Port::TCP(8080)]).await?;
+```
 
-            let mut response = Message::text("Hello!", connection.version());
-            response.stream_id = request.stream_id;
+```python
+from soyokaze import PlainTextResponse, Port, Request, Response, Server
 
-            if connection.send(response).await.is_err() || !connection.reusable() {
-                break;
-            }
+async def hello(request: Request) -> Response:
+    return PlainTextResponse(f"Hello, {request.path()}!")
+
+handle = await Server().serve(hello, [Port.TCP(8080)])
+```
+
+When a handler needs state, or speaks WebSocket, implement `Handler`. It has
+three methods; only `on_request` must be written:
+
+| Method | Default | What it does |
+|---|---|---|
+| `on_request(request)` | (required) | Answers one request with a `Response` |
+| `accept_websocket(request)` | `false` | Whether to accept a WebSocket upgrade |
+| `on_websocket(websocket, request)` | closes with `1011` | Runs one accepted WebSocket; see [WebSocket](websocket.md) |
+
+```rust
+use soyokaze::{Handler, JSONResponse, Request, Response};
+
+struct Api {
+    name: String,
+}
+
+impl Handler for Api {
+    async fn on_request(&self, request: Request) -> Response {
+        match request.path() {
+            "/" => JSONResponse::new(format!(r#"{{"name":"{}"}}"#, self.name)),
+            _ => Response::new(404),
         }
-
-        connection.close().await;
     }
 }
 ```
 
-Two rules a handler of your own must follow:
+```python
+from soyokaze import Handler, JSONResponse, Request, Response
 
-- **Copy the request's `stream_id` onto the response.** HTTP/2 and HTTP/3
-  carry several requests at once on one connection, and the stream id is how a
-  response is matched to its request. (The C and Python bindings do this for
-  you.)
-- **Do not end the connection on `Error::Stream`.** It means one stream failed
-  (for example the peer reset it); the connection and its other streams are
-  still usable. Skip it and keep receiving. Every other error ends the
-  connection.
+class Api(Handler):
+    def __init__(self, name: str) -> None:
+        self.name = name
 
-`Message::text`, `Message::html`, `Message::json` and `Message::redirect` build
-common responses; `Message::response(status, version)` builds an empty one.
+    async def on_request(self, request: Request) -> Response:
+        if request.path() == "/":
+            return JSONResponse({"name": self.name})
+        return Response(404)
+```
+
+Everything around `on_request` is the library's: reading requests off the
+connection, framing each response in its request's version and stream,
+keeping the connection open while it is reusable, and stopping when the server
+closes. A handler is shared between every connection, so in Rust it takes
+`&self` and must be `Send + Sync + 'static`. In Python each method may be a
+coroutine or an ordinary function; a coroutine runs on the event loop
+`serve` was awaited from.
+
+A handler that fails answers with a bare `500` and never sends the error to
+the peer: in Rust, a function handler may return `Result<Response, E>`; in
+Python, a handler may raise (the traceback goes to stderr).
+
+### Requests
+
+| | Rust | Python |
+|---|---|---|
+| Method, target, version | `request.method`, `request.target`, `request.version` | the same attributes |
+| Fields | `request.headers.get("accept")` | `request.headers.get("accept")`, `request.headers["accept"]` |
+| Path and query | `request.path()`, `request.query()` | the same |
+| Query parameters | `request.params()`, `request.param("q")` | the same |
+| Cookies | `request.cookies().get("session")` | the same |
+| Body | `request.bytes().await?`, `request.text().await?` (on a `mut` request) | `await request.bytes()`, `await request.text()`, `await request.json()` |
+| Peer | `request.client`, `request.security` | the same |
+
+`path()` is not percent-decoded, since `%2F` and `/` mean different things in
+a path; `params()` decodes the query as a form (`+` is a space).
+
+### Responses
+
+| Type | Content-Type | Rust | Python |
+|---|---|---|---|
+| `Response` | none | `Response::new(204)` | `Response(204)` |
+| `PlainTextResponse` | `text/plain; charset=utf-8` | `PlainTextResponse::new("hi")` | `PlainTextResponse("hi")` |
+| `HTMLResponse` | `text/html; charset=utf-8` | `HTMLResponse::new("<p>hi</p>")` | `HTMLResponse("<p>hi</p>")` |
+| `MarkdownResponse` | `text/markdown; charset=utf-8` | `MarkdownResponse::new("# hi")` | `MarkdownResponse("# hi")` |
+| `JSONResponse` | `application/json` | `JSONResponse::new(json_text)` | `JSONResponse(obj)` |
+| `FileResponse` | from the extension | `FileResponse::new("index.html")` | `FileResponse("index.html")` |
+| `RedirectResponse` | none; `307` | `RedirectResponse::new("/new")` | `RedirectResponse("/new")` |
+
+Every one is an ordinary `Response` and can be adjusted further. `with_header`
+appends; to replace a field such as `Content-Type`, use `headers.set`:
+
+```rust
+PlainTextResponse::new("gone").with_status_code(410).with_header("cache-control", "no-store")
+```
+
+```python
+PlainTextResponse("gone", status_code=410, headers={"cache-control": "no-store"})
+```
+
+`response.set_cookie(&cookie)` adds a `Set-Cookie` field and
+`response.delete_cookie(cookie)` one that removes the cookie. A body is not
+compressed unless asked: `with_compression(Compression::Auto)` codes it in the
+best coding the request's `Accept-Encoding` allows.
+
+Rust's `JSONResponse::new` takes text that is already JSON, so that the crate
+does not depend on a serializer; serialize with whichever one the program
+uses. Python's takes the object.
+
+### Files and streamed bodies
+
+A body that is a file (`Body::File`, `FileResponse`, a `pathlib.Path` in
+Python) or a stream (`Body::Stream`, `BodyStream` in Python) is never read
+whole into memory. It is read a piece of at most `stream_chunk_size` octets
+(64 KiB) at a time while the response is sent, and the peer's flow control
+paces the reads, so serving a 10 GiB file costs about as much memory as
+serving a 100 KiB one.
+
+How the body is framed follows from what is known about it:
+
+| Length | HTTP/1.1 | HTTP/1.0 peer | HTTP/2, HTTP/3 |
+|---|---|---|---|
+| Known (a file, or a stream given a length) | `Content-Length` | `Content-Length` | `content-length`, DATA frames |
+| Unknown | `Transfer-Encoding: chunked` | closing the connection ends the body | DATA frames, the end of the stream ends the body |
+| Coded (`with_compression`) | chunked | closing the connection | DATA frames |
+
+A stream that fails, or ends before its declared length, never reaches the
+peer as a complete message: an HTTP/1.1 connection is closed partway through
+the body, and an HTTP/2 or HTTP/3 stream is reset with `INTERNAL_ERROR` while
+the connection and its other streams carry on. (A close-delimited body to an
+HTTP/1.0 peer cannot say that it was cut short; nothing in HTTP/1.0 can.)
+
+A body produced over time — Server-Sent Events, a long report — is sent from
+a channel. Each piece goes out as soon as it is produced: whenever the
+producer has nothing ready, whatever is buffered (and, if the body is coded,
+whatever the encoder holds) is flushed to the peer.
+
+```rust
+use soyokaze::{Body, BodyStream, Request, Response};
+
+async fn events(_request: Request) -> Response {
+    let (sender, stream) = BodyStream::channel(4, None);
+
+    tokio::spawn(async move {
+        for n in 0.. {
+            // Err once the peer has gone away: stop producing.
+            if sender.send(format!("data: {n}\n\n")).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+
+    Response::new(200).with_header("content-type", "text/event-stream").with_body(Body::Stream(stream))
+}
+```
+
+```python
+async def events(request):
+    async def produce():
+        n = 0
+        while True:
+            yield f"data: {n}\n\n".encode()
+            n += 1
+            await asyncio.sleep(1)
+
+    return Response(200, headers={"content-type": "text/event-stream"}, body=BodyStream(produce()))
+```
+
+`BodyStream::new(reader, length)` reads anything that implements
+`tokio::io::AsyncRead`; Python's `BodyStream` also takes an iterable of
+`bytes` or a binary file object. In C, `soyokaze_message_set_body_channel`
+returns a sender that a thread of the caller's feeds with
+`soyokaze_body_sender_send`. `BodySender::abort` (`soyokaze_body_sender_abort`)
+cuts the body off so the peer sees it incomplete; dropping every sender ends
+it normally.
+
+`Limits::send_timeout` (30 minutes by default) bounds the whole of one
+response, streamed body included. Set it to zero on a server whose streams
+are meant to stay open longer.
+
+A connection answers its requests one at a time, so while a long streamed
+response is going out, other requests on the same HTTP/2 or HTTP/3 connection
+wait for it, and an HTTP/2 connection answers the peer's PINGs only between
+pieces. Browsers put every request to an origin on one HTTP/2 connection, so
+serve endless streams (Server-Sent Events) from an origin or port of their
+own, or over HTTP/1.1, until this is lifted (see `.docs/open-issues.md`).
+
+### Serving files
+
+`FileResponse::new(path)` sends a file as it is. `FileResponse::serve(&request,
+path)` (`await FileResponse.serve(request, path)` in Python,
+`soyokaze_file_response_serve` in C) answers the way a static file server
+does:
+
+- `Content-Length`, `Last-Modified`, a strong `ETag` (made of the file's
+  length and modification time) and `Accept-Ranges: bytes` on every answer.
+- `If-None-Match` / `If-Modified-Since` give `304 Not Modified`, and
+  `If-Match` / `If-Unmodified-Since` give `412 Precondition Failed`, evaluated
+  in the order RFC 9110 §13.2.2 gives.
+- One byte range in `Range` gives `206 Partial Content` with `Content-Range`,
+  or `416 Range Not Satisfiable` when it starts past the end; `If-Range`
+  falls back to the whole file once the file has changed. A request for
+  several ranges is answered with the whole file, which RFC 9110 §14.2 allows
+  and which keeps many tiny ranges from costing more than the file.
+- `404` for a missing path or a directory, `403` for one that may not be
+  read, `405` with `Allow: GET, HEAD` for any other method.
+
+`serve` does not decide which paths may be served: join the request path onto
+a directory yourself, after refusing `..` segments and anything else your
+application must not expose.
+
+### Concurrency
+
+Over HTTP/2 and HTTP/3 every request on a connection is answered on a task of
+its own: a slow handler, or a long streamed response such as Server-Sent
+Events, holds up only its own stream. A WebSocket over HTTP/2 or HTTP/3
+tunnels only its own stream, and the connection keeps serving the others.
+HTTP/1.1 carries one exchange at a time, so its requests are answered in turn.
+
+### Driving a connection yourself
+
+`Handler::on_connection(self: Arc<Self>, connection)` is the loop described
+above, and can be overridden in Rust to drive an `AnyConnection` directly with
+`receive()` and `send()`, which carry the low-level `Message`. An override
+must copy each request's `stream_id` onto its response, skip `Error::Stream`
+(one stream failed; the connection carries on), and stop when `reusable()`
+turns false; `connection.share()` hands out another handle to answer from
+another task on HTTP/2 and HTTP/3. Most handlers never need this.
 
 ### Request bodies
 
+A request is handed to the handler as soon as its field section has arrived.
+A small body that arrived with it is already in memory; a larger one arrives
+while the handler reads it, and the client is held back by flow control while
+the handler does not. `request.bytes().await?` reads it in (the request must
+be `mut`); `Message::next_body_piece` or `BodyStream::into_incoming` reads it
+a piece at a time, and Python's `async for piece in request.body` does the
+same. A body that the handler never reads is discarded, and over HTTP/2 the
+client is asked to stop sending it once the response is complete.
+
+A body that breaks a limit while it streams — longer than
+`max_message_body_size`, say — is an error when it is read, and the
+connection is closed (HTTP/1.1) or the stream reset (HTTP/2, HTTP/3). Answer
+`413` when reading fails with `Error::Limit` if the client should be told
+why; a small body that breaks a limit is still refused with `413` before the
+handler sees it.
+
 A server never decodes a request body on its own. A request arrives with its
-`Content-Encoding` intact; call `Message::decompress(limit)` in the handler
-when the decoded body is wanted, with a limit that suits the endpoint. (A
+`Content-Encoding` intact; decode it in the handler when the decoded body is
+wanted, with a limit that suits the endpoint (`Compression::decode`, or
+`Message::decompress(limit)` on the low-level message). (A
 client, by contrast, decodes responses automatically.) See
 [Security](security.md#what-your-code-still-has-to-decide).
 
@@ -182,17 +378,17 @@ accept.
 accepting, abandons handshakes still under way, and signals every connection to
 finish:
 
-- The default handler answers the request in progress (over HTTP/1.x with
-  `Connection: close`) and closes. An idle keep-alive connection is closed at
-  once; an HTTP/2 connection is sent `GOAWAY`.
-- A handler of your own sees the signal through `Shutdown::current()`.
+- The request in progress is answered (over HTTP/1.x with
+  `Connection: close`) and the connection closes. An idle keep-alive
+  connection is closed at once; an HTTP/2 connection is sent `GOAWAY`.
+- An `on_connection` override sees the signal through `Shutdown::current()`.
   `Shutdown::receive(&mut shutdown, &mut connection)` receives the next request
   unless the server is closing, and `Shutdown::conclude` marks a response as
-  the last one. A handler that ignores the signal keeps its connection until it
+  the last one. One that ignores the signal keeps its connection until it
   returns.
 - `timeout` bounds the wait, in seconds; handlers still running when it passes
   are aborted. `None` waits for as long as it takes, which with a handler that
-  ignores the signal lasts as long as peers keep their connections, so pass a
+  never returns lasts as long as peers keep their connections, so pass a
   timeout unless every handler is known to finish.
 
 Dropping a `ServerHandle` or `Cluster` without calling `close` leaves the server

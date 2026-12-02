@@ -22,7 +22,7 @@
 //! A loopback run has no propagation delay, no loss and no reordering, so
 //! these latencies are a floor rather than a forecast, and this benchmark is
 //! bound by syscalls and the runtime rather than by anything a codec does — so
-//! a per-request improvement measured in `--bench protocol` or
+//! a per-request improvement measured in `--bench versions` or
 //! `--bench allocations` is not expected to move these numbers. What they are
 //! good for is comparison: between versions, between transports, between one
 //! shape of load and another, and between one revision of the library and the
@@ -38,7 +38,7 @@ mod support;
 
 use std::time::Duration;
 
-use soyokaze::models::Version;
+use soyokaze::types::Version;
 
 use support::load::{Driver, Pacing, Reuse, Workload};
 use support::{Figure, Filter, Group};

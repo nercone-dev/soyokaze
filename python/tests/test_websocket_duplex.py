@@ -13,7 +13,7 @@ from typing import Awaitable, Callable, List, Tuple
 import pytest
 
 import soyokaze
-from soyokaze import Client, Message, Port, Server, Version
+from soyokaze import Client, Handler, Message, Port, Request, Response, Server, Version
 from soyokaze.api.server import ServerHandle
 from soyokaze.websocket import CloseCode, Frame, Handshake, Opcode, Upgrade, WebSocketConnection
 
@@ -28,14 +28,25 @@ async def echo(socket: WebSocketConnection) -> None:
             return
         await socket.send_message(opcode, payload)
 
-async def nothing(request: Message) -> Message:
-    """Answers any plain request with an empty body; these tests only upgrade."""
-    return Message.text("")
+class Upgrading(Handler):
+    """Accepts every upgrade and runs it with ``run``; these tests only upgrade."""
+
+    def __init__(self, run: Callable[[WebSocketConnection], Awaitable[None]]) -> None:
+        self.run: Callable[[WebSocketConnection], Awaitable[None]] = run
+
+    async def on_request(self, request: Request) -> Response:
+        return Response(404)
+
+    def accept_websocket(self, request: Request) -> bool:
+        return True
+
+    async def on_websocket(self, websocket: WebSocketConnection, request: Request) -> None:
+        await self.run(websocket)
 
 async def serve(on_websocket: Callable[[WebSocketConnection], Awaitable[None]] = echo) -> Tuple[Server, ServerHandle, str]:
     """A server on a kernel-chosen port, and the WebSocket URL to reach it by."""
     server = Server()
-    handle = await server.serve(nothing, [Port.TCP(0)], on_websocket=on_websocket)
+    handle = await server.serve(Upgrading(on_websocket), [Port.TCP(0)])
     return server, handle, f"ws://127.0.0.1:{handle.port}/chat"
 
 async def test_a_send_goes_out_while_another_task_waits_to_receive():

@@ -9,7 +9,8 @@ better number.
 import itertools
 import threading
 
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from types import TracebackType
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Type
 
 from ..ffi import library
 from ..runtime import Handle
@@ -20,6 +21,10 @@ class Retained:
     ``count`` is a ``soyokaze_callback_count_t`` reference, taken once the
     server has started; ``None`` until then, and for a server that never
     started, which never called anything.
+
+    ``kept`` is typed ``Any`` inside: it holds ``CFUNCTYPE`` callback
+    objects, whose classes ctypes makes at run time, and the runtime they are
+    called on.
     """
 
     def __init__(self, kept: Tuple[Any, ...]) -> None:
@@ -146,43 +151,43 @@ class Cluster:
         self.callbacks: Tuple[Any, ...] = callbacks
         self.token: Optional[int] = token
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> "Cluster":
         return self
 
-    async def __aexit__(self, kind, value, traceback):
+    async def __aexit__(self, kind: Optional[Type[BaseException]], value: Optional[BaseException], traceback: Optional[TracebackType]) -> bool:
         await self.close()
         return False
 
     @classmethod
-    def cores(cls):
+    def cores(cls) -> int:
         """How many threads the machine can run at once, or 1 if that cannot be found."""
         return library.soyokaze_cores()
 
     @property
-    def port(self):
+    def port(self) -> int:
         """The port the first listener actually bound."""
         return library.soyokaze_cluster_port(self.handle)
 
-    def ports(self):
+    def ports(self) -> List[int]:
         """The port of every bound address."""
         count = library.soyokaze_cluster_address_count(self.handle)
         return [library.soyokaze_cluster_port_at(self.handle, index) for index in range(count)]
 
-    def address(self):
+    def address(self) -> Optional[str]:
         """The address the first listener bound, or ``None``."""
         addresses = self.addresses()
         return addresses[0] if addresses else None
 
-    def addresses(self):
+    def addresses(self) -> List[str]:
         """Every address the cluster bound, as text."""
         count = library.soyokaze_cluster_address_count(self.handle)
         return [library.soyokaze_cluster_address_at(self.handle, index).take().decode() for index in range(count)]
 
-    def workers(self):
+    def workers(self) -> int:
         """How many worker threads are running."""
         return library.soyokaze_cluster_workers(self.handle)
 
-    async def close(self, timeout=None):
+    async def close(self, timeout: Optional[float] = None) -> None:
         """Stops every worker and waits for the threads to finish.
 
         The wait is made on a worker thread, so the event loop keeps running
@@ -193,14 +198,30 @@ class Cluster:
 
         handle, self.handle = self.handle, None
         token, self.token = self.token, None
-        timeout = -1.0 if timeout is None else timeout
+        await Handle.offload(lambda: Cluster.stop(handle, token, timeout))
 
-        def close() -> None:
-            # As ServerHandle.close: the callbacks go only once the close has
-            # wholly returned.
-            try:
-                library.soyokaze_cluster_close(handle, timeout)
-            finally:
-                Callbacks.retire(token)
+    @classmethod
+    def stop(cls, handle: int, token: Optional[int], timeout: Optional[float]) -> None:
+        """Closes ``handle`` on the calling thread, then gives up its callbacks.
 
-        await Handle.offload(close)
+        As :meth:`ServerHandle.stop <soyokaze.api.server.ServerHandle.stop>`:
+        blocks, so it is made on a worker thread, and the callbacks go only
+        once the close has wholly returned.
+        """
+        try:
+            library.soyokaze_cluster_close(handle, -1.0 if timeout is None else timeout)
+        finally:
+            Callbacks.retire(token)
+
+    def discard(self) -> None:
+        """Closes a cluster that nobody received, on the calling thread.
+
+        The counterpart of :meth:`ServerHandle.discard
+        <soyokaze.api.server.ServerHandle.discard>`, for :meth:`Server.run`.
+        """
+        if not self.handle:
+            return
+
+        handle, self.handle = self.handle, None
+        token, self.token = self.token, None
+        Cluster.stop(handle, token, None)

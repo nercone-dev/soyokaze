@@ -12,7 +12,7 @@
 //! version [`ClientConfig::versions`] pinned or HTTP/1.1.
 //!
 //! A client keeps a [`CookieJar`] and an [`HSTSStore`] unless told not to, and
-//! both are consulted by [`Client::fetch`] and updated from what comes back.
+//! both are consulted by [`Client::send`] and updated from what comes back.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,15 +28,15 @@ use crate::api::common::VERSIONS;
 use crate::cookies::CookieJar;
 use crate::hsts::HSTSStore;
 use crate::helpers::text::Text;
-use crate::models::{ALPN, Body, ConnectionID, Headers, Limits, Message, Method, Port, TransportKind, URL, Version};
+use crate::types::{ALPN, Body, ConnectionID, Limits, Message, Method, Port, Request, Response, TransportKind, URL, Version};
 use crate::tls::Security;
-use crate::protocol::base::{AnyConnection, Connection, Transport};
-use crate::protocol::common::Error;
-use crate::protocol::h1::H1Connection;
-use crate::protocol::h2::H2Connection;
-use crate::protocol::h3::{H3Connection, H3Session};
-use crate::protocol::handler::QUICApplication;
-use crate::protocol::quic;
+use crate::versions::connection::{AnyConnection, Connection, Transport};
+use crate::versions::common::Error;
+use crate::versions::h1::H1Connection;
+use crate::versions::h2::H2Connection;
+use crate::versions::h3::{H3Connection, H3Session};
+use crate::versions::negotiation::ALPNCheckedApplication;
+use crate::versions::quic;
 use crate::helpers::sync;
 
 /// How a [`Client`] is configured.
@@ -57,7 +57,7 @@ pub struct ClientConfig {
 
     /// Whether [`Client::connect`] wraps a stream transport in TLS.
     ///
-    /// This does not affect [`Client::open`] and [`Client::fetch`], which
+    /// This does not affect [`Client::open`] and [`Client::send`], which
     /// decide from the URL's scheme.
     pub secure: bool,
 
@@ -168,7 +168,7 @@ impl Default for ClientLimits {
 ///
 /// Holds the configuration a connection is made with, and the cookie and HSTS
 /// state that outlives one request. It does not pool connections: each
-/// [`Client::fetch`] dials, exchanges, and closes. Use [`Client::connect`] or
+/// [`Client::send`] dials, exchanges, and closes. Use [`Client::connect`] or
 /// [`Client::open`] to hold a connection open yourself.
 pub struct Client {
     /// How this client is configured.
@@ -595,10 +595,10 @@ impl Client {
                     ip: literal,
                 });
 
-                let session = H3Session::new(crate::models::Role::UserAgent, id, self.config.limits.message);
+                let session = H3Session::new(crate::types::Role::UserAgent, id, self.config.limits.message);
                 let (connection, worker) = H3Connection::pair(session);
                 let connection = connection.with_request_finalizer(self.request_finalizer(authority));
-                let application = QUICApplication::new(versions.to_vec(), version, worker);
+                let application = ALPNCheckedApplication::new(versions.to_vec(), version, worker);
 
                 let guard = quic::QUICDialer::connect(server_name, udp, &config, hook, application).await?;
                 Ok(AnyConnection::H3(connection.with_guard(std::sync::Arc::new(guard))))
@@ -649,7 +649,7 @@ impl Client {
     /// Returns [`Error::Version`] for [`Version::V3_0`], which cannot run over
     /// a stream transport.
     pub async fn assemble(&self, version: Version, transport: Box<dyn Transport>, id: ConnectionID, authority: &str) -> Result<AnyConnection, Error> {
-        let role = crate::models::Role::UserAgent;
+        let role = crate::types::Role::UserAgent;
         let finalizer = self.request_finalizer(authority);
 
         match version {
@@ -672,59 +672,24 @@ impl Client {
     /// [`ClientConfig::max_informational_responses`] of them, and the whole
     /// exchange is held to [`ClientConfig::request_timeout`].
     ///
-    /// When the request names its [`Message::stream_id`], only what arrives
-    /// for that stream is taken as its answer: a response or a stream error
-    /// for another stream is read past, counted like an informational
-    /// response, and dropped — so do not mix this with other requests in
-    /// flight on the same connection whose answers are still wanted. A request
-    /// that leaves the stream to the connection is given one first, through
-    /// [`AnyConnection::open`], wherever the version lets a stream be opened
-    /// ahead of sending (HTTP/3); otherwise (HTTP/1.x, which has no streams,
-    /// and HTTP/2 for now) it takes the first final response that comes.
+    /// Over HTTP/2 and HTTP/3 the request goes out on a stream of its own and
+    /// only that stream's response answers it, so several requests can be in
+    /// flight on one connection — from as many tasks, each with a handle from
+    /// [`AnyConnection::share`]. HTTP/1.x carries one exchange at a time.
+    /// See [`AnyConnection::request`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::Limit`] when the server sends more interim responses
     /// than allowed, [`Error::Timeout`] when the exchange runs past
     /// [`ClientConfig::request_timeout`], and otherwise any [`Error`] the
-    /// connection raises. After any error the exchange is left unfinished,
+    /// connection raises. After any error on HTTP/1.x the exchange is left unfinished,
     /// and what the connection reads next may belong to it; close the
     /// connection rather than send another request over it.
     pub async fn request(&self, connection: &mut AnyConnection, request: Message) -> Result<Message, Error> {
         let allowed = self.config.max_informational_responses;
 
-        sync::Timeout::within(self.config.request_timeout, async move {
-            let mut request = request;
-            if request.stream_id.is_none() {
-                request.stream_id = connection.open().await?;
-            }
-            let stream = request.stream_id;
-
-            connection.send(request).await?;
-
-            let mut interim: u32 = 0;
-
-            loop {
-                let received = match connection.receive().await {
-                    Ok(response) => Some(response),
-                    Err(Error::Stream { id, .. }) if stream.is_some_and(|ours| ours != id) => None,
-                    Err(error) => return Err(error),
-                };
-
-                let ours = received.filter(|response| stream.is_none() || response.stream_id.is_none() || response.stream_id == stream);
-
-                if let Some(response) = ours
-                    && !response.is_informational()
-                {
-                    return Ok(response);
-                }
-
-                interim += 1;
-                if interim > allowed {
-                    return Err(Error::Limit(format!("the server sent more than {allowed} interim responses without a final one")));
-                }
-            }
-        })
+        sync::Timeout::within(self.config.request_timeout, connection.request(request, allowed))
         .await?
     }
 
@@ -748,7 +713,7 @@ impl Client {
         let authority = url.authority();
 
         sync::Timeout::within(self.config.limits.connection_timeout, async move {
-            if !url.secure() {
+            if !url.is_secure() {
                 let transport = self.dial_tcp(&url.host, url.port).await?;
                 return self.assemble(self.prior_version()?, Box::new(transport), id, &authority).await;
             }
@@ -770,7 +735,7 @@ impl Client {
     pub fn apply_hsts(&self, url: &mut URL, now: Instant) {
         if let Some(store) = &self.store
             && matches!(url.scheme.as_str(), "http" | "ws")
-            && store.secure(&url.host, now)
+            && store.is_known_host(&url.host, now)
         {
             url.scheme = if url.scheme == "http" { "https".to_owned() } else { "wss".to_owned() };
             if url.port == 80 {
@@ -779,101 +744,139 @@ impl Client {
         }
     }
 
-    /// Makes one request and returns the response.
+    /// Sends one request and returns the response.
     ///
-    /// Dials, exchanges, and closes the connection. HSTS is applied to the URL
-    /// first; `Cookie` is filled in unless the caller set it, and `Host` by the
-    /// connection's own [`Client::request_finalizer`]; and any `Set-Cookie` and
-    /// `Strict-Transport-Security` on the response are taken into the client's
-    /// state.
+    /// `request.target` is the absolute URL to fetch (`https://example.com/a?b`);
+    /// it is sent on as the path and query the connection needs, and the
+    /// request is framed in whichever version the connection negotiates.
+    /// HSTS is applied to the URL first; `Cookie` is filled in from the jar
+    /// unless the request carries one, and `Host` by the connection's own
+    /// [`Client::request_finalizer`]; and any `Set-Cookie` and
+    /// `Strict-Transport-Security` on the response are taken into the
+    /// client's state. One connection is opened for the request and closed
+    /// after it.
     ///
     /// Redirects are not followed — the response is returned as it came.
     ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), soyokaze::Error> {
+    /// use soyokaze::{Client, Method, Request};
+    ///
+    /// let client = Client::default();
+    /// let request = Request::new(Method::POST, "https://example.com/items").with_header("content-type", "application/json").with_body(r#"{"name":"soyokaze"}"#);
+    /// let mut response = client.send(request).await?;
+    ///
+    /// let text = response.text().await?;
+    /// println!("{} {text}", response.status_code);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the URL will not parse, and otherwise
-    /// as [`Client::open`] and [`Client::request`].
-    pub async fn fetch(&self, method: Method, url: &str, headers: Option<Headers>, body: Option<Body>) -> Result<Message, Error> {
+    /// Returns [`Error::Protocol`] when the target is not an absolute URL
+    /// this client can dial, and otherwise as [`Client::open`] and
+    /// [`Client::request`].
+    pub async fn send(&self, request: Request) -> Result<Response, Error> {
         let now = Instant::now();
-        let mut url = URL::parse(url)?;
+        let mut url = URL::parse(&request.target)?;
         self.apply_hsts(&mut url, now);
 
         let mut connection = self.open(&url).await?;
 
-        let mut fields = headers.unwrap_or_default();
+        let mut request = request;
         if let Some(jar) = &self.jar
-            && !fields.contains("cookie")
+            && !request.headers.contains("cookie")
             && let Some(cookie) = jar.cookie(&url, now)
         {
-            fields.append("cookie", cookie);
+            request.headers.append("cookie", cookie);
         }
 
-        let mut request = Message::request(method, url.target.clone(), connection.version());
-        request.security.secure = url.secure();
-        request.headers = Some(fields);
-        request.body = body;
+        let mut message = Message::from(request);
+        message.target = Some(Text::from(url.target.as_str()));
+        message.version = connection.version();
+        message.security.secure = url.is_secure();
 
-        let response = self.request(&mut connection, request).await?;
+        let response = self.request(&mut connection, message).await;
         connection.close().await;
+        let response = response?;
 
-        if let (Some(jar), Some(headers)) = (&self.jar, response.headers.as_ref()) {
-            let set: Vec<&str> = headers.get_all("set-cookie").collect();
+        if let Some(jar) = &self.jar {
+            let set: Vec<&str> = response.headers.get_all("set-cookie").collect();
             if !set.is_empty() {
                 jar.learn(&url, &set, now);
             }
         }
-        if let (Some(store), Some(headers)) = (&self.store, response.headers.as_ref())
-            && let Some(policy) = headers.get("strict-transport-security")
+        if let Some(store) = &self.store
+            && let Some(policy) = response.headers.get("strict-transport-security")
         {
-            store.learn(&url.host, policy, url.secure(), now);
+            store.learn(&url.host, policy, url.is_secure(), now);
         }
 
-        Ok(response)
+        Response::try_from(response)
     }
 
-    /// A `GET`; see [`Client::fetch`].
+    /// A `GET` of `url`; see [`Client::send`].
     ///
     /// # Errors
     ///
-    /// As [`Client::fetch`].
-    pub async fn get(&self, url: &str) -> Result<Message, Error> {
-        self.fetch(Method::GET, url, None, None).await
+    /// As [`Client::send`].
+    pub async fn get(&self, url: &str) -> Result<Response, Error> {
+        self.send(Request::new(Method::GET, url)).await
     }
 
-    /// A `HEAD`; see [`Client::fetch`].
+    /// A `HEAD` of `url`; see [`Client::send`].
     ///
     /// # Errors
     ///
-    /// As [`Client::fetch`].
-    pub async fn head(&self, url: &str) -> Result<Message, Error> {
-        self.fetch(Method::HEAD, url, None, None).await
+    /// As [`Client::send`].
+    pub async fn head(&self, url: &str) -> Result<Response, Error> {
+        self.send(Request::new(Method::HEAD, url)).await
     }
 
-    /// A `POST`; see [`Client::fetch`].
+    /// A `POST` of `body` to `url`; see [`Client::send`].
     ///
     /// # Errors
     ///
-    /// As [`Client::fetch`].
-    pub async fn post(&self, url: &str, body: Body) -> Result<Message, Error> {
-        self.fetch(Method::POST, url, None, Some(body)).await
+    /// As [`Client::send`].
+    pub async fn post(&self, url: &str, body: impl Into<Body>) -> Result<Response, Error> {
+        self.send(Request::new(Method::POST, url).with_body(body)).await
     }
 
-    /// A `PUT`; see [`Client::fetch`].
+    /// A `PUT` of `body` to `url`; see [`Client::send`].
     ///
     /// # Errors
     ///
-    /// As [`Client::fetch`].
-    pub async fn put(&self, url: &str, body: Body) -> Result<Message, Error> {
-        self.fetch(Method::PUT, url, None, Some(body)).await
+    /// As [`Client::send`].
+    pub async fn put(&self, url: &str, body: impl Into<Body>) -> Result<Response, Error> {
+        self.send(Request::new(Method::PUT, url).with_body(body)).await
     }
 
-    /// A `DELETE`; see [`Client::fetch`].
+    /// A `PATCH` of `body` to `url`; see [`Client::send`].
     ///
     /// # Errors
     ///
-    /// As [`Client::fetch`].
-    pub async fn delete(&self, url: &str) -> Result<Message, Error> {
-        self.fetch(Method::DELETE, url, None, None).await
+    /// As [`Client::send`].
+    pub async fn patch(&self, url: &str, body: impl Into<Body>) -> Result<Response, Error> {
+        self.send(Request::new(Method::PATCH, url).with_body(body)).await
+    }
+
+    /// A `DELETE` of `url`; see [`Client::send`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::send`].
+    pub async fn delete(&self, url: &str) -> Result<Response, Error> {
+        self.send(Request::new(Method::DELETE, url)).await
+    }
+
+    /// An `OPTIONS` of `url`; see [`Client::send`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::send`].
+    pub async fn options(&self, url: &str) -> Result<Response, Error> {
+        self.send(Request::new(Method::OPTIONS, url)).await
     }
 
     /// Opens a WebSocket connection.

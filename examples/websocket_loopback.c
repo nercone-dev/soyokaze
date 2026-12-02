@@ -20,15 +20,21 @@
 #define WS_TEXT 0x1
 #define WS_NORMAL 1000
 
-/* Answers every request that was not a WebSocket upgrade.
+/* Answers every request that was not an accepted WebSocket upgrade.
  *
- * The request callback is a function rather than an option, so a server that
- * only wants WebSockets still names one. */
+ * The request callback is required, so a server that only wants WebSockets
+ * still names one. */
 static soyokaze_message_t *decline(void *context, soyokaze_message_t *request) {
-    soyokaze_version_t version = soyokaze_message_version(request);
     soyokaze_message_free(request);
 
-    return soyokaze_response_with_body(426, version, LIT("this port speaks WebSocket"));
+    return soyokaze_response_new(404, LIT("this port speaks WebSocket"));
+}
+
+/* Accepts an upgrade to /echo and nothing else. The request is borrowed. */
+static bool accept_echo(void *context, const soyokaze_message_t *request) {
+    soyokaze_slice_t target = soyokaze_message_target(request);
+
+    return target.len == 5 && memcmp(target.data, "/echo", 5) == 0;
 }
 
 /* Sends every message back the way it came, until the socket ends.
@@ -36,7 +42,9 @@ static soyokaze_message_t *decline(void *context, soyokaze_message_t *request) {
  * The callback takes the socket over and runs on its own blocking thread, so
  * it drives the socket to completion and frees it. These calls take no
  * runtime — the socket carries its own. */
-static void echo(void *context, soyokaze_websocket_t *socket) {
+static void echo(void *context, soyokaze_websocket_t *socket, soyokaze_message_t *request) {
+    soyokaze_message_free(request);
+
     for (;;) {
         uint8_t opcode = 0;
         soyokaze_buffer_t payload = {NULL, 0, 0};
@@ -79,7 +87,9 @@ int main(void) {
     soyokaze_server_handle_t *handle = NULL;
     soyokaze_error_t *error = NULL;
 
-    if (soyokaze_server_serve(runtime, server, decline, echo, NULL, &port, 1, &handle, &error) != SOYOKAZE_OK) {
+    soyokaze_handler_t handler = {NULL, decline, accept_echo, echo};
+
+    if (soyokaze_server_serve(runtime, server, &handler, &port, 1, &handle, &error) != SOYOKAZE_OK) {
         return fail("serve", error);
     }
 

@@ -32,7 +32,7 @@ use soyokaze::api::gate::Gate;
 use soyokaze::cookies::CookieJar;
 use soyokaze::helpers::sync::Lock;
 use soyokaze::hsts::HSTSStore;
-use soyokaze::models::URL;
+use soyokaze::types::URL;
 use soyokaze::{Cluster, DateCache};
 
 use support::{Contention, Figure, Group};
@@ -157,8 +157,8 @@ fn client_state() {
     let store = HSTSStore::new();
     store.learn("www.example.com", "max-age=31536000; includeSubDomains", true, Instant::now());
 
-    group.contention("secure (an exact match)", || black_box(&store).secure("www.example.com", Instant::now()));
-    group.contention("secure (a host never seen)", || black_box(&store).secure("other.example", Instant::now()));
+    group.contention("secure (an exact match)", || black_box(&store).is_known_host("www.example.com", Instant::now()));
+    group.contention("secure (a host never seen)", || black_box(&store).is_known_host("other.example", Instant::now()));
 
     let filling = HSTSStore::new();
     let next = AtomicU64::new(0);

@@ -67,19 +67,37 @@ stops whatever is still running on it, so close servers first.
 
 ## Servers
 
-`soyokaze_server_serve(runtime, server, on_request, on_websocket, context,
-ports, count, &handle, &error)` binds the ports and returns once they are bound.
+A handler is a `soyokaze_handler_t`, the C form of the Rust `Handler` trait:
 
-- `on_request(context, request)` takes ownership of the request (free it, or
-  return it as the response) and returns the response, which the library takes
-  over. Returning NULL answers with a bare `500`. The response does not need a
-  stream id: the library copies the request's. It runs on a runtime thread and
-  may block.
-- `on_websocket(context, socket)`, when not NULL, receives every accepted
-  WebSocket; drive it and free it with `soyokaze_websocket_free`. It runs on a
-  thread of its own. When it is NULL, upgrade requests reach `on_request` like
-  any other request.
+```c
+soyokaze_handler_t handler = {context, on_request, accept_websocket, on_websocket};
+soyokaze_server_serve(runtime, server, &handler, ports, count, &handle, &error);
+```
+
+`soyokaze_server_serve` copies the struct, binds the ports and returns once
+they are bound.
+
+- `on_request(context, request)` is required. It takes ownership of the
+  request (free it, or return it as the response) and returns the response,
+  which the library takes over. Returning NULL answers with a bare `500`. The
+  library frames the response in the request's version and stream. It runs on
+  a blocking thread and may block.
+- `accept_websocket(context, request)` decides whether to accept a WebSocket
+  upgrade; `request` is borrowed for the call. A refused upgrade reaches
+  `on_request` like any other request.
+- `on_websocket(context, socket, request)` runs every accepted WebSocket; drive
+  the socket and free it with `soyokaze_websocket_free`, and free the request
+  with `soyokaze_message_free`. It runs on a thread of its own.
+- With `accept_websocket` or `on_websocket` NULL, no upgrade is accepted.
 - `context` is passed to every callback, from more than one thread.
+- The request `on_request` receives carries no stream id: the library matches
+  the response to its stream itself.
+
+The ready-made responses have one constructor each, taking no version:
+`soyokaze_plain_text_response`, `soyokaze_html_response`,
+`soyokaze_markdown_response`, `soyokaze_json_response`,
+`soyokaze_file_response` and `soyokaze_redirect_response`;
+`soyokaze_response_new(status, body, len)` builds any other.
 
 `soyokaze_server_handle_close(runtime, handle, timeout)` closes the server as
 described in [Server](server.md#shutting-down); a negative `timeout` waits as
@@ -89,6 +107,33 @@ long as it takes. `soyokaze_server_run` is the multi-worker form and returns a
 `soyokaze_server_handle_callbacks` and `soyokaze_cluster_callbacks` count the
 callbacks still running for one server, so you know when the `context` can be
 released after a close.
+
+## Clients
+
+`soyokaze_client_send(runtime, client, request, &response, &error)` sends a
+request message whose target is the absolute URL to fetch, and consumes it;
+`soyokaze_client_get(runtime, client, url, len, &response, &error)` is the
+shorthand for a `GET`.
+
+A message — a response a client receives, or a request a handler is given —
+arrives as soon as its field section has, and a large body follows while it
+is read. `soyokaze_message_next_body_piece(runtime, message, &piece, &ended,
+&error)` takes the next piece, waiting for it, and sets `ended` once there is
+no more, leaving the trailer section on the message;
+`soyokaze_message_materialize` reads the whole body into memory instead.
+
+```c
+for (;;) {
+    soyokaze_buffer_t piece;
+    bool ended = false;
+    if (soyokaze_message_next_body_piece(runtime, response, &piece, &ended, &error) != SOYOKAZE_OK)
+        break;
+    if (ended)
+        break;
+    fwrite(piece.data, 1, piece.len, stdout);
+    soyokaze_buffer_free(piece);
+}
+```
 
 ## Configuration structs
 

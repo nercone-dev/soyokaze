@@ -1,8 +1,8 @@
 use bytes::BytesMut;
 
-use soyokaze::protocol::{h2, h3};
+use soyokaze::versions::{h2, h3};
 use soyokaze::websocket;
-use soyokaze::protocol::quic;
+use soyokaze::versions::quic;
 
 pub fn check(data: &[u8]) {
     http2(data);

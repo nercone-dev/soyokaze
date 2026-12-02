@@ -3,7 +3,7 @@
 import pytest
 
 import soyokaze
-from soyokaze import Cookie, CookieJar, Message, SameSite, SetCookie, URL
+from soyokaze import Cookie, CookieJar, Message, Response, SameSite, SetCookie, URL
 
 def test_a_cookie_field_parses_into_its_pairs():
     cookie = Cookie.parse('a=1; b="quoted"; malformed; =unnamed; a=repeated')
@@ -27,8 +27,8 @@ def test_a_setcookie_parses_every_attribute():
     assert cookie.max_age == 3600
     assert cookie.domain == ".example.test"
     assert cookie.path == "/a"
-    assert cookie.secure and cookie.httponly
-    assert cookie.samesite == SameSite.LAX
+    assert cookie.secure and cookie.http_only
+    assert cookie.same_site == SameSite.LAX
 
 def test_a_setcookie_without_a_pair_is_refused():
     with pytest.raises(soyokaze.ProtocolError):
@@ -39,19 +39,19 @@ def test_a_setcookie_builds_what_was_set():
     cookie.max_age = 60
     cookie.path = "/"
     cookie.secure = True
-    cookie.samesite = SameSite.STRICT
+    cookie.same_site = SameSite.STRICT
 
     assert cookie.build() == "sid=abc; Max-Age=60; Path=/; Secure; SameSite=Strict"
 
     cookie.max_age = None
     cookie.path = None
     cookie.secure = False
-    cookie.samesite = None
+    cookie.same_site = None
     assert cookie.build() == "sid=abc"
 
 def test_a_setcookie_value_that_could_break_out_is_refused():
     cookie = SetCookie("sid", "a;b")
-    with pytest.raises(soyokaze.ProtocolError):
+    with pytest.raises(soyokaze.InvalidError):
         cookie.build()
 
 def test_a_jar_returns_matching_cookies_and_forgets_deleted_ones():
@@ -74,60 +74,102 @@ def test_a_secure_cookie_stays_off_plaintext():
     assert jar.cookie(URL("http://example.test/")) is None
 
 def test_set_cookie_goes_onto_a_response_and_delete_zeroes_it():
-    response = Message.response(200)
+    response = Response(200)
     response.set_cookie(SetCookie("sid", "abc"))
-    assert response.header("set-cookie") == "sid=abc"
+    assert response.headers.get("set-cookie") == "sid=abc"
 
     response.delete_cookie(SetCookie("sid", "abc"))
-    values = [value for name, value in response.headers if name == "set-cookie"]
-    assert values == ["sid=abc", "sid=; Max-Age=0"]
+    values = response.headers.get_all("set-cookie")
+    assert len(values) == 2, "RFC 6265bis §3: Set-Cookie fields are never folded together"
+    assert values[0] == "sid=abc", "deleting adds a field rather than replacing the one already there"
+
+    # RFC 6265bis §5.6.2: a Max-Age of zero or less expires the cookie at once.
+    deletion = SetCookie.parse(values[1])
+    assert deletion.name == "sid"
+    assert deletion.value == ""
+    assert deletion.max_age is not None and deletion.max_age <= 0
+
+def test_a_deletion_names_the_cookie_it_deletes_by_its_domain_and_path():
+    """RFC 6265bis §5.7: a stored cookie is only replaced by one with the same
+    name, domain and path, so a deletion that dropped them would miss it."""
+    cookie = SetCookie("sid", "abc")
+    cookie.domain = "example.test"
+    cookie.path = "/a"
+    cookie.secure = True
+    cookie.max_age = 3600
+
+    expired = cookie.expired()
+
+    assert (expired.name, expired.domain, expired.path) == ("sid", "example.test", "/a")
+    assert expired.value == ""
+    assert expired.max_age is not None and expired.max_age <= 0
+    # RFC 6265bis §5.7 step 14: a secure cookie may only be overwritten from a
+    # secure origin by a cookie that is itself secure.
+    assert expired.secure
+    assert (cookie.value, cookie.max_age) == ("abc", 3600), "the cookie it was made from is left alone"
+
+def test_a_jar_that_receives_a_deletion_forgets_the_cookie():
+    jar = CookieJar()
+    url = URL("https://example.test/a/b")
+    cookie = SetCookie("sid", "abc")
+    cookie.path = "/a"
+
+    jar.learn(url, [cookie.build()])
+    assert jar.cookie(url) == "sid=abc"
+
+    jar.learn(url, [cookie.expired().build()])
+    assert jar.cookie(url) is None, "RFC 6265bis §5.7: an expired cookie is removed from the store"
+
+def test_a_response_refuses_a_cookie_that_cannot_be_written_and_adds_nothing():
+    response = Response(200)
+    with pytest.raises(soyokaze.InvalidError):
+        response.set_cookie(SetCookie("sid", "a;b"))
+    assert "set-cookie" not in response.headers
 
 # ---------------------------------------------------------------- conformance
 
-def test_a_borrowed_section_keeps_the_message_it_points_into_alive():
-    """A view of a message's fields must not outlive the handle it borrows.
-
-    The view holds no memory of its own — it points into the message — so a
-    message collected while a view of it is still held would leave that view
-    reading freed memory.
-    """
+def test_a_section_read_from_a_message_is_a_copy_that_outlives_it():
+    """``message.headers`` copies the fields out, so it holds no memory of the
+    message's and stays readable after the message is gone."""
     import gc
 
-    def borrowed():
+    def copied():
         message = soyokaze.Message.request(soyokaze.Method.GET, "/", soyokaze.Version.V1_1)
         message.append_header("x-marker", "A" * 40)
         return message.headers
 
-    view = borrowed()
+    view = copied()
     gc.collect()
 
-    # Churn the allocator, so a view that had been left dangling would read
-    # something else back.
+    # Churn the allocator, so a section that pointed into freed memory would
+    # read something else back.
     keep = []
     for _ in range(200):
         other = soyokaze.Headers()
         for index in range(8):
             other.append(f"y-{index}", "Z" * 40)
-        keep.append(other)
+        keep.append(other.build())
+    for handle in keep:
+        handle.release()
 
     assert view.len() == 1
     assert view.get("x-marker") == "A" * 40
 
-def test_a_borrowed_trailer_section_keeps_its_message_too():
+def test_a_trailer_section_read_from_a_message_outlives_it_too():
     import gc
 
-    def borrowed():
+    def copied():
         message = soyokaze.Message.response(200, soyokaze.Version.V1_1)
         message.append_trailer("x-trailer", "kept")
         return message.trailers
 
-    view = borrowed()
+    view = copied()
     gc.collect()
 
+    assert view is not None
     assert view.get("x-trailer") == "kept"
 
-def test_a_section_a_message_owns_is_not_freed_twice():
-    """A borrowed view frees nothing; only the message does."""
+def test_reading_a_messages_section_again_and_again_frees_nothing_of_it():
     message = soyokaze.Message.request(soyokaze.Method.GET, "/", soyokaze.Version.V1_1)
 
     for _ in range(64):
@@ -196,4 +238,4 @@ def test_a_client_store_outlives_nothing_it_points_into():
     gc.collect()
 
     store.learn("example.test", "max-age=31536000", secure=True)
-    assert store.secure("example.test")
+    assert store.is_known_host("example.test")

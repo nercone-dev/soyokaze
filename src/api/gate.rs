@@ -24,6 +24,9 @@ pub struct GateState {
     pub per_ip: std::collections::HashMap<std::net::IpAddr, u32>,
     /// Every time each address connected, within the rate window.
     pub history: std::collections::HashMap<std::net::IpAddr, std::collections::VecDeque<std::time::Instant>>,
+    /// When the history was last swept of addresses that aged out; see
+    /// [`Gate::admit`].
+    pub swept: Option<std::time::Instant>,
 }
 
 /// Admission control for incoming connections.
@@ -54,9 +57,13 @@ pub struct Gate {
     pub window: f64,
 
     /// How many connections are open right now.
-    pub connections: std::sync::atomic::AtomicU32,
+    ///
+    /// Private, like [`Gate::state`], so that only [`Gate::admit`] and a
+    /// dropped [`Permit`] move it: a count changed from outside could wrap or
+    /// drift and lock every connection out.
+    connections: std::sync::atomic::AtomicU32,
     /// The per-address bookkeeping.
-    pub state: std::sync::Mutex<GateState>,
+    state: std::sync::Mutex<GateState>,
 }
 
 impl Gate {
@@ -86,6 +93,7 @@ impl Gate {
             state: std::sync::Mutex::new(GateState {
                 per_ip: std::collections::HashMap::new(),
                 history: std::collections::HashMap::new(),
+                swept: None,
             }),
         })
     }
@@ -93,6 +101,18 @@ impl Gate {
     /// How many connections are open right now.
     pub fn count(&self) -> u32 {
         self.connections.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many connections `ip`, as [`Gate::key`] groups it, holds right
+    /// now. Only addresses counted per address (see [`Gate::per_address`])
+    /// are tallied.
+    pub fn count_for(&self, ip: std::net::IpAddr) -> u32 {
+        Lock::on(&self.state).per_ip.get(&self.key(ip)).copied().unwrap_or(0)
+    }
+
+    /// How many addresses have rate history remembered right now.
+    pub fn remembered(&self) -> usize {
+        Lock::on(&self.state).history.len()
     }
 
     /// The longest rate limit period, and so how far back history is kept.
@@ -137,6 +157,10 @@ impl Gate {
     /// An `ip` of `None` skips the per-address checks; a Unix socket has no
     /// address to limit by. So does a gate with no per-address limit
     /// configured, which then takes no lock and remembers nothing.
+    ///
+    /// Once per rate window, an admission also [`Gate::sweep`]s the history,
+    /// so addresses that stopped connecting are forgotten without anyone
+    /// having to schedule a sweep.
     pub fn admit(self: &Arc<Self>, ip: Option<std::net::IpAddr>, now: std::time::Instant) -> Option<Permit> {
         use std::sync::atomic::Ordering;
 
@@ -159,12 +183,17 @@ impl Gate {
         if let Some(ip) = ip {
             let mut state = Lock::on(&self.state);
 
+            if !self.max_connection_rate.is_empty() && state.swept.is_none_or(|swept| now.saturating_duration_since(swept).as_secs_f64() > self.window()) {
+                Self::prune(&mut state, self.window(), now);
+                state.swept = Some(now);
+            }
+
             let count = state.per_ip.get(&ip).copied().unwrap_or(0);
             let over_ip = self.max_connections_per_ip != 0 && count >= self.max_connections_per_ip;
 
             if over_ip || (!self.max_connection_rate.is_empty() && !self.rate(&mut state, ip, now)) {
                 drop(state);
-                self.connections.fetch_sub(1, Ordering::AcqRel);
+                self.uncount();
                 return None;
             }
 
@@ -181,22 +210,31 @@ impl Gate {
     /// when it is.
     ///
     /// Entries older than the longest window are dropped as they are found.
+    /// A refused attempt is not recorded, and an address seen for the first
+    /// time gets an entry only once it is admitted — otherwise a limit with a
+    /// count of zero, which refuses everyone, would still remember every
+    /// address that tried.
     pub fn rate(&self, state: &mut GateState, ip: std::net::IpAddr, now: std::time::Instant) -> bool {
         let window = self.window();
-        let record = state.history.entry(ip).or_default();
-
-        while record.front().is_some_and(|front| now.duration_since(*front).as_secs_f64() > window) {
-            record.pop_front();
-        }
+        let empty = std::collections::VecDeque::new();
+        let record = match state.history.get_mut(&ip) {
+            Some(record) => {
+                while record.front().is_some_and(|front| now.saturating_duration_since(*front).as_secs_f64() > window) {
+                    record.pop_front();
+                }
+                &*record
+            }
+            None => &empty,
+        };
 
         for &(period, count) in &self.max_connection_rate {
-            let recent = record.iter().filter(|at| now.duration_since(**at).as_secs_f64() <= period).count() as u32;
-            if recent >= count {
+            let recent = record.iter().filter(|at| now.saturating_duration_since(**at).as_secs_f64() <= period).count();
+            if recent >= count as usize {
                 return false;
             }
         }
 
-        record.push_back(now);
+        state.history.entry(ip).or_default().push_back(now);
         true
     }
 
@@ -245,12 +283,22 @@ impl Gate {
         }
     }
 
+    /// Takes one connection off the total.
+    ///
+    /// Stops at zero rather than wrapping: a wrapped count reads as
+    /// `u32::MAX` open connections and would refuse everyone from then on.
+    fn uncount(&self) {
+        use std::sync::atomic::Ordering;
+
+        let _ = self.connections.try_update(Ordering::AcqRel, Ordering::Acquire, |current| current.checked_sub(1));
+    }
+
     /// Gives a connection's slot back.
     ///
-    /// Called by [`Permit`] on drop; there is rarely a reason to call it
-    /// directly, and doing so alongside a live permit would double-count.
-    pub fn release(&self, ip: Option<std::net::IpAddr>) {
-        self.connections.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    /// Private: only a [`Permit`] gives a slot back, as it drops, so a slot
+    /// can be released exactly once and only after it was taken.
+    fn release(&self, ip: Option<std::net::IpAddr>) {
+        self.uncount();
 
         if let Some(ip) = ip {
             let mut state = Lock::on(&self.state);
@@ -268,11 +316,16 @@ impl Gate {
     /// [`Gate::admit`] prunes as it goes, so this is only needed to reclaim
     /// memory on a server that has gone quiet.
     pub fn sweep(&self, now: std::time::Instant) {
-        let window = self.window();
         let mut state = Lock::on(&self.state);
+        Self::prune(&mut state, self.window(), now);
+        state.swept = Some(now);
+    }
 
+    /// Drops every attempt in `state` older than `window` seconds, and every
+    /// address left with none.
+    fn prune(state: &mut GateState, window: f64, now: std::time::Instant) {
         state.history.retain(|_, record| {
-            while record.front().is_some_and(|front| now.duration_since(*front).as_secs_f64() > window) {
+            while record.front().is_some_and(|front| now.saturating_duration_since(*front).as_secs_f64() > window) {
                 record.pop_front();
             }
             !record.is_empty()
@@ -284,12 +337,28 @@ impl Gate {
 ///
 /// Holding it is what keeps the connection counted; dropping it gives the slot
 /// back. Keep it alive for as long as the connection is.
+///
+/// Only [`Gate::admit`] makes one, and its fields are private, so a permit
+/// cannot be forged to give back a slot that was never taken.
 pub struct Permit {
     /// The gate the slot belongs to.
-    pub gate: Arc<Gate>,
+    gate: Arc<Gate>,
     /// The address, as [`Gate::key`] grouped it, the slot was counted
     /// against; `None` when nothing was counted per address.
-    pub ip: Option<std::net::IpAddr>,
+    ip: Option<std::net::IpAddr>,
+}
+
+impl Permit {
+    /// The gate the slot belongs to.
+    pub fn gate(&self) -> &Arc<Gate> {
+        &self.gate
+    }
+
+    /// The address, as [`Gate::key`] grouped it, the slot was counted
+    /// against; `None` when nothing was counted per address.
+    pub fn ip(&self) -> Option<std::net::IpAddr> {
+        self.ip
+    }
 }
 
 impl Drop for Permit {

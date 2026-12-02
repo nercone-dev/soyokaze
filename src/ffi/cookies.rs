@@ -8,11 +8,11 @@
 
 use std::time::Instant;
 
-use crate::ffi::models::Limits;
+use crate::ffi::types::Limits;
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::{Buffer, Slice};
 use crate::cookies::{Cookie, CookieJar, PublicSuffixList, SameSite, SetCookie};
-use crate::models::URL;
+use crate::types::URL;
 
 /// Builds an empty `Cookie` field: no pairs yet.
 #[unsafe(no_mangle)]
@@ -272,7 +272,7 @@ pub unsafe extern "C" fn soyokaze_setcookie_secure(cookie: *const SetCookie) -> 
 /// As [`soyokaze_setcookie_name`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_setcookie_httponly(cookie: *const SetCookie) -> bool {
-    unsafe { cookie.as_ref() }.is_some_and(|cookie| cookie.httponly)
+    unsafe { cookie.as_ref() }.is_some_and(|cookie| cookie.http_only)
 }
 
 /// The `SameSite` attribute: `0` Strict, `1` Lax, `2` None, `-1` unset.
@@ -282,7 +282,7 @@ pub unsafe extern "C" fn soyokaze_setcookie_httponly(cookie: *const SetCookie) -
 /// As [`soyokaze_setcookie_name`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_setcookie_samesite(cookie: *const SetCookie) -> i32 {
-    match unsafe { cookie.as_ref() }.and_then(|cookie| cookie.samesite) {
+    match unsafe { cookie.as_ref() }.and_then(|cookie| cookie.same_site) {
         Some(SameSite::Strict) => 0,
         Some(SameSite::Lax) => 1,
         Some(SameSite::None) => 2,
@@ -414,12 +414,12 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_secure(cookie: *mut SetCookie, s
 ///
 /// As [`soyokaze_setcookie_set_max_age`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_set_httponly(cookie: *mut SetCookie, httponly: bool) -> bool {
+pub unsafe extern "C" fn soyokaze_setcookie_set_httponly(cookie: *mut SetCookie, http_only: bool) -> bool {
     let Some(cookie) = (unsafe { cookie.as_mut() }) else {
         return false;
     };
 
-    cookie.httponly = httponly;
+    cookie.http_only = http_only;
     true
 }
 
@@ -431,12 +431,12 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_httponly(cookie: *mut SetCookie,
 ///
 /// As [`soyokaze_setcookie_set_max_age`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_set_samesite(cookie: *mut SetCookie, samesite: i32) -> bool {
+pub unsafe extern "C" fn soyokaze_setcookie_set_samesite(cookie: *mut SetCookie, same_site: i32) -> bool {
     let Some(cookie) = (unsafe { cookie.as_mut() }) else {
         return false;
     };
 
-    cookie.samesite = match samesite {
+    cookie.same_site = match same_site {
         0 => Some(SameSite::Strict),
         1 => Some(SameSite::Lax),
         2 => Some(SameSite::None),
@@ -623,9 +623,9 @@ pub extern "C" fn soyokaze_cookie_is_separator(octet: u8) -> bool {
 
 /// How a `SameSite` attribute is written out, borrowed from the library.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_samesite_name(samesite: i32) -> Slice {
-    match SameSite::from_code(samesite) {
-        Some(samesite) => Slice::text(samesite.as_str()),
+pub extern "C" fn soyokaze_samesite_name(same_site: i32) -> Slice {
+    match SameSite::from_code(same_site) {
+        Some(same_site) => Slice::text(same_site.as_str()),
         None => Slice::ABSENT,
     }
 }
@@ -640,7 +640,7 @@ pub extern "C" fn soyokaze_samesite_name(samesite: i32) -> Slice {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_samesite_parse(name: *const u8, name_len: usize) -> i32 {
     match unsafe { Slice::borrow_text(name, name_len) }.and_then(SameSite::parse) {
-        Some(samesite) => samesite as i32,
+        Some(same_site) => same_site as i32,
         None => -1,
     }
 }

@@ -1,5 +1,5 @@
-use soyokaze::helpers::fields::{Entry, Error, HeaderField, Integer, Mark, StaticIndex, StringLiteral};
-use soyokaze::helpers::{hpack, qpack};
+use soyokaze::codecs::fields::{Entry, Error, HeaderField, Integer, Mark, StaticIndex, StringLiteral};
+use soyokaze::codecs::{hpack, qpack};
 
 fn field(name: &str, value: &str) -> HeaderField {
     HeaderField::new(name, value)
@@ -310,9 +310,9 @@ fn the_static_index_finds_every_entry_it_was_built_from() {
 /// (RFC 7541 §6.2.3, RFC 9204 §4.5.4).
 #[test]
 fn the_never_indexed_mark_crosses_the_c_interface() {
-    use soyokaze::ffi::helpers::fields::{soyokaze_fields_append, soyokaze_fields_count, soyokaze_fields_free, soyokaze_fields_never_indexed, soyokaze_fields_new, soyokaze_fields_set_never_indexed};
-    use soyokaze::ffi::helpers::hpack::{soyokaze_hpack_encode_fields, soyokaze_hpack_encoder_free, soyokaze_hpack_encoder_new};
-    use soyokaze::ffi::helpers::qpack::{soyokaze_qpack_encode_fields, soyokaze_qpack_encoder_free, soyokaze_qpack_encoder_new};
+    use soyokaze::ffi::codecs::fields::{soyokaze_fields_append, soyokaze_fields_count, soyokaze_fields_free, soyokaze_fields_never_indexed, soyokaze_fields_new, soyokaze_fields_set_never_indexed};
+    use soyokaze::ffi::codecs::hpack::{soyokaze_hpack_encode_fields, soyokaze_hpack_encoder_free, soyokaze_hpack_encoder_new};
+    use soyokaze::ffi::codecs::qpack::{soyokaze_qpack_encode_fields, soyokaze_qpack_encoder_free, soyokaze_qpack_encoder_new};
     use soyokaze::ffi::{soyokaze_buffer_free, Buffer};
 
     let fields = soyokaze_fields_new();
@@ -345,4 +345,86 @@ fn the_never_indexed_mark_crosses_the_c_interface() {
     assert_eq!(decoded[0], field("x-secret", "v").with_never_indexed(true));
 
     unsafe { soyokaze_fields_free(fields) };
+}
+
+/// RFC 7541 §5.1: the prefix of an integer is between one and eight bits.
+#[test]
+fn an_integer_prefix_is_one_to_eight_bits() {
+    assert_eq!(Integer::PREFIX_BITS, 1..=8);
+
+    for prefix_bits in 0..=u8::MAX {
+        assert_eq!(Integer::valid_prefix(prefix_bits), (1..=8).contains(&prefix_bits), "{prefix_bits}");
+    }
+}
+
+#[test]
+#[should_panic]
+fn an_integer_is_not_written_with_an_empty_prefix() {
+    Integer::encode(&mut Vec::new(), 1, 0, 0x00);
+}
+
+#[test]
+#[should_panic]
+fn an_integer_is_not_written_with_a_prefix_wider_than_an_octet() {
+    // A nine-bit prefix would put a value of 300 partly past the octet.
+    Integer::encode(&mut Vec::new(), 300, 9, 0x00);
+}
+
+#[test]
+#[should_panic]
+fn an_integer_is_not_read_with_a_prefix_wider_than_an_octet() {
+    let _ = Integer::decode(&[0xff, 0x01], 9);
+}
+
+#[test]
+fn an_integer_prefix_no_representation_uses_is_refused_across_the_c_interface() {
+    use soyokaze::ffi::codecs::fields::{soyokaze_integer_decode, soyokaze_integer_encode};
+    use soyokaze::ffi::codecs::fields::Error as Status;
+
+    for prefix_bits in [0u8, 9, 255] {
+        let encoded = soyokaze_integer_encode(5, prefix_bits, 0x00);
+        assert_eq!(encoded.len, 0, "prefix {prefix_bits} encoded");
+
+        let mut status = Status::Ok;
+        let decoded = unsafe { soyokaze_integer_decode([0x05u8].as_ptr(), 1, prefix_bits, std::ptr::null_mut(), std::ptr::null_mut(), &mut status) };
+        assert!(!decoded, "prefix {prefix_bits} decoded");
+        assert_eq!(status, Status::Invalid);
+    }
+
+    for prefix_bits in [0u8, 8] {
+        let encoded = unsafe { soyokaze::ffi::codecs::fields::soyokaze_string_encode(b"a".as_ptr(), 1, prefix_bits, 0x00, false) };
+        assert_eq!(encoded.len, 0, "a string with prefix {prefix_bits} encoded");
+    }
+}
+
+/// A class mask naming two classes asks for their union: each octet has to be
+/// in one or the other, not all of them in one shared class.
+#[test]
+fn a_class_mask_of_several_bits_is_their_union() {
+    use soyokaze::helpers::scan;
+
+    const DIGIT: u8 = 1 << 0;
+    const LETTER: u8 = 1 << 1;
+
+    let mut table = [0u8; 256];
+    for octet in b'0'..=b'9' {
+        table[octet as usize] = DIGIT;
+    }
+    for octet in b'a'..=b'z' {
+        table[octet as usize] = LETTER;
+    }
+
+    // Short and long, so both the word-wide loop and the tail are walked.
+    for text in [&b"a1"[..], b"abc123def456ghi789"] {
+        assert!(scan::all_in_class(text, &table, DIGIT | LETTER), "{text:?}");
+        assert!(!scan::all_in_class(text, &table, DIGIT), "{text:?}");
+        assert!(!scan::all_in_class(text, &table, LETTER), "{text:?}");
+    }
+
+    for text in [&b"a-1"[..], b"abc123def456ghi78-"] {
+        assert!(!scan::all_in_class(text, &table, DIGIT | LETTER), "{text:?}");
+    }
+
+    assert!(!scan::all_in_class(b"a", &table, 0), "an empty mask names no class");
+    assert!(scan::all_in_class(b"", &table, 0), "an empty text is all of anything");
 }

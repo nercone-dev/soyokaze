@@ -1,38 +1,90 @@
 # Client
 
 A `Client` dials origins and makes requests. It holds the configuration, a
-cookie jar and an HSTS store; it does not pool connections.
+cookie jar and an HSTS store; it does not pool connections. The names below are
+the same in Rust and Python.
 
 ## One-off requests
 
-`Client::get`, `head`, `post`, `put`, `delete` and the general
-`fetch(method, url, headers, body)` each dial, make one request, and close the
-connection:
+`get`, `head`, `delete` and `options` take a URL; `post`, `put` and `patch`
+take a URL and a body. Each dials, makes one request, closes the connection,
+and returns a `Response`:
 
 ```rust
 let client = soyokaze::Client::default();
-let response = client.get("https://example.com/").await?;
-let body = response.body.expect("a body").into_bytes().await?;
+let mut response = client.get("https://example.com/").await?;
+let text = response.text().await?;
+println!("{} {text}", response.status_code);
 ```
 
-Before dialling, `fetch` upgrades the URL to `https`/`wss` if the HSTS store
-says the host requires it, and fills in `Cookie` from the jar unless the caller
-set it. After the response arrives, `Set-Cookie` and `Strict-Transport-Security`
-are taken into the client's state. Redirects are not followed: the response is
-returned as it came.
+```python
+client = soyokaze.Client()
+response = await client.get("https://example.com/")
+print(response.status_code, await response.text())
+```
+
+For anything more — fields, another method — build a `Request` whose target is
+the absolute URL and pass it to `send`:
+
+```rust
+use soyokaze::{Method, Request};
+
+let request = Request::new(Method::POST, "https://example.com/items")
+    .with_header("content-type", "application/json")
+    .with_body(r#"{"name":"soyokaze"}"#);
+let response = client.send(request).await?;
+```
+
+```python
+from soyokaze import Method, Request
+
+request = Request(Method.POST, "https://example.com/items", headers={"content-type": "application/json"}, body=b'{"name":"soyokaze"}')
+response = await client.send(request)
+```
+
+Before dialling, `send` upgrades the URL to `https`/`wss` if the HSTS store
+says the host requires it, and fills in `Cookie` from the jar unless the
+request carries one. After the response arrives, `Set-Cookie` and
+`Strict-Transport-Security` are taken into the client's state. Redirects are
+not followed: the response is returned as it came, and
+`response.is_redirection()` and `response.headers.get("location")` say where
+it points.
 
 The response body is decoded from its `Content-Encoding` (zstd, Brotli, gzip,
 deflate) automatically, up to `Limits::max_decompressed_body_size` (256 MiB by
 default).
 
+### Uploading files and streams
+
+A request body that is a file (`Body::file(path)`, a `pathlib.Path`) or a
+stream (`Body::Stream`, `BodyStream`) is read a piece at a time while it is
+sent, never whole, exactly as a response body is on a server (see
+[Server](server.md#files-and-streamed-bodies)). A file goes out with
+`Content-Length`; a stream of unknown length is chunked over HTTP/1.1.
+HTTP/1.0 has no way to end a request body of unknown length, so on an
+HTTP/1.0 connection such a stream is read into memory and measured first.
+
+```rust
+let request = Request::new(Method::PUT, "https://example.com/upload").with_body(Body::file("backup.tar"));
+```
+
+```python
+request = Request(Method.PUT, "https://example.com/upload", body=pathlib.Path("backup.tar"))
+```
+
+A response body is still received whole, up to
+`Limits::max_message_body_size` (64 MiB by default); raise it for large
+downloads.
+
 ## Holding a connection open
 
 To send several requests over one connection, open it yourself and use
-`Client::request`:
+`Client::request`, which works one level down, with the `Message` every
+connection carries:
 
 ```rust
 use soyokaze::{Message, Method, URL};
-use soyokaze::protocol::base::Connection;
+use soyokaze::versions::connection::Connection;
 
 let url = URL::parse("https://example.com/")?;
 let mut connection = client.open(&url).await?;
@@ -47,8 +99,49 @@ connection.close().await;
 
 `request` reads past informational (1xx) responses, up to
 `ClientConfig::max_informational_responses` (8), and returns the final one.
-After `request` returns an error the exchange is left unfinished: close the
-connection rather than send another request over it.
+Over HTTP/1.1, after `request` returns an error the exchange is left
+unfinished: close the connection rather than send another request over it.
+
+Over HTTP/2 and HTTP/3 each request goes out on a stream of its own and only
+that stream's response answers it, so several can be in flight at once.
+`connection.share()` hands out another handle on the same connection for
+another task:
+
+```rust
+let other = connection.share().expect("HTTP/2 and HTTP/3 connections can be shared");
+let (first, second) = tokio::join!(
+    async { let mut connection = connection; connection.request(Message::request(Method::GET, "/a", version), 8).await },
+    async { let mut connection = other; connection.request(Message::request(Method::GET, "/b", version), 8).await },
+);
+```
+
+### Response bodies
+
+A response is returned as soon as its field section has arrived. A small body
+that arrived with it is already in memory; a larger one, or one the server is
+still producing, arrives while you read it. `response.bytes().await?` and
+`response.text().await?` read it in and keep it, putting any trailer section
+in `response.trailers`; they take `&mut self`, so bind the response with `let
+mut`. To handle the body as it arrives instead, take the stream apart:
+
+```rust
+use soyokaze::Body;
+
+if let Some(Body::Stream(stream)) = response.body.take()
+    && let Ok(mut body) = stream.into_incoming()
+{
+    while let Some(piece) = body.next().await {
+        let piece = piece?;
+        // ...
+    }
+    let trailers = body.trailers();
+}
+```
+
+A body that ends short of its length, or whose server reset the stream, is an
+error when it is read, never a body that merely looks complete. A response in
+a content coding is decoded whole before it is returned, so it does not
+arrive a piece at a time.
 
 `Client::connect(host, port)` dials a `Port` directly instead of a URL, and
 `connect_stream` builds a connection over a transport you already have.

@@ -6,22 +6,31 @@
 //! cargo run --example websocket_loopback
 //! ```
 
-use soyokaze::models::Port;
-use soyokaze::protocol::base::Transport;
-use soyokaze::websocket::{CloseCode, Opcode, WebSocketConnection};
-use soyokaze::{Client, Handler, Server};
+use soyokaze::websocket::CloseCode;
+use soyokaze::{Client, Handler, Port, Request, Response, Server, WebSocketConnection};
 
+/// Echoes every WebSocket message back, and answers plain requests with 404.
 struct Echo;
 
 impl Handler for Echo {
-    async fn on_websocket(&self, mut socket: WebSocketConnection<Box<dyn Transport>>) {
-        while let Ok((opcode, payload)) = socket.receive_message().await {
-            if socket.send_message(opcode, payload.to_vec()).await.is_err() {
+    async fn on_request(&self, _request: Request) -> Response {
+        Response::new(404)
+    }
+
+    async fn accept_websocket(&self, request: &Request) -> bool {
+        request.path() == "/echo"
+    }
+
+    async fn on_websocket(&self, websocket: WebSocketConnection, _request: Request) {
+        let mut websocket = websocket;
+
+        while let Ok(Some(message)) = websocket.read().await {
+            if websocket.write(message).await.is_err() {
                 break;
             }
         }
 
-        socket.close(CloseCode::Normal, "").await;
+        websocket.close(CloseCode::Normal, "").await;
     }
 }
 
@@ -32,16 +41,14 @@ async fn main() -> Result<(), soyokaze::Error> {
     let address = handle.address().expect("the server bound no address");
 
     let client = Client::default();
-    let mut socket = client.websocket(&format!("ws://{address}/echo")).await?;
+    let mut websocket = client.websocket(&format!("ws://{address}/echo")).await?;
 
     for message in ["hello", "soyokaze"] {
-        socket.send_message(Opcode::Text, message.as_bytes().to_vec()).await?;
-        let (opcode, payload) = socket.receive_message().await?;
-
-        println!("{opcode:?} {}", String::from_utf8_lossy(&payload));
+        websocket.write(message).await?;
+        println!("{:?}", websocket.read().await?);
     }
 
-    socket.close(CloseCode::Normal, "").await;
+    websocket.close(CloseCode::Normal, "").await;
     handle.close(Some(5.0)).await;
     Ok(())
 }

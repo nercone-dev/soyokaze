@@ -1,11 +1,11 @@
 use bytes::Bytes;
 
 use soyokaze::tls;
-use soyokaze::helpers::base64;
-use soyokaze::models::{Body, ConnectionID, Message, Method, Port, Version};
+use soyokaze::codecs::base64;
+use soyokaze::types::{Body, ConnectionID, Message, Method, Port, Version};
 use soyokaze::tls::Security;
-use soyokaze::protocol::base::{AnyConnection, Connection};
-use soyokaze::{Client, ClientConfig, Format, Handler, Identity, Server, ServerConfig};
+use soyokaze::versions::connection::Connection;
+use soyokaze::{Client, ClientConfig, Format, Handler, Identity, Request, Response, Server, ServerConfig};
 
 /// An EC P-256 key in SEC1 (RFC 5915), as `openssl ecparam -genkey` writes it.
 const EC_SEC1: &str = "\
@@ -324,20 +324,8 @@ fn a_pkcs12_archive_carrying_no_key_is_refused() {
 struct Echo;
 
 impl Handler for Echo {
-    async fn on_connection(&self, connection: AnyConnection) {
-        let mut connection = connection;
-
-        while let Ok(request) = connection.receive().await {
-            let mut response = Message::response(200, connection.version());
-            response.stream_id = request.stream_id;
-            response.body = Some(Body::Data(Bytes::from_static(b"Hello, World!")));
-
-            if connection.send(response).await.is_err() || !connection.reusable() {
-                break;
-            }
-        }
-
-        connection.close().await;
+    async fn on_request(&self, _request: Request) -> Response {
+        Response::new(200).with_body(Bytes::from_static(b"Hello, World!"))
     }
 }
 
@@ -532,7 +520,7 @@ fn a_plaintext_transport_is_what_the_default_security_stands_for() {
 
 /// As [`exchange`], but with each side's TLS details, and with a failed
 /// handshake returned rather than unwrapped.
-fn tls_exchange(server_tls: tls::TLSConfig, client_tls: tls::TLSConfig, version: Version, port: Port) -> Result<Message, soyokaze::protocol::common::Error> {
+fn tls_exchange(server_tls: tls::TLSConfig, client_tls: tls::TLSConfig, version: Version, port: Port) -> Result<Message, soyokaze::versions::common::Error> {
     let issued = issue("localhost");
     let identity = Identity::new(vec![issued.certificate_pem.into_bytes()], issued.key_pem.into_bytes());
     let roots = vec![issued.certificate_der];
@@ -1176,4 +1164,32 @@ fn one_trust_store_serves_many_quic_contexts() {
     }
 
     assert!(tls::TLSConfig::trust_store(&[b"not a certificate".to_vec()]).is_err());
+}
+
+/// Neither an identity's private key nor an ECH private key may appear in
+/// their `Debug` form, which is what ends up in logs.
+#[test]
+fn debug_output_leaves_private_keys_out() {
+    let key = vec![0xA5; 48];
+    let identity = Identity::new(vec![vec![1, 2, 3]], key.clone());
+    let printed = format!("{identity:?}");
+    assert!(!printed.contains(&format!("{key:?}")), "the identity key was printed: {printed}");
+    assert!(!printed.contains("165"), "the identity key was printed: {printed}");
+
+    let keys = tls::ECHKeys::generate("public.example", 1).expect("ECH keys must generate");
+    let printed = format!("{keys:?}");
+    assert!(!printed.contains(&format!("{:?}", keys.private_key)), "the ECH private key was printed: {printed}");
+}
+
+/// An ECHConfigList's length is two octets (draft-ietf-tls-esni §4), so a
+/// config too long for it must be refused rather than published with a
+/// truncated length.
+#[test]
+fn a_config_too_long_for_a_list_is_refused() {
+    let keys = tls::ECHKeys { config: vec![0; usize::from(u16::MAX) + 1], private_key: vec![0; 32] };
+    assert!(matches!(keys.config_list(), Err(soyokaze::Error::Invalid(_))));
+
+    let fits = tls::ECHKeys::generate("public.example", 1).expect("ECH keys must generate");
+    let list = fits.config_list().expect("a generated config fits a list");
+    assert_eq!(usize::from(u16::from_be_bytes([list[0], list[1]])), fits.config.len());
 }

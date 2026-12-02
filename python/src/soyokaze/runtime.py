@@ -31,7 +31,7 @@ call is handed another, so most code never touches this module.
 Cancelling the task that awaits a call on a connection or a WebSocket
 interrupts the call: it gives up, and the connection is left fit only to be
 closed, since it may have stopped partway through a message. A call that
-works on no connection — a :meth:`Client.fetch <soyokaze.api.client.Client.fetch>`
+works on no connection — a :meth:`Client.send <soyokaze.api.client.Client.send>`
 or a body being read — runs on until the library returns, and only the
 waiting stops; the objects it uses are kept alive until then.
 """
@@ -243,7 +243,7 @@ class Handle:
         return self.free(pointer)
 
     @classmethod
-    async def offload(cls, call: Callable[[], T], exclusive: Optional["Handle"] = None, shared: Sequence["Handle"] = (), owned: Sequence["Handle"] = (), interrupt: Optional[Callable[[int], Any]] = None) -> T:
+    async def offload(cls, call: Callable[[], T], exclusive: Optional["Handle"] = None, shared: Sequence["Handle"] = (), owned: Sequence["Handle"] = (), interrupt: Optional[Callable[[int], Any]] = None, abandon: Optional[Callable[[T], Any]] = None) -> T:
         """Awaits ``call`` on a worker thread, holding the handles it uses.
 
         ``exclusive`` is the handle the call changes, which it has to itself;
@@ -260,6 +260,14 @@ class Handle:
         When the awaiting task is cancelled, a call that has not started yet
         never starts, and one that is running is made to give up through
         ``interrupt`` on ``exclusive`` when one was given.
+
+        A call that runs to completion all the same has nobody left to hand
+        its result to. So a call that produces a native handle wraps it in
+        its owning object before returning — never returns a bare pointer —
+        and an unclaimed wrapper frees the handle when it is collected. A
+        result that must be shut down rather than merely freed (a running
+        server) is handed to ``abandon`` instead, on a worker thread, since
+        shutting it down may wait.
         """
         uses: List[Tuple[Handle, bool]] = [(handle, False) for handle in shared]
         if exclusive is not None:
@@ -323,7 +331,35 @@ class Handle:
                     progress[0] = "abandoned"
                 elif progress[0] == "running" and exclusive is not None and interrupt is not None:
                     exclusive.interrupt(interrupt)
+            if abandon is not None:
+
+                def unclaimed(finished: "asyncio.Future[Optional[T]]") -> None:
+                    # Read once the call is over, so `progress` is final: a
+                    # call that never started produced nothing.
+                    if progress[0] == "done" and not finished.cancelled() and finished.exception() is None:
+                        Handle.discard(abandon, finished.result())
+
+                waited.add_done_callback(unclaimed)
+            # The exception keeps this frame alive for as long as the
+            # cancelled task is kept, so the frame lets go of the futures:
+            # a result nobody claims is then freed as soon as it arrives.
+            del waited, future
             raise
+
+    @classmethod
+    def discard(cls, abandon: Callable[[T], Any], result: Optional[T]) -> None:
+        """Hands the result of a call nobody awaits any more to ``abandon``, on a worker thread.
+
+        Called on the event loop's thread, which ``abandon`` may not block.
+        During interpreter shutdown, when no work can be submitted, the
+        result is left to be collected.
+        """
+        if result is None:
+            return
+        try:
+            Threads.default().submit(abandon, result)
+        except builtins.RuntimeError:
+            pass
 
     @classmethod
     def retrieved(cls, future: "asyncio.Future[Any]") -> None:
@@ -419,7 +455,7 @@ class Threads:
     — a zero waits forever — should close what it opened, or call
     :meth:`close` with ``wait=False``, rather than leave the exit to them.
 
-    :class:`Limits`: soyokaze.models.Limits
+    :class:`Limits`: soyokaze.types.Limits
     """
 
     WORKERS = 1024

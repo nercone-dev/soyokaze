@@ -7,49 +7,35 @@
 //! cargo run --example loopback
 //! ```
 
-use soyokaze::models::{Message, Method, Port};
-use soyokaze::protocol::base::{AnyConnection, Connection};
-use soyokaze::{Client, Handler, Server, URL};
+use soyokaze::{Client, PlainTextResponse, Port, Request, Response, Server};
 
-struct Greeter;
+/// Answers every request with a greeting taken from its path.
+///
+/// A handler is an ordinary async function: it takes the request and returns
+/// the response, and the server frames it in whichever version the
+/// connection negotiated.
+async fn greet(request: Request) -> Response {
+    let name = request.path().trim_start_matches('/');
+    let name = if name.is_empty() { "World" } else { name };
 
-impl Handler for Greeter {
-    async fn on_connection(&self, mut connection: AnyConnection) {
-        while let Ok(request) = connection.receive().await {
-            let name = request.target.as_deref().unwrap_or("/").trim_start_matches('/');
-            let name = if name.is_empty() { "World" } else { name };
-
-            let mut response = Message::text(format!("Hello, {name}!"), connection.version());
-            response.stream_id = request.stream_id;
-
-            if connection.send(response).await.is_err() || !connection.reusable() {
-                break;
-            }
-        }
-
-        connection.close().await;
-    }
+    PlainTextResponse::new(format!("Hello, {name}!"))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), soyokaze::Error> {
+    // A port of zero lets the kernel choose one, so the example names none.
     let server = Server::default();
-    let handle = server.serve(Greeter, &[Port::TCP(0)]).await?;
+    let handle = server.serve(greet, &[Port::TCP(0)]).await?;
     let address = handle.address().expect("the server bound no address");
 
     let client = Client::default();
-    let url = URL::parse(&format!("http://{address}/"))?;
-    let mut connection = client.open(&url).await?;
 
-    for target in ["/", "/soyokaze"] {
-        let request = Message::request(Method::GET, target, connection.version());
-        let response = client.request(&mut connection, request).await?;
-        let body = response.body.expect("the handler always answers with a body").into_bytes().await?;
-
-        println!("{target} -> {:?} {}", response.status_code, String::from_utf8_lossy(&body));
+    for path in ["/", "/soyokaze"] {
+        let mut response = client.get(&format!("http://{address}{path}")).await?;
+        let text = response.text().await?;
+        println!("{path} -> {} {text}", response.status_code);
     }
 
-    connection.close().await;
     handle.close(Some(5.0)).await;
     Ok(())
 }

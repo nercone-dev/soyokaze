@@ -13,45 +13,48 @@ when it is dropped.
 
 import ctypes
 
+from types import TracebackType
+from typing import Iterable, List, Optional, Tuple, Type, Union
+
 from .. import ffi
 from ..ffi import library
 
 class Permit:
     """A place in a :class:`Gate`, released when it is dropped."""
 
-    def __init__(self, handle):
-        self.handle = handle
+    def __init__(self, handle: Optional[int]) -> None:
+        self.handle: Optional[int] = handle
 
-    def __del__(self):
+    def __del__(self) -> None:
         if getattr(self, "handle", None):
             library.soyokaze_permit_free(self.handle)
             self.handle = None
 
     @property
-    def ip(self):
+    def ip(self) -> Optional[str]:
         """The address the permit was admitted for, or ``None``."""
         address = library.soyokaze_permit_address(self.handle).taken()
         return None if address is None else address.decode()
 
     @property
-    def gate(self):
+    def gate(self) -> "Gate":
         """The gate the permit was admitted through."""
         return Gate(handle=library.soyokaze_permit_gate(self.handle))
 
-    def release(self):
+    def release(self) -> None:
         """Gives the place back at once, rather than waiting to be dropped."""
         if self.handle:
             library.soyokaze_permit_free(self.handle)
             self.handle = None
 
-    def __enter__(self):
+    def __enter__(self) -> "Permit":
         return self
 
-    def __exit__(self, *failure):
+    def __exit__(self, kind: Optional[Type[BaseException]], value: Optional[BaseException], traceback: Optional[TracebackType]) -> bool:
         self.release()
         return False
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"Permit({self.ip!r})"
 
 class Gate:
@@ -63,38 +66,38 @@ class Gate:
     limiting, so the memory a gate uses stays bounded whatever the peer does.
     """
 
-    def __init__(self, max_connections=0, max_connections_per_ip=0, max_connection_rate=(), max_connection_history=0, handle=None):
+    def __init__(self, max_connections: int = 0, max_connections_per_ip: int = 0, max_connection_rate: Iterable[Tuple[float, int]] = (), max_connection_history: int = 0, handle: Optional[int] = None) -> None:
         if handle is None:
             rates = list(max_connection_rate)
             array = (ffi.Rate * len(rates))(*[ffi.Rate(period, count) for period, count in rates])
             handle = library.soyokaze_gate_new(max_connections, max_connections_per_ip, array, len(rates), max_connection_history)
-        self.handle = handle
+        self.handle: Optional[int] = handle
 
-    def __del__(self):
+    def __del__(self) -> None:
         if getattr(self, "handle", None):
             library.soyokaze_gate_free(self.handle)
             self.handle = None
 
     @property
-    def max_connections(self):
+    def max_connections(self) -> int:
         """How many connections may be open at once, or zero for no ceiling."""
         return library.soyokaze_gate_max_connections(self.handle)
 
     @property
-    def max_connections_per_ip(self):
+    def max_connections_per_ip(self) -> int:
         """How many connections one address may hold, or zero for no ceiling."""
         return library.soyokaze_gate_max_connections_per_ip(self.handle)
 
     @property
-    def max_connection_history(self):
+    def max_connection_history(self) -> int:
         """How many addresses are remembered for rate limiting."""
         return library.soyokaze_gate_max_connection_history(self.handle)
 
     @property
-    def max_connection_rate(self):
+    def max_connection_rate(self) -> List[Tuple[float, int]]:
         """The rate limits, as ``(period, count)`` pairs."""
         count = library.soyokaze_gate_rate_count(self.handle)
-        rates = []
+        rates: List[Tuple[float, int]] = []
 
         for index in range(count):
             rate = library.soyokaze_gate_rate(self.handle, index)
@@ -102,18 +105,18 @@ class Gate:
 
         return rates
 
-    def count(self, ip=None):
+    def count(self, ip: Optional[Union[str, bytes]] = None) -> int:
         """How many connections are open, in total or for one address."""
         if ip is None:
             return library.soyokaze_gate_count(self.handle)
         encoded = ffi.Library.encoded(ip)
         return library.soyokaze_gate_count_for(self.handle, encoded, len(encoded))
 
-    def window(self):
+    def window(self) -> float:
         """The longest window any rate limit spans, in seconds."""
         return library.soyokaze_gate_window(self.handle)
 
-    def admit(self, ip=None):
+    def admit(self, ip: Optional[Union[str, bytes]] = None) -> Optional[Permit]:
         """Admits one more connection, or ``None`` when it is turned away.
 
         An ``ip`` of ``None`` admits without an address, which counts against
@@ -123,9 +126,9 @@ class Gate:
         handle = library.soyokaze_gate_admit(self.handle, encoded, 0 if encoded is None else len(encoded))
         return None if not handle else Permit(handle)
 
-    def sweep(self):
+    def sweep(self) -> None:
         """Drops every address whose history has fallen outside the window."""
         library.soyokaze_gate_sweep(self.handle)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"Gate({self.count()}/{self.max_connections})"

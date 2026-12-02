@@ -15,9 +15,9 @@ use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::hsts::HSTSPolicy;
-use crate::helpers::compression::Compression;
+use crate::codecs::compression::Compression;
 use crate::helpers::text::Text;
-use crate::models::{Headers, Message, Method, Role};
+use crate::types::{Message, Method, Role};
 
 /// Weekday names as an HTTP date spells them, indexed from Sunday.
 pub const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -195,7 +195,7 @@ impl Message {
             return;
         }
 
-        let headers = self.headers.get_or_insert_with(Headers::new);
+        let headers = &mut self.headers;
 
         if !headers.contains("date") {
             headers.append_lowercase("date", date.now());
@@ -229,14 +229,14 @@ impl Message {
     ///
     /// Responses are left alone.
     ///
-    /// [`Fields::of`]: crate::protocol::common::Fields::of
+    /// [`Fields::of`]: crate::versions::common::Fields::of
     pub fn finalize_request(&mut self, authority: Option<&str>) {
         if !self.is_request() {
             return;
         }
 
         let tunneling = self.method == Some(Method::CONNECT);
-        let headers = self.headers.get_or_insert_with(Headers::new);
+        let headers = &mut self.headers;
 
         if let Some(authority) = authority
             && !headers.contains("host")

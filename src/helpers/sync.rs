@@ -46,7 +46,7 @@ impl Lock {
 
 /// The deadlines the [`Limits`] fields describe.
 ///
-/// [`Limits`]: crate::models::Limits
+/// [`Limits`]: crate::types::Limits
 pub struct Timeout;
 
 impl Timeout {
@@ -55,7 +55,7 @@ impl Timeout {
     /// Zero, negative and non-finite values all disable the timeout, which is
     /// what the [`Limits`] fields are documented to do.
     ///
-    /// [`Limits`]: crate::models::Limits
+    /// [`Limits`]: crate::types::Limits
     #[inline]
     pub fn armed(seconds: f64) -> bool {
         seconds.is_finite() && seconds > 0.0

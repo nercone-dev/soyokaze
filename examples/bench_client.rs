@@ -17,7 +17,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use soyokaze::models::{Message, Method, URL, Version};
+use soyokaze::types::{Message, Method, URL, Version};
 use soyokaze::{Client, ClientConfig, Error};
 
 /// The command line, with a default for everything after the URL.
@@ -79,9 +79,9 @@ impl Tally {
             // A connection the server has wound down (an HTTP/3 GOAWAY after
             // its request ceiling, say) is replaced rather than counted as a
             // failure, as any well-behaved client would.
-            while Instant::now() < deadline && soyokaze::protocol::base::Connection::reusable(&connection) {
+            while Instant::now() < deadline && soyokaze::versions::connection::Connection::reusable(&connection) {
                 let started = Instant::now();
-                let request = Message::request(Method::GET, &url.target, soyokaze::protocol::base::Connection::version(&connection));
+                let request = Message::request(Method::GET, &url.target, soyokaze::versions::connection::Connection::version(&connection));
 
                 let outcome: Result<(), Error> = async {
                     let response = client.request(&mut connection, request).await?;
@@ -101,7 +101,7 @@ impl Tally {
                 }
             }
 
-            soyokaze::protocol::base::Connection::close(&mut connection).await;
+            soyokaze::versions::connection::Connection::close(&mut connection).await;
         }
 
         tally

@@ -242,7 +242,13 @@ pub fn all_visible(text: &[u8]) -> bool {
     marked == 0 && text[offset..].iter().all(|octet| *octet > 0x20 && *octet != 0x7f)
 }
 
-/// Whether every octet of `text` is one `table` marks with `mask`.
+/// Whether every octet of `text` is one `table` marks with any bit of `mask`.
+///
+/// `mask` names a class, or several: an octet belongs when its entry shares
+/// at least one bit with `mask`, so a mask of two classes asks whether each
+/// octet is in either of them — the union — not whether every octet shares
+/// one class with all the others. An empty `mask` names no class, and only an
+/// empty `text` is all of it.
 ///
 /// The classes a scattered set of octets forms — a token, say — are not
 /// something the bit-twiddling above can express, so this stays a table
@@ -253,23 +259,26 @@ pub fn all_visible(text: &[u8]) -> bool {
 /// An empty `text` is vacuously all of anything, and answers `true`.
 #[inline]
 pub fn all_in_class(text: &[u8], table: &[u8; 256], mask: u8) -> bool {
-    let mut held = mask;
-    let mut chunks = text.chunks_exact(LANES);
+    let member = |octet: &u8| table[*octet as usize] & mask != 0;
+    let mut all = true;
+    let (chunks, rest) = text.as_chunks::<LANES>();
 
-    for chunk in &mut chunks {
-        held &= table[chunk[0] as usize]
-            & table[chunk[1] as usize]
-            & table[chunk[2] as usize]
-            & table[chunk[3] as usize]
-            & table[chunk[4] as usize]
-            & table[chunk[5] as usize]
-            & table[chunk[6] as usize]
-            & table[chunk[7] as usize];
+    // `&` rather than `&&`, so the eight lookups are independent and none
+    // waits on the answer of the one before.
+    for chunk in chunks {
+        all &= member(&chunk[0])
+            & member(&chunk[1])
+            & member(&chunk[2])
+            & member(&chunk[3])
+            & member(&chunk[4])
+            & member(&chunk[5])
+            & member(&chunk[6])
+            & member(&chunk[7]);
     }
 
-    for octet in chunks.remainder() {
-        held &= table[*octet as usize];
+    for octet in rest {
+        all &= member(octet);
     }
 
-    held & mask != 0
+    all
 }

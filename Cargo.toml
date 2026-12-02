@@ -38,15 +38,15 @@ lto = true
 codegen-units = 1
 
 [[bench]]
-name = "helpers"
+name = "codecs"
 harness = false
 
 [[bench]]
-name = "models"
+name = "types"
 harness = false
 
 [[bench]]
-name = "protocol"
+name = "versions"
 harness = false
 
 [[bench]]

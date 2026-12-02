@@ -21,7 +21,7 @@ mod support;
 
 use std::hint::black_box;
 
-use soyokaze::helpers::base64;
+use soyokaze::codecs::base64;
 use soyokaze::tls::{ECHConfigList, ECHKeys, Format, Identity, TLSConfig};
 
 use support::load::Certificate;
@@ -129,7 +129,7 @@ fn contexts(certificate: &Certificate) {
 fn ech(certificate: &Certificate) {
     let mut group = Group::new("tls::ECH");
     let keys = ECHKeys::generate(NAME, 0).expect("no ECH keys were generated");
-    let list = keys.config_list();
+    let list = keys.config_list().expect("the config fits a list");
     let public = vec![0u8; 32];
 
     group.time("ECHKeys::generate", || ECHKeys::generate(black_box(NAME), 0));

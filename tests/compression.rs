@@ -1,7 +1,7 @@
 mod harness;
 
 use harness::rng::Rng;
-use soyokaze::helpers::compression::{Coding, Compression, Error};
+use soyokaze::codecs::compression::{Coding, Compression, Error};
 
 /// `Hello, soyokaze!` as each coding writes it.
 ///
@@ -310,4 +310,148 @@ fn a_ceiling_failure_is_a_limit_and_a_broken_stream_is_a_protocol_error() {
     assert!(matches!(soyokaze::Error::from(Error::TooLarge(64)), soyokaze::Error::Limit(_)));
     assert!(matches!(soyokaze::Error::from(Error::coding("broken")), soyokaze::Error::Protocol(_)));
     assert!(matches!(soyokaze::Error::from(Error::Settled), soyokaze::Error::Protocol(_)));
+}
+
+/// A body cut short anywhere is refused, in every coding: each format marks
+/// its own end — the final block of RFC 1951 §3.2.3, the ADLER-32 trailer of
+/// RFC 1950 §2.2, the CRC-32 and ISIZE trailer of RFC 1952 §2.3, the last
+/// block of RFC 8878 §3.1.1.2 and ISLAST of RFC 7932 §9.2 — so a decoder that
+/// runs out of input before the end has not read the body the sender wrote.
+#[test]
+fn a_truncated_body_is_refused_in_every_coding() {
+    for (coding, encoded) in VECTORS {
+        let encoded = octets(encoded);
+
+        for cut in 0..encoded.len() {
+            // An empty body is no body at all, which callers decide about
+            // before ever reaching a decoder.
+            if cut == 0 {
+                continue;
+            }
+
+            assert!(coding.decode(&encoded[..cut], ROOMY).is_err(), "{coding} cut to {cut} of {} octets decoded", encoded.len());
+        }
+    }
+}
+
+#[test]
+fn a_truncated_raw_deflate_stream_is_refused() {
+    let encoded = octets(RAW_DEFLATE);
+
+    for cut in 1..encoded.len() {
+        assert!(Compression::Deflate.decode(&encoded[..cut], ROOMY).is_err(), "raw deflate cut to {cut} of {} octets decoded", encoded.len());
+    }
+}
+
+/// Octets after the end of a body are not part of it. RFC 1950 and RFC 1951
+/// define one stream ending at its final block (and, for zlib, its ADLER-32),
+/// so a `deflate` body that goes on past that is not one stream; reading it
+/// as though the rest were not there would hand on a body other than what was
+/// sent. RFC 1952 §2.2 and RFC 8878 §3.1 do admit further members and frames,
+/// and anything after the last that is not one is refused just the same.
+#[test]
+fn octets_after_the_end_of_a_body_are_refused_in_every_coding() {
+    for (coding, encoded) in VECTORS {
+        let mut encoded = octets(encoded);
+        encoded.extend_from_slice(b"trailing");
+
+        assert!(coding.decode(&encoded, ROOMY).is_err(), "{coding} with trailing octets decoded");
+    }
+
+    let mut raw = octets(RAW_DEFLATE);
+    raw.extend_from_slice(b"trailing");
+    assert!(Compression::Deflate.decode(&raw, ROOMY).is_err(), "raw deflate with trailing octets decoded");
+}
+
+mod streaming {
+    //! `Encoder`, which codes a body piece by piece. Whatever pieces it is
+    //! fed, the octets it produces joined together must be one valid body in
+    //! the coding, which the decoder — and so any other implementation of the
+    //! format — reads back to the input.
+
+    use super::*;
+    use soyokaze::codecs::compression::Encoder;
+
+    fn content() -> Vec<u8> {
+        let mut rng = Rng::new(7);
+        // Compressible and not: runs, then noise.
+        let mut content = vec![b'a'; 50_000];
+        content.extend((0..50_000).map(|_| rng.next_u64() as u8));
+        content
+    }
+
+    #[test]
+    fn pieces_join_into_one_body_in_every_coding() {
+        let content = content();
+
+        for &coding in Compression::CODINGS {
+            for size in [1, 7, 4096, 65_536, content.len()] {
+                let mut encoder = Encoder::new(coding).expect("the encoder did not start");
+                let mut out = Vec::new();
+
+                for piece in content.chunks(size) {
+                    encoder.write(piece, &mut out).expect("a piece did not code");
+                }
+                encoder.finish(&mut out).expect("the body did not end");
+
+                let decoded = coding.decode(&out, 1 << 24).unwrap_or_else(|error| panic!("{coding} in pieces of {size}: {error}"));
+                assert!(decoded[..] == content[..], "{coding} in pieces of {size} decoded to something else");
+            }
+        }
+    }
+
+    #[test]
+    fn a_flush_makes_everything_so_far_decodable() {
+        // What a body produced over time relies on: after a flush, the octets
+        // out so far decode to everything written so far, without the end.
+        for &coding in Compression::CODINGS {
+            let mut encoder = Encoder::new(coding).expect("the encoder did not start");
+            let mut out = Vec::new();
+
+            encoder.write(b"data: first event\n\n", &mut out).expect("the piece did not code");
+            encoder.flush(&mut out).expect("the flush failed");
+
+            let partial = match coding {
+                Compression::Gzip => {
+                    use std::io::Read;
+                    let mut decoded = Vec::new();
+                    let _ = flate2::read::GzDecoder::new(&out[..]).read_to_end(&mut decoded);
+                    decoded
+                }
+                Compression::Deflate => {
+                    use std::io::Read;
+                    let mut decoded = Vec::new();
+                    let _ = flate2::read::ZlibDecoder::new(&out[..]).read_to_end(&mut decoded);
+                    decoded
+                }
+                Compression::Brotli => {
+                    use std::io::Read;
+                    let mut decoded = Vec::new();
+                    let _ = brotli::Decompressor::new(&out[..], 4096).read_to_end(&mut decoded);
+                    decoded
+                }
+                Compression::Zstd => {
+                    use std::io::Read;
+                    let mut decoded = Vec::new();
+                    let mut decoder = zstd::stream::read::Decoder::new(&out[..]).expect("no decoder");
+                    let mut buffer = [0u8; 64];
+                    while let Ok(read) = decoder.read(&mut buffer) {
+                        if read == 0 {
+                            break;
+                        }
+                        decoded.extend_from_slice(&buffer[..read]);
+                    }
+                    decoded
+                }
+                Compression::Auto => unreachable!(),
+            };
+
+            assert_eq!(&partial[..], b"data: first event\n\n", "{coding}: a flushed piece was held back");
+        }
+    }
+
+    #[test]
+    fn auto_names_no_coding_to_stream_in() {
+        assert!(matches!(Encoder::new(Compression::Auto), Err(Error::Settled)));
+    }
 }

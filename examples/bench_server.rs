@@ -21,9 +21,8 @@
 
 use bytes::Bytes;
 
-use soyokaze::models::{Body, Message, Port};
-use soyokaze::protocol::base::{AnyConnection, Connection};
-use soyokaze::{Error, Handler, Identity, Server, ServerConfig};
+use soyokaze::types::Port;
+use soyokaze::{Handler, Identity, Request, Response, Server, ServerConfig};
 
 /// Answers every request on a connection with the same body.
 struct Fixed {
@@ -32,25 +31,8 @@ struct Fixed {
 }
 
 impl Handler for Fixed {
-    async fn on_connection(&self, mut connection: AnyConnection) {
-        loop {
-            let request = match connection.receive().await {
-                Ok(request) => request,
-                Err(Error::Stream { .. }) => continue,
-                Err(_) => break,
-            };
-
-            let mut response = Message::response(200, connection.version());
-            response.stream_id = request.stream_id;
-            response.headers.get_or_insert_with(Default::default).append("content-type", "text/plain");
-            response.body = Some(Body::Data(self.body.clone()));
-
-            if connection.send(response).await.is_err() || !connection.reusable() {
-                break;
-            }
-        }
-
-        connection.close().await;
+    async fn on_request(&self, _request: Request) -> Response {
+        Response::new(200).with_header("content-type", "text/plain").with_body(self.body.clone())
     }
 }
 

@@ -11,15 +11,42 @@ else.
 
 | Layer | Modules | Holds |
 |---|---|---|
-| Entry points | `api::client`, `api::server`, `api::gate`, `api::cluster`, `api::common` | `Client`, `Server`, admission control, multi-worker servers |
-| Connections | `protocol::h1`, `protocol::h2`, `protocol::h3`, `protocol::base`, `protocol::common`, `protocol::quic`, `protocol::handler` | One connection type per version, the traits they implement, QUIC, and turning an accepted transport into a connection |
-| Wire formats | `protocol::h2::frames`, `protocol::h3::frames` | Encoding and decoding frames, knowing nothing of connections |
-| Vocabulary | `models`, `tls`, `cookies`, `hsts`, `responses`, `finalizer`, `websocket`, `errors` | `Message`, `Headers`, `Version`, `Port`, `Limits`; TLS contexts; one message-level concern each |
-| Codecs | `helpers::*` | Huffman, HPACK, QPACK, content codings, Base64, SHA-1, Punycode, text and scanning utilities |
+| Entry points | `api::client`, `api::server`, `api::gate`, `api::cluster`, `api::common` | `Client`, `Server`, `Handler`, admission control, multi-worker servers |
+| Application vocabulary | `types` (`Request`, `Response`), `responses` | What a handler and a client work with, converted to and from `Message` at the boundary; see [api.md](api.md) |
+| Connections | `versions::h1`, `versions::h2`, `versions::h3`, `versions::connection`, `versions::common`, `versions::quic`, `versions::negotiation` | One connection type per version, the traits they implement, QUIC, and turning an accepted transport into a connection |
+| Wire formats | `versions::h2::frames`, `versions::h3::frames` | Encoding and decoding frames, knowing nothing of connections |
+| Vocabulary | `types`, `body`, `tls`, `cookies`, `hsts`, `responses`, `finalizer`, `websocket`, `errors` | `Message`, `Headers`, `Version`, `Port`, `Limits`; bodies arriving from a peer; TLS contexts; one message-level concern each |
+| Codecs | `codecs::*` | Huffman, HPACK, QPACK, content codings, Base64, percent-encoding, Punycode, HTTP dates |
+| Helpers | `helpers::*` | Text, scanning, synchronisation utilities, SHA-1 |
 
-`helpers` knows nothing about connections or transports. `protocol::*::frames`
-knows nothing about connections, the same way `helpers::hpack` and
-`helpers::qpack` know nothing about the frames that carry them.
+`codecs` and `helpers` know nothing about connections or transports. `versions::*::frames`
+knows nothing about connections, the same way `codecs::hpack` and
+`codecs::qpack` know nothing about the frames that carry them.
+
+The module names say what each layer holds: `types` is the vocabulary every
+other layer is written in (it was `models`, a name that said nothing about
+what it held), `versions` holds one module per HTTP version (it was
+`protocol`, which collided with the WebSocket and `:protocol` senses of the
+word everywhere), and the old `helpers` was split into `codecs` — formats with
+an encoder and a decoder — and `helpers`, the small pieces that are not.
+
+## Connections and their tasks
+
+A multiplexed connection is driven by a task of its own, and what the rest of
+the crate holds is a cheap `Clone` handle (see [streaming.md](streaming.md)):
+
+- `H2Session` is the HTTP/2 protocol with no transport and nothing that
+  waits; `H2Driver` owns the transport and runs it; `H2Connection` is the
+  handle.
+- `H3Session` and `H3Worker` run inside the QUIC driver's callbacks;
+  `H3Connection` is the handle.
+- `H1Connection` is driven by its caller, since HTTP/1.1 carries one exchange
+  at a time; only a body still arriving gets a task, which holds the read
+  half (`H1Input`) until the body ends.
+
+`AnyConnection::share` hands out another handle on HTTP/2 and HTTP/3, which is
+how the server answers a connection's streams concurrently and how a client
+sends several requests at once (`AnyConnection::request`).
 
 ## Symmetry
 
@@ -27,11 +54,11 @@ Pieces that come in pairs share one shape, so either can stand in for the
 other wherever the protocol allows:
 
 - **Versions.** `H1Connection`, `H2Connection` and `H3Connection` all implement
-  `protocol::base::Connection`; code written against the trait, or against
+  `versions::connection::Connection`; code written against the trait, or against
   `AnyConnection`, works over every version. A handler receives an
   `AnyConnection`.
-- **Transports.** `protocol::quic` is QUIC's counterpart of
-  `protocol::base::Transport`, and `protocol::handler` bridges each transport
+- **Transports.** `versions::quic` is QUIC's counterpart of
+  `versions::connection::Transport`, and `versions::negotiation` bridges each transport
   into a connection the same way.
 - **Client and server, request and response, encoder and decoder** mirror each
   other in naming and structure.
@@ -49,19 +76,29 @@ and `Client::dial_quic` (client), the only two places a version becomes a
 QUIC worker. One over a stream transport is added in `Client::assemble` and
 its server counterparts `Negotiation::assemble` and
 `Negotiation::assemble_plain`. The connection type implements
-`protocol::base::Connection`, and its limits type converts from `Limits`.
+`versions::connection::Connection`, and its limits type converts from `Limits`.
 
 ## The C ABI and the Python bindings
 
 `src/ffi/` wraps the crate in `extern "C"` functions prefixed `soyokaze_`,
 declared in `include/soyokaze.h`. Its modules mirror the crate's
-(`ffi::models`, `ffi::api::server`, `ffi::helpers::hpack`, ...). An
+(`ffi::types`, `ffi::api::server`, `ffi::codecs::hpack`, ...). An
 `ffi::Runtime` turns the async surface into blocking calls.
 
 `python/src/soyokaze/` calls that ABI through `ctypes`, exactly as a C caller
 would, and mirrors the crate's modules again. `soyokaze.ffi` declares every
 symbol; `soyokaze.runtime` runs blocking calls on worker threads so the
 bindings can be async.
+
+The application types — `Headers`, `Request`, `Response` and the
+ready-made responses — are plain Python objects with the crate's names,
+fields and methods, not handles: a handler builds and reads them without a
+call into the library, and they become a native `Message` (or field section)
+only where they cross the ABI (`Message.from_request`, `Message.from_response`,
+`Headers.build`) and come back the same way (`Request.from_message`,
+`Response.from_message`, `Headers.read`). The protocol-level `Message` stays a
+handle. AI agents in particular tend to add a method to one language only:
+any change to these types is made in both, with the same name.
 
 So one feature usually touches three places: the crate, `src/ffi/` together
 with `include/soyokaze.h`, and `python/src/soyokaze/`. Keep them in step.

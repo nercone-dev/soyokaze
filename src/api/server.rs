@@ -35,13 +35,14 @@ use tokio::net::TcpListener;
 use tokio::net::UnixListener;
 
 use crate::api::common::VERSIONS;
-use crate::models::{ConnectionID, Limits, Port, Version};
-use crate::protocol::base::{AnyConnection, Connection, Transport};
-use crate::protocol::common::Error;
+use crate::types::{ConnectionID, Limits, Message, Port, Request, Response, Version};
+use crate::websocket::{Answer, CloseCode, Handshake, WebSocketConnection, WebSocketLimits};
+use crate::versions::connection::{AnyConnection, Connection};
+use crate::versions::common::Error;
 use crate::api::cluster::Cluster;
 use crate::api::gate::{Gate, Permit};
-use crate::protocol::handler::{Incoming, Negotiation};
-use crate::protocol::quic::{self, QUICIncoming};
+use crate::versions::negotiation::{Incoming, Negotiation};
+use crate::versions::quic::{self, QUICIncoming};
 use crate::tls::{Identity, TicketKeys};
 use crate::helpers::sync;
 
@@ -1125,106 +1126,277 @@ impl Default for ServerLimits {
     }
 }
 
-/// What a server does with the connections it accepts.
+/// What a server does with the requests it receives.
 ///
-/// Both methods have defaults, so `impl Handler for MyHandler {}` compiles and
-/// answers every request with a placeholder — useful to get a server running
-/// before deciding what it should say.
+/// [`Handler::on_request`] is the one method to write: it takes a
+/// [`Request`] and returns the [`Response`] to answer it with. Everything
+/// around it — reading requests off the connection, framing the response in
+/// the request's version and stream, keeping the connection open while it is
+/// reusable, and stopping when the server closes — is
+/// [`Handler::on_connection`]'s job, which has a default that does it.
+///
+/// ```no_run
+/// use soyokaze::{Handler, PlainTextResponse, Request, Response};
+///
+/// struct Hello;
+///
+/// impl Handler for Hello {
+///     async fn on_request(&self, request: Request) -> Response {
+///         PlainTextResponse::new(format!("Hello, {}!", request.path()))
+///     }
+/// }
+/// ```
+///
+/// A function is a handler too, when all it does is answer requests:
+///
+/// ```no_run
+/// use soyokaze::{PlainTextResponse, Request, Response};
+///
+/// async fn hello(request: Request) -> Response {
+///     PlainTextResponse::new(format!("Hello, {}!", request.path()))
+/// }
+/// # async fn serve() -> Result<(), soyokaze::Error> {
+/// let handle = soyokaze::Server::default().serve(hello, &[soyokaze::Port::TCP(8080)]).await?;
+/// # Ok(()) }
+/// ```
+///
+/// WebSockets are opted into per request with [`Handler::accept_websocket`],
+/// and run by [`Handler::on_websocket`].
 ///
 /// A handler is used from many tasks at once, so it takes `&self` and must be
-/// `Send + Sync`.
+/// `Send + Sync`. The Python bindings have a `Handler` class with the same
+/// three methods.
 pub trait Handler: Send + Sync + 'static {
+    /// Answers one request.
+    ///
+    /// The response's version is replaced by the request's, so it needs no
+    /// setting. A refused WebSocket upgrade arrives here like any other
+    /// request — over HTTP/2 and HTTP/3 as a `CONNECT`. A `2xx` to any
+    /// `CONNECT` would open a tunnel this loop cannot run, so it is replaced
+    /// with `501 Not Implemented`.
+    ///
+    /// A response the connection cannot frame — a field value carrying a line
+    /// break, say — is not sent at all: the connection is closed instead, so
+    /// nothing a handler copies into a field can split the response.
+    fn on_request(&self, request: Request) -> impl std::future::Future<Output = Response> + Send;
+
+    /// Whether to accept this WebSocket upgrade.
+    ///
+    /// Asked of every request that asks for one ([`Request::is_websocket`]);
+    /// an accepted one becomes a WebSocket handed to
+    /// [`Handler::on_websocket`], and a refused one goes to
+    /// [`Handler::on_request`]. `false` by default, so a handler that does
+    /// not mean to speak WebSocket never does.
+    ///
+    /// This is where to check `Origin`: a browser lets any site open a
+    /// WebSocket to any server, cookies included, so a server that relies on
+    /// cookies has to refuse origins it does not know (see
+    /// [`Handshake::origin_allowed`]).
+    ///
+    /// It is a future so that the decision may look something up — a
+    /// session, say — before it is made.
+    ///
+    /// [`Handshake::origin_allowed`]: crate::websocket::Handshake::origin_allowed
+    fn accept_websocket(&self, request: &Request) -> impl std::future::Future<Output = bool> + Send {
+        let _ = request;
+        std::future::ready(false)
+    }
+
+    /// Runs one accepted WebSocket to completion.
+    ///
+    /// `request` is the request that asked for it, for its path, query and
+    /// cookies. The socket is closed when this returns, if it is not already:
+    /// a close frame of `1000` goes out (RFC 6455 §7.1.2) and the transport
+    /// is shut down for writing, so a handler that returns without closing
+    /// still ends the connection cleanly. Halves split off the socket stop
+    /// working then too, so do not leave tasks using them behind.
+    /// The default closes it with `1011`, since a handler that accepted a
+    /// WebSocket without implementing this has nothing to say over it.
+    fn on_websocket(&self, websocket: WebSocketConnection, request: Request) -> impl std::future::Future<Output = ()> + Send {
+        async move {
+            let _ = request;
+            let mut websocket = websocket;
+            websocket.close(CloseCode::InternalError, "WebSocket is not configured").await;
+        }
+    }
+
     /// The ceilings a WebSocket accepted by this handler holds itself to.
     ///
-    /// A handler is what turns an HTTP connection into a WebSocket, so it is
-    /// what says how that socket is bounded — an HTTP connection has no
-    /// WebSocket settings to hand on, and does not carry any. Override this to
-    /// pass on what [`ServerConfig::limits`] was configured with, which
-    /// converts: `self.config.limits.message.into()`.
-    fn websocket_limits(&self) -> crate::websocket::WebSocketLimits {
-        crate::websocket::WebSocketLimits::default()
+    /// Override this to pass on what [`ServerConfig::limits`] was configured
+    /// with, which converts: `self.config.limits.message.into()`.
+    fn websocket_limits(&self) -> WebSocketLimits {
+        WebSocketLimits::default()
     }
 
     /// Runs one connection to completion.
     ///
-    /// The default reads requests in a loop and answers each with a
-    /// placeholder `200`, hands a valid WebSocket upgrade to
-    /// [`Handler::on_websocket`], and answers an invalid one with `426`. A
-    /// failure confined to one stream ([`Error::Stream`], such as a peer
+    /// The default reads requests in a loop and hands each to
+    /// [`Handler::on_request`], or to [`Handler::on_websocket`] when it is a
+    /// WebSocket upgrade [`Handler::accept_websocket`] accepts.
+    ///
+    /// On a connection that multiplexes (HTTP/2), each request is answered on
+    /// a task of its own, so a slow handler or a long streamed response holds
+    /// up only its own stream, and a WebSocket tunnels only its own stream
+    /// while the connection keeps serving. HTTP/1.x carries one exchange at a
+    /// time, so its requests are answered in turn.
+    ///
+    /// A failure confined to one stream ([`Error::Stream`], such as a peer
     /// resetting it) is skipped, since the connection's other streams are
     /// unaffected; any other failure ends the connection. It stops when the
-    /// peer is done or the connection is no longer reusable, and closes on
-    /// the way out.
+    /// peer is done or the connection is no longer reusable, lets every
+    /// request still being answered finish, and closes on the way out.
     ///
-    /// An override must send a response carrying the request's
-    /// [`Message::stream_id`], or HTTP/2 and HTTP/3 will not match the two up.
+    /// It also stops once the server starts closing: a connection waiting for
+    /// its next request stops waiting at once, and one in the middle of an
+    /// exchange answers it, over HTTP/1.x with `Connection: close`, and then
+    /// closes — which for HTTP/2 sends `GOAWAY`.
     ///
-    /// The default also stops once the server starts closing: a connection
-    /// waiting for its next request is closed at once — which for HTTP/2
-    /// sends `GOAWAY` — and one in the middle of an exchange answers it, over
-    /// HTTP/1.x with `Connection: close`, and then closes. An override learns
-    /// of the close through [`Shutdown::current`]; one that never looks keeps
-    /// its connection until it returns, and [`ServerHandle::close`] with a
-    /// timeout is what bounds that, by aborting what is still running when it
-    /// passes.
-    ///
-    /// [`Message::stream_id`]: crate::models::Message::stream_id
-    fn on_connection(&self, connection: AnyConnection) -> impl std::future::Future<Output = ()> + Send {
+    /// Override this only to drive the connection directly. An override must
+    /// send each response with the request's [`Message::stream_id`], or
+    /// HTTP/2 and HTTP/3 will not match the two up, and learns of the server
+    /// closing through [`Shutdown::current`].
+    fn on_connection(self: Arc<Self>, connection: AnyConnection) -> impl std::future::Future<Output = ()> + Send {
         async move {
             let mut connection = connection;
             let mut shutdown = Shutdown::current();
+            let mut streams = tokio::task::JoinSet::new();
 
             loop {
-                let request = match Shutdown::receive(&mut shutdown, &mut connection).await {
-                    Some(Ok(request)) => request,
+                while streams.try_join_next().is_some() {}
+
+                let message = match Shutdown::receive(&mut shutdown, &mut connection).await {
+                    Some(Ok(message)) => message,
                     // One stream failed or was reset by the peer; the
                     // connection and its other streams carry on.
                     Some(Err(Error::Stream { .. })) => continue,
                     Some(Err(_)) | None => break,
                 };
 
-                if crate::websocket::Handshake::requested(&request) {
-                    match crate::websocket::Handshake::answer(connection, &request, self.websocket_limits()).await {
-                        crate::websocket::Answer::Accepted(socket) => {
-                            self.on_websocket(socket).await;
-                            return;
+                if let Some(shared) = connection.share() {
+                    // A task that ends without answering — a handler that
+                    // panicked — still ends its stream.
+                    let guard = message.stream_id.and_then(|stream_id| shared.guard(stream_id));
+                    let handler = self.clone();
+                    let signal = shutdown.clone();
+                    let exchange = async move {
+                        let mut guard = guard;
+                        Exchange::answer(handler, shared, message, signal).await;
+                        if let Some(guard) = &mut guard {
+                            guard.disarm();
                         }
-                        crate::websocket::Answer::Refused(kept) => {
-                            connection = kept;
-                            continue;
-                        }
-                        crate::websocket::Answer::Failed => return,
+                    };
+                    match shutdown.clone() {
+                        Some(signal) => streams.spawn(signal.scope(exchange)),
+                        None => streams.spawn(exchange),
+                    };
+                    continue;
+                }
+
+                match Exchange::answer(self.clone(), connection, message, shutdown.clone()).await {
+                    Exchange::Continue(kept) if kept.reusable() => connection = kept,
+                    Exchange::Continue(kept) | Exchange::Stop(Some(kept)) => {
+                        connection = kept;
+                        break;
                     }
-                }
-
-                let mut response = crate::models::Message::response(200, connection.version());
-                response.stream_id = request.stream_id;
-                response.body = Some(crate::models::Body::Data(Bytes::from_static(b"This is the default response from Soyokaze.")));
-
-                let closing = Shutdown::conclude(shutdown.as_ref(), &mut response);
-
-                if connection.send(response).await.is_err() {
-                    break;
-                }
-
-                if closing || !connection.reusable() {
-                    break;
+                    Exchange::Stop(None) => return,
                 }
             }
 
+            while streams.join_next().await.is_some() {}
             connection.close().await;
         }
     }
+}
 
-    /// Runs one WebSocket connection to completion.
+/// How answering one request left its connection.
+pub enum Exchange {
+    /// Answered; the connection may carry another exchange if it is still
+    /// reusable.
+    Continue(AnyConnection),
+    /// The connection is done: kept here when it still has to be closed, and
+    /// gone when the exchange took it over or it failed.
+    Stop(Option<AnyConnection>),
+}
+
+impl Exchange {
+    /// Answers one request on `connection`: runs a WebSocket the handler
+    /// accepts, and otherwise sends what [`Handler::on_request`] answers.
     ///
-    /// The default closes it with `1011`, since a server that has not
-    /// overridden this has nothing to say over a WebSocket.
-    fn on_websocket(&self, socket: crate::websocket::WebSocketConnection<Box<dyn Transport>>) -> impl std::future::Future<Output = ()> + Send {
-        async move {
-            let mut socket = socket;
-            socket.close(crate::websocket::CloseCode::InternalError, "WebSocket is not configured").await;
+    /// The response is given the connection's version and the request's
+    /// stream. A `2xx` to a `CONNECT` would open a tunnel this has nothing to
+    /// run (RFC 9110 §9.3.6), so it is replaced with `501 Not Implemented`;
+    /// a handler that means to tunnel drives the connection itself in
+    /// [`Handler::on_connection`].
+    pub async fn answer<H: Handler + ?Sized>(handler: Arc<H>, connection: AnyConnection, message: Message, shutdown: Option<Shutdown>) -> Self {
+        let mut connection = connection;
+        let stream_id = message.stream_id;
+
+        let Ok(request) = Request::try_from(message) else {
+            return Self::Stop(Some(connection));
+        };
+
+        if request.is_websocket() && handler.accept_websocket(&request).await {
+            let mut message = Message::from(request);
+            message.stream_id = stream_id;
+
+            return match Handshake::answer(connection, &mut message, handler.websocket_limits()).await {
+                Answer::Accepted(socket) => {
+                    // Kept so the socket can still be closed once the handler
+                    // has let go of it: RFC 6455 §7.1.1 ends a connection
+                    // with the closing handshake, not by the transport just
+                    // vanishing. The reader went with the handler, so the
+                    // peer's answering close is not waited for.
+                    let writer = socket.writer().clone();
+                    if let Ok(request) = Request::try_from(message) {
+                        handler.on_websocket(socket, request).await;
+                    }
+                    let _ = writer.send_close(CloseCode::Normal, "").await;
+                    writer.shutdown().await;
+                    Self::Stop(None)
+                }
+                Answer::Refused(kept) => Self::Continue(kept),
+                Answer::Failed => Self::Stop(None),
+            };
         }
+
+        let connect = request.method == crate::types::Method::CONNECT;
+        let mut response = Message::from(handler.on_request(request).await);
+
+        if connect && matches!(response.status_code, Some(200..=299)) {
+            response = Message::from(Response::new(501));
+        }
+
+        response.version = connection.version();
+        response.stream_id = stream_id;
+
+        let closing = Shutdown::conclude(shutdown.as_ref(), &mut response);
+
+        match connection.send(response).await {
+            Ok(()) => {}
+            // One stream's response was cut off — the peer stopped it, or
+            // its body could not be read — and the stream was reset; the
+            // connection and its other streams carry on.
+            Err(Error::Stream { .. }) => {}
+            Err(_) => return Self::Stop(Some(connection)),
+        }
+
+        if closing {
+            return Self::Stop(Some(connection));
+        }
+
+        Self::Continue(connection)
+    }
+}
+
+impl<F, Answering, Answer> Handler for F
+where
+    F: Fn(Request) -> Answering + Send + Sync + 'static,
+    Answering: std::future::Future<Output = Answer> + Send,
+    Answer: Into<Response>,
+{
+    /// Calls the function. A function handler accepts no WebSocket.
+    async fn on_request(&self, request: Request) -> Response {
+        self(request).await.into()
     }
 }
 
@@ -1303,7 +1475,7 @@ impl Shutdown {
     /// abandoned: the connection may then have stopped part way through a
     /// message, so it is only fit to be closed. With no signal at all this is
     /// a plain receive.
-    pub async fn receive(shutdown: &mut Option<Self>, connection: &mut AnyConnection) -> Option<Result<crate::models::Message, Error>> {
+    pub async fn receive(shutdown: &mut Option<Self>, connection: &mut AnyConnection) -> Option<Result<crate::types::Message, Error>> {
         let Some(shutdown) = shutdown else {
             return Some(connection.receive().await);
         };
@@ -1322,13 +1494,13 @@ impl Shutdown {
     /// `Connection: close` (RFC 9112 §9.6), so the client knows not to send
     /// anything more; HTTP/2 and HTTP/3 learn the same from the `GOAWAY`
     /// that closing the connection sends.
-    pub fn conclude(shutdown: Option<&Self>, response: &mut crate::models::Message) -> bool {
+    pub fn conclude(shutdown: Option<&Self>, response: &mut crate::types::Message) -> bool {
         if !shutdown.is_some_and(Self::signalled) {
             return false;
         }
 
         if response.version.major() == 1 {
-            response.headers.get_or_insert_with(Default::default).insert("connection", "close");
+            response.headers.set("connection", "close");
         }
 
         true

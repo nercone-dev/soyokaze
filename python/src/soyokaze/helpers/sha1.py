@@ -2,7 +2,7 @@
 
 Provided because the WebSocket handshake needs it; it is not a
 general-purpose hash to build anything new on. :func:`sha1` hashes an input in
-one call, and :class:`Sha1` is the same hash driven a block at a time.
+one call, and :class:`SHA1` is the same hash driven a block at a time.
 """
 
 import ctypes
@@ -22,7 +22,7 @@ INITIAL_STATE = tuple(library.soyokaze_sha1_initial_state()[index] for index in 
 CONSTANTS = tuple(library.soyokaze_sha1_constants()[index] for index in range(4))
 """The four round constants."""
 
-class Sha1:
+class SHA1:
     """A SHA-1 hash with nothing fed in yet."""
 
     def __init__(self):

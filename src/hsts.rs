@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::helpers::sync::Lock;
 use crate::helpers::text::Text;
-use crate::models::Limits;
+use crate::types::Limits;
 
 /// One `Strict-Transport-Security` policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +121,10 @@ impl HSTSPolicy {
                 if std::mem::replace(&mut seen_max_age, true) {
                     return None;
                 }
-                let digits = rest?.trim_matches('"');
+                // `token / quoted-string`: one pair of quotes may wrap the
+                // digits, and a quote with no partner fails the digit check.
+                let rest = rest?;
+                let digits = rest.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')).unwrap_or(rest);
                 if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
                     return None;
                 }
@@ -237,9 +240,7 @@ impl HSTSStore {
         // A max-age too large to add to the clock must still be honoured, not
         // dropped: failing open here would leave the host unprotected.
         let age = Duration::from_secs(policy.max_age.min(HSTSPolicy::MAX_AGE) as u64);
-        let Some(expiry) = now.checked_add(age) else {
-            return;
-        };
+        let expiry = Self::deadline(now, age);
 
         if !entries.contains_key(&name) && entries.len() >= self.limits.max_hsts_entries as usize {
             entries.retain(|_, (expiry, _)| *expiry > now);
@@ -253,6 +254,22 @@ impl HSTSStore {
         }
 
         entries.insert(name, (expiry, policy.include_subdomains));
+    }
+
+    /// `now` plus `age`, or the latest instant short of it the clock can
+    /// hold when the sum would overflow it.
+    ///
+    /// An `age` too long for the clock is shortened by halves until it fits,
+    /// so the result is never earlier than half the longest one possible.
+    pub fn deadline(now: Instant, age: Duration) -> Instant {
+        let mut age = age;
+
+        loop {
+            if let Some(deadline) = now.checked_add(age) {
+                return deadline;
+            }
+            age /= 2;
+        }
     }
 
     /// The group a host is counted in for eviction: its last two labels.
@@ -305,7 +322,7 @@ impl HSTSStore {
     /// domains and looks each one up, rather than reading through what the
     /// store holds. The work is the host's label count, not the store's size;
     /// [`HSTSStore::prune`] is what sweeps the entries this never looks at.
-    pub fn secure(&self, host: &str, now: Instant) -> bool {
+    pub fn is_known_host(&self, host: &str, now: Instant) -> bool {
         let Some(name) = Self::normalize(host) else {
             return false;
         };

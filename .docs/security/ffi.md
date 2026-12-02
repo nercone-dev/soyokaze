@@ -32,7 +32,7 @@ moment it is *created*, so checking it afterwards with `match` is too late.
 
 - `Version::borrow_all` cast a `*const i32` array to `&[Version]`. It is replaced
   by `Version::read_all(*const i32, count) -> Option<Vec<Version>>`
-  (`src/ffi/models.rs`), which reads each entry through `Version::from_code` and
+  (`src/ffi/types.rs`), which reads each entry through `Version::from_code` and
   refuses the whole array if any entry names nothing. Used by
   `soyokaze_port_offers`, `soyokaze_alpn_wire/select/negotiated` and
   `soyokaze_quic_handshake_negotiated`. `Version::parse_all` now delegates to it.
@@ -53,7 +53,7 @@ moment it is *created*, so checking it afterwards with `match` is too late.
   writes `len as u32` and keeps only the low 24 bits, so a 16 MiB + 1 payload
   would go out with a length of 0 and its body would be parsed by the peer as
   further frames. Every `soyokaze_h2_frame_*` constructor that carries a payload
-  now goes through `Frame::boxed(payload_len, ..)` (`src/ffi/protocol/h2.rs`),
+  now goes through `Frame::boxed(payload_len, ..)` (`src/ffi/versions/h2.rs`),
   which returns null past `Settings::MAXIMUM_FRAME_SIZE`, counting the fixed
   octets (`PUSH_PROMISE` +4, `GOAWAY` +8, `SETTINGS` 6 per pair).
   `soyokaze_h2_header_encode` refuses a `length` past 24 bits.
@@ -65,7 +65,7 @@ moment it is *created*, so checking it afterwards with `match` is too late.
   `soyokaze_varint_encode` now returns an empty buffer past the maximum, and the
   HTTP/3 frame constructors carrying numbers (`CANCEL_PUSH`, `SETTINGS`,
   `PUSH_PROMISE`, `GOAWAY`, `MAX_PUSH_ID`) return null
-  (`Frame::boxed(numbers, ..)` in `src/ffi/protocol/h3.rs`).
+  (`Frame::boxed(numbers, ..)` in `src/ffi/versions/h3.rs`).
 
 ### Other reachable panics and double frees
 
@@ -231,7 +231,7 @@ the Python function returns.
 - `Connection.open_websocket(limits=Limits())` passed `ctypes.byref` a non-ctypes
   object after detaching the connection, raising `TypeError` and leaking it.
   Arguments are now built first, and the handle is consumed inside the call.
-- `Encoder.queue`/`Decoder.queue` (`helpers.qpack.Instructions.queue`) check
+- `Encoder.queue`/`Decoder.queue` (`codecs.qpack.Instructions.queue`) check
   every instruction (consumed, or listed twice) before handing any over, check
   the library's answer, and release the Python wrappers only on success.
 - H2/H3 frame constructors raise `InvalidError` on a null return;
@@ -247,7 +247,7 @@ the Python function returns.
 
 ## Core changes made for the C ABI
 
-- `crate::protocol::h2::frames::FrameHeader::length_of` panics on a payload
+- `crate::versions::h2::frames::FrameHeader::length_of` panics on a payload
   past 2^24-1 instead of truncating it, and `Varint::encode` checks its range
   in every build; the FFI wrappers refuse such input before either is reached.
 - A WebSocket splits into read and write halves, which is what lets the C
@@ -297,3 +297,43 @@ handler (`api.md`, "Graceful shutdown"), so
 `soyokaze_server_handle_close(.., -1)` no longer waits on idle keep-alive
 connections. A callback already running is still waited for (or abandoned
 under a timeout); a C callback cannot be interrupted.
+
+## Ownership, runtimes and cancellation (0.8)
+
+- **One way to own a handle.** `ffi::Owned<T>` frees its box on drop, and
+  `Owned::free` is what every `_free` function is. The callback handler
+  carries a request, a socket and a handler's answer as `Owned`, so a closure
+  that never runs — its runtime shut down first — frees them instead of
+  leaking them, which a raw pointer carried across `spawn_blocking` did. A
+  raw pointer is kept only for the caller's `context`, which the library does
+  not own.
+- **One way to finish a call.** `ErrorHandle::complete(out, error, result)`
+  writes the result or reports the error, and `ErrorHandle::conclude` does
+  the same for a call with no result; the ~30 copies of that match are gone.
+- **A runtime is always `const`.** Every call takes `const soyokaze_runtime_t
+  *`, and any number of calls may share one runtime at once. The header's
+  rule that a non-const pointer means exclusive use is unchanged for every
+  other handle; it was the runtime pointers that contradicted it, since
+  Python and every realistic caller share one runtime across threads.
+- **`soyokaze_server_handle_close` returns a status.** A null runtime or
+  handle is refused with `SOYOKAZE_INVALID` and nothing is consumed. Before,
+  a null runtime freed the handle without closing it, leaving a running
+  server nobody could reach. `soyokaze_server_open` and
+  `soyokaze_raw_socket_share` likewise refuse a null `out` before binding or
+  duplicating anything, rather than closing what they made.
+- **Layouts are checked.** `tests/ffi.rs` asserts the size, alignment and
+  every field offset of each `#[repr(C)]` struct, and `tests/ffi.c` asserts
+  the same numbers against the header at compile time, so a field added on
+  one side only fails the build.
+- **Python never leaks a result its caller stopped waiting for.** Every
+  offloaded call wraps its own result on the worker thread, and
+  `Handle.offload(..., abandon=)` hands a result produced after the awaiting
+  task was cancelled to a cleanup that frees it (or closes a server or
+  cluster). Before, a cancelled `Client.send`, `connect` or `Server.serve`
+  left a native response, connection or running server behind.
+- **Empty is not absent.** `Slice.of(b"")` points at a one-octet copy with
+  length zero, so an empty value is no longer read as a missing one.
+- **Bodies arriving as they are read.** `soyokaze_message_next_body_piece`
+  takes one piece at a time on the caller's thread, waiting for it, and sets
+  `*ended` at the end with the trailers on the message; see
+  [streaming.md](../streaming.md#bindings).

@@ -1,6 +1,6 @@
-use soyokaze::models::Limits;
-use soyokaze::models::{ConnectionID, Headers, Message, Method, Role, Version};
-use soyokaze::protocol::common::Fields;
+use soyokaze::types::Limits;
+use soyokaze::types::{ConnectionID, Headers, Message, Method, Role, Version};
+use soyokaze::versions::common::Fields;
 use soyokaze::websocket::{self, CloseCode, Frame, Opcode, WebSocketConnection};
 use soyokaze::Error;
 
@@ -10,7 +10,7 @@ fn limits() -> Limits {
         write_timeout: 5.0,
         receive_timeout: 5.0,
         send_timeout: 5.0,
-        ws_linger_timeout: 0.0,
+        websocket_linger_timeout: 0.0,
         ..Limits::default()
     }
 }
@@ -150,7 +150,7 @@ fn the_accept_key_matches_the_specification_example() {
 #[test]
 fn a_nonce_is_sixteen_octets_of_base64() {
     let nonce = websocket::Upgrade::nonce().expect("no randomness was available");
-    assert_eq!(soyokaze::helpers::base64::decode(&nonce).map(|key| key.len()), Ok(16));
+    assert_eq!(soyokaze::codecs::base64::decode(&nonce).map(|key| key.len()), Ok(16));
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn a_handshake_request_and_response_verify_against_each_other() {
 
     let response = websocket::Upgrade::response(&key, Version::V1_1);
     assert_eq!(response.status_code, Some(101));
-    assert!(websocket::Upgrade::verify_response(&response, &key).is_ok());
+    assert!(websocket::Upgrade::verify_response(&response, &key, &[]).is_ok());
 }
 
 #[test]
@@ -172,9 +172,7 @@ fn refuses_a_handshake_request_that_is_missing_something() {
 
     let strip = |name: &str| {
         let mut request = websocket::Upgrade::request("example.test", "/chat", key, Version::V1_1);
-        if let Some(headers) = request.headers.as_mut() {
-            headers.remove(name);
-        }
+        request.headers.remove(name);
         request
     };
 
@@ -188,8 +186,7 @@ fn refuses_a_handshake_request_that_is_missing_something() {
     short.method = Some(Method::POST);
     assert!(websocket::Upgrade::verify_request(&short).is_err());
 
-    let mut bare = Message::request(Method::GET, "/chat", Version::V1_1);
-    bare.headers = None;
+    let bare = Message::request(Method::GET, "/chat", Version::V1_1);
     assert!(websocket::Upgrade::verify_request(&bare).is_err());
 }
 
@@ -199,16 +196,14 @@ fn refuses_a_response_that_does_not_confirm_the_upgrade() {
 
     let mut wrong_status = websocket::Upgrade::response(key, Version::V1_1);
     wrong_status.status_code = Some(200);
-    assert!(websocket::Upgrade::verify_response(&wrong_status, key).is_err());
+    assert!(websocket::Upgrade::verify_response(&wrong_status, key, &[]).is_err());
 
     let mismatched = websocket::Upgrade::response("YW5vdGhlciBub25jZSEh", Version::V1_1);
-    assert!(websocket::Upgrade::verify_response(&mismatched, key).is_err());
+    assert!(websocket::Upgrade::verify_response(&mismatched, key, &[]).is_err());
 
     let mut without_upgrade = websocket::Upgrade::response(key, Version::V1_1);
-    if let Some(headers) = without_upgrade.headers.as_mut() {
-        headers.remove("upgrade");
-    }
-    assert!(websocket::Upgrade::verify_response(&without_upgrade, key).is_err());
+    without_upgrade.headers.remove("upgrade");
+    assert!(websocket::Upgrade::verify_response(&without_upgrade, key, &[]).is_err());
 }
 
 #[test]
@@ -221,21 +216,21 @@ fn an_extended_connect_carries_the_protocol() {
         assert!(websocket::Connect::verify_request(&request).is_ok());
         assert!(websocket::Handshake::verify(&request).is_ok());
 
-        assert!(websocket::Connect::verify_response(&websocket::Connect::response(version)).is_ok());
+        assert!(websocket::Connect::verify_response(&websocket::Connect::response(version), &[]).is_ok());
     }
 }
 
 #[test]
 fn refuses_an_extended_connect_that_names_no_protocol() {
     let mut request = Message::request(Method::CONNECT, "/chat", Version::V2_0);
-    request.headers = Some(Headers::new());
+    request.headers = Headers::new();
 
     assert!(websocket::Connect::verify_request(&request).is_err());
     assert!(!websocket::Handshake::requested(&request));
 
     let mut refused = Message::response(403, Version::V2_0);
-    refused.headers = Some(Headers::new());
-    assert!(websocket::Connect::verify_response(&refused).is_err());
+    refused.headers = Headers::new();
+    assert!(websocket::Connect::verify_response(&refused, &[]).is_err());
 }
 
 #[test]
@@ -379,7 +374,7 @@ async fn refuses_a_message_past_the_size_limit() {
 async fn refuses_a_message_spread_over_too_many_frames() {
     use tokio::io::AsyncWriteExt;
     let (peer, transport) = tokio::io::duplex(256 * 1024);
-    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { ws_max_fragments: 2, ..limits() });
+    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { websocket_max_fragments: 2, ..limits() });
 
     let mut peer = peer;
     let mut opening = Frame::new(Opcode::Text, b"a".to_vec());
@@ -583,12 +578,12 @@ fn a_handshake_answer_selecting_an_unoffered_extension_fails() {
     // RFC 6455 §4.1 step 5.
     let key = websocket::Upgrade::nonce().expect("no randomness was available");
     let mut response = websocket::Upgrade::response(&key, Version::V1_1);
-    response.headers.as_mut().expect("the response has fields").append("sec-websocket-extensions", "permessage-deflate");
-    assert!(websocket::Upgrade::verify_response(&response, &key).is_err());
+    response.headers.append("sec-websocket-extensions", "permessage-deflate");
+    assert!(websocket::Upgrade::verify_response(&response, &key, &[]).is_err());
 
     let mut connect = websocket::Connect::response(Version::V2_0);
-    connect.headers.as_mut().expect("the response has fields").append("sec-websocket-extensions", "permessage-deflate");
-    assert!(websocket::Connect::verify_response(&connect).is_err());
+    connect.headers.append("sec-websocket-extensions", "permessage-deflate");
+    assert!(websocket::Connect::verify_response(&connect, &[]).is_err());
 }
 
 #[test]
@@ -596,7 +591,7 @@ fn a_handshake_request_without_host_is_refused() {
     // RFC 6455 §4.2.1 item 2.
     let key = websocket::Upgrade::nonce().expect("no randomness was available");
     let mut request = websocket::Upgrade::request("example.test", "/chat", &key, Version::V1_1);
-    request.headers.as_mut().expect("the request has fields").remove("host");
+    request.headers.remove("host");
     assert!(websocket::Upgrade::verify_request(&request).is_err());
 }
 
@@ -604,7 +599,7 @@ fn a_handshake_request_without_host_is_refused() {
 fn an_extended_connect_must_offer_version_13() {
     // RFC 8441 §5 keeps Sec-WebSocket-Version from RFC 6455.
     let mut request = websocket::Connect::request("example.test", "/chat", Version::V2_0);
-    request.headers.as_mut().expect("the request has fields").remove("sec-websocket-version");
+    request.headers.remove("sec-websocket-version");
     assert!(websocket::Connect::verify_request(&request).is_err());
 }
 
@@ -797,7 +792,7 @@ async fn a_close_from_the_peer_is_echoed_once_and_ends_sending() {
 #[tokio::test]
 async fn the_reader_closes_through_its_own_writer() {
     use tokio::io::AsyncWriteExt;
-    let (mut peer, mut reader, _writer) = split_connection(64 * 1024, Limits { ws_linger_timeout: 5.0, ..limits() });
+    let (mut peer, mut reader, _writer) = split_connection(64 * 1024, Limits { websocket_linger_timeout: 5.0, ..limits() });
 
     let answering = tokio::spawn(async move {
         let mut buffer = bytes::BytesMut::new();
@@ -965,7 +960,7 @@ async fn replies_owed_while_another_task_sends_go_out_after_its_frame() {
 #[tokio::test]
 async fn a_close_echo_survives_a_cancelled_receive() {
     use tokio::io::AsyncWriteExt;
-    let (mut peer, mut reader, writer) = split_connection(1024, Limits { ws_linger_timeout: 5.0, ..limits() });
+    let (mut peer, mut reader, writer) = split_connection(1024, Limits { websocket_linger_timeout: 5.0, ..limits() });
 
     // Hold the writer so the echo cannot be sent while the receive runs.
     let sending = {
@@ -1059,7 +1054,7 @@ fn handshake_from(origins: &[&str]) -> Message {
     let key = websocket::Upgrade::nonce().expect("no randomness was available");
     let mut request = websocket::Upgrade::request("example.test", "/chat", &key, Version::V1_1);
     for origin in origins {
-        request.headers.as_mut().expect("the request has fields").append("origin", *origin);
+        request.headers.append("origin", *origin);
     }
     request
 }
@@ -1068,30 +1063,30 @@ fn handshake_from(origins: &[&str]) -> Message {
 fn an_origin_is_matched_against_the_allowed_list() {
     let allowed = ["https://app.example", "http://localhost:8080"];
 
-    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example"]), &allowed, false));
-    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["HTTPS://APP.EXAMPLE"]), &allowed, false), "RFC 6454 §4: scheme and host compare without case");
-    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["http://localhost:8080"]), &allowed, false));
+    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example"]).headers, &allowed, false));
+    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["HTTPS://APP.EXAMPLE"]).headers, &allowed, false), "RFC 6454 §4: scheme and host compare without case");
+    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["http://localhost:8080"]).headers, &allowed, false));
 
-    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://evil.example"]), &allowed, true));
-    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["http://app.example"]), &allowed, true), "a different scheme is a different origin");
-    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example:8443"]), &allowed, true), "a different port is a different origin");
-    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example.evil"]), &allowed, true), "a prefix is not a match");
-    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["null"]), &allowed, true), "the opaque origin is refused unless listed");
-    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["null"]), &["null"], false));
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://evil.example"]).headers, &allowed, true));
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["http://app.example"]).headers, &allowed, true), "a different scheme is a different origin");
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example:8443"]).headers, &allowed, true), "a different port is a different origin");
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example.evil"]).headers, &allowed, true), "a prefix is not a match");
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["null"]).headers, &allowed, true), "the opaque origin is refused unless listed");
+    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["null"]).headers, &["null"], false));
 }
 
 #[test]
 fn a_missing_or_repeated_origin_follows_the_policy() {
     let allowed = ["https://app.example"];
 
-    assert!(websocket::Handshake::origin_allowed(&handshake_from(&[]), &allowed, true));
-    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&[]), &allowed, false));
+    assert!(websocket::Handshake::origin_allowed(&handshake_from(&[]).headers, &allowed, true));
+    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&[]).headers, &allowed, false));
 
     // RFC 6454 §7.3: a user agent sends at most one Origin.
     let repeated = handshake_from(&["https://app.example", "https://evil.example"]);
-    assert!(!websocket::Handshake::origin_allowed(&repeated, &allowed, true));
+    assert!(!websocket::Handshake::origin_allowed(&repeated.headers, &allowed, true));
     let doubled = handshake_from(&["https://app.example", "https://app.example"]);
-    assert!(!websocket::Handshake::origin_allowed(&doubled, &allowed, true));
+    assert!(!websocket::Handshake::origin_allowed(&doubled.headers, &allowed, true));
 }
 
 #[test]
@@ -1107,20 +1102,20 @@ fn origins_default_to_no_restriction() {
 #[test]
 fn a_forbidden_origin_is_answered_with_403_on_the_request_stream() {
     let mut request = websocket::Connect::request("example.test", "/chat", Version::V2_0);
-    request.stream_id = Some(soyokaze::models::StreamID(7));
+    request.stream_id = Some(soyokaze::types::StreamID(7));
 
     let response = websocket::Handshake::forbidden(&request, Version::V2_0);
     assert_eq!(response.status_code, Some(403), "RFC 6455 §4.2.2: a server refusing the origin answers 403");
-    assert_eq!(response.stream_id, Some(soyokaze::models::StreamID(7)));
+    assert_eq!(response.stream_id, Some(soyokaze::types::StreamID(7)));
 }
 
 const UPGRADE_FROM: &str = "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: ";
 
 /// A server connection that has read an upgrade request from `origin`, and
 /// the peer's end of it.
-async fn upgrade_from(origin: &str) -> (tokio::io::DuplexStream, soyokaze::protocol::base::AnyConnection, Message) {
-    use soyokaze::protocol::base::{AnyConnection, Connection, Transport};
-    use soyokaze::protocol::h1::H1Connection;
+async fn upgrade_from(origin: &str) -> (tokio::io::DuplexStream, soyokaze::versions::connection::AnyConnection, Message) {
+    use soyokaze::versions::connection::{AnyConnection, Connection, Transport};
+    use soyokaze::versions::h1::H1Connection;
     use tokio::io::AsyncWriteExt;
 
     let (mut peer, transport) = tokio::io::duplex(64 * 1024);
@@ -1150,36 +1145,36 @@ fn guarded() -> websocket::WebSocketLimits {
 
 #[tokio::test]
 async fn a_server_answers_a_foreign_origin_with_403_and_keeps_serving() {
-    let (mut peer, connection, request) = upgrade_from("https://evil.example").await;
+    let (mut peer, connection, mut request) = upgrade_from("https://evil.example").await;
 
-    let answer = websocket::Handshake::answer(connection, &request, guarded()).await;
+    let answer = websocket::Handshake::answer(connection, &mut request, guarded()).await;
     assert!(matches!(answer, websocket::Answer::Refused(_)), "the connection is handed back to keep serving");
     assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 403"));
 }
 
 #[tokio::test]
 async fn a_server_accepts_an_allowed_origin() {
-    let (mut peer, connection, request) = upgrade_from("https://app.example").await;
+    let (mut peer, connection, mut request) = upgrade_from("https://app.example").await;
 
-    let answer = websocket::Handshake::answer(connection, &request, guarded()).await;
+    let answer = websocket::Handshake::answer(connection, &mut request, guarded()).await;
     assert!(matches!(answer, websocket::Answer::Accepted(_)));
     assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 101"));
 }
 
 #[tokio::test]
 async fn accept_websocket_refuses_a_foreign_origin_with_403() {
-    let (mut peer, connection, request) = upgrade_from("https://evil.example").await;
+    let (mut peer, connection, mut request) = upgrade_from("https://evil.example").await;
 
-    let accepted = connection.accept_websocket(&request, guarded()).await;
+    let accepted = connection.accept_websocket(&mut request, guarded()).await;
     assert!(matches!(accepted, Err(Error::Protocol(_))));
     assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 403"));
 }
 
 #[tokio::test]
 async fn without_an_allowlist_any_origin_is_accepted() {
-    let (mut peer, connection, request) = upgrade_from("https://anywhere.example").await;
+    let (mut peer, connection, mut request) = upgrade_from("https://anywhere.example").await;
 
-    let accepted = connection.accept_websocket(&request, limits()).await;
+    let accepted = connection.accept_websocket(&mut request, limits()).await;
     assert!(accepted.is_ok());
     assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 101"));
 }
@@ -1204,7 +1199,7 @@ fn close_payload(code: u16, reason: &[u8]) -> Vec<u8> {
 async fn fails_with(octets: Vec<u8>, limits: Limits, code: CloseCode, expected: fn(&Error) -> bool) {
     use tokio::io::AsyncWriteExt;
     let (mut peer, transport) = tokio::io::duplex(256 * 1024);
-    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { ws_linger_timeout: 5.0, ..limits });
+    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { websocket_linger_timeout: 5.0, ..limits });
 
     peer.write_all(&octets).await.expect("the fixture did not write");
 
@@ -1280,7 +1275,7 @@ async fn a_message_past_the_limits_fails_with_1009() {
     fails_with(masked_frame(true, Opcode::Binary, &[0u8; 64]), Limits { max_message_size: 16, ..limits() }, CloseCode::MessageTooBig, limit).await;
 
     let fragments = [masked_frame(false, Opcode::Binary, b"a"), masked_frame(false, Opcode::Continuation, b"b"), masked_frame(true, Opcode::Continuation, b"c")].concat();
-    fails_with(fragments, Limits { ws_max_fragments: 2, ..limits() }, CloseCode::MessageTooBig, limit).await;
+    fails_with(fragments, Limits { websocket_max_fragments: 2, ..limits() }, CloseCode::MessageTooBig, limit).await;
 }
 
 #[tokio::test]
@@ -1358,19 +1353,19 @@ async fn a_code_point_split_across_fragments_and_reads_is_accepted() {
 fn the_utf8_validator_carries_partial_code_points() {
     let text = "aé€𝄞".as_bytes();
     for cut in 0..=text.len() {
-        let mut validator = websocket::Utf8Validator::new();
+        let mut validator = websocket::UTF8Validator::new();
         validator.feed(&text[..cut]).expect("a prefix of valid text is not invalid");
         validator.feed(&text[cut..]).expect("the rest completes it");
         validator.finish().expect("the text ended on a whole code point");
     }
 
-    let mut validator = websocket::Utf8Validator::new();
+    let mut validator = websocket::UTF8Validator::new();
     for octet in text {
         validator.feed(&[*octet]).expect("valid text fed an octet at a time");
     }
     validator.finish().expect("the text ended on a whole code point");
 
-    let mut validator = websocket::Utf8Validator::new();
+    let mut validator = websocket::UTF8Validator::new();
     validator.feed(&[0xe2, 0x82]).expect("an incomplete code point is not yet an error");
     assert!(validator.finish().is_err(), "but text may not end with one");
 }
@@ -1387,10 +1382,10 @@ fn the_utf8_validator_fails_at_the_first_impossible_octet() {
     ];
 
     for case in cases {
-        let mut whole = websocket::Utf8Validator::new();
+        let mut whole = websocket::UTF8Validator::new();
         assert!(whole.feed(case).is_err(), "{case:x?} in one piece");
 
-        let mut split = websocket::Utf8Validator::new();
+        let mut split = websocket::UTF8Validator::new();
         let failed = case.iter().any(|octet| split.feed(&[*octet]).is_err());
         assert!(failed, "{case:x?} an octet at a time");
     }
@@ -1432,7 +1427,7 @@ async fn a_message_in_more_than_65535_fragments_is_reassembled_when_allowed() {
     const SIZE: usize = 64;
 
     let (mut peer, transport) = tokio::io::duplex(1 << 20);
-    let limits = Limits { max_message_size: (FRAGMENTS * SIZE) as u64, ws_max_fragments: FRAGMENTS as u32, ..limits() };
+    let limits = Limits { max_message_size: (FRAGMENTS * SIZE) as u64, websocket_max_fragments: FRAGMENTS as u32, ..limits() };
     let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), limits);
 
     let writer = tokio::spawn(async move {
@@ -1463,7 +1458,7 @@ async fn one_fragment_past_a_wide_limit_is_refused_with_1009() {
     const LIMIT: u32 = 70_000;
 
     let (mut peer, transport) = tokio::io::duplex(1 << 20);
-    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { ws_max_fragments: LIMIT, ..limits() });
+    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { websocket_max_fragments: LIMIT, ..limits() });
 
     let writer = tokio::spawn(async move {
         let mut wire = Vec::new();
@@ -1484,4 +1479,200 @@ async fn one_fragment_past_a_wide_limit_is_refused_with_1009() {
     let close = writer.await.expect("the fixture task failed");
     assert_eq!(close[0] & 0x0f, Opcode::Close.code());
     assert_eq!(u16::from_be_bytes([close[2], close[3]]), 1009);
+}
+
+// ------------------------------------------------- handshake refusals (§4.2)
+
+/// A server connection that has read `raw`, a whole request head, and the
+/// peer's end of it.
+async fn received(raw: &str) -> (tokio::io::DuplexStream, soyokaze::versions::connection::AnyConnection, Message) {
+    use soyokaze::versions::connection::{AnyConnection, Connection, Transport};
+    use soyokaze::versions::h1::H1Connection;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut peer, transport) = tokio::io::duplex(64 * 1024);
+    let transport: Box<dyn Transport> = Box::new(transport);
+    let mut connection = AnyConnection::H1(H1Connection::new(transport, Role::Origin, id(), limits()));
+
+    peer.write_all(raw.as_bytes()).await.expect("the fixture did not write");
+    let request = connection.receive().await.expect("the request did not arrive");
+    (peer, connection, request)
+}
+
+/// Reads a response head, up to and including its blank line.
+async fn head(peer: &mut tokio::io::DuplexStream) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut octet = [0u8; 1];
+        peer.read_exact(&mut octet).await.expect("no answer came back");
+        head.push(octet[0]);
+    }
+    String::from_utf8(head).expect("the head is text").to_ascii_lowercase()
+}
+
+/// RFC 6455 §4.2.1 and §4.2.2: a handshake that does not match the
+/// description — here, one without `Sec-WebSocket-Key` — is answered with an
+/// error such as 400 Bad Request, not with a version negotiation.
+#[tokio::test]
+async fn a_handshake_without_a_key_is_answered_with_400() {
+    let raw = "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let (mut peer, connection, mut request) = received(raw).await;
+
+    let answer = websocket::Handshake::answer(connection, &mut request, limits()).await;
+    assert!(matches!(answer, websocket::Answer::Refused(_)));
+    assert!(head(&mut peer).await.starts_with("http/1.1 400"));
+}
+
+/// RFC 6455 §4.2.2 item 4 and §4.4: a handshake offering a version the
+/// server does not understand, or none, is answered with 426 Upgrade
+/// Required and a `Sec-WebSocket-Version` naming the versions it does.
+#[tokio::test]
+async fn a_handshake_of_another_version_is_answered_with_426_and_the_version() {
+    for version in ["Sec-WebSocket-Version: 8\r\n", ""] {
+        let raw = format!(
+            "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{version}\r\n"
+        );
+        let (mut peer, connection, mut request) = received(&raw).await;
+
+        let answer = websocket::Handshake::answer(connection, &mut request, limits()).await;
+        assert!(matches!(answer, websocket::Answer::Refused(_)));
+
+        let head = head(&mut peer).await;
+        assert!(head.starts_with("http/1.1 426"), "{version:?}: {head:?}");
+        assert!(head.contains("\r\nsec-websocket-version: 13\r\n"), "{version:?}: {head:?}");
+    }
+}
+
+// ------------------------------------------------------ subprotocols (§4.1)
+
+fn with_protocols(values: &[&str]) -> Headers {
+    let mut headers = Headers::new();
+    for value in values {
+        headers.append("sec-websocket-protocol", *value);
+    }
+    headers
+}
+
+/// RFC 6455 §4.1 item 10: the client lists the subprotocols it wants in one
+/// `Sec-WebSocket-Protocol`, ordered by preference; offering none leaves the
+/// field out.
+#[test]
+fn a_client_offers_its_subprotocols_in_order() {
+    let mut headers = Headers::new();
+    websocket::Handshake::offer_subprotocols(&mut headers, &["chat", "superchat"]);
+    assert_eq!(headers.get_all("sec-websocket-protocol").collect::<Vec<_>>(), ["chat, superchat"]);
+
+    let mut headers = Headers::new();
+    websocket::Handshake::offer_subprotocols(&mut headers, &[]);
+    assert!(!headers.contains("sec-websocket-protocol"));
+}
+
+/// RFC 6455 §4.2.2 /subprotocol/: the server selects one of the values the
+/// client offered, or none.
+#[test]
+fn a_server_selects_one_offered_subprotocol_or_none() {
+    let offered = with_protocols(&["chat, superchat"]);
+    assert_eq!(websocket::Handshake::select_subprotocol(&offered, &["superchat", "chat"]), Some("superchat"));
+    assert_eq!(websocket::Handshake::select_subprotocol(&offered, &["chat"]), Some("chat"));
+    assert_eq!(websocket::Handshake::select_subprotocol(&offered, &["mqtt"]), None);
+    assert_eq!(websocket::Handshake::select_subprotocol(&offered, &[]), None);
+    assert_eq!(websocket::Handshake::select_subprotocol(&with_protocols(&["chat", "mqtt"]), &["mqtt"]), Some("mqtt"));
+    assert_eq!(websocket::Handshake::select_subprotocol(&Headers::new(), &["chat"]), None);
+}
+
+/// RFC 6455 §4.1 (the client's checks on the answer), item 6: a subprotocol
+/// the client did not offer fails the connection; no field means none.
+#[test]
+fn a_client_refuses_a_subprotocol_it_did_not_offer() {
+    let offered: &[&'static str] = &["chat", "superchat"];
+    assert_eq!(websocket::Handshake::selected_subprotocol(&Headers::new(), offered).ok(), Some(None));
+    assert_eq!(websocket::Handshake::selected_subprotocol(&with_protocols(&["superchat"]), offered).ok(), Some(Some("superchat")));
+    assert!(websocket::Handshake::selected_subprotocol(&with_protocols(&["mqtt"]), offered).is_err());
+    assert!(websocket::Handshake::selected_subprotocol(&with_protocols(&["chat, superchat"]), offered).is_err());
+    assert!(websocket::Handshake::selected_subprotocol(&with_protocols(&["chat", "chat"]), offered).is_err());
+    assert!(websocket::Handshake::selected_subprotocol(&with_protocols(&["chat"]), &[]).is_err());
+
+    let key = websocket::Upgrade::nonce().expect("no randomness");
+    let mut response = websocket::Upgrade::response(&key, Version::V1_1);
+    response.headers.append("sec-websocket-protocol", "mqtt");
+    assert!(websocket::Upgrade::verify_response(&response, &key, offered).is_err());
+
+    let mut response = websocket::Connect::response(Version::V2_0);
+    response.headers.append("sec-websocket-protocol", "chat");
+    assert_eq!(websocket::Connect::verify_response(&response, offered).ok(), Some(Some("chat")));
+    assert!(websocket::Connect::verify_response(&response, &[]).is_err());
+}
+
+/// A client and a server that share a subprotocol both end up reporting the
+/// one the server selected.
+#[tokio::test]
+async fn both_ends_agree_on_the_subprotocol_the_server_selected() {
+    use soyokaze::versions::connection::{AnyConnection, Connection, Transport};
+    use soyokaze::versions::h1::H1Connection;
+
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let near: Box<dyn Transport> = Box::new(near);
+    let far: Box<dyn Transport> = Box::new(far);
+    let client = AnyConnection::H1(H1Connection::new(near, Role::UserAgent, id(), limits()));
+    let mut server = AnyConnection::H1(H1Connection::new(far, Role::Origin, id(), limits()));
+
+    let offering = websocket::WebSocketLimits { subprotocols: &["chat", "superchat"], ..limits().into() };
+    let supporting = websocket::WebSocketLimits { subprotocols: &["superchat"], ..limits().into() };
+
+    let opening = client.open_websocket("example.test", "/chat", offering);
+    let accepting = async move {
+        let mut request = server.receive().await.expect("the handshake did not arrive");
+        server.accept_websocket(&mut request, supporting).await
+    };
+
+    let (opened, accepted) = tokio::join!(opening, accepting);
+    assert_eq!(opened.expect("the client did not open").subprotocol(), Some("superchat"));
+    assert_eq!(accepted.expect("the server did not accept").subprotocol(), Some("superchat"));
+}
+
+// ------------------------------------------------ closing after the handler
+
+struct Silent;
+
+impl soyokaze::Handler for Silent {
+    async fn on_request(&self, _request: soyokaze::Request) -> soyokaze::Response {
+        soyokaze::Response::new(404)
+    }
+
+    async fn accept_websocket(&self, _request: &soyokaze::Request) -> bool {
+        true
+    }
+
+    async fn on_websocket(&self, _socket: WebSocketConnection, _request: soyokaze::Request) {}
+}
+
+/// `Handler::on_websocket` promises the socket is closed when it returns:
+/// RFC 6455 §7.1.2 starts the closing handshake with a close frame, here
+/// `1000` since the handler finished.
+#[tokio::test]
+async fn a_socket_the_handler_left_open_is_closed_when_it_returns() {
+    use soyokaze::Handler;
+    use soyokaze::versions::connection::{AnyConnection, Transport};
+    use soyokaze::versions::h1::H1Connection;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut peer, transport) = tokio::io::duplex(64 * 1024);
+    let transport: Box<dyn Transport> = Box::new(transport);
+    let connection = AnyConnection::H1(H1Connection::new(transport, Role::Origin, id(), limits()));
+
+    peer.write_all(format!("{UPGRADE_FROM}https://app.example\r\n\r\n").as_bytes()).await.expect("the fixture did not write");
+    let serving = tokio::spawn(std::sync::Arc::new(Silent).on_connection(connection));
+
+    assert!(head(&mut peer).await.starts_with("http/1.1 101"));
+
+    let mut frame = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), peer.read_to_end(&mut frame))
+        .await
+        .expect("the server never let go of the connection")
+        .expect("reading the close failed");
+    assert_eq!(frame, [0x88, 0x02, 0x03, 0xe8], "an unmasked close frame carrying 1000");
+
+    serving.await.expect("the connection task failed");
 }

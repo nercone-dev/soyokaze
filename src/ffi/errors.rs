@@ -24,7 +24,7 @@ pub enum Status {
     Protocol = 2,
     /// The peer went past one of the ceilings in [`Limits`].
     ///
-    /// [`Limits`]: crate::models::Limits
+    /// [`Limits`]: crate::types::Limits
     Limit = 3,
     /// One stream failed; the connection itself stays usable.
     Stream = 4,
@@ -72,6 +72,7 @@ impl Status {
         match error {
             Error::Closed => Self::Closed,
             Error::Protocol(_) => Self::Protocol,
+            Error::Invalid(_) => Self::Invalid,
             Error::Limit(_) => Self::Limit,
             Error::Stream { .. } => Self::Stream,
             Error::Timeout(_) => Self::Timeout,
@@ -119,7 +120,7 @@ pub struct ErrorHandle {
     /// caller narrowing a failure to one stream has to keep.
     pub reason: String,
     /// The stream that failed, on an [`Error::Stream`].
-    pub stream_id: Option<crate::models::StreamID>,
+    pub stream_id: Option<crate::types::StreamID>,
     /// The protocol error code to reset that stream with.
     pub code: Option<u64>,
 }
@@ -139,7 +140,7 @@ impl ErrorHandle {
     pub fn reason(error: &Error) -> String {
         match error {
             Error::Closed => String::new(),
-            Error::Protocol(reason) | Error::Limit(reason) | Error::Timeout(reason) | Error::TLS(reason) | Error::Version(reason) => reason.clone(),
+            Error::Protocol(reason) | Error::Invalid(reason) | Error::Limit(reason) | Error::Timeout(reason) | Error::TLS(reason) | Error::Version(reason) => reason.clone(),
             Error::Stream { reason, .. } => reason.clone(),
             Error::IO(failure) => failure.to_string(),
         }
@@ -147,16 +148,17 @@ impl ErrorHandle {
 
     /// The [`Error`] a status and a reason stand for.
     ///
-    /// The statuses raised by the boundary itself — [`Status::Invalid`] and
-    /// [`Status::Runtime`] — have no [`Error`] behind them and read as
-    /// [`Error::Protocol`], since a caller that builds one is describing a
-    /// failure the crate would have called a protocol violation.
+    /// [`Status::Runtime`] is raised by the boundary itself, has no [`Error`]
+    /// behind it, and reads as [`Error::Protocol`], since a caller that builds
+    /// one is describing a failure the crate would have called a protocol
+    /// violation.
     pub fn build(status: Status, reason: String) -> Error {
         match status {
             Status::Ok | Status::Closed => Error::Closed,
-            Status::Protocol | Status::Invalid | Status::Runtime => Error::Protocol(reason),
+            Status::Protocol | Status::Runtime => Error::Protocol(reason),
+            Status::Invalid => Error::Invalid(reason),
             Status::Limit => Error::Limit(reason),
-            Status::Stream => Error::stream(crate::models::StreamID(0), 0, reason),
+            Status::Stream => Error::stream(crate::types::StreamID(0), 0, reason),
             Status::Timeout => Error::Timeout(reason),
             Status::TLS => Error::TLS(reason),
             Status::Version => Error::Version(reason),
@@ -198,6 +200,39 @@ impl ErrorHandle {
 
         status
     }
+
+    /// Finishes a call that produces a value: writes it through `out` and
+    /// returns [`Status::Ok`], or reports the failure through `error`.
+    ///
+    /// This is the tail every fallible call that hands something back shares,
+    /// once its arguments have been checked and the work has run.
+    ///
+    /// # Safety
+    ///
+    /// `out` must point to a writable `T`, and `error` must be as
+    /// [`ErrorHandle::report`] asks.
+    pub unsafe fn complete<T>(out: *mut T, error: *mut *mut ErrorHandle, result: Result<T, Error>) -> Status {
+        match result {
+            Ok(value) => {
+                unsafe { out.write(value) };
+                Status::Ok
+            }
+            Err(failure) => unsafe { Self::report(error, &failure) },
+        }
+    }
+
+    /// Finishes a call that produces nothing: returns [`Status::Ok`], or
+    /// reports the failure through `error`.
+    ///
+    /// # Safety
+    ///
+    /// As [`ErrorHandle::report`].
+    pub unsafe fn conclude(error: *mut *mut ErrorHandle, result: Result<(), Error>) -> Status {
+        match result {
+            Ok(()) => Status::Ok,
+            Err(failure) => unsafe { Self::report(error, &failure) },
+        }
+    }
 }
 
 /// Releases an [`ErrorHandle`].
@@ -207,9 +242,7 @@ impl ErrorHandle {
 /// `error` must come from an `error` out parameter and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_error_free(error: *mut ErrorHandle) {
-    if !error.is_null() {
-        drop(unsafe { Box::from_raw(error) });
-    }
+    unsafe { crate::ffi::Owned::free(error) }
 }
 
 /// What kind of failure `error` was.
@@ -312,7 +345,7 @@ pub unsafe extern "C" fn soyokaze_error_new(status: i32, reason: *const u8, reas
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_error_stream(stream_id: u64, code: u64, reason: *const u8, reason_len: usize) -> *mut ErrorHandle {
     let reason = unsafe { Slice::borrow_text(reason, reason_len) }.unwrap_or_default();
-    Box::into_raw(Box::new(ErrorHandle::new(&Error::stream(crate::models::StreamID(stream_id), code, reason))))
+    Box::into_raw(Box::new(ErrorHandle::new(&Error::stream(crate::types::StreamID(stream_id), code, reason))))
 }
 
 /// Narrows a connection-wide failure to one stream, consuming `error`.
@@ -333,7 +366,7 @@ pub unsafe extern "C" fn soyokaze_error_on_stream(error: *mut ErrorHandle, strea
     }
 
     let handle = *unsafe { Box::from_raw(error) };
-    let narrowed = ErrorHandle::build(handle.status, handle.reason).on_stream(crate::models::StreamID(stream_id), code);
+    let narrowed = ErrorHandle::build(handle.status, handle.reason).on_stream(crate::types::StreamID(stream_id), code);
 
     Box::into_raw(Box::new(ErrorHandle::new(&narrowed)))
 }

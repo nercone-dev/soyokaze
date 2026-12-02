@@ -5,9 +5,9 @@ RFC 9204."""
 from typing import List
 
 from soyokaze.cookies import CookieJar
-from soyokaze.helpers import hpack, qpack
-from soyokaze.helpers.fields import HeaderField
-from soyokaze.models import URL
+from soyokaze.codecs import hpack, qpack
+from soyokaze.codecs.fields import HeaderField
+from soyokaze.types import URL
 
 LIST: str = """\
 // a fragment of the list format

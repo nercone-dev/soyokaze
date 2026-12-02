@@ -13,26 +13,27 @@ the handshake below it — :class:`Frame`, :class:`Upgrade`, :class:`Connect`
 import ctypes
 import enum
 
-from typing import Any, Callable, Optional, Sequence, Tuple, TypeVar, Union
+from types import TracebackType
+from typing import Callable, List, Optional, Sequence, Tuple, Type, TypeVar, Union, cast
 
 from . import ffi
-from .errors import Error, InvalidError, Status, TLSError
+from .errors import ClosedError, Error, InvalidError, ProtocolError, Status, TLSError
 from .ffi import library
-from .models import Limits, Message, Role, Version
+from .types import Headers, Limits, Message, Method, Request, Role, Version
 from .runtime import Handle, Runtime
 
 T = TypeVar("T")
 
-GUID = library.soyokaze_websocket_guid().text()
+GUID: str = library.soyokaze_websocket_guid().text()
 """The fixed string a ``Sec-WebSocket-Accept`` is derived with."""
 
-VERSION = library.soyokaze_websocket_version().text()
+VERSION: str = library.soyokaze_websocket_version().text()
 """The one protocol version this library speaks."""
 
-PROTOCOL = library.soyokaze_websocket_protocol().text()
+PROTOCOL: str = library.soyokaze_websocket_protocol().text()
 """The token an upgrade names the protocol by."""
 
-MAXIMUM_CONTROL_PAYLOAD = library.soyokaze_websocket_maximum_control_payload()
+MAXIMUM_CONTROL_PAYLOAD: int = library.soyokaze_websocket_maximum_control_payload()
 """How large a control frame's payload may be."""
 
 class Opcode(enum.IntEnum):
@@ -45,16 +46,16 @@ class Opcode(enum.IntEnum):
     PING = 0x9
     PONG = 0xA
 
-    def code(self):
+    def code(self) -> int:
         """The wire number of this opcode."""
         return int(self)
 
     @classmethod
-    def from_code(cls, code):
+    def from_code(cls, code: int) -> Optional["Opcode"]:
         """The opcode a wire number names, or ``None``."""
         return cls(code) if library.soyokaze_websocket_opcode_known(code) else None
 
-    def control(self):
+    def control(self) -> bool:
         """Whether this is a control frame, which must be short and unfragmented."""
         return library.soyokaze_websocket_opcode_control(int(self))
 
@@ -71,17 +72,17 @@ class CloseCode(enum.IntEnum):
     MANDATORY_EXTENSION = 1010
     INTERNAL_ERROR = 1011
 
-    def code(self):
+    def code(self) -> int:
         """The wire number of this close code."""
         return int(self)
 
     @classmethod
-    def from_code(cls, code):
+    def from_code(cls, code: int) -> Optional["CloseCode"]:
         """The close code a wire number names, or ``None``."""
         return cls(code) if library.soyokaze_websocket_close_code_known(code) else None
 
     @classmethod
-    def permitted(cls, code):
+    def permitted(cls, code: int) -> bool:
         """Whether a close code may be sent on the wire.
 
         The codes reserved for local use are refused, as are codes outside the
@@ -92,20 +93,20 @@ class CloseCode(enum.IntEnum):
 class FrameHead:
     """The head of a frame, as it sits on the wire."""
 
-    def __init__(self, fin, opcode, mask, start, length):
-        self.fin = fin
-        self.opcode = Opcode(opcode)
-        self.mask = mask
-        self.start = start
-        self.length = length
+    def __init__(self, fin: bool, opcode: int, mask: Optional[bytes], start: int, length: int) -> None:
+        self.fin: bool = fin
+        self.opcode: Opcode = Opcode(opcode)
+        self.mask: Optional[bytes] = mask
+        self.start: int = start
+        self.length: int = length
 
     @classmethod
-    def taken(cls, struct):
+    def taken(cls, struct: ffi.WebSocketFrameHead) -> "FrameHead":
         """The :class:`FrameHead` a ``soyokaze_websocket_frame_head_t`` stands for."""
         return cls(struct.fin, struct.opcode, bytes(struct.mask) if struct.masked else None, struct.start, struct.length)
 
     @classmethod
-    def decode(cls, data):
+    def decode(cls, data: Union[str, bytes]) -> Optional["FrameHead"]:
         """Reads the head of a frame, or ``None`` when more octets are needed."""
         data = ffi.Library.encoded(data)
         out, error = ffi.WebSocketFrameHead(), Error.out()
@@ -115,7 +116,7 @@ class FrameHead:
         Error.raise_for(status, error)
         return cls.taken(out)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"FrameHead({self.opcode.name}, {self.length} octets{'' if self.fin else ', continued'})"
 
 class Frame:
@@ -125,14 +126,14 @@ class Frame:
     above the framing layer sees it.
     """
 
-    def __init__(self, opcode, payload=b"", fin=True, mask=None):
-        self.opcode = Opcode(opcode)
-        self.payload = payload
-        self.fin = fin
-        self.mask = mask
+    def __init__(self, opcode: int, payload: Union[str, bytes] = b"", fin: bool = True, mask: Optional[bytes] = None) -> None:
+        self.opcode: Opcode = Opcode(opcode)
+        self.payload: Union[str, bytes] = payload
+        self.fin: bool = fin
+        self.mask: Optional[bytes] = mask
 
     @classmethod
-    def random(cls, count):
+    def random(cls, count: int) -> bytes:
         """``count`` cryptographically secure random octets."""
         out = (ctypes.c_uint8 * count)()
         if not library.soyokaze_websocket_random(out, count):
@@ -140,7 +141,7 @@ class Frame:
         return bytes(out)
 
     @classmethod
-    def masking_key(cls):
+    def masking_key(cls) -> bytes:
         """A fresh masking key: four unpredictable octets.
 
         It has to be unpredictable: masking exists so that a client cannot be
@@ -153,14 +154,14 @@ class Frame:
         return key
 
     @classmethod
-    def apply_mask(cls, mask, payload):
+    def apply_mask(cls, mask: bytes, payload: Union[str, bytes]) -> bytes:
         """Applies a masking key, which also removes one."""
-        payload = (ctypes.c_uint8 * len(payload)).from_buffer_copy(ffi.Library.encoded(payload))
-        library.soyokaze_websocket_apply_mask(ffi.Library.encoded(mask), payload, len(payload))
-        return bytes(payload)
+        buffer = (ctypes.c_uint8 * len(payload)).from_buffer_copy(ffi.Library.encoded(payload))
+        library.soyokaze_websocket_apply_mask(ffi.Library.encoded(mask), buffer, len(buffer))
+        return bytes(buffer)
 
     @classmethod
-    def decode(cls, data):
+    def decode(cls, data: Union[str, bytes]) -> Optional[Tuple[int, "Frame"]]:
         """Reads one frame, or ``None`` when more octets are needed.
 
         Returns ``(read, frame)``.
@@ -173,13 +174,13 @@ class Frame:
         Error.raise_for(status, error)
         return read.value, cls(head.opcode, payload.take(), head.fin, bytes(head.mask) if head.masked else None)
 
-    def encode(self):
+    def encode(self) -> bytes:
         """The frame as it sits on the wire."""
         payload = ffi.Library.encoded(self.payload)
         mask = None if self.mask is None else ffi.Library.encoded(self.mask)
         return library.soyokaze_websocket_frame_encode(self.fin, int(self.opcode), mask, payload, len(payload)).take()
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"Frame({self.opcode.name}, {len(self.payload)} octets{'' if self.fin else ', continued'})"
 
 class WebSocketConnection:
@@ -203,14 +204,14 @@ class WebSocketConnection:
     direction given up on is then fit only for :meth:`close`.
     """
 
-    def __init__(self, handle: Any, runtime: Optional[Runtime] = None) -> None:
+    def __init__(self, handle: Union[int, ctypes.c_void_p], runtime: Optional[Runtime] = None) -> None:
         """Wraps a native socket handle, taking ownership of it.
 
         ``runtime`` is the runtime the socket's I/O runs on, held so that it
         outlives the socket; a socket a server handed over is held by the
         server instead, and passes none.
         """
-        pointer = getattr(handle, "value", handle)
+        pointer = cast(Optional[int], getattr(handle, "value", handle))
         self.native: Handle = Handle(pointer, library.soyokaze_websocket_free, "socket")
         """The socket itself, held by every call so it is never freed under one."""
         self.sending: Handle = Handle(pointer, None, "socket")
@@ -240,7 +241,7 @@ class WebSocketConnection:
     async def __aenter__(self) -> "WebSocketConnection":
         return self
 
-    async def __aexit__(self, kind: Any, value: Any, traceback: Any) -> bool:
+    async def __aexit__(self, kind: Optional[Type[BaseException]], value: Optional[BaseException], traceback: Optional[TracebackType]) -> bool:
         # Even when the closing handshake has begun: a close echo the socket
         # still owes the peer goes out here, and a socket already shut down
         # makes this a no-op.
@@ -265,17 +266,18 @@ class WebSocketConnection:
         """``call`` with the socket pointer, noting afterwards whether the socket is closing."""
 
         def run() -> T:
-            result = call(self.native.current())
-            self.known_closing = library.soyokaze_websocket_closing(self.native.current())
-            return result
+            try:
+                return call(self.native.current())
+            finally:
+                self.known_closing = library.soyokaze_websocket_closing(self.native.current())
 
         return run
 
-    def interrupt(self, call: Callable[[int], Any]) -> None:
+    def interrupt(self, call: Callable[[int], object]) -> None:
         """Makes ``call`` — one of the ``_interrupt`` functions — on the socket, unless it is already freed."""
         self.native.interrupt(call)
 
-    async def offload(self, call: Callable[[int], T], lane: Handle, interrupt: Callable[[int], Any]) -> T:
+    async def offload(self, call: Callable[[int], T], lane: Handle, interrupt: Callable[[int], object]) -> T:
         """Awaits a call on a worker thread, after the calls queued before it in ``lane``.
 
         ``lane`` is :attr:`sending` or :attr:`receiving`, so calls in one
@@ -298,13 +300,18 @@ class WebSocketConnection:
 
     async def receive(self) -> Frame:
         """Receives one frame, without reassembling or answering anything."""
-        fin = ctypes.c_bool()
-        opcode = ctypes.c_uint8()
-        out = ffi.Buffer()
-        error = Error.out()
-        status = await self.offload(lambda socket: library.soyokaze_websocket_receive(socket, ctypes.byref(fin), ctypes.byref(opcode), ctypes.byref(out), ctypes.byref(error)), self.receiving, library.soyokaze_websocket_interrupt_receive)
-        Error.raise_for(status, error)
-        return Frame(Opcode(opcode.value), out.take(), fin.value)
+
+        def receive(socket: int) -> Frame:
+            # Taken here, on the worker, so a frame that arrives after the
+            # awaiting task was cancelled still has its buffer released.
+            fin = ctypes.c_bool()
+            opcode = ctypes.c_uint8()
+            out = ffi.Buffer()
+            error = Error.out()
+            Error.raise_for(library.soyokaze_websocket_receive(socket, ctypes.byref(fin), ctypes.byref(opcode), ctypes.byref(out), ctypes.byref(error)), error)
+            return Frame(Opcode(opcode.value), out.take(), fin.value)
+
+        return await self.offload(receive, self.receiving, library.soyokaze_websocket_interrupt_receive)
 
     async def send_message(self, opcode: Optional[Opcode], payload: Union[str, bytes]) -> None:
         """Sends a whole message as one unfragmented frame.
@@ -331,12 +338,47 @@ class WebSocketConnection:
         ``(Opcode.CLOSE, payload)`` so the caller knows the connection is
         finishing.
         """
-        opcode = ctypes.c_uint8()
-        out = ffi.Buffer()
-        error = Error.out()
-        status = await self.offload(lambda socket: library.soyokaze_websocket_receive_message(socket, ctypes.byref(opcode), ctypes.byref(out), ctypes.byref(error)), self.receiving, library.soyokaze_websocket_interrupt_receive)
-        Error.raise_for(status, error)
-        return Opcode(opcode.value), out.take()
+
+        def receive(socket: int) -> Tuple[Opcode, bytes]:
+            # As in :meth:`receive`: the buffer is taken on the worker.
+            opcode = ctypes.c_uint8()
+            out = ffi.Buffer()
+            error = Error.out()
+            Error.raise_for(library.soyokaze_websocket_receive_message(socket, ctypes.byref(opcode), ctypes.byref(out), ctypes.byref(error)), error)
+            return Opcode(opcode.value), out.take()
+
+        return await self.offload(receive, self.receiving, library.soyokaze_websocket_interrupt_receive)
+
+    async def read(self) -> Optional[Union[str, bytes]]:
+        """Receives the next whole message, or ``None`` once the connection has closed.
+
+        A text message is a ``str`` and a binary one ``bytes`` — the crate's
+        ``WebSocketMessage::Text`` and ``Binary``. Pings are answered and a
+        close is echoed along the way; a close, from either end, and a
+        connection that is already gone both read as ``None``::
+
+            while (message := await websocket.read()) is not None:
+                await websocket.write(message)
+        """
+        while True:
+            try:
+                opcode, payload = await self.receive_message()
+            except ClosedError:
+                return None
+
+            if opcode == Opcode.CLOSE:
+                return None
+            if opcode == Opcode.TEXT:
+                try:
+                    return payload.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ProtocolError("a text message is not UTF-8") from None
+            if opcode == Opcode.BINARY:
+                return payload
+
+    async def write(self, message: Union[str, bytes]) -> None:
+        """Sends one whole message: a ``str`` as text, ``bytes`` as binary."""
+        await self.send_message(Opcode.TEXT if isinstance(message, str) else Opcode.BINARY, message)
 
     def limits(self) -> "WebSocketLimits":
         """The limits this connection is running under."""
@@ -403,7 +445,7 @@ class Upgrade:
     """
 
     @classmethod
-    def accept_key(cls, key):
+    def accept_key(cls, key: Union[str, bytes]) -> str:
         """The ``Sec-WebSocket-Accept`` value for a client's ``Sec-WebSocket-Key``.
 
         This is not a security mechanism — it only shows the peer read the
@@ -414,7 +456,7 @@ class Upgrade:
         return library.soyokaze_websocket_accept_key(key, len(key)).take().decode()
 
     @classmethod
-    def nonce(cls):
+    def nonce(cls) -> str:
         """A fresh ``Sec-WebSocket-Key``: sixteen random octets, base64 encoded."""
         nonce = library.soyokaze_websocket_nonce().taken()
         if nonce is None:
@@ -422,7 +464,7 @@ class Upgrade:
         return nonce.decode()
 
     @classmethod
-    def request(cls, host, target, key, version=Version.V1_1):
+    def request(cls, host: Union[str, bytes], target: Union[str, bytes], key: Union[str, bytes], version: Version = Version.V1_1) -> Message:
         """The upgrade request that opens a WebSocket."""
         host, target, key = ffi.Library.encoded(host), ffi.Library.encoded(target), ffi.Library.encoded(key)
         handle = library.soyokaze_websocket_upgrade_request(host, len(host), target, len(target), key, len(key), int(version))
@@ -431,7 +473,7 @@ class Upgrade:
         return Message(handle=handle)
 
     @classmethod
-    def response(cls, key, version=Version.V1_1):
+    def response(cls, key: Union[str, bytes], version: Version = Version.V1_1) -> Message:
         """The ``101 Switching Protocols`` that accepts an upgrade."""
         key = ffi.Library.encoded(key)
         handle = library.soyokaze_websocket_upgrade_response(key, len(key), int(version))
@@ -440,14 +482,14 @@ class Upgrade:
         return Message(handle=handle)
 
     @classmethod
-    def verify_request(cls, request):
+    def verify_request(cls, request: Message) -> str:
         """Checks an upgrade request, handing back the key it carried."""
         key, error = ffi.Buffer(), Error.out()
         Error.raise_for(library.soyokaze_websocket_verify_upgrade_request(request.handle, ctypes.byref(key), ctypes.byref(error)), error)
         return key.take().decode()
 
     @classmethod
-    def verify_response(cls, response, key):
+    def verify_response(cls, response: Message, key: Union[str, bytes]) -> None:
         """Checks the response to an upgrade request against the key that was sent."""
         key, error = ffi.Library.encoded(key), Error.out()
         Error.raise_for(library.soyokaze_websocket_verify_upgrade_response(response.handle, key, len(key), ctypes.byref(error)), error)
@@ -460,7 +502,7 @@ class Connect:
     """
 
     @classmethod
-    def request(cls, authority, target, version=Version.V2_0):
+    def request(cls, authority: Union[str, bytes], target: Union[str, bytes], version: Version = Version.V2_0) -> Message:
         """The extended CONNECT request that opens a WebSocket."""
         authority, target = ffi.Library.encoded(authority), ffi.Library.encoded(target)
         handle = library.soyokaze_websocket_connect_request(authority, len(authority), target, len(target), int(version))
@@ -469,18 +511,18 @@ class Connect:
         return Message(handle=handle)
 
     @classmethod
-    def response(cls, version=Version.V2_0):
+    def response(cls, version: Version = Version.V2_0) -> Message:
         """The ``200 OK`` that accepts an extended CONNECT."""
         return Message(handle=library.soyokaze_websocket_connect_response(int(version)))
 
     @classmethod
-    def verify_request(cls, request):
+    def verify_request(cls, request: Message) -> None:
         """Checks an extended CONNECT request."""
         error = Error.out()
         Error.raise_for(library.soyokaze_websocket_verify_connect_request(request.handle, ctypes.byref(error)), error)
 
     @classmethod
-    def verify_response(cls, response):
+    def verify_response(cls, response: Message) -> None:
         """Checks the response to an extended CONNECT."""
         error = Error.out()
         Error.raise_for(library.soyokaze_websocket_verify_connect_response(response.handle, ctypes.byref(error)), error)
@@ -493,36 +535,45 @@ class Handshake:
     """
 
     @classmethod
-    def requested(cls, request):
+    def requested(cls, request: Message) -> bool:
         """Whether a request is asking to open a WebSocket at all."""
         return library.soyokaze_websocket_requested(request.handle)
 
     @classmethod
-    def verify(cls, request):
+    def verify(cls, request: Message) -> None:
         """Checks a handshake request, whichever shape it takes."""
         error = Error.out()
         Error.raise_for(library.soyokaze_websocket_verify(request.handle, ctypes.byref(error)), error)
 
     @classmethod
-    def refusal(cls, request, version=None):
+    def refusal(cls, request: Message, version: Optional[Version] = None) -> Message:
         """The response that turns a handshake away."""
         version = request.version if version is None else version
         return Message(handle=library.soyokaze_websocket_refusal(request.handle, int(version)))
 
     @classmethod
-    def origin_allowed(cls, request: Message, allowed: Sequence[str], absent: bool = True) -> bool:
+    def origin_allowed(cls, request: Union[Headers, Request, Message], allowed: Sequence[str], absent: bool = True) -> bool:
         """Whether a handshake's ``Origin`` is one of ``allowed``, compared ignoring ASCII case.
 
+        ``request`` is the handshake's field section, as the crate's
+        ``origin_allowed(&request.headers, ...)`` takes it, or for
+        convenience the handshake itself: a :class:`Request <soyokaze.types.Request>` —
+        inside :meth:`Handler.accept_websocket <api.server.Handler.accept_websocket>`,
+        which is where this check belongs — or a low-level :class:`Message`.
         ``absent`` decides a handshake that carries no ``Origin``, which a
         browser always sends (RFC 6455 §4.1), so one without comes from some
-        other client; one that carries more than one is refused. A server
-        answers a handshake this refuses with :meth:`forbidden`
-        (RFC 6455 §4.2.2, §10.2).
+        other client; one that carries more than one is refused (RFC 6455
+        §4.2.2, §10.2).
         """
+        if isinstance(request, Message):
+            message = request
+        else:
+            headers = request if isinstance(request, Headers) else request.headers
+            message = Message.from_request(Request(Method.GET, "/", headers=headers))
         encoded = [ffi.Library.encoded(origin) for origin in allowed]
         slices = [ffi.Slice.of(origin) for origin in encoded]
         array = (ffi.Slice * len(slices))(*slices)
-        return library.soyokaze_websocket_origin_allowed(request.handle, array, len(slices), absent)
+        return library.soyokaze_websocket_origin_allowed(message.handle, array, len(slices), absent)
 
     @classmethod
     def forbidden(cls, request: Message, version: Optional[Version] = None) -> Message:
@@ -531,21 +582,33 @@ class Handshake:
         return Message(handle=library.soyokaze_websocket_forbidden(request.handle, int(version)))
 
     @classmethod
-    def token_present(cls, headers, name, token):
+    def token_present(cls, headers: Headers, name: Union[str, bytes], token: Union[str, bytes]) -> bool:
         """Whether a comma-separated field carries a token, matched case-insensitively."""
         name, token = ffi.Library.encoded(name), ffi.Library.encoded(token)
-        return library.soyokaze_websocket_token_present(headers.handle, name, len(name), token, len(token))
+        native = headers.build()
+        try:
+            return library.soyokaze_websocket_token_present(native.peek(), name, len(name), token, len(token))
+        finally:
+            native.release()
 
 class WebSocketLimits:
     """What one WebSocket connection may spend on the peer's behalf.
 
-    Derived from a :class:`Limits <soyokaze.models.Limits>` when a connection
+    Derived from a :class:`Limits <soyokaze.types.Limits>` when a connection
     is built, so a caller sets these through that rather than here.
     """
 
-    FIELDS = [name for name, kind in ffi.WebSocketLimits._fields_]
+    FIELDS: List[str] = [name for name, kind in ffi.WebSocketLimits._fields_]
 
-    def __init__(self, **ceilings):
+    max_message_size: int
+    websocket_max_fragments: int
+    websocket_linger_timeout: float
+    read_timeout: float
+    write_timeout: float
+    read_chunk_size: int
+    idle_capacity: int
+
+    def __init__(self, **ceilings: Union[int, float]) -> None:
         defaults = library.soyokaze_websocket_limits_default()
 
         for name in self.FIELDS:
@@ -557,15 +620,15 @@ class WebSocketLimits:
             setattr(self, name, value)
 
     @classmethod
-    def taken(cls, struct):
+    def taken(cls, struct: ffi.WebSocketLimits) -> "WebSocketLimits":
         """The :class:`WebSocketLimits` a ``soyokaze_websocket_limits_t`` stands for."""
         return cls(**{name: getattr(struct, name) for name in cls.FIELDS})
 
     @classmethod
-    def of(cls, limits):
-        """The limits a :class:`Limits <soyokaze.models.Limits>` narrows a connection to."""
+    def of(cls, limits: Optional[Limits]) -> "WebSocketLimits":
+        """The limits a :class:`Limits <soyokaze.types.Limits>` narrows a connection to."""
         struct = Limits.argument(limits)
         return cls.taken(library.soyokaze_websocket_limits_of(Limits.pointer(struct)))
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"WebSocketLimits(max_message_size={self.max_message_size})"

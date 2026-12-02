@@ -2,9 +2,9 @@
 
 use bytes::Bytes;
 
-use soyokaze::models::{Body, Message, Port};
-use soyokaze::protocol::base::{AnyConnection, Connection};
-use soyokaze::{Client, ClientConfig, Cluster, Handler, Identity, Server, ServerConfig};
+use soyokaze::types::{Body, Message, Port};
+use soyokaze::versions::connection::{AnyConnection, Connection};
+use soyokaze::{Client, ClientConfig, Cluster, Handler, Identity, Request, Response, Server, ServerConfig};
 
 use crate::support::fixtures::Payload;
 use crate::support::load::workload::Workload;
@@ -64,20 +64,8 @@ impl Responder {
 }
 
 impl Handler for Responder {
-    async fn on_connection(&self, connection: AnyConnection) {
-        let mut connection = connection;
-
-        while let Ok(request) = connection.receive().await {
-            let mut response = Message::response(200, connection.version());
-            response.stream_id = request.stream_id;
-            response.body = Some(Body::Data(self.body.clone()));
-
-            if connection.send(response).await.is_err() || !connection.reusable() {
-                break;
-            }
-        }
-
-        connection.close().await;
+    async fn on_request(&self, _request: Request) -> Response {
+        Response::new(200).with_body(self.body.clone())
     }
 }
 

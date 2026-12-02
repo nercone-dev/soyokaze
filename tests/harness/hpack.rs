@@ -1,5 +1,5 @@
-use soyokaze::helpers::fields::{HeaderField, Integer, StringLiteral};
-use soyokaze::helpers::hpack::{Decoder, Encoder};
+use soyokaze::codecs::fields::{HeaderField, Integer, StringLiteral};
+use soyokaze::codecs::hpack::{Decoder, Encoder};
 
 use super::input::Input;
 

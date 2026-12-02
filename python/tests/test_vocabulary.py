@@ -4,7 +4,8 @@ import pytest
 
 import soyokaze
 from soyokaze import ALPN, BodyKind, Compression, HeaderCase, Headers, Method, Port, Role, TransportKind, URL, Version
-from soyokaze.helpers import fields, scan, sync, text
+from soyokaze.codecs import fields
+from soyokaze.helpers import scan, sync, text
 
 def test_versions_carry_their_rfc_alpn_identifiers():
     assert Version.V1_1.alpn() == "http/1.1"
@@ -66,8 +67,8 @@ def test_methods_match_rfc_9110_on_safety_and_idempotence():
     idempotent = safe | {Method.PUT, Method.DELETE}
 
     for method in Method:
-        assert method.safe() == (method in safe)
-        assert method.idempotent() == (method in idempotent)
+        assert method.is_safe() == (method in safe)
+        assert method.is_idempotent() == (method in idempotent)
         assert Method.parse(method.as_str()) == method
 
     assert Method.parse("BREW") is None
@@ -110,28 +111,30 @@ def test_a_field_section_keeps_order_and_never_folds_repeats():
     assert headers.get("SET-COOKIE") == "a=1", "lookup is case-insensitive"
     assert list(headers) == [("set-cookie", "a=1"), ("set-cookie", "b=2")]
 
-    headers.insert("set-cookie", "c=3")
-    assert list(headers) == [("set-cookie", "c=3")], "inserting must drop what was there"
+    headers.set("set-cookie", "c=3")
+    assert list(headers) == [("set-cookie", "c=3")], "setting must drop what was there"
 
-    assert headers.contains("set-cookie") and not headers.absent("set-cookie")
+    assert headers.contains("set-cookie") and "set-cookie" in headers
     assert headers.remove("set-cookie") and headers.is_empty()
     assert not headers.remove("set-cookie")
 
-def test_a_well_known_name_has_a_presence_bit_and_an_unknown_one_does_not():
-    assert Headers.well_known("cookie") != 0
-    assert Headers.well_known("content-length") != 0
-    assert Headers.well_known("x-custom") == 0
-    assert Headers.well_known("Cookie") == 0, "the bit is only defined for a lowercase name"
+def test_a_field_name_is_stored_lowercase_whatever_case_it_was_written_in():
+    """RFC 9110 §5.1: field names are case-insensitive; RFC 9113 §8.2.1 and
+    RFC 9114 §4.2 require them lowercase on the wire, so that is the form kept."""
+    headers = Headers([("Content-Type", "text/plain"), ("X-MiXeD", "1")])
 
-    assert Headers.named("content-length", "Content-Length")
-    assert not Headers.named("content-length", "content-type")
+    assert [name for name, _ in headers] == ["content-type", "x-mixed"]
+    assert headers.get("CONTENT-TYPE") == "text/plain"
 
-def test_a_messages_section_is_borrowed_from_it_and_writes_through():
+def test_a_messages_section_is_copied_out_and_written_back_by_assignment():
     message = soyokaze.Message.response(200)
-    message.headers.append("x-a", "1")
+    headers = message.headers
+    headers.append("x-a", "1")
+    assert message.header("x-a") is None, "the section a message hands out is a copy"
 
-    assert message.header("x-a") == "1", "the borrowed section must be the message's own"
-    assert list(message.trailers) == []
+    message.headers = headers
+    assert message.header("x-a") == "1", "assigning the section back writes it through"
+    assert message.trailers is None
 
 def test_a_body_reports_which_of_the_three_kinds_it_is():
     message = soyokaze.Message.response(200)

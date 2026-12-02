@@ -2,13 +2,13 @@
 
 Decisions in the version-independent parts of the crate: `URL::parse`, the
 cookie jar and HSTS store (`src/cookies.rs`, `src/hsts.rs`), content codings
-(`src/helpers/compression.rs`), and header fields
-(`src/helpers/fields.rs`, `src/helpers/text.rs`, `src/protocol/common.rs`).
+(`src/codecs/compression.rs`), and header fields
+(`src/codecs/fields.rs`, `src/helpers/text.rs`, `src/versions/common.rs`).
 The tests named in each section check the RFC text, not the implementation.
 
 ## URL parsing
 
-All in `URL::parse` (`src/models.rs`). The goal is that the host this crate
+All in `URL::parse` (`src/types.rs`). The goal is that the host this crate
 dials is the host any other parser would read from the same string. When an
 application checks a URL against an allowlist with one parser (the `url` crate,
 a browser, a WAF) and then fetches it with another, any disagreement about the
@@ -165,7 +165,7 @@ All in `src/hsts.rs`.
 
 ## Content codings
 
-All in `src/helpers/compression.rs` and `Message::{compress, decompress}`.
+All in `src/codecs/compression.rs` and `Message::{compress, decompress}`.
 
 - `gzip` decodes every member (RFC 1952 §2.2) and refuses trailing octets that
   do not begin another member. Before, a second member was dropped silently,

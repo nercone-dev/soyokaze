@@ -1,56 +1,49 @@
-//! The response constructors a handler reaches for most, from C.
+//! The ready-made responses, from C.
 //!
-//! Each call builds a [`Message`] with its `Content-Type` already set, so a
-//! callback can answer in a line, mirroring the constructors in
-//! [`crate::responses`]. The result is an ordinary message handle that can be
-//! adjusted further before it is returned.
+//! One call per type in [`crate::responses`] — `soyokaze_plain_text_response`
+//! for [`PlainTextResponse`], and so on — each building a response message
+//! with its `Content-Type` already set, so a callback can answer in a line.
+//! The result is an ordinary message handle that can be adjusted further
+//! before it is returned. None takes a version: a server frames the response
+//! in the version of the request it answers.
 
 use bytes::Bytes;
 
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::Slice;
 use crate::cookies::SetCookie;
-use crate::models::{Body, Message, Version};
+use crate::types::{Body, Message, Response, Version};
+use crate::responses::{FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse};
 
-/// The response a callback returns to answer with a body it holds in memory.
+/// A response handle, or null when the text argument it was built from was
+/// null or not UTF-8.
+fn boxed(response: Option<Response>) -> *mut Message {
+    match response {
+        Some(response) => Box::into_raw(Box::new(Message::from(response))),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// A response with this status code carrying `body`, which a null leaves
+/// absent.
 ///
-/// A shorthand for building a response and setting its body, since that is what
-/// most callbacks do.
+/// The counterpart of `Response::new(status_code).with_body(...)`.
 ///
 /// # Safety
 ///
 /// `body` must either be null or point to `body_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_response_with_body(status_code: u16, version: i32, body: *const u8, body_len: usize) -> *mut Message {
-    let mut response = Message::response(status_code, Version::of(version));
+pub unsafe extern "C" fn soyokaze_response_new(status_code: u16, body: *const u8, body_len: usize) -> *mut Message {
+    let mut response = Response::new(status_code);
 
     if let Some(body) = unsafe { Slice::borrow(body, body_len) } {
         response.body = Some(Body::Data(Bytes::copy_from_slice(body)));
     }
 
-    Box::into_raw(Box::new(response))
+    boxed(Some(response))
 }
 
-/// A `200 OK` carrying `body` under the given media type.
-///
-/// Returns null when `content_type` is null or not UTF-8; a null `body` sends
-/// an empty one.
-///
-/// # Safety
-///
-/// `content_type` and `body` must each either be null or point to their stated
-/// number of readable octets.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_response_content(content_type: *const u8, content_type_len: usize, body: *const u8, body_len: usize, version: i32) -> *mut Message {
-    let Some(content_type) = (unsafe { Slice::borrow_text(content_type, content_type_len) }) else {
-        return std::ptr::null_mut();
-    };
-
-    let body = Body::Data(Bytes::copy_from_slice(unsafe { Slice::borrow(body, body_len) }.unwrap_or_default()));
-    Box::into_raw(Box::new(Message::content(content_type, body, Version::of(version))))
-}
-
-/// A `200 OK` of `text/plain`.
+/// [`PlainTextResponse`]: a `200 OK` of `text/plain; charset=utf-8`.
 ///
 /// Returns null when `content` is null or not UTF-8.
 ///
@@ -58,55 +51,43 @@ pub unsafe extern "C" fn soyokaze_response_content(content_type: *const u8, cont
 ///
 /// `content` must either be null or point to `content_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_response_text(content: *const u8, content_len: usize, version: i32) -> *mut Message {
-    match unsafe { Slice::borrow_text(content, content_len) } {
-        Some(content) => Box::into_raw(Box::new(Message::text(content, Version::of(version)))),
-        None => std::ptr::null_mut(),
-    }
+pub unsafe extern "C" fn soyokaze_plain_text_response(content: *const u8, content_len: usize) -> *mut Message {
+    boxed(unsafe { Slice::borrow_text(content, content_len) }.map(PlainTextResponse::new))
 }
 
-/// A `200 OK` of `text/html`.
+/// [`HTMLResponse`]: a `200 OK` of `text/html; charset=utf-8`.
 ///
 /// # Safety
 ///
-/// As [`soyokaze_response_text`].
+/// As [`soyokaze_plain_text_response`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_response_html(content: *const u8, content_len: usize, version: i32) -> *mut Message {
-    match unsafe { Slice::borrow_text(content, content_len) } {
-        Some(content) => Box::into_raw(Box::new(Message::html(content, Version::of(version)))),
-        None => std::ptr::null_mut(),
-    }
+pub unsafe extern "C" fn soyokaze_html_response(content: *const u8, content_len: usize) -> *mut Message {
+    boxed(unsafe { Slice::borrow_text(content, content_len) }.map(HTMLResponse::new))
 }
 
-/// A `200 OK` of `text/markdown`.
+/// [`MarkdownResponse`]: a `200 OK` of `text/markdown; charset=utf-8`.
 ///
 /// # Safety
 ///
-/// As [`soyokaze_response_text`].
+/// As [`soyokaze_plain_text_response`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_response_markdown(content: *const u8, content_len: usize, version: i32) -> *mut Message {
-    match unsafe { Slice::borrow_text(content, content_len) } {
-        Some(content) => Box::into_raw(Box::new(Message::markdown(content, Version::of(version)))),
-        None => std::ptr::null_mut(),
-    }
+pub unsafe extern "C" fn soyokaze_markdown_response(content: *const u8, content_len: usize) -> *mut Message {
+    boxed(unsafe { Slice::borrow_text(content, content_len) }.map(MarkdownResponse::new))
 }
 
-/// A `200 OK` of `application/json`.
+/// [`JSONResponse`]: a `200 OK` of `application/json`.
 ///
 /// The content is sent as given; nothing checks that it is valid JSON.
 ///
 /// # Safety
 ///
-/// As [`soyokaze_response_text`].
+/// As [`soyokaze_plain_text_response`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_response_json(content: *const u8, content_len: usize, version: i32) -> *mut Message {
-    match unsafe { Slice::borrow_text(content, content_len) } {
-        Some(content) => Box::into_raw(Box::new(Message::json(content, Version::of(version)))),
-        None => std::ptr::null_mut(),
-    }
+pub unsafe extern "C" fn soyokaze_json_response(content: *const u8, content_len: usize) -> *mut Message {
+    boxed(unsafe { Slice::borrow_text(content, content_len) }.map(JSONResponse::new))
 }
 
-/// A `200 OK` serving a file, typed by its extension.
+/// [`FileResponse`]: a `200 OK` serving a file, typed by its extension.
 ///
 /// The file is not opened here — a missing or unreadable file surfaces when
 /// the body is sent.
@@ -115,24 +96,48 @@ pub unsafe extern "C" fn soyokaze_response_json(content: *const u8, content_len:
 ///
 /// `path` must either be null or point to `path_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_response_file(path: *const u8, path_len: usize, version: i32) -> *mut Message {
-    match unsafe { Slice::borrow_text(path, path_len) } {
-        Some(path) => Box::into_raw(Box::new(Message::file(path, Version::of(version)))),
-        None => std::ptr::null_mut(),
-    }
+pub unsafe extern "C" fn soyokaze_file_response(path: *const u8, path_len: usize) -> *mut Message {
+    boxed(unsafe { Slice::borrow_text(path, path_len) }.map(FileResponse::new))
 }
 
-/// A `307 Temporary Redirect` to `target`, which preserves the method.
+/// [`FileResponse::serve`]: answers `request` with the file at `path` the way a
+/// static file server does — `Range`, the conditional fields, `304`, `206`,
+/// `412`, `416` and the rest — the file being read a piece at a time as the
+/// response is sent.
+///
+/// `request` is only read. Returns null when an argument is null, `path` is
+/// not UTF-8, or `request` is not a request.
 ///
 /// # Safety
 ///
-/// `target` must either be null or point to `target_len` readable octets.
+/// `runtime` and `request` must either be null or be handles that have not
+/// been freed, and `path` must either be null or point to `path_len` readable
+/// octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_response_redirect(target: *const u8, target_len: usize, version: i32) -> *mut Message {
-    match unsafe { Slice::borrow_text(target, target_len) } {
-        Some(target) => Box::into_raw(Box::new(Message::redirect(target, Version::of(version)))),
-        None => std::ptr::null_mut(),
-    }
+pub unsafe extern "C" fn soyokaze_file_response_serve(runtime: *const crate::ffi::Runtime, request: *const Message, path: *const u8, path_len: usize) -> *mut Message {
+    let (Some(runtime), Some(message), Some(path)) = (unsafe { runtime.as_ref() }, unsafe { request.as_ref() }, unsafe { Slice::borrow_text(path, path_len) }) else {
+        return std::ptr::null_mut();
+    };
+
+    let Some(method) = message.method else {
+        return std::ptr::null_mut();
+    };
+
+    // Only the method and the fields are consulted.
+    let mut request = crate::types::Request::new(method, message.target.clone().unwrap_or_default());
+    request.headers = message.headers.clone();
+
+    boxed(Some(runtime.0.block_on(FileResponse::serve(&request, path))))
+}
+
+/// [`RedirectResponse`]: a `307 Temporary Redirect` to `location`.
+///
+/// # Safety
+///
+/// `location` must either be null or point to `location_len` readable octets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_redirect_response(location: *const u8, location_len: usize) -> *mut Message {
+    boxed(unsafe { Slice::borrow_text(location, location_len) }.map(RedirectResponse::new))
 }
 
 /// Adds a `Set-Cookie` field, keeping any already on the message.
@@ -148,8 +153,11 @@ pub unsafe extern "C" fn soyokaze_message_set_cookie(message: *mut Message, cook
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
-    match message.set_cookie(cookie) {
-        Ok(()) => Status::Ok,
+    match cookie.build() {
+        Ok(value) => {
+            message.headers.append("set-cookie", value);
+            Status::Ok
+        }
         Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
     }
 }
@@ -168,8 +176,11 @@ pub unsafe extern "C" fn soyokaze_message_delete_cookie(message: *mut Message, c
         return unsafe { ErrorHandle::raise(error, Status::Invalid) };
     };
 
-    match message.delete_cookie(cookie.clone()) {
-        Ok(()) => Status::Ok,
+    match cookie.clone().expired().build() {
+        Ok(value) => {
+            message.headers.append("set-cookie", value);
+            Status::Ok
+        }
         Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
     }
 }
@@ -195,7 +206,7 @@ pub extern "C" fn soyokaze_status_reason(status_code: u16) -> Slice {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_content_type(path: *const u8, path_len: usize) -> Slice {
     match unsafe { Slice::borrow_text(path, path_len) } {
-        Some(path) => Slice::text(crate::models::Message::content_type(path)),
+        Some(path) => Slice::text(FileResponse::content_type(path)),
         None => Slice::ABSENT,
     }
 }
