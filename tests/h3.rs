@@ -128,6 +128,110 @@ fn an_unknown_frame_type_is_skipped() {
     assert_eq!(h3::Frame::parse(&mut buffer).ok().flatten(), Some(Frame::Data(b"hello".to_vec().into())));
 }
 
+/// Every piece a reader hands on from `wire`, fed one octet at a time.
+fn read_by_octet(wire: &[u8], max_frame_size: u64) -> Vec<h3::FramePiece> {
+    let mut reader = h3::FrameReader::new(max_frame_size);
+    let mut pieces = Vec::new();
+
+    for octet in wire {
+        reader.feed(&[*octet]);
+        while let Some(piece) = reader.next_piece().expect("a well-formed stream was refused") {
+            pieces.push(piece);
+        }
+    }
+
+    assert!(reader.at_boundary(), "the reader did not end between frames");
+    pieces
+}
+
+/// RFC 9114 §7.1: frames are a type and a length followed by the payload,
+/// and may be split anywhere across reads. A reader hands DATA on as it
+/// arrives, a known frame once it is whole, and nothing of an unknown one
+/// but its type (§9).
+#[test]
+fn a_frame_reader_takes_frames_split_anywhere() {
+    let mut wire = Frame::Headers(vec![0x00, 0x00, 0xd1].into()).encode();
+    wire.extend_from_slice(&[0x21, 0x03, 0xaa, 0xbb, 0xcc]);
+    wire.extend_from_slice(&Frame::Data(b"abc".to_vec().into()).encode());
+    wire.extend_from_slice(&Frame::Data(Vec::new().into()).encode());
+
+    let pieces = read_by_octet(&wire, 64);
+
+    let data: Vec<u8> = pieces.iter().filter_map(|piece| match piece {
+        h3::FramePiece::Data(data) => Some(data.to_vec()),
+        _ => None,
+    }).flatten().collect();
+    assert_eq!(data, b"abc", "DATA payload was lost or invented");
+
+    let others: Vec<&h3::FramePiece> = pieces.iter().filter(|piece| !matches!(piece, h3::FramePiece::Data(_))).collect();
+    assert_eq!(others, [&h3::FramePiece::Frame(Frame::Headers(vec![0x00, 0x00, 0xd1].into())), &h3::FramePiece::Unknown(0x21)]);
+
+    // One piece as each DATA header arrives, empty since nothing of its
+    // payload has; then one per payload octet. The empty frame still shows.
+    let empty = pieces.iter().filter(|piece| matches!(piece, h3::FramePiece::Data(data) if data.is_empty())).count();
+    assert_eq!(empty, 2, "a DATA frame went unannounced, or a piece carried nothing for no reason");
+}
+
+/// A reader holds a frame whole only when it must, and never past the
+/// ceiling it was given: such a frame is refused from its header.
+#[test]
+fn a_frame_reader_refuses_a_frame_too_long_to_hold_from_its_header() {
+    let mut reader = h3::FrameReader::new(16);
+
+    let mut head = BytesMut::new();
+    quic::Varint::encode(&mut head, FrameType::Settings.code());
+    quic::Varint::encode(&mut head, 17);
+    reader.feed(&head);
+
+    let error = reader.next_piece().expect_err("a frame past the ceiling was awaited");
+    assert_eq!(error.code, h3::Code::EXCESSIVE_LOAD);
+
+    // DATA and unknown frames are never held whole, so the ceiling does
+    // not apply to them.
+    let mut reader = h3::FrameReader::new(16);
+    let mut wire = BytesMut::new();
+    for code in [FrameType::Data.code(), 0x21] {
+        quic::Varint::encode(&mut wire, code);
+        quic::Varint::encode(&mut wire, 1024);
+        wire.extend_from_slice(&[0u8; 1024]);
+    }
+    reader.feed(&wire);
+
+    while reader.next_piece().expect("a long DATA or unknown frame was refused").is_some() {}
+    assert!(reader.at_boundary());
+    assert_eq!(reader.buffered(), 0);
+}
+
+/// RFC 9114 §7.2.8: the frame types HTTP/2 used are refused from the header,
+/// whether or not the rest of the frame follows.
+#[test]
+fn a_frame_reader_refuses_a_reserved_frame_type() {
+    for code in h3::FrameType::RESERVED {
+        let mut reader = h3::FrameReader::new(64);
+        let mut head = BytesMut::new();
+        quic::Varint::encode(&mut head, *code);
+        quic::Varint::encode(&mut head, 1 << 20);
+        reader.feed(&head);
+
+        let error = reader.next_piece().expect_err("a reserved frame type was accepted");
+        assert_eq!(error.code, h3::Code::FRAME_UNEXPECTED, "{code:#x}");
+    }
+}
+
+/// RFC 9114 §7.1: a stream that ends inside a frame is malformed, so a reader
+/// part way through one says it is not between frames.
+#[test]
+fn a_frame_reader_knows_when_it_is_inside_a_frame() {
+    let encoded = Frame::Data(b"hello".to_vec().into()).encode();
+
+    for partial in 1..encoded.len() {
+        let mut reader = h3::FrameReader::new(64);
+        reader.feed(&encoded[..partial]);
+        while reader.next_piece().expect("a partial frame was refused").is_some() {}
+        assert!(!reader.at_boundary(), "{partial} octets of a frame look like a whole one");
+    }
+}
+
 #[test]
 fn a_reserved_frame_type_is_refused() {
     for code in h3::FrameType::RESERVED {
@@ -270,8 +374,8 @@ fn a_finished_exchange_leaves_nothing_behind() {
         session.retire(stream);
     }
 
-    assert!(session.streams.is_empty(), "a connection that answered 64 requests still holds their streams");
-    assert!(session.blocked_since.is_empty(), "nothing was ever blocked");
+    assert!(session.stream_count() == 0, "a connection that answered 64 requests still holds their streams");
+    assert!(session.blocked_count() == 0, "nothing was ever blocked");
 }
 
 #[test]
@@ -283,19 +387,19 @@ fn a_stream_is_kept_until_both_directions_have_finished() {
 
     session.on_stream_bytes(StreamID(0), &Frame::Headers(block.into()).encode(), false).expect("the request was refused");
     session.retire(StreamID(0));
-    assert!(session.streams.contains_key(&StreamID(0)), "the peer has not finished sending");
+    assert!(session.stream(StreamID(0)).is_some(), "the peer has not finished sending");
 
     session.on_stream_bytes(StreamID(0), &[], true).expect("the end of the request was refused");
     session.take_ready().expect("no request arrived");
     session.retire(StreamID(0));
-    assert!(session.streams.contains_key(&StreamID(0)), "no response has gone out");
+    assert!(session.stream(StreamID(0)).is_some(), "no response has gone out");
 
     let mut response = Message::response(200, Version::V3_0);
     response.body = Some(Body::Text("hello".to_owned()));
     session.encode_message(StreamID(0), &mut response).expect("the response did not encode");
 
     session.retire(StreamID(0));
-    assert!(!session.streams.contains_key(&StreamID(0)), "both directions finished");
+    assert!(!session.stream(StreamID(0)).is_some(), "both directions finished");
 }
 
 #[test]
@@ -313,7 +417,7 @@ fn a_tunnelled_stream_is_never_retired() {
     assert!(!fin, "an accepted CONNECT keeps its stream open");
 
     session.retire(StreamID(0));
-    assert!(session.streams.contains_key(&StreamID(0)), "a tunnel outlives the exchange that opened it");
+    assert!(session.stream(StreamID(0)).is_some(), "a tunnel outlives the exchange that opened it");
 }
 
 #[test]
@@ -448,7 +552,7 @@ fn refuses_a_second_settings_frame_on_the_control_stream() {
 
     let settings = Frame::Settings(Settings::default().parameters()).encode();
     assert!(matches!(session.on_control_bytes(&settings), Err(Error::Protocol(_))));
-    assert_eq!(session.closing, Some(h3::Code::FRAME_UNEXPECTED));
+    assert_eq!(session.closing(), Some(h3::Code::FRAME_UNEXPECTED));
 }
 
 /// RFC 9114 §6.2.1: a control stream that does not open with SETTINGS is a
@@ -459,7 +563,7 @@ fn refuses_a_request_frame_on_the_control_stream() {
     let headers = Frame::Headers(vec![0x00, 0x00].into()).encode();
 
     assert!(matches!(session.on_control_bytes(&headers), Err(Error::Protocol(_))));
-    assert_eq!(session.closing, Some(h3::Code::MISSING_SETTINGS));
+    assert_eq!(session.closing(), Some(h3::Code::MISSING_SETTINGS));
 }
 
 /// RFC 9114 §7.2.4, §7.2.6: SETTINGS and GOAWAY on a request stream are a
@@ -470,7 +574,7 @@ fn refuses_a_control_frame_on_a_request_stream() {
         let mut session = server();
 
         assert!(matches!(session.on_stream_bytes(StreamID(0), &frame.encode(), false), Err(Error::Protocol(_))));
-        assert_eq!(session.closing, Some(h3::Code::FRAME_UNEXPECTED), "{frame:?}");
+        assert_eq!(session.closing(), Some(h3::Code::FRAME_UNEXPECTED), "{frame:?}");
     }
 }
 
@@ -482,7 +586,7 @@ fn refuses_data_that_arrives_before_a_field_section() {
     let data = Frame::Data(b"hello".to_vec().into()).encode();
 
     assert!(matches!(session.on_stream_bytes(StreamID(0), &data, false), Err(Error::Protocol(_))));
-    assert_eq!(session.closing, Some(h3::Code::FRAME_UNEXPECTED));
+    assert_eq!(session.closing(), Some(h3::Code::FRAME_UNEXPECTED));
 }
 
 /// RFC 9114 §7.2.5: a server receiving PUSH_PROMISE closes with
@@ -494,12 +598,12 @@ fn refuses_a_push_promise_with_push_disabled() {
 
     let mut session = server();
     assert!(matches!(session.on_stream_bytes(StreamID(0), &promise, false), Err(Error::Protocol(_))));
-    assert_eq!(session.closing, Some(h3::Code::FRAME_UNEXPECTED));
+    assert_eq!(session.closing(), Some(h3::Code::FRAME_UNEXPECTED));
 
     let mut session = client();
     let stream_id = session.open();
     assert!(matches!(session.on_stream_bytes(stream_id, &promise, false), Err(Error::Protocol(_))));
-    assert_eq!(session.closing, Some(h3::Code::ID_ERROR));
+    assert_eq!(session.closing(), Some(h3::Code::ID_ERROR));
 }
 
 #[test]
@@ -566,7 +670,7 @@ fn a_burst_of_small_encoder_instructions_is_not_mistaken_for_one_large_one() {
     assert!(burst.len() > 64);
 
     session.on_encoder_bytes(&burst).expect("a burst of whole instructions was refused");
-    assert_eq!(session.decoder.dynamic_table().inserted_count(), 64);
+    assert_eq!(session.decoder().dynamic_table().inserted_count(), 64);
 }
 
 fn connect_fields() -> Vec<HeaderField> {
@@ -592,7 +696,7 @@ fn a_connect_request_turns_its_stream_into_a_tunnel_of_data_frames() {
 
     session.on_stream_bytes(StreamID(0), &wire, false).expect("tunnelled DATA was refused");
 
-    let state = session.streams.get_mut(&StreamID(0)).expect("the tunnel was forgotten");
+    let state = session.stream_mut(StreamID(0)).expect("the tunnel was forgotten");
     assert_eq!(&state.take_body()[..], b"hello world", "only DATA payloads are tunnelled octets");
 }
 
@@ -610,7 +714,7 @@ fn a_tunnel_refuses_any_frame_but_data() {
     let refused = session.on_stream_bytes(StreamID(0), &Frame::Headers(trailers.into()).encode(), false);
 
     assert!(matches!(refused, Err(Error::Protocol(_))));
-    assert_eq!(session.closing, Some(h3::Code::FRAME_UNEXPECTED));
+    assert_eq!(session.closing(), Some(h3::Code::FRAME_UNEXPECTED));
 }
 
 #[test]
@@ -641,7 +745,7 @@ fn the_number_of_tracked_streams_has_a_ceiling() {
     }
 
     assert!(refused.is_some(), "a peer opened streams without ever meeting a limit");
-    assert!(session.streams.len() <= ceiling, "{} streams are tracked at once", session.streams.len());
+    assert!(session.stream_count() <= ceiling, "{} streams are tracked at once", session.stream_count());
 }
 
 /// A server whose last response on `stream` referenced its dynamic table.
@@ -652,14 +756,13 @@ fn referencing(stream: StreamID) -> H3Session {
     response.headers.append("x-trace", "abc");
 
     session.encode_message(stream, &mut response).expect("the response did not encode");
-    let inserted = session.encoder.dynamic_table().inserted_count();
+    let inserted = session.encoder().dynamic_table().inserted_count();
     session
-        .encoder
-        .on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: inserted })
+        .on_decoder_bytes(&DecoderInstruction::InsertCountIncrement { increment: inserted }.encode())
         .expect("the increment was refused");
 
     session.encode_message(stream, &mut response).expect("the second response did not encode");
-    assert!(session.encoder.outstanding() > 0, "nothing referenced the dynamic table");
+    assert!(session.encoder().outstanding() > 0, "nothing referenced the dynamic table");
 
     session
 }
@@ -673,17 +776,17 @@ fn a_forgotten_stream_keeps_its_qpack_sections_until_the_peer_releases_them() {
 
     let mut session = referencing(stream);
     session.forget(stream);
-    assert!(session.encoder.outstanding() > 0, "forgetting a stream released sections the peer may not have decoded");
+    assert!(session.encoder().outstanding() > 0, "forgetting a stream released sections the peer may not have decoded");
 
     let acknowledgment = DecoderInstruction::SectionAcknowledgment { stream_id: stream.0 }.encode();
     session.on_decoder_bytes(&acknowledgment).expect("the acknowledgement was refused");
-    assert_eq!(session.encoder.outstanding(), 0, "a Section Acknowledgment releases the section");
+    assert_eq!(session.encoder().outstanding(), 0, "a Section Acknowledgment releases the section");
 
     let mut session = referencing(stream);
     session.forget(stream);
     let cancellation = DecoderInstruction::StreamCancellation { stream_id: stream.0 }.encode();
     session.on_decoder_bytes(&cancellation).expect("the cancellation was refused");
-    assert_eq!(session.encoder.outstanding(), 0, "a Stream Cancellation releases the section");
+    assert_eq!(session.encoder().outstanding(), 0, "a Stream Cancellation releases the section");
 }
 
 /// RFC 9204 §4.4.1: a Section Acknowledgment for a stream with nothing
@@ -698,7 +801,7 @@ fn a_decoder_instruction_no_working_decoder_could_send_is_refused() {
     ] {
         let mut session = server();
         assert!(session.on_decoder_bytes(&instruction.encode()).is_err(), "{instruction:?} was accepted");
-        assert_eq!(session.closing, Some(h3::Code::QPACK_DECODER_STREAM_ERROR), "{instruction:?}");
+        assert_eq!(session.closing(), Some(h3::Code::QPACK_DECODER_STREAM_ERROR), "{instruction:?}");
     }
 }
 
@@ -776,14 +879,14 @@ fn a_finished_unidirectional_stream_is_forgotten() {
         worker.feed_uni(&mut NullTransport, index * 4 + 3, &[0x21], true).expect("a greased stream type was refused");
     }
 
-    assert!(worker.peer_uni.is_empty(), "{} finished streams are still remembered", worker.peer_uni.len());
+    assert!(worker.peer_uni_count() == 0, "{} finished streams are still remembered", worker.peer_uni_count());
 }
 
 #[test]
 fn open_unidirectional_streams_have_a_ceiling() {
     let mut worker = worker();
 
-    let ceiling = worker.session.limits.max_peer_uni_streams as usize;
+    let ceiling = worker.session_mut().limits().max_peer_uni_streams as usize;
 
     // The first octet of a two-octet type: each stream stays open and unread.
     let mut refused = None;
@@ -795,7 +898,7 @@ fn open_unidirectional_streams_have_a_ceiling() {
     }
 
     assert!(refused.is_some(), "a peer opened unidirectional streams without ever meeting a limit");
-    assert!(worker.peer_uni.len() <= ceiling, "{} streams are tracked", worker.peer_uni.len());
+    assert!(worker.peer_uni_count() <= ceiling, "{} streams are tracked", worker.peer_uni_count());
 }
 
 #[test]
@@ -805,15 +908,34 @@ fn a_stream_type_that_dribbles_in_is_never_buffered_beyond_a_varint() {
     for _ in 0..64 {
         worker.feed_uni(&mut NullTransport, 3, &[0xff], false).expect("a dribbled stream type was refused");
 
-        let held = worker.peer_uni.get(&3).map_or(0, |uni| uni.prefix.len());
+        let held = worker.peer_uni(3).map_or(0, |uni| uni.held());
         assert!(held <= quic::Varint::MAX_SIZE, "{held} octets are held while a stream type is awaited");
     }
 }
 
+/// A field section is only useful whole, so it is held until it is; one
+/// longer than the ceiling on field sections is refused from its frame
+/// header, before any of it is held, and costs only its stream.
 #[test]
-fn a_frame_that_never_completes_is_not_buffered_without_limit() {
+fn a_field_section_past_its_ceiling_is_refused_from_its_header() {
+    let mut session = H3Session::new(Role::Origin, id(), Limits { max_headers_size: 1024, ..limits() });
+
+    let mut head = BytesMut::new();
+    quic::Varint::encode(&mut head, FrameType::Headers.code());
+    quic::Varint::encode(&mut head, 1 << 30);
+
+    let refused = session.on_stream_bytes(StreamID(0), &head, false).expect_err("a field section of 2^30 octets was awaited");
+    assert!(matches!(refused, Error::Stream { id: StreamID(0), code: h3::Code::EXCESSIVE_LOAD, .. }), "the stream was not the one refused: {refused:?}");
+    assert_eq!(session.closing(), None, "a limit of this end's is no violation of the peer's");
+}
+
+/// A DATA frame that never completes is not held until it does: its payload
+/// is taken in as it arrives, so the body's own ceiling is what stops it.
+#[test]
+fn a_data_frame_that_never_completes_is_not_buffered_without_limit() {
     let ceiling = 8 * 1024u64;
-    let mut session = H3Session::new(Role::Origin, id(), Limits { max_message_size: ceiling, ..limits() });
+    let mut session = H3Session::new(Role::Origin, id(), Limits { max_message_body_size: ceiling, ..limits() });
+    opened(&mut session, StreamID(0), "POST");
 
     let mut head = BytesMut::new();
     quic::Varint::encode(&mut head, FrameType::Data.code());
@@ -824,6 +946,8 @@ fn a_frame_that_never_completes_is_not_buffered_without_limit() {
     let mut refused = None;
 
     for _ in 0..((ceiling as usize / 512) * 4) {
+        assert!(session.stream(StreamID(0)).map_or(0, |state| state.unparsed()) <= 512, "DATA was held back until its frame completes");
+
         if let Err(error) = session.on_stream_bytes(StreamID(0), &chunk, false) {
             refused = Some(error);
             break;
@@ -832,6 +956,75 @@ fn a_frame_that_never_completes_is_not_buffered_without_limit() {
 
     let refused = refused.expect("a frame that never completes was buffered without limit");
     assert!(matches!(refused, Error::Stream { .. }), "the stream was not the one refused: {refused:?}");
+}
+
+/// RFC 9114 §9: frame types this end does not know MUST be ignored, however
+/// long they are, on a request stream and on the control stream alike. Their
+/// octets are let go as they arrive rather than held until the frame ends.
+#[test]
+fn an_unknown_frame_of_any_length_is_skipped_as_it_arrives() {
+    let mut session = H3Session::new(Role::Origin, id(), Limits { max_headers_size: 256, ..limits() });
+    session.on_control_bytes(&Frame::Settings(Settings::default().parameters()).encode()).expect("the peer settings were refused");
+
+    // 0x21 is reserved for greasing (§7.2.8), so no extension will claim it.
+    let mut head = BytesMut::new();
+    quic::Varint::encode(&mut head, 0x21);
+    quic::Varint::encode(&mut head, 1 << 20);
+
+    session.on_control_bytes(&head).expect("an unknown frame on the control stream was refused");
+    opened(&mut session, StreamID(0), "POST");
+    session.on_stream_bytes(StreamID(0), &head, false).expect("an unknown frame on a request stream was refused");
+
+    let chunk = vec![0xaau8; 4096];
+    for _ in 0..(1 << 20) / chunk.len() {
+        session.on_control_bytes(&chunk).expect("an unknown frame's payload was refused on the control stream");
+        session.on_stream_bytes(StreamID(0), &chunk, false).expect("an unknown frame's payload was refused on a request stream");
+        assert_eq!(session.buffered(), 0, "an unknown frame's payload was held");
+    }
+
+    // Both streams carry on past it.
+    session.on_control_bytes(&Frame::GoAway { id: 0 }.encode()).expect("the control stream did not carry on");
+    assert_eq!(session.goaway_received(), Some(0));
+
+    session.on_stream_bytes(StreamID(0), &Frame::Data(b"body".to_vec().into()).encode(), true).expect("the request stream did not carry on");
+    let message = session.take_ready().expect("the request was lost");
+    assert_eq!(message.body.and_then(|body| body.inline()).as_deref(), Some(&b"body"[..]));
+    assert_eq!(session.closing(), None);
+}
+
+/// RFC 9114 §6.2.1: a control stream whose first frame is not SETTINGS is a
+/// connection error of type H3_MISSING_SETTINGS — a frame of unknown type
+/// included, which may not be skipped to reach a SETTINGS behind it.
+#[test]
+fn an_unknown_frame_ahead_of_settings_is_a_missing_settings() {
+    let mut session = H3Session::new(Role::Origin, id(), limits());
+
+    let mut wire = vec![0x21, 0x00];
+    wire.extend_from_slice(&Frame::Settings(Settings::default().parameters()).encode());
+
+    assert!(matches!(session.on_control_bytes(&wire), Err(Error::Protocol(_))));
+    assert_eq!(session.closing(), Some(h3::Code::MISSING_SETTINGS));
+}
+
+/// A body arrives as its octets do: a DATA frame cut short across reads
+/// hands over what has arrived of it, and the whole body is intact at the end.
+#[test]
+fn a_body_split_inside_its_data_frames_arrives_whole() {
+    let mut session = server();
+    opened(&mut session, StreamID(0), "POST");
+
+    let mut wire = Frame::Data(b"hello ".to_vec().into()).encode();
+    wire.extend_from_slice(&[0x21, 0x01, 0xff]);
+    wire.extend_from_slice(&Frame::Data(b"world".to_vec().into()).encode());
+
+    for (index, octet) in wire.iter().enumerate() {
+        session.on_stream_bytes(StreamID(0), &[*octet], index + 1 == wire.len()).expect("a piece of the body was refused");
+        let unparsed = session.stream(StreamID(0)).map_or(0, |state| state.unparsed());
+        assert!(unparsed < 2, "{unparsed} octets were held back");
+    }
+
+    let message = session.take_ready().expect("the request was lost");
+    assert_eq!(message.body.and_then(|body| body.inline()).as_deref(), Some(&b"hello world"[..]));
 }
 
 #[test]
@@ -877,21 +1070,30 @@ fn unread_data_is_bounded_across_every_stream_together() {
     let settings = Frame::Settings(Settings::default().parameters()).encode();
     session.on_control_bytes(&settings).expect("the peer settings were refused");
 
-    let mut chunk = BytesMut::new();
-    quic::Varint::encode(&mut chunk, FrameType::Data.code());
-    quic::Varint::encode(&mut chunk, 1 << 20);
-    chunk.extend_from_slice(&[0u8; 512]);
+    let mut head = BytesMut::new();
+    quic::Varint::encode(&mut head, FrameType::Data.code());
+    quic::Varint::encode(&mut head, 1 << 20);
+    head.extend_from_slice(&[0u8; 512]);
 
+    let mut encoder = Encoder::new();
     let mut streams = 0u64;
 
     loop {
+        // A request whose body is still arriving. The read is judged as it
+        // was taken in, before any of it is parsed; once parsed, what the
+        // stream holds is the 512 octets of body that came with the frame
+        // head.
+        let (block, _) = section(&mut encoder, streams * 4, &request_fields());
+        let mut chunk = Frame::Headers(block.into()).encode();
+        chunk.extend_from_slice(&head);
+
         let held = session.buffered();
         let outcome = session.on_stream_bytes(StreamID(streams * 4), &chunk, false);
         let after = held + chunk.len() as u64;
 
         if after <= ceiling {
             outcome.unwrap_or_else(|error| panic!("{after} octets were refused below the {ceiling} ceiling: {error:?}"));
-            assert_eq!(session.buffered(), after, "the connection lost track of what it is holding");
+            assert_eq!(session.buffered(), held + 512, "the connection lost track of what it is holding");
             streams += 1;
             continue;
         }
@@ -938,7 +1140,7 @@ fn the_encoder_table_is_held_to_this_ends_own_ceiling() {
 #[test]
 fn a_connection_reports_the_settings_it_advertised() {
     let session = H3Session::new(Role::Origin, id(), Limits { max_blocked_streams: 7, ..limits() });
-    let advertised = session.settings_local;
+    let advertised = *session.settings_local();
     let (connection, _worker) = H3Connection::pair(session);
 
     assert_eq!(*connection.settings_local(), advertised, "the handle must report what its session advertised");
@@ -951,21 +1153,21 @@ fn goaway_on_the_control_stream_is_recorded_and_never_grows() {
     // §5.2). Push is never enabled, so it winds nothing down, but it is still
     // held to never growing.
     let mut session = server();
-    assert_eq!(session.goaway_received, None, "no GOAWAY has arrived yet");
+    assert_eq!(session.goaway_received(), None, "no GOAWAY has arrived yet");
 
     session.on_control_bytes(&Frame::GoAway { id: 64 }.encode()).expect("GOAWAY was refused");
-    assert_eq!(session.goaway_received, Some(64));
-    assert_eq!(session.goaway, None, "a client's GOAWAY says nothing about the requests a server answers");
+    assert_eq!(session.goaway_received(), Some(64));
+    assert_eq!(session.goaway(), None, "a client's GOAWAY says nothing about the requests a server answers");
 
     // RFC 9114 §5.2: an endpoint may send several GOAWAYs with shrinking
     // identifiers, and one larger than before is a connection error of type
     // H3_ID_ERROR.
     session.on_control_bytes(&Frame::GoAway { id: 32 }.encode()).expect("a shrinking GOAWAY was refused");
-    assert_eq!(session.goaway_received, Some(32));
+    assert_eq!(session.goaway_received(), Some(32));
 
     assert!(session.on_control_bytes(&Frame::GoAway { id: 128 }.encode()).is_err(), "a growing GOAWAY was accepted");
-    assert_eq!(session.goaway_received, Some(32), "a growing identifier must not widen what the peer already gave up");
-    assert_eq!(session.closing, Some(h3::Code::ID_ERROR));
+    assert_eq!(session.goaway_received(), Some(32), "a growing identifier must not widen what the peer already gave up");
+    assert_eq!(session.closing(), Some(h3::Code::ID_ERROR));
 }
 
 /// RFC 9114 §7.2.6: a client receiving a GOAWAY that names anything but a
@@ -975,7 +1177,7 @@ fn a_client_refuses_a_goaway_naming_no_request_stream() {
     for id in [1u64, 2, 3, 5] {
         let mut session = client();
         assert!(session.on_control_bytes(&Frame::GoAway { id }.encode()).is_err(), "GOAWAY {id} was accepted");
-        assert_eq!(session.closing, Some(h3::Code::ID_ERROR));
+        assert_eq!(session.closing(), Some(h3::Code::ID_ERROR));
     }
 
     let mut session = client();
@@ -994,15 +1196,15 @@ fn request_streams_are_counted_once_over_the_connections_lifetime() {
     session.on_stream_bytes(StreamID(0), &frame[1..], true).expect("the rest of the request was refused");
     session.take_ready().expect("no request arrived");
 
-    assert_eq!(session.total_streams, 1, "several reads of one stream must count it once");
-    assert_eq!(session.highest_peer_stream_id, 0);
+    assert_eq!(session.total_streams(), 1, "several reads of one stream must count it once");
+    assert_eq!(session.highest_peer_stream_id(), 0);
 
     let (block, _) = section(&mut encoder, 4, &request_fields());
     session.on_stream_bytes(StreamID(4), &Frame::Headers(block.into()).encode(), true).expect("the second request was refused");
     session.take_ready().expect("no second request arrived");
 
-    assert_eq!(session.total_streams, 2, "the count is the connection's lifetime total");
-    assert_eq!(session.highest_peer_stream_id, 4);
+    assert_eq!(session.total_streams(), 2, "the count is the connection's lifetime total");
+    assert_eq!(session.highest_peer_stream_id(), 4);
 }
 
 /// The address the fixtures pretend a peer dialled from.
@@ -1099,11 +1301,13 @@ fn a_received_request_carries_the_address_it_came_from() {
     let message = session.take_ready().expect("no request arrived");
     assert_eq!(message.client, Some(peer()), "a server must be told where the request came from");
 
+    use soyokaze::versions::connection::Connection;
+
     let (connection, _worker) = H3Connection::pair(server().with_client(Some(peer())));
-    assert_eq!(connection.client, Some(peer()), "the handle must report what its session was told");
+    assert_eq!(connection.client(), Some(peer()), "the handle must report what its session was told");
 
     let (bare, _worker) = H3Connection::pair(server());
-    assert_eq!(bare.client, None, "a connection told no address reports none");
+    assert_eq!(bare.client(), None, "a connection told no address reports none");
 }
 
 /// The wire for a response on a client's first stream, carrying `body` as
@@ -1124,12 +1328,12 @@ fn response_wire(fields: &[HeaderField], body: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn a_received_body_arrives_decoded_with_no_content_encoding_left() {
     let (connection, mut worker) = H3Connection::pair(client());
-    let stream_id = worker.session.open();
+    let stream_id = worker.session_mut().open();
 
     let coded = Compression::Gzip.encode(&payload()).expect("the fixture did not encode");
     let fields = [HeaderField::new("content-encoding", "gzip"), HeaderField::new("content-length", coded.len().to_string())];
 
-    worker.session.on_stream_bytes(stream_id, &response_wire(&fields, &coded), true).expect("the response was refused");
+    worker.session_mut().on_stream_bytes(stream_id, &response_wire(&fields, &coded), true).expect("the response was refused");
     worker.deliver_ready();
 
     let message = connection.receive_message().await.expect("the response did not arrive");
@@ -1147,12 +1351,12 @@ async fn a_received_body_past_the_decoded_ceiling_is_refused() {
     session.on_control_bytes(&Frame::Settings(Settings::default().parameters()).encode()).expect("the peer settings were refused");
 
     let (connection, mut worker) = H3Connection::pair(session);
-    let stream_id = worker.session.open();
+    let stream_id = worker.session_mut().open();
 
     let bomb = Compression::Gzip.encode(&vec![0u8; 1024 * 1024]).expect("the fixture did not encode");
     let fields = [HeaderField::new("content-encoding", "gzip")];
 
-    worker.session.on_stream_bytes(stream_id, &response_wire(&fields, &bomb), true).expect("the response was refused");
+    worker.session_mut().on_stream_bytes(stream_id, &response_wire(&fields, &bomb), true).expect("the response was refused");
     worker.deliver_ready();
 
     let failure = connection.receive_message().await.expect_err("a body past the ceiling was accepted");
@@ -1175,7 +1379,7 @@ async fn a_server_leaves_a_request_body_coded() {
     let mut wire = Frame::Headers(block.into()).encode().to_vec();
     wire.extend_from_slice(&Frame::Data(coded.to_vec().into()).encode());
 
-    worker.session.on_stream_bytes(StreamID(0), &wire, true).expect("the request was refused");
+    worker.session_mut().on_stream_bytes(StreamID(0), &wire, true).expect("the request was refused");
     worker.deliver_ready();
 
     let message = connection.receive_message().await.expect("the request did not arrive");
@@ -1220,6 +1424,20 @@ fn requested(session: &mut H3Session, stream_id: StreamID, method: &str) {
 
     let block = encoder.encode(stream_id.0, &fields);
     session.on_stream_bytes(stream_id, &Frame::Headers(block.into()).encode(), true).expect("the request was refused");
+}
+
+/// A request whose field section has arrived on `stream_id` and whose body
+/// is still to come.
+fn opened(session: &mut H3Session, stream_id: StreamID, method: &str) {
+    let fields = vec![
+        HeaderField::new(":method", method),
+        HeaderField::new(":scheme", "https"),
+        HeaderField::new(":authority", "example.test"),
+        HeaderField::new(":path", "/"),
+    ];
+
+    let block = Encoder::new().encode(stream_id.0, &fields);
+    session.on_stream_bytes(stream_id, &Frame::Headers(block.into()).encode(), false).expect("the request was refused");
 }
 
 fn framed(method: &str, status_code: u16, attach: impl FnOnce(&mut Message)) -> BytesMut {
@@ -1340,8 +1558,10 @@ type ScriptedRead = Result<(Vec<u8>, bool), u64>;
 struct Wire {
     /// Every write QUIC took: stream, octets, and whether it ended the stream.
     sent: Vec<(u64, Vec<u8>, bool)>,
-    /// The code the connection was closed with, once it was.
+    /// The code the connection was first closed with, once it was.
     closed: Option<u64>,
+    /// How many times the connection was closed.
+    closes: usize,
     /// Streams this end stopped reading, with the code.
     stopped: Vec<(u64, u64)>,
     /// What each stream reads back: octets and FIN, or a reset code.
@@ -1386,6 +1606,7 @@ impl quic::QUICTransport for Wire {
 
     fn close(&mut self, code: u64, _reason: &[u8]) -> Result<(), Error> {
         self.closed.get_or_insert(code);
+        self.closes += 1;
         Ok(())
     }
 
@@ -1540,7 +1761,7 @@ fn a_stream_that_ends_inside_a_frame_is_refused() {
 
     let outcome = session.on_stream_bytes(StreamID(0), &wire, true);
     assert!(matches!(outcome, Err(Error::Protocol(_))), "a truncated frame was accepted: {outcome:?}");
-    assert_eq!(session.closing, Some(h3::Code::FRAME_ERROR));
+    assert_eq!(session.closing(), Some(h3::Code::FRAME_ERROR));
     assert!(session.take_ready().is_none());
 }
 
@@ -1561,7 +1782,7 @@ fn nothing_may_follow_the_trailer_section() {
         wire.extend_from_slice(&after.encode());
 
         assert!(session.on_stream_bytes(StreamID(0), &wire, false).is_err(), "{after:?} after the trailers was accepted");
-        assert_eq!(session.closing, Some(h3::Code::FRAME_UNEXPECTED));
+        assert_eq!(session.closing(), Some(h3::Code::FRAME_UNEXPECTED));
     }
 }
 
@@ -1610,7 +1831,9 @@ fn an_interim_response_does_not_end_the_stream() {
 fn a_request_that_arrived_in_early_data_says_so() {
     for early in [true, false] {
         let mut session = server();
-        session.early_data = early;
+        if early {
+            session.arrived_early([0u64].into_iter());
+        }
 
         let mut encoder = Encoder::new();
         let (block, _) = section(&mut encoder, 0, &request_fields());
@@ -1628,14 +1851,14 @@ fn a_request_that_arrived_in_early_data_says_so() {
 fn push_frames_on_the_control_stream_are_held_to_their_roles() {
     let mut session = client();
     assert!(session.on_control_bytes(&Frame::MaxPushID { push_id: 4 }.encode()).is_err());
-    assert_eq!(session.closing, Some(h3::Code::FRAME_UNEXPECTED));
+    assert_eq!(session.closing(), Some(h3::Code::FRAME_UNEXPECTED));
 
     let mut session = server();
     session.on_control_bytes(&Frame::MaxPushID { push_id: 4 }.encode()).expect("a server refused MAX_PUSH_ID");
 
     for mut session in [client(), server()] {
         assert!(session.on_control_bytes(&Frame::CancelPush { push_id: 0 }.encode()).is_err());
-        assert_eq!(session.closing, Some(h3::Code::ID_ERROR));
+        assert_eq!(session.closing(), Some(h3::Code::ID_ERROR));
     }
 }
 
@@ -1646,7 +1869,7 @@ fn push_frames_on_the_control_stream_are_held_to_their_roles() {
 fn the_control_stream_must_open_with_settings() {
     let mut session = H3Session::new(Role::Origin, id(), limits());
     assert!(session.on_control_bytes(&[0x21, 0x00]).is_err(), "a greased frame was accepted in place of SETTINGS");
-    assert_eq!(session.closing, Some(h3::Code::MISSING_SETTINGS));
+    assert_eq!(session.closing(), Some(h3::Code::MISSING_SETTINGS));
 
     let mut session = server();
     session.on_control_bytes(&[0x21, 0x01, 0xff]).expect("a greased frame after SETTINGS was refused");
@@ -1659,7 +1882,7 @@ fn settings_that_break_the_rules_close_with_settings_error() {
     for parameters in [vec![(0x21, 1), (0x21, 1)], vec![(0x02, 1)], vec![(h3::Settings::ENABLE_CONNECT_PROTOCOL, 2)]] {
         let mut session = H3Session::new(Role::Origin, id(), limits());
         assert!(session.on_control_bytes(&Frame::Settings(parameters.clone()).encode()).is_err(), "{parameters:?} was accepted");
-        assert_eq!(session.closing, Some(h3::Code::SETTINGS_ERROR), "{parameters:?}");
+        assert_eq!(session.closing(), Some(h3::Code::SETTINGS_ERROR), "{parameters:?}");
     }
 }
 
@@ -1705,12 +1928,12 @@ fn critical_streams_may_be_neither_closed_nor_repeated() {
         let (_connection, mut worker) = fresh(Role::Origin);
         worker.feed_uni(&mut NullTransport, 3, &opening, false).expect("the stream was refused");
         assert!(worker.feed_uni(&mut NullTransport, 3, &[], true).is_err(), "the peer closed its {kind:?} stream");
-        assert_eq!(worker.session.closing, Some(h3::Code::CLOSED_CRITICAL_STREAM));
+        assert_eq!(worker.session_mut().closing(), Some(h3::Code::CLOSED_CRITICAL_STREAM));
 
         let (_connection, mut worker) = fresh(Role::Origin);
         worker.feed_uni(&mut NullTransport, 3, &opening, false).expect("the stream was refused");
         assert!(worker.feed_uni(&mut NullTransport, 7, &uni(kind), false).is_err(), "a second {kind:?} stream was accepted");
-        assert_eq!(worker.session.closing, Some(h3::Code::STREAM_CREATION_ERROR));
+        assert_eq!(worker.session_mut().closing(), Some(h3::Code::STREAM_CREATION_ERROR));
     }
 }
 
@@ -1730,6 +1953,64 @@ fn a_reset_control_stream_closes_the_connection_with_its_code() {
     assert_eq!(wire.closed, Some(h3::Code::CLOSED_CRITICAL_STREAM));
 }
 
+/// Streams reset before any response was sent cost the server work for
+/// nothing, so past `max_premature_resets` the connection is closed with
+/// H3_EXCESSIVE_LOAD — once, with that one code.
+#[test]
+fn too_many_premature_resets_close_the_connection_once() {
+    let session = H3Session::new(Role::Origin, id(), Limits { max_premature_resets: 2, ..limits() });
+    let (_connection, mut worker) = H3Connection::pair(session);
+    let mut wire = Wire::default();
+    let mut read = vec![0u8; 4096];
+    let mut encoder = Encoder::new();
+
+    let mut outcome = Ok(());
+    for stream_id in (0..4u64).map(|index| index * 4) {
+        let (block, _) = section(&mut encoder, stream_id, &request_fields());
+        wire.reads.entry(stream_id).or_default().extend([Ok((Frame::Headers(block.into()).encode(), false)), Err(h3::Code::REQUEST_CANCELLED)]);
+
+        outcome = worker.drain_reads(&mut wire, &[stream_id], &mut read);
+        if outcome.is_err() {
+            break;
+        }
+    }
+
+    assert!(outcome.is_err(), "resets past the ceiling were accepted");
+    assert_eq!(wire.closed, Some(h3::Code::EXCESSIVE_LOAD));
+    assert_eq!(wire.closes, 1, "the connection was closed more than once");
+}
+
+/// RFC 9114 §5.2: streams opened past the GOAWAY this end sent are refused
+/// with H3_REQUEST_REJECTED; a peer that keeps opening them is cut off with
+/// H3_EXCESSIVE_LOAD — once, with that one code.
+#[test]
+fn a_peer_ignoring_goaway_is_cut_off_once() {
+    let session = H3Session::new(Role::Origin, id(), Limits { max_requests_per_connection: 1, max_concurrent_streams: 1, ..limits() });
+    let (_connection, mut worker) = H3Connection::pair(session);
+    worker.open_streams(&mut Wire::default()).expect("the streams did not open");
+
+    let mut wire = Wire::default();
+    let mut read = vec![0u8; 4096];
+    let mut encoder = Encoder::new();
+
+    let mut outcome = Ok(());
+    for stream_id in (0..16u64).map(|index| index * 4) {
+        let (block, _) = section(&mut encoder, stream_id, &request_fields());
+        wire.reads.entry(stream_id).or_default().push_back(Ok((Frame::Headers(block.into()).encode(), true)));
+
+        outcome = worker.drain_reads(&mut wire, &[stream_id], &mut read);
+        if outcome.is_err() {
+            break;
+        }
+    }
+
+    assert_eq!(worker.session().goaway_sent(), Some(4), "GOAWAY did not name the first stream left unserved");
+    assert!(wire.stopped.iter().any(|(stream, code)| *stream == 4 && *code == h3::Code::REQUEST_REJECTED), "a stream past GOAWAY was not rejected");
+    assert!(outcome.is_err(), "a peer ignoring GOAWAY was let go on");
+    assert_eq!(wire.closed, Some(h3::Code::EXCESSIVE_LOAD));
+    assert_eq!(wire.closes, 1, "the connection was closed more than once");
+}
+
 /// RFC 9114 §6.2.2: a push stream from a client closes with
 /// H3_STREAM_CREATION_ERROR; §4.6: one reaching a client that allowed no
 /// push closes with H3_ID_ERROR.
@@ -1737,11 +2018,11 @@ fn a_reset_control_stream_closes_the_connection_with_its_code() {
 fn a_push_stream_is_refused_where_push_was_never_allowed() {
     let (_connection, mut worker) = fresh(Role::Origin);
     assert!(worker.feed_uni(&mut NullTransport, 3, &uni(StreamKind::Push), false).is_err());
-    assert_eq!(worker.session.closing, Some(h3::Code::STREAM_CREATION_ERROR));
+    assert_eq!(worker.session_mut().closing(), Some(h3::Code::STREAM_CREATION_ERROR));
 
     let (_connection, mut worker) = fresh(Role::UserAgent);
     assert!(worker.feed_uni(&mut NullTransport, 2, &uni(StreamKind::Push), false).is_err());
-    assert_eq!(worker.session.closing, Some(h3::Code::ID_ERROR));
+    assert_eq!(worker.session_mut().closing(), Some(h3::Code::ID_ERROR));
 }
 
 /// RFC 9114 §6.2: an unknown stream type is abandoned with
@@ -1756,7 +2037,7 @@ fn an_abandoned_unidirectional_stream_is_forgotten_at_once() {
         worker.feed_uni(&mut wire, index * 4 + 3, &[0x21, 0xff], false).expect("a greased stream type was refused");
     }
 
-    assert!(worker.peer_uni.is_empty(), "{} abandoned streams are still remembered", worker.peer_uni.len());
+    assert!(worker.peer_uni_count() == 0, "{} abandoned streams are still remembered", worker.peer_uni_count());
     assert_eq!(wire.stopped.first(), Some(&(3, h3::Code::STREAM_CREATION_ERROR)));
 }
 
@@ -1771,7 +2052,7 @@ fn a_client_refuses_a_bidirectional_stream_from_the_server() {
     let mut read = vec![0u8; 4096];
     assert!(worker.drain_reads(&mut wire, &[1], &mut read).is_err(), "a server-initiated stream was accepted");
     assert_eq!(wire.closed, Some(h3::Code::STREAM_CREATION_ERROR));
-    assert!(worker.session.streams.is_empty(), "the stream left state behind");
+    assert!(worker.session_mut().stream_count() == 0, "the stream left state behind");
 }
 
 /// A reset gives back what was waiting to be sent on the stream, and the
@@ -1783,25 +2064,30 @@ fn a_reset_stream_gives_back_its_unsent_octets() {
 
     let (_connection, mut worker) = H3Connection::pair(server());
     let mut wire = Wire { blocked: true, ..Wire::default() };
-    requested(&mut worker.session, StreamID(0), "GET");
+    requested(worker.session_mut(), StreamID(0), "GET");
 
     let mut response = Message::response(200, Version::V3_0);
     response.stream_id = Some(StreamID(0));
     response.body = Some(Body::Data(payload()));
     worker.execute(&mut wire, H3Command::Send(response)).expect("the response was refused");
-    assert!(worker.outbound_bytes > 0, "nothing is waiting to be sent");
+    assert!(worker.outbound_bytes() > 0, "nothing is waiting to be sent");
 
     worker.execute(&mut wire, H3Command::Reset(StreamID(0), h3::Code::REQUEST_CANCELLED)).expect("the reset was refused");
-    assert_eq!(worker.outbound_bytes, 0, "a reset stream still counts against the connection's buffer");
-    assert!(worker.outbound.is_empty());
-    assert!(worker.session.streams.is_empty(), "a reset stream left its state behind");
+    assert_eq!(worker.outbound_bytes(), 0, "a reset stream still counts against the connection's buffer");
+    assert!(!worker.has_outbound());
+    assert!(worker.session_mut().stream_count() == 0, "a reset stream left its state behind");
+}
+
+/// What the worker has told the handle so far, if anything.
+async fn told(connection: &H3Connection) -> Option<Result<Message, Error>> {
+    tokio::time::timeout(std::time::Duration::from_millis(100), connection.receive_message()).await.ok()
 }
 
 /// A message for a stream that is gone is reported and dropped, and does not
 /// bring the stream's state back.
-#[test]
-fn a_message_for_a_stream_that_is_gone_is_dropped() {
-    use soyokaze::versions::h3::{H3Command, H3Event};
+#[tokio::test]
+async fn a_message_for_a_stream_that_is_gone_is_dropped() {
+    use soyokaze::versions::h3::H3Command;
 
     let (connection, mut worker) = H3Connection::pair(server());
     let mut wire = Wire::default();
@@ -1810,10 +2096,39 @@ fn a_message_for_a_stream_that_is_gone_is_dropped() {
     response.stream_id = Some(StreamID(8));
     worker.execute(&mut wire, H3Command::Send(response)).expect("the send failed the connection");
 
-    assert!(worker.session.streams.is_empty(), "the stream was brought back");
-    assert!(wire.sent.is_empty() && worker.outbound.is_empty(), "octets were framed for a stream that is gone");
-    let told = connection.events.try_lock().expect("nothing else holds the events").try_recv();
-    assert!(matches!(told, Ok(H3Event::Failed(Error::Stream { .. }))), "the caller was not told");
+    assert!(worker.session_mut().stream_count() == 0, "the stream was brought back");
+    assert!(wire.sent.is_empty() && !worker.has_outbound(), "octets were framed for a stream that is gone");
+    let told = told(&connection).await;
+    assert!(matches!(told, Some(Err(Error::Stream { .. }))), "the caller was not told");
+}
+
+/// RFC 9114 §4.2: a connection-specific field makes a message malformed.
+/// One response carrying one concerns its own stream alone, so that stream is
+/// reset and reported while the connection, and every other stream on it,
+/// carries on.
+#[tokio::test]
+async fn a_response_that_will_not_frame_resets_only_its_own_stream() {
+    use soyokaze::versions::h3::H3Command;
+
+    let (connection, mut worker) = H3Connection::pair(server());
+    let mut wire = Wire::default();
+    requested(worker.session_mut(), StreamID(0), "GET");
+    requested(worker.session_mut(), StreamID(4), "GET");
+
+    let mut refused = Message::response(200, Version::V3_0);
+    refused.stream_id = Some(StreamID(0));
+    refused.headers.append("connection", "close");
+    worker.execute(&mut wire, H3Command::Send(refused)).expect("one malformed response failed the connection");
+
+    assert_eq!(wire.closed, None, "the connection was closed");
+    assert!(wire.sent.iter().all(|(stream, _, _)| *stream != 0), "octets were framed for the refused response");
+    let told = told(&connection).await;
+    assert!(matches!(told, Some(Err(Error::Stream { id: StreamID(0), .. }))), "the caller was not told about the stream");
+
+    let mut answered = Message::response(200, Version::V3_0);
+    answered.stream_id = Some(StreamID(4));
+    worker.execute(&mut wire, H3Command::Send(answered)).expect("the second response was refused");
+    assert!(wire.sent.iter().any(|(stream, _, _)| *stream == 4), "the other stream got no response");
 }
 
 /// Bodies that have completed but not been handed over still count against
@@ -1850,11 +2165,17 @@ fn an_unread_qpack_stream_is_not_buffered_without_limit() {
     let mut wire = Wire { blocked: true, ..Wire::default() };
 
     for stream_id in 0..128u64 {
-        worker.session.decoder.queue(&[DecoderInstruction::StreamCancellation { stream_id: stream_id * 4 }]);
+        worker.session_mut().decoder_mut().queue(&[DecoderInstruction::StreamCancellation { stream_id: stream_id * 4 }]);
     }
 
-    assert!(matches!(worker.drain_side_channels(&mut wire), Err(Error::Limit(_))), "an unread QPACK stream grew without bound");
+    let error = worker.drain_side_channels(&mut wire).expect_err("an unread QPACK stream grew without bound");
+    assert!(matches!(error, Error::Limit(_)), "{error:?}");
+
+    // The write pass hands a connection error to `abort`, which closes the
+    // connection once, with the code the error calls for.
+    worker.abort(&mut wire, error);
     assert_eq!(wire.closed, Some(h3::Code::EXCESSIVE_LOAD));
+    assert_eq!(wire.closes, 1, "the connection was closed more than once");
 }
 
 #[test]
@@ -1885,8 +2206,7 @@ fn acknowledging(limits: Limits) -> (H3Worker, Vec<u8>) {
     session.on_control_bytes(&settings).expect("the peer settings were refused");
 
     let (_connection, mut worker) = H3Connection::pair(session);
-    worker.local_encoder = 7;
-    worker.local_decoder = 11;
+    worker.open_streams(&mut Wire::default()).expect("the streams did not open");
 
     let mut encoder = permitted();
     let mut fields = request_fields();
@@ -1900,10 +2220,10 @@ fn acknowledging(limits: Limits) -> (H3Worker, Vec<u8>) {
         .expect("the increment was refused");
     let (block, _) = section(&mut encoder, 4, &fields);
 
-    worker.session.on_encoder_bytes(&inserts).expect("the encoder instructions were refused");
-    worker.session.on_stream_bytes(StreamID(4), &Frame::Headers(block.into()).encode(), true).expect("the request was refused");
+    worker.session_mut().on_encoder_bytes(&inserts).expect("the encoder instructions were refused");
+    worker.session_mut().on_stream_bytes(StreamID(4), &Frame::Headers(block.into()).encode(), true).expect("the request was refused");
 
-    let owed = worker.session.decoder.decoder_stream().to_vec();
+    let owed = worker.session().decoder().decoder_stream().to_vec();
     let acknowledgment = DecoderInstruction::SectionAcknowledgment { stream_id: 4 }.encode();
     assert!(owed.ends_with(&acknowledgment), "decoding a section that references the dynamic table owes no Section Acknowledgment: {owed:02x?} {acknowledgment:02x?}");
 
@@ -1926,7 +2246,7 @@ fn feedback_goes_out_at_once_when_no_delay_is_asked_for() {
     worker.drain_side_channels(&mut wire).expect("the side channels failed");
 
     assert_eq!(written(&wire, 11), owed);
-    assert!(worker.session.decoder.decoder_stream().is_empty());
+    assert!(worker.session().decoder().decoder_stream().is_empty());
     assert_eq!(worker.feedback_deadline(), None, "nothing is held, so nothing is waiting");
 }
 
@@ -1965,7 +2285,10 @@ fn held_feedback_rides_on_a_pass_that_read_stream_data() {
     worker.drain_side_channels(&mut wire).expect("the side channels failed");
     assert!(written(&wire, 11).is_empty(), "feedback went out on its own before its deadline");
 
-    worker.received_data = true;
+    // A stream of a type this end does not speak, read and abandoned: stream
+    // data all the same (RFC 9114 §6.2).
+    wire.reads.entry(2).or_default().push_back(Ok((vec![0x21], false)));
+    worker.drain_reads(&mut wire, &[2], &mut [0u8; 64]).expect("reading failed the connection");
     worker.drain_side_channels(&mut wire).expect("the side channels failed");
     assert_eq!(written(&wire, 11), owed);
 }
@@ -1976,15 +2299,15 @@ fn held_feedback_rides_on_a_pass_that_read_stream_data() {
 #[test]
 fn held_feedback_never_outgrows_the_connection_buffer() {
     let (_connection, mut worker) = H3Connection::pair(H3Session::new(Role::Origin, id(), Limits { max_connection_buffer_size: 64, qpack_feedback_timeout: 60.0, ..limits() }));
-    worker.local_decoder = 11;
+    worker.open_streams(&mut Wire::default()).expect("the streams did not open");
     let mut wire = Wire::default();
 
     for stream_id in 0..128u64 {
-        worker.session.decoder.queue(&[DecoderInstruction::StreamCancellation { stream_id: stream_id * 4 }]);
+        worker.session_mut().decoder_mut().queue(&[DecoderInstruction::StreamCancellation { stream_id: stream_id * 4 }]);
     }
 
     worker.drain_side_channels(&mut wire).expect("the side channels failed");
-    assert!(worker.session.decoder.decoder_stream().is_empty(), "feedback past the buffer limit was held");
+    assert!(worker.session().decoder().decoder_stream().is_empty(), "feedback past the buffer limit was held");
     assert!(!written(&wire, 11).is_empty());
 }
 
@@ -2105,7 +2428,7 @@ async fn a_handle_learns_the_peer_settings_as_they_arrive() {
     let pending = tokio::time::timeout(std::time::Duration::from_millis(50), connection.settings_remote()).await;
     assert!(pending.is_err(), "nothing has arrived yet");
 
-    let announced = session.settings_announced.subscribe();
+    let announced = session.announced_settings();
     let advertised = Settings { enable_connect_protocol: true, ..Settings::default() };
     session.on_control_bytes(&Frame::Settings(advertised.parameters()).encode()).expect("the peer settings were refused");
     assert!(announced.borrow().is_some_and(|settings| settings.enable_connect_protocol));
@@ -2125,13 +2448,13 @@ fn a_servers_goaway_makes_the_connection_unfit_for_new_requests() {
     let (connection, mut worker) = H3Connection::pair(client());
     assert!(connection.reusable(), "a fresh connection carries requests");
 
-    worker.session.on_control_bytes(&Frame::GoAway { id: 8 }.encode()).expect("the GOAWAY was refused");
+    worker.session_mut().on_control_bytes(&Frame::GoAway { id: 8 }.encode()).expect("the GOAWAY was refused");
     assert!(!connection.reusable(), "a connection the server is winding down must not be lent another request");
 
     // A client's GOAWAY, at a server, speaks of pushes only and winds
     // nothing down.
     let (connection, mut worker) = H3Connection::pair(server());
-    worker.session.on_control_bytes(&Frame::GoAway { id: 64 }.encode()).expect("the GOAWAY was refused");
+    worker.session_mut().on_control_bytes(&Frame::GoAway { id: 64 }.encode()).expect("the GOAWAY was refused");
     assert!(connection.reusable());
 }
 
@@ -2144,7 +2467,6 @@ fn a_stream_that_held_0_rtt_octets_reports_early_data_whenever_it_is_read() {
     let mut session = server();
     let mut encoder = Encoder::new();
     session.arrived_early([0u64, 2, 3].into_iter());
-    assert!(!session.early_data, "the handshake has completed by the time the stream is read");
 
     for (stream, early) in [(0u64, true), (4, false)] {
         let (block, _) = section(&mut encoder, stream, &request_fields());
@@ -2154,5 +2476,5 @@ fn a_stream_that_held_0_rtt_octets_reports_early_data_whenever_it_is_read() {
         assert_eq!(message.security.early_data, early, "stream {stream}");
     }
 
-    assert!(!session.early_streams.contains(&StreamID(2)) && !session.early_streams.contains(&StreamID(3)), "a unidirectional stream carries no message to stamp");
+    assert!(!session.arrived_early_on(StreamID(2)) && !session.arrived_early_on(StreamID(3)), "a unidirectional stream carries no message to stamp");
 }

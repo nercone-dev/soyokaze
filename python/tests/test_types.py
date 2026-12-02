@@ -6,6 +6,7 @@ import pytest
 
 import soyokaze
 from soyokaze import Compression, Headers, Message, Method, URL, Version
+from soyokaze.codecs.date import Civil, HTTPDate
 
 def test_a_url_is_taken_apart_into_the_pieces_a_request_needs():
     url = URL("https://example.test:8443/a/b?q=1")
@@ -42,7 +43,7 @@ def test_a_request_and_a_response_each_carry_only_what_belongs_to_them():
     assert response.version == Version.V2_0
 
 def test_appending_keeps_every_field_and_setting_keeps_one():
-    response = Message.response(200)
+    response = Message.response(200, soyokaze.Version.V1_1)
     response.append_header("Set-Cookie", "a=1")
     response.append_header("set-cookie", "b=2")
     assert len(response.headers) == 2, "appending must never fold fields together"
@@ -55,7 +56,7 @@ def test_appending_keeps_every_field_and_setting_keeps_one():
     assert not response.remove_header("set-cookie"), "removing twice finds nothing"
 
 def test_a_messages_section_is_a_copy_until_it_is_assigned_back():
-    message = Message.response(200)
+    message = Message.response(200, soyokaze.Version.V1_1)
     message.append_header("x-a", "1")
 
     copy = message.headers
@@ -69,14 +70,14 @@ def test_a_messages_section_is_a_copy_until_it_is_assigned_back():
     assert list(message.headers) == [("x-c", "3")], "assigning replaces the section rather than adding to it"
 
 def test_an_absent_field_is_told_apart_from_an_empty_one():
-    response = Message.response(200)
+    response = Message.response(200, soyokaze.Version.V1_1)
     response.append_header("x-empty", "")
 
     assert response.header("x-empty") == ""
     assert response.header("x-missing") is None
 
 def test_trailers_mirror_headers():
-    message = Message.response(200)
+    message = Message.response(200, soyokaze.Version.V1_1)
     assert message.trailers is None, "a message with no trailer section says so"
 
     message.append_trailer("checksum", "abc")
@@ -96,7 +97,7 @@ def test_trailers_mirror_headers():
     assert not message.trailers, "assigning None clears the trailer section"
 
 async def test_a_body_reads_back_whichever_way_it_was_set(tmp_path):
-    message = Message.response(200)
+    message = Message.response(200, soyokaze.Version.V1_1)
     assert message.body_len() is None
     assert await message.body() == b""
 
@@ -118,7 +119,7 @@ async def test_a_body_reads_back_whichever_way_it_was_set(tmp_path):
         await message.body()
 
 def test_stream_and_connection_facts_default_to_absent():
-    message = Message.response(200)
+    message = Message.response(200, soyokaze.Version.V1_1)
     assert message.stream_id is None
     assert message.connection_id is None
     assert not message.early_data
@@ -134,7 +135,7 @@ def test_stream_and_connection_facts_default_to_absent():
     assert message.secure
 
 def test_a_consumed_message_refuses_its_sections_too():
-    message = Message.request(Method.GET, "/")
+    message = Message.request(Method.GET, "/", soyokaze.Version.V1_1)
     message.take()
 
     with pytest.raises(soyokaze.InvalidError):
@@ -145,14 +146,39 @@ def test_a_consumed_message_refuses_its_sections_too():
         message.append_header("x-late", "1")
 
 def test_a_consumed_message_refuses_further_use():
-    message = Message.response(200)
+    message = Message.response(200, soyokaze.Version.V1_1)
     message.take()
     with pytest.raises(soyokaze.InvalidError):
         message.take()
 
 def test_http_date_renders_the_imf_fixdate():
-    assert soyokaze.DateCache.http_date(784111777) == "Sun, 06 Nov 1994 08:49:37 GMT"
-    assert len(soyokaze.DateCache.http_date(0)) == 29
+    # RFC 9110 §5.6.7's own example.
+    assert HTTPDate.format(784111777) == "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert soyokaze.DateCache.format(784111777) == "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert HTTPDate.format(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert len(HTTPDate.format(0)) == HTTPDate.LENGTH == 29
+    # The year has four digits, so a later time is written as the last one.
+    assert HTTPDate.format(253_402_300_799 + 86_400) == "Fri, 31 Dec 9999 23:59:59 GMT"
+    with pytest.raises(soyokaze.InvalidError):
+        HTTPDate.format(-1)
+
+def test_http_date_names_are_the_grammars():
+    # RFC 9110 §5.6.7: day-name and month.
+    assert HTTPDate.DAYS == ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+    assert HTTPDate.MONTHS == ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+def test_a_count_of_days_falls_on_its_gregorian_date():
+    assert Civil.from_days(0) == Civil(1970, 1, 1, 0, 0, 0)
+    assert Civil.from_days(784111777 // 86_400) == Civil(1994, 11, 6, 0, 0, 0)
+    assert Civil.from_days(11_016) == Civil(2000, 2, 29, 0, 0, 0), "2000 is a leap year: a multiple of 400"
+    assert Civil.from_days(-1) == Civil(1969, 12, 31, 0, 0, 0)
+    assert Civil.from_days(-719_528) == Civil(0, 1, 1, 0, 0, 0), "year 0 is 1 BC, astronomically numbered"
+
+def test_the_date_cache_writes_the_current_time():
+    cache = soyokaze.DateCache()
+    now = cache.now()
+    assert len(now) == HTTPDate.LENGTH and now.endswith(" GMT")
+    assert now[:3] in HTTPDate.DAYS
 
 def test_every_role_carries_the_number_the_c_abi_gives_it():
     assert (soyokaze.Role.USER_AGENT, soyokaze.Role.ORIGIN) == (0, 1)
@@ -165,7 +191,7 @@ def test_every_role_carries_the_number_the_c_abi_gives_it():
     assert not soyokaze.Role.TUNNEL.is_server(), "a tunnel answers nothing either"
 
 def test_a_message_that_crossed_nothing_reports_no_transport_underneath():
-    message = Message.response(200)
+    message = Message.response(200, soyokaze.Version.V1_1)
 
     assert message.tls is False
     assert message.tls_version is None
@@ -180,11 +206,11 @@ def test_a_failure_that_names_no_stream_leaves_its_stream_fields_unset():
         URL("not a url")
 
     assert raised.value.status == soyokaze.errors.Status.INVALID
-    assert raised.value.stream_id is None, "a failure that took the whole connection names no stream"
+    assert raised.value.id is None, "a failure that took the whole connection names no stream"
     assert raised.value.code is None, "and carries no code to reset one with"
 
 def test_a_message_the_caller_built_has_crossed_nothing():
-    message = Message.request(Method.GET, "/")
+    message = Message.request(Method.GET, "/", soyokaze.Version.V1_1)
 
     assert message.client is None, "a message you built has no access source"
     assert message.compression is None, "a message you built is coded in nothing"
@@ -192,7 +218,7 @@ def test_a_message_the_caller_built_has_crossed_nothing():
     assert message.accepted() is None
 
 def test_a_message_reports_the_coding_its_body_will_go_out_in():
-    message = Message.response(200)
+    message = Message.response(200, soyokaze.Version.V1_1)
 
     message.compression = Compression.BROTLI
     assert message.compression is Compression.BROTLI
@@ -212,7 +238,7 @@ def test_a_body_round_trips_through_a_coding():
     body = b"a" * 4096
 
     for coding in Compression.codings():
-        message = Message.response(200)
+        message = Message.response(200, soyokaze.Version.V1_1)
         message.set_body(body)
         message.compression = coding
         message.compress()
@@ -229,7 +255,7 @@ def test_a_body_round_trips_through_a_coding():
         assert message.body_inline() == body
 
 def test_an_automatic_coding_needs_something_to_settle_against():
-    message = Message.response(200)
+    message = Message.response(200, soyokaze.Version.V1_1)
     message.set_body(b"a" * 4096)
     message.compression = Compression.AUTO
 
@@ -245,7 +271,7 @@ def test_an_automatic_coding_needs_something_to_settle_against():
     assert message.header("vary") == "Accept-Encoding"
 
 def test_a_body_past_the_decoded_ceiling_is_refused():
-    message = Message.response(200)
+    message = Message.response(200, soyokaze.Version.V1_1)
     message.set_body(Compression.GZIP.encode(bytes(1024 * 1024)))
     message.append_header("content-encoding", "gzip")
 
@@ -254,7 +280,7 @@ def test_a_body_past_the_decoded_ceiling_is_refused():
 
 def test_a_coding_the_library_does_not_implement_leaves_the_body_alone():
     for value in ("compress", "gzip, br"):
-        message = Message.response(200)
+        message = Message.response(200, soyokaze.Version.V1_1)
         message.set_body(b"opaque octets")
         message.append_header("content-encoding", value)
 
@@ -268,7 +294,7 @@ async def test_a_file_body_is_read_before_it_is_coded(tmp_path):
     path = tmp_path / "body.txt"
     path.write_bytes(b"a" * 4096)
 
-    message = Message.response(200)
+    message = Message.response(200, soyokaze.Version.V1_1)
     message.set_body(path)
     message.compression = Compression.GZIP
 

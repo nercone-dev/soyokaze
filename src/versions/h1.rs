@@ -29,7 +29,7 @@ use crate::helpers::text::Text;
 use crate::types::{Body, BodyReader, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Piece, Role, Version};
 use crate::tls::Security;
 use crate::versions::connection::Connection;
-use crate::versions::common::{self, Buffer, Error};
+use crate::versions::common::{self, Authority, Buffer, Error};
 use crate::helpers::sync::{self, Lock};
 
 /// The ceilings an [`H1Connection`] holds itself to.
@@ -296,40 +296,23 @@ impl StartLine {
                 return Err(Error::Protocol(format!("request target {target:?} is malformed")));
             }
 
-            let start = out.len();
-            out.resize(start + method.len() + target.len() + version.len() + 2, 0);
-
-            let line = &mut out[start..];
-            scan::copy(line, method.as_bytes());
-            line[method.len()] = b' ';
-            scan::copy(&mut line[method.len() + 1..], target.as_bytes());
-            line[method.len() + target.len() + 1] = b' ';
-            scan::copy(&mut line[method.len() + target.len() + 2..], version.as_bytes());
+            for part in [method.as_bytes(), b" ", target.as_bytes(), b" ", version.as_bytes()] {
+                out.extend_from_slice(part);
+            }
 
             return Ok(());
         }
 
         if let Some(status_code) = message.status_code {
-            let reason = crate::responses::Status::reason(status_code);
-            let digits = [
-                b'0' + (status_code / 100 % 10) as u8,
-                b'0' + (status_code / 10 % 10) as u8,
-                b'0' + (status_code % 10) as u8,
-            ];
-
             if !Self::STATUS_CODES.contains(&status_code) {
                 return Err(Error::Protocol(format!("status code {status_code} is outside 100 to 599")));
             }
 
-            let start = out.len();
-            out.resize(start + version.len() + reason.len() + 5, 0);
-
-            let line = &mut out[start..];
-            scan::copy(line, version.as_bytes());
-            line[version.len()] = b' ';
-            line[version.len() + 1..version.len() + 4].copy_from_slice(&digits);
-            line[version.len() + 4] = b' ';
-            scan::copy(&mut line[version.len() + 5..], reason.as_bytes());
+            let reason = crate::responses::Status::reason(status_code);
+            let digits = [b'0' + (status_code / 100) as u8, b'0' + (status_code / 10 % 10) as u8, b'0' + (status_code % 10) as u8];
+            for part in [version.as_bytes(), b" ", &digits, b" ", reason.as_bytes()] {
+                out.extend_from_slice(part);
+            }
 
             return Ok(());
         }
@@ -342,10 +325,10 @@ impl StartLine {
     /// # Errors
     ///
     /// As [`StartLine::write`].
-    pub fn encode(message: &Message) -> Result<String, Error> {
+    pub fn encode(message: &Message) -> Result<Vec<u8>, Error> {
         let mut out = BytesMut::new();
         Self::write(message, &mut out)?;
-        Ok(String::from_utf8(out.to_vec()).unwrap_or_default())
+        Ok(out.into())
     }
 
     /// Parses a start line into an empty request or response.
@@ -366,6 +349,9 @@ impl StartLine {
     /// A status line is read an octet at a time, so a reason phrase carrying
     /// `obs-text` — which RFC 9112 admits and UTF-8 does not — parses. A
     /// request line still has to be UTF-8, since a target is held as text.
+    /// A status line that ends right after its status code, without the SP
+    /// RFC 9112 §4 has a server send before an empty reason phrase, is read
+    /// as having an empty one.
     ///
     /// # Errors
     ///
@@ -382,9 +368,15 @@ impl StartLine {
             };
 
             let (version, rest) = Self::split(line, first);
+            // RFC 9112 §4 has a server send the SP before an absent reason
+            // phrase, but lets a recipient parse on word boundaries and
+            // ignore trailing whitespace, and has a client ignore the phrase:
+            // a line that ends right after the status code has an empty one.
+            // The status code is still exactly three digits, so this reads no
+            // line two ways — see `.docs/security/http1.md`.
             let (status_code, reason) = match scan::find(rest, b' ') {
                 Some(second) => Self::split(rest, second),
-                None => return Err(Error::Protocol("status line has no reason phrase".into())),
+                None => (rest, &b""[..]),
             };
 
             if status_code.len() != 3 || !status_code.iter().all(u8::is_ascii_digit) {
@@ -643,83 +635,6 @@ impl Octets {
     }
 }
 
-/// The authority of a URI: a host and, where there is one, a port.
-///
-/// RFC 3986 §3.2 is the grammar. It is what a `Host` field carries and what
-/// an authority-form or absolute-form request target names, and all three are
-/// read the same way so that none of them can be taken for another host by a
-/// laxer reader further along.
-pub struct Authority;
-
-impl Authority {
-    /// Splits `uri-host [ ":" port ]` into the host and the port, or `None`
-    /// when `text` is not one.
-    ///
-    /// The host is a bracketed IPv6 literal, brackets kept, or a non-empty
-    /// `reg-name` — which an IPv4 address is too. The port is `*DIGIT`, so it
-    /// may be present and empty. `IPvFuture` is refused, since nothing here
-    /// could reach one.
-    pub fn split(text: &str) -> Option<(&str, Option<&str>)> {
-        let (host, port) = match text.strip_prefix('[') {
-            Some(rest) => {
-                let close = rest.find(']')?;
-                let literal = &rest[..close];
-
-                if literal.is_empty() || !literal.bytes().all(|octet| octet.is_ascii_hexdigit() || octet == b':' || octet == b'.') {
-                    return None;
-                }
-
-                let after = &rest[close + 1..];
-                let port = match after.is_empty() {
-                    true => None,
-                    false => Some(after.strip_prefix(':')?),
-                };
-
-                (&text[..close + 2], port)
-            }
-
-            None => {
-                let (host, port) = match text.rsplit_once(':') {
-                    Some((host, port)) => (host, Some(port)),
-                    None => (text, None),
-                };
-
-                if !Self::is_reg_name(host) {
-                    return None;
-                }
-
-                (host, port)
-            }
-        };
-
-        if port.is_some_and(|port| !port.bytes().all(|octet| octet.is_ascii_digit())) {
-            return None;
-        }
-
-        Some((host, port))
-    }
-
-    /// Whether `text` is a non-empty `reg-name`: unreserved characters,
-    /// sub-delimiters and percent-encoded octets, RFC 3986 §3.2.2.
-    ///
-    /// Everything that delimits an authority — `/`, `?`, `#`, `@`, `[`, `]`
-    /// and `:` — is outside it, and so is every space and control octet.
-    pub fn is_reg_name(text: &str) -> bool {
-        let octets = text.as_bytes();
-        let mut index = 0;
-
-        while let Some(&octet) = octets.get(index) {
-            match octet {
-                b'%' if octets.get(index + 1).is_some_and(u8::is_ascii_hexdigit) && octets.get(index + 2).is_some_and(u8::is_ascii_hexdigit) => index += 3,
-                _ if octet.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&octet) => index += 1,
-                _ => return false,
-            }
-        }
-
-        !octets.is_empty()
-    }
-}
-
 /// The four forms a request target takes — RFC 9112 §3.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetForm {
@@ -906,7 +821,7 @@ impl Number {
     }
 
     /// Appends `value` as lowercase hexadecimal.
-    pub fn write_hexadecimal(value: u64, out: &mut Vec<u8>) {
+    pub fn write_hexadecimal(value: u64, out: &mut BytesMut) {
         let mut digits = [0u8; 16];
         let index = Self::hexadecimal(value, &mut digits);
         out.extend_from_slice(&digits[index..]);
@@ -919,8 +834,6 @@ pub struct FieldSpans {
     pub name: Range<usize>,
     /// The field value, with surrounding whitespace already trimmed off.
     pub value: Range<usize>,
-    /// Whether the value is ASCII, so it need not be validated again.
-    pub ascii: bool,
 }
 
 /// One field line, and the section they are gathered into.
@@ -948,18 +861,11 @@ impl Field {
         }
 
         let start = out.len();
-        let line = name.len() + value.len() + 4;
-        out.resize(start + line, 0);
-
-        let (head, tail) = out[start..].split_at_mut(name.len());
-        scan::copy(head, name.as_bytes());
-        case.apply_in_place(head);
-
-        tail[0] = b':';
-        tail[1] = b' ';
-        scan::copy(&mut tail[2..], value.as_bytes());
-        tail[value.len() + 2] = b'\r';
-        tail[value.len() + 3] = b'\n';
+        out.extend_from_slice(name.as_bytes());
+        case.apply_in_place(&mut out[start..]);
+        for part in [b": ", value.as_bytes(), b"\r\n"] {
+            out.extend_from_slice(part);
+        }
 
         Ok(())
     }
@@ -969,10 +875,10 @@ impl Field {
     /// # Errors
     ///
     /// As [`Field::write`].
-    pub fn encode(name: &str, value: &str, case: HeaderCase) -> Result<String, Error> {
+    pub fn encode(name: &str, value: &str, case: HeaderCase) -> Result<Vec<u8>, Error> {
         let mut out = BytesMut::new();
         Self::write(name, value, case, &mut out)?;
-        Ok(String::from_utf8(out.to_vec()).unwrap_or_default())
+        Ok(out.into())
     }
 
     /// Appends a whole field section, without the blank line that ends it.
@@ -995,10 +901,10 @@ impl Field {
     /// # Errors
     ///
     /// As [`Field::write`].
-    pub fn encode_all(headers: &Headers, case: HeaderCase) -> Result<String, Error> {
+    pub fn encode_all(headers: &Headers, case: HeaderCase) -> Result<Vec<u8>, Error> {
         let mut out = BytesMut::new();
         Self::write_all(headers, case, &mut out)?;
-        Ok(String::from_utf8(out.to_vec()).unwrap_or_default())
+        Ok(out.into())
     }
 
     /// Appends a `Content-Length` field line, terminator included.
@@ -1014,17 +920,9 @@ impl Field {
             HeaderCase::Lower => "content-length",
         };
 
-        let start = out.len();
-        let written = digits.len() - index;
-        out.resize(start + name.len() + written + 4, 0);
-
-        let line = &mut out[start..];
-        scan::copy(line, name.as_bytes());
-        line[name.len()] = b':';
-        line[name.len() + 1] = b' ';
-        scan::copy(&mut line[name.len() + 2..], &digits[index..]);
-        line[name.len() + written + 2] = b'\r';
-        line[name.len() + written + 3] = b'\n';
+        for part in [name.as_bytes(), b": ", &digits[index..], b"\r\n"] {
+            out.extend_from_slice(part);
+        }
     }
 
     /// How many octets a field section will take on the wire, terminators
@@ -1075,8 +973,7 @@ impl Field {
         let start = rest.iter().position(|byte| !matches!(byte, b' ' | b'\t')).unwrap_or(rest.len());
         let end = rest.iter().rposition(|byte| !matches!(byte, b' ' | b'\t')).map_or(start, |index| index + 1);
 
-        let class = scan::classify_field_value(&rest[start..end]);
-        if class & scan::VALUE_CONTROL != 0 {
+        if scan::classify_field_value(&rest[start..end]) & scan::VALUE_CONTROL != 0 {
             return Err(Error::Protocol(format!(
                 "field value of {:?} contains a control character",
                 String::from_utf8_lossy(&line[..colon])
@@ -1084,7 +981,7 @@ impl Field {
         }
 
         let value = colon + 1;
-        Ok(FieldSpans { name: 0..colon, value: value + start..value + end, ascii: class & scan::VALUE_OBS_TEXT == 0 })
+        Ok(FieldSpans { name: 0..colon, value: value + start..value + end })
     }
 
     /// Parses one field line into an owned lowercased name and value.
@@ -1109,37 +1006,7 @@ impl Field {
     pub fn parse_bytes(line: &[u8]) -> Result<(Text, Text), Error> {
         let spans = Self::spans(line)?;
 
-        // SAFETY: `Field::spans` has already established that the name is a
-        // token, and so ASCII, and that the value carries no octet at or above
-        // 0x80 wherever it reports `ascii`.
-        let name = unsafe { Text::from_verified_ascii_lowercase(&line[spans.name]) };
-        let value = match spans.ascii {
-            true => unsafe { Text::from_verified_ascii(&line[spans.value]) },
-            false => Text::from_utf8_lossy(&line[spans.value]),
-        };
-
-        Ok((name, value))
-    }
-
-    /// Parses a field section from already-split lines.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Protocol`] for a folded continuation line, which is
-    /// obsolete and a smuggling vector, and otherwise as [`Field::spans`].
-    pub fn parse_lines(lines: impl IntoIterator<Item = String>) -> Result<Headers, Error> {
-        let mut headers = Headers::new();
-
-        for line in lines {
-            if line.starts_with([' ', '\t']) {
-                return Err(Error::Protocol("field line is folded onto a continuation line".into()));
-            }
-
-            let (name, value) = Self::parse_bytes(line.as_bytes())?;
-            headers.append_lowercase(name, value);
-        }
-
-        Ok(headers)
+        Ok((Text::from_ascii_lowercase(&line[spans.name]), Text::from_utf8_lossy(&line[spans.value])))
     }
 
     /// Parses a whole field section, without its terminating blank line.
@@ -1264,10 +1131,7 @@ impl Chunk {
     /// What [`Chunk::write`] puts before the data, for a caller that hands the
     /// data to the transport on its own rather than copying it in.
     pub fn write_size(size: u64, out: &mut BytesMut) {
-        let mut digits = [0u8; 16];
-        let index = Number::hexadecimal(size, &mut digits);
-
-        out.extend_from_slice(&digits[index..]);
+        Number::write_hexadecimal(size, out);
         out.extend_from_slice(b"\r\n");
     }
 
@@ -1315,14 +1179,9 @@ impl Chunk {
 
     /// [`Chunk::write`], returning the chunk on its own.
     pub fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len() + 20);
-
-        Number::write_hexadecimal(data.len() as u64, &mut out);
-        out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(data);
-        out.extend_from_slice(b"\r\n");
-
-        out
+        let mut out = BytesMut::new();
+        Self::write(data, &mut out);
+        out.into()
     }
 
     /// Reads a chunk size, which is `1*HEXDIG` and nothing else.
@@ -1540,15 +1399,128 @@ impl BodyLength {
         let mut codings = Self::codings(headers);
         codings.next().is_some_and(|coding| coding.eq_ignore_ascii_case(Self::CHUNKED)) && codings.next().is_none()
     }
+}
 
-    /// Reads a `Content-Length` value; see
-    /// [`common::Fields::content_length_value`], which every version shares.
+/// How a message this end sends is framed on the wire (RFC 9112 §6), settled
+/// before any of it is written. The sending counterpart of [`BodyLength`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboundFraming {
+    /// Whether anything at all may follow the blank line.
+    ///
+    /// A 1xx, a 204 and a 304 are terminated by it, and so is every response
+    /// to HEAD however it is labelled (RFC 9112 §6.3), and a 2xx to CONNECT,
+    /// after which the connection carries tunnelled octets. A body written
+    /// past it would frame nothing, and the peer would read it as the start
+    /// of the next message. HEAD still carries the fields GET would have
+    /// carried, so only the octets after the head are dropped, not the
+    /// length that describes them.
+    pub framed: bool,
+    /// The `Content-Length` this end adds, for a message whose fields give no
+    /// framing of their own.
+    pub content_length: Option<u64>,
+    /// Whether this end adds `Transfer-Encoding: chunked`, for a stream of
+    /// unknown length where HTTP/1.1 is spoken at both ends.
+    pub chunking: bool,
+    /// Whether the body goes out in chunks: as the message's own
+    /// `Transfer-Encoding` says, or because this end added it.
+    pub chunked: bool,
+    /// Whether the body ends where the connection closes: a response of
+    /// unknown length that goes to or comes from HTTP/1.0, which has no
+    /// chunked coding (RFC 9112 §6.3).
+    pub delimiting: bool,
+}
+
+impl OutboundFraming {
+    /// Whether a stream of unknown length may be ended by the last chunk:
+    /// only where HTTP/1.1 is spoken at both ends.
+    pub fn chunkable(message: &Message, request_version: Option<Version>) -> bool {
+        message.version == Version::V1_1 && request_version != Some(Version::V1_0)
+    }
+
+    /// Whether `message` carries a stream whose length neither it nor its
+    /// fields say, which has to be chunked, delimited by closing, or measured
+    /// before it goes out.
     ///
     /// # Errors
     ///
-    /// As [`common::Fields::content_length_value`].
-    pub fn content_length(value: &str) -> Result<u64, Error> {
-        common::Fields::content_length_value(value)
+    /// As [`common::Fields::content_length`].
+    pub fn unmeasured(message: &Message, answering: Option<Method>, stream: Option<&BodyReader>) -> Result<bool, Error> {
+        let tunnel = message.is_response() && message.opens_tunnel(answering);
+        let framed = !message.is_bodyless(answering) && !tunnel;
+        let encoded = message.headers.contains("transfer-encoding");
+        let declared = common::Fields::content_length(&message.headers)?;
+
+        Ok(framed && !encoded && declared.is_none() && stream.is_some_and(|reader| reader.length().is_none()))
+    }
+
+    /// Works out how `message` is framed, refusing one its peer could read
+    /// as something else.
+    ///
+    /// `answering` is the method of the request a response answers, and
+    /// `request_version` that request's version. `stream` is the body read as
+    /// it is sent, if there is one; `length` is the body's length where it is
+    /// known, and `carried` whether there is a body at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] for `Transfer-Encoding` beside
+    /// `Content-Length`, a transfer coding other than `chunked` alone,
+    /// `Transfer-Encoding` in or to HTTP/1.0, either field on a 1xx, a 204 or
+    /// a 2xx to `CONNECT` (RFC 9112 §6.1, RFC 9110 §8.6), a `Content-Length`
+    /// that is not the length of the body, and a trailer RFC 9110 §6.5.1
+    /// forbids; and as [`common::Fields::content_length`].
+    pub fn plan(message: &Message, answering: Option<Method>, request_version: Option<Version>, stream: Option<&BodyReader>, length: Option<u64>, carried: bool) -> Result<Self, Error> {
+        let headers = &message.headers;
+        let encoded = headers.contains("transfer-encoding");
+        let declared = common::Fields::content_length(headers)?;
+
+        // A 1xx and a 204 are defined to carry no content, so neither framing
+        // field may appear on one; a 304 may carry the Content-Length the
+        // representation would have had, and so is left out of this.
+        let unframed = matches!(message.status_code, Some(100..=199 | 204));
+        let bodyless = matches!(message.status_code, Some(100..=199 | 204 | 304));
+        let tunnel = message.is_response() && message.opens_tunnel(answering);
+        let framed = !message.is_bodyless(answering) && !tunnel;
+        let to_1_0 = message.version == Version::V1_0 || request_version == Some(Version::V1_0);
+
+        let forbidden = message.trailers.as_ref().and_then(|trailers| trailers.iter().find(|(name, _)| common::Fields::forbidden_trailer(name)));
+        let refused = if encoded && declared.is_some() {
+            Some("Transfer-Encoding and Content-Length are both present".to_owned())
+        } else if encoded && !BodyLength::understood(headers) {
+            Some("Transfer-Encoding names a coding other than chunked alone".to_owned())
+        } else if encoded && to_1_0 {
+            Some("Transfer-Encoding cannot be sent in or to HTTP/1.0".to_owned())
+        } else if (encoded || declared.is_some()) && (unframed || tunnel) {
+            Some("a 1xx, a 204 and a 2xx to CONNECT carry neither Transfer-Encoding nor Content-Length".to_owned())
+        } else if let (Some(declared), Some(length)) = (declared, length)
+            && declared != length
+            && !bodyless
+            && (framed || carried)
+        {
+            Some(format!("Content-Length says {declared} octets but the body is {length}"))
+        } else {
+            forbidden.map(|(name, _)| format!("field {name:?} cannot appear in a trailer section"))
+        };
+
+        if let Some(reason) = refused {
+            return Err(Error::Protocol(reason));
+        }
+
+        let unmeasured = Self::unmeasured(message, answering, stream)?;
+        let chunkable = Self::chunkable(message, request_version);
+        let chunking = unmeasured && chunkable;
+
+        // A body measured here goes out with its length, and so does an
+        // empty response, so the peer does not wait for a body that is not
+        // coming; a request with nothing to carry says nothing.
+        let measured = !encoded && declared.is_none() && !bodyless && !tunnel && (framed || carried);
+        let content_length = match length {
+            Some(length) if measured && carried => Some(length),
+            Some(_) if measured && message.is_response() => Some(0),
+            _ => None,
+        };
+
+        Ok(Self { framed, content_length, chunking, chunked: framed && (encoded || chunking), delimiting: unmeasured && !chunkable && message.is_response() })
     }
 }
 
@@ -1672,6 +1644,9 @@ where
                     if received.saturating_add(remaining) > limit {
                         return Err(Error::Limit(format!("body of {} octets exceeds {limit}", received.saturating_add(remaining))));
                     }
+                    if remaining > *budget {
+                        return Err(Error::Limit(format!("body of {remaining} octets exceeds the {} octets left of the message", *budget)));
+                    }
 
                     if self.buffer.is_empty() && !self.buffer.fill(&mut self.reader, limits.read_timeout).await? {
                         return Err(Error::Closed);
@@ -1679,7 +1654,7 @@ where
 
                     let size = (self.buffer.len() as u64).min(remaining).min(most as u64) as usize;
                     *framing = Framing::Fixed(remaining - size as u64);
-                    *budget = budget.saturating_sub(size as u64);
+                    *budget -= size as u64;
                     *received += size as u64;
                     return Ok(Some(self.buffer.take(size).freeze()));
                 }
@@ -1989,6 +1964,86 @@ impl Exchange {
     }
 }
 
+/// A failure to receive a message, carrying the status a server owes the
+/// peer for it.
+///
+/// What each step of [`H1Connection::receive_message`] fails with, so that
+/// the status each refusal is answered with travels with the error that
+/// caused it rather than being worked out again where the answer is sent.
+#[derive(Debug)]
+pub struct Refused {
+    /// What went wrong.
+    pub error: Error,
+    /// The status a server answers with before closing: 400 for something
+    /// malformed, 413 or 431 for something too large, and so on. `None` when
+    /// there is nobody to answer — a transport that closed or failed — or
+    /// nothing the peer did wrong.
+    pub status: Option<u16>,
+}
+
+impl Refused {
+    /// A failure answered with `status`.
+    pub fn new(error: Error, status: u16) -> Self {
+        Self { error, status: Some(status) }
+    }
+
+    /// A failure answered with what [`Refused::status`] picks for it.
+    pub fn of(error: Error, limit: u16) -> Self {
+        let status = Self::status(&error, limit);
+        Self { error, status }
+    }
+
+    /// The status a server answers a request that failed with `error`, or
+    /// `None` when there is no one left to answer.
+    ///
+    /// A malformed request is the client's fault and is answered with 400,
+    /// and one past a ceiling with `limit` — whichever of 413 or 431 names
+    /// the part that was too large. A transport that closed, timed out or
+    /// failed has nobody listening.
+    pub fn status(error: &Error, limit: u16) -> Option<u16> {
+        match error {
+            Error::Protocol(_) => Some(400),
+            Error::Limit(_) => Some(limit),
+            Error::Version(_) => Some(505),
+            _ => None,
+        }
+    }
+}
+
+/// A failure nobody is owed an answer for.
+impl From<Error> for Refused {
+    fn from(error: Error) -> Self {
+        Self { error, status: None }
+    }
+}
+
+/// A message head as the first step of [`H1Connection::receive_message`]
+/// read it: the receiving counterpart of what [`H1Connection::write_head`]
+/// writes. Private, as the steps that make and take it are.
+#[derive(Debug)]
+struct InboundHead {
+    /// The message, its start line and field section filled in and no body
+    /// yet.
+    message: Message,
+    /// The method of the request a response answers, which some responses
+    /// cannot be framed without; `None` for a request.
+    answering: Option<Method>,
+    /// How many octets the head took: the start line, the field section, and
+    /// the blank line that ends it.
+    size: u64,
+}
+
+/// A request on a server connection whose body is being read as it
+/// arrives, while the handler may already be answering it.
+#[derive(Debug, Clone)]
+pub struct StreamedRequest {
+    /// How many earlier requests are still to be answered before this one.
+    pub ahead: usize,
+    /// The status the request is owed if its body fails as it arrives (413
+    /// or 400), set before the reader is told.
+    pub owed: Arc<std::sync::OnceLock<u16>>,
+}
+
 /// An HTTP/1.0 or HTTP/1.1 connection.
 ///
 /// One message at a time in each direction. As a client it may pipeline, up to
@@ -2011,9 +2066,8 @@ pub struct H1Connection<T> {
     limits: H1Limits,
     scratch: BytesMut,
     pending: VecDeque<Exchange>,
-    /// A request whose body is being read as it arrives: how many requests
-    /// are answered before it, and the status it is owed if its body fails.
-    streamed: Option<(usize, Arc<std::sync::OnceLock<u16>>)>,
+    /// A request whose body is being read as it arrives.
+    streamed: Option<StreamedRequest>,
     closing: bool,
     /// A body was not read to its end, so nothing more can be read: what
     /// follows in the transport may be the rest of that body.
@@ -2273,22 +2327,6 @@ where
         self.send_message(Message::response(status_code, self.version)).await
     }
 
-    /// The status a server answers a request that failed with `error`, or
-    /// `None` when there is no one left to answer.
-    ///
-    /// A malformed request is the client's fault and is answered with 400,
-    /// and one past a ceiling with `limit` — whichever of 413 or 431 names
-    /// the part that was too large. A transport that closed, timed out or
-    /// failed has nobody listening.
-    pub fn refusal(error: &Error, limit: u16) -> Option<u16> {
-        match error {
-            Error::Protocol(_) => Some(400),
-            Error::Limit(_) => Some(limit),
-            Error::Version(_) => Some(505),
-            _ => None,
-        }
-    }
-
     /// How many requests may be in flight at once.
     ///
     /// It bounds the pipeline in both directions: what a client may send
@@ -2388,54 +2426,26 @@ where
         let answering = self.answering(&message);
         let request_version = message.is_response().then(|| self.pending.front().map(|exchange| exchange.version)).flatten();
 
-        let encoded = message.headers.contains("transfer-encoding");
-        let declared = common::Fields::content_length(&message.headers)?;
-
         // A stream that does not know its own length is held to the one the
         // message declares, so that it cannot deliver more or fewer octets
         // than the peer was told to read.
-        if let (Some(reader), Some(declared)) = (&mut stream, declared) {
+        if let (Some(reader), Some(declared)) = (&mut stream, common::Fields::content_length(&message.headers)?) {
             reader.hold_to(declared);
         }
 
-        // A 1xx and a 204 are defined to carry no content, so neither framing
-        // field may appear on one; a 304 may carry the Content-Length the
-        // representation would have had, and so is left out of this.
-        let unframed = matches!(message.status_code, Some(100..=199 | 204));
-        let bodyless = matches!(message.status_code, Some(100..=199 | 204 | 304));
-        let tunnel = message.is_response() && message.opens_tunnel(answering);
-
-        // Whether anything at all may follow the blank line. A 1xx, a 204 and
-        // a 304 are terminated by it, and so is every response to HEAD however
-        // it is labelled — RFC 9112 §6.3 — and a 2xx to CONNECT, after which
-        // the connection carries tunnelled octets. A body written past it
-        // would frame nothing, and the peer would read it as the start of the
-        // next response. HEAD still carries the fields GET would have carried,
-        // so only the octets after the head are dropped, not the length that
-        // describes them.
-        let framed = !message.is_bodyless(answering) && !tunnel;
-
-        // A stream whose length is not known is ended by the last chunk where
-        // HTTP/1.1 is spoken at both ends, and by closing the connection on a
-        // response that goes to or comes from HTTP/1.0, which has no chunked
-        // coding (RFC 9112 §6.3). A request has no such way out: it would
-        // leave the server unable to tell where it ends, so an HTTP/1.0
-        // request's stream is read into memory and measured instead — up to
-        // [`H1Limits::max_message_body_size`], the most this end would take in
-        // a body itself, so that a stream with no end cannot take all memory.
-        let chunkable = message.version == Version::V1_1 && request_version != Some(Version::V1_0);
-        let unmeasured = framed && !encoded && declared.is_none() && stream.as_ref().is_some_and(|reader| reader.length().is_none());
-
-        if unmeasured
-            && !chunkable
+        // An HTTP/1.0 request has no way to end a stream of unknown length
+        // (RFC 9112 §6.3): the server could not tell where it ends. So it is
+        // read into memory and measured instead — up to
+        // [`H1Limits::max_message_body_size`], the most this end would take
+        // in a body itself, so that a stream with no end cannot take all
+        // memory.
+        if OutboundFraming::unmeasured(&message, answering, stream.as_ref())?
+            && !OutboundFraming::chunkable(&message, request_version)
             && message.is_request()
             && let Some(reader) = stream.take()
         {
             body = Some(reader.collect_within(self.limits.max_message_body_size).await?);
         }
-
-        let chunking = unmeasured && chunkable;
-        let delimiting = unmeasured && !chunkable && message.is_response();
 
         let length = match (&body, &stream) {
             (Some(body), _) => Some(body.len() as u64),
@@ -2443,135 +2453,76 @@ where
             (None, None) => Some(0),
         };
         let carried = body.is_some() || stream.is_some();
-
-        let headers = &message.headers;
-        let forbidden = message.trailers.as_ref().and_then(|trailers| trailers.iter().find(|(name, _)| common::Fields::forbidden_trailer(name)));
-
-        let refused = if encoded && declared.is_some() {
-            Some("Transfer-Encoding and Content-Length are both present".to_owned())
-        } else if encoded && !BodyLength::understood(headers) {
-            Some("Transfer-Encoding names a coding other than chunked alone".to_owned())
-        } else if encoded && (message.version == Version::V1_0 || request_version == Some(Version::V1_0)) {
-            Some("Transfer-Encoding cannot be sent in or to HTTP/1.0".to_owned())
-        } else if (encoded || declared.is_some()) && (unframed || tunnel) {
-            Some("a 1xx, a 204 and a 2xx to CONNECT carry neither Transfer-Encoding nor Content-Length".to_owned())
-        } else if let (Some(declared), Some(length)) = (declared, length)
-            && declared != length
-            && !bodyless
-            && (framed || carried)
-        {
-            Some(format!("Content-Length says {declared} octets but the body is {length}"))
-        } else {
-            forbidden.map(|(name, _)| format!("field {name:?} cannot appear in a trailer section"))
-        };
-
-        if let Some(reason) = refused {
-            return Err(Error::Protocol(reason));
-        }
+        let framing = OutboundFraming::plan(&message, answering, request_version, stream.as_ref(), length, carried)?;
 
         // A body that goes nowhere is never read: a stream is dropped here
         // unopened past its first octet, so a file behind a HEAD is not read.
-        if !framed {
+        if !framing.framed {
             stream = None;
+            body = None;
         }
 
-        let measured = !encoded && declared.is_none() && !bodyless && !tunnel && (framed || carried);
-
-        self.closing = self.closing || !Persistence::keep_alive(Some(headers), Version::V1_1) || delimiting;
+        self.closing = self.closing || !Persistence::keep_alive(Some(&message.headers), Version::V1_1) || framing.delimiting;
         let closing = self.closing;
-        let persisting = !closing
-            && message.is_response()
-            && !message.is_informational()
-            && (message.version == Version::V1_0 || request_version == Some(Version::V1_0));
+        // HTTP/1.0 closes after every message unless it says otherwise
+        // (RFC 9112 §9.3), in either direction.
+        let persisting = !closing && !message.is_informational() && (message.version == Version::V1_0 || request_version == Some(Version::V1_0));
 
         let inline = body.as_ref().is_some_and(|body| body.len() <= self.limits.inline_body_size as usize);
-
-        let estimate = 64
-            + headers.len() * 40
-            + if inline { body.as_ref().map_or(0, Bytes::len) + 16 } else { 0 };
+        let estimate = 64 + message.headers.len() * 40 + if inline { body.as_ref().map_or(0, Bytes::len) + 16 } else { 0 };
 
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
         out.reserve(estimate);
 
-        // What follows the body when it is handed over on its own: the CRLF
-        // ending its chunk, the last chunk and the trailers.
+        let connection = match (closing, persisting) {
+            (true, _) => Some("close"),
+            (false, true) => Some("keep-alive"),
+            (false, false) => None,
+        };
+        if let Err(error) = Self::write_head(&message, &framing, connection, case, &mut out) {
+            self.scratch = out;
+            return Err(error);
+        }
+
+        // What goes out after the head: `out` carries everything small
+        // enough to copy, and a large body follows on its own, chunk framing
+        // around it in `out` before it and in `tail` after it.
         let mut tail = BytesMut::new();
-        let streaming = stream.is_some();
-
-        let assembled = (|| -> Result<Option<Bytes>, Error> {
-            StartLine::write(&message, &mut out)?;
-            out.extend_from_slice(b"\r\n");
-
-            Field::write_all(headers, case, &mut out)?;
-
-            if measured {
-                match length {
-                    Some(length) if carried => Field::write_content_length(length, case, &mut out),
-                    Some(_) if message.is_response() => Field::write_content_length(0, case, &mut out),
-                    _ => {}
-                }
-            }
-
-            if chunking {
-                Field::write("transfer-encoding", "chunked", case, &mut out)?;
-            }
-
-            if !headers.contains("connection") {
-                if closing {
-                    Field::write("connection", "close", case, &mut out)?;
-                } else if persisting {
-                    Field::write("connection", "keep-alive", case, &mut out)?;
-                }
-            }
-
-            out.extend_from_slice(b"\r\n");
-
+        let separate = match (stream.is_some(), framing.chunked, body) {
             // A streamed body follows the head piece by piece, below.
-            if streaming {
-                return Ok(None);
-            }
-
-            Ok(match (encoded && framed, body.filter(|_| framed)) {
-                (true, body) => {
-                    let separate = match body.filter(|body| !body.is_empty()) {
-                        Some(body) if !inline => {
-                            Chunk::write_size(body.len() as u64, &mut out);
-                            tail.extend_from_slice(b"\r\n");
-                            Some(body)
-                        }
-                        Some(body) => {
-                            Chunk::write(&body, &mut out);
-                            None
-                        }
-                        None => None,
-                    };
-
-                    let end = if separate.is_some() { &mut tail } else { &mut out };
-                    end.extend_from_slice(b"0\r\n");
-                    if let Some(trailers) = &message.trailers {
-                        Field::write_all(trailers, case, end)?;
+            (true, _, _) => None,
+            (false, true, body) => {
+                let separate = match body.filter(|body| !body.is_empty()) {
+                    Some(body) if !inline => {
+                        Chunk::write_size(body.len() as u64, &mut out);
+                        tail.extend_from_slice(b"\r\n");
+                        Some(body)
                     }
-                    end.extend_from_slice(b"\r\n");
+                    Some(body) => {
+                        Chunk::write(&body, &mut out);
+                        None
+                    }
+                    None => None,
+                };
 
-                    separate
+                let end = if separate.is_some() { &mut tail } else { &mut out };
+                end.extend_from_slice(b"0\r\n");
+                if let Some(trailers) = &message.trailers
+                    && let Err(error) = Field::write_all(trailers, case, end)
+                {
+                    self.scratch = out;
+                    return Err(error);
                 }
+                end.extend_from_slice(b"\r\n");
 
-                (false, Some(body)) if inline => {
-                    out.extend_from_slice(&body);
-                    None
-                }
-
-                (false, body) => body,
-            })
-        })();
-
-        let trailing = match assembled {
-            Ok(trailing) => trailing,
-            Err(error) => {
-                self.scratch = out;
-                return Err(error);
+                separate
             }
+            (false, false, Some(body)) if inline => {
+                out.extend_from_slice(&body);
+                None
+            }
+            (false, false, body) => body,
         };
 
         let method = message.method;
@@ -2587,12 +2538,12 @@ where
 
         let sent = match stream {
             Some(reader) => {
-                let trailers = message.trailers.as_ref().filter(|_| encoded || chunking);
-                self.send_stream(&mut out, reader, encoded || chunking, trailers, case).await
+                let trailers = message.trailers.as_ref().filter(|_| framing.chunked);
+                self.send_stream(&mut out, reader, framing.chunked, trailers, case).await
             }
             None => {
                 async {
-                    match trailing {
+                    match separate {
                         Some(body) if !tail.is_empty() => {
                             self.write(&out).await?;
                             self.write(&body).await?;
@@ -2622,8 +2573,8 @@ where
             None if self.role.is_server() && !informational => {
                 self.pending.pop_front();
                 self.streamed = match self.streamed.take() {
-                    Some((0, _)) | None => None,
-                    Some((ahead, owed)) => Some((ahead - 1, owed)),
+                    Some(StreamedRequest { ahead: 0, .. }) | None => None,
+                    Some(StreamedRequest { ahead, owed }) => Some(StreamedRequest { ahead: ahead - 1, owed }),
                 };
             }
             None => {}
@@ -2647,7 +2598,7 @@ where
     pub fn owed(&mut self, message: Message) -> Message {
         let answers = self.role.is_server() && message.is_response() && !message.is_informational();
         let failed = match &self.streamed {
-            Some((0, owed)) if answers => owed.get().copied(),
+            Some(StreamedRequest { ahead: 0, owed }) if answers => owed.get().copied(),
             _ => None,
         };
 
@@ -2660,6 +2611,34 @@ where
             true => message,
             false => Message::response(status, self.version),
         }
+    }
+
+    /// Writes the head of `message`: its start line and fields, the framing
+    /// fields `framing` adds, `Connection: connection` unless the message
+    /// already says something there itself, and the blank line.
+    ///
+    /// # Errors
+    ///
+    /// As [`StartLine::write`] and [`Field::write`].
+    pub fn write_head(message: &Message, framing: &OutboundFraming, connection: Option<&str>, case: HeaderCase, out: &mut BytesMut) -> Result<(), Error> {
+        StartLine::write(message, out)?;
+        out.extend_from_slice(b"\r\n");
+        Field::write_all(&message.headers, case, out)?;
+
+        if let Some(length) = framing.content_length {
+            Field::write_content_length(length, case, out);
+        }
+        if framing.chunking {
+            Field::write("transfer-encoding", "chunked", case, out)?;
+        }
+        if let Some(connection) = connection
+            && !message.headers.contains("connection")
+        {
+            Field::write("connection", connection, case, out)?;
+        }
+
+        out.extend_from_slice(b"\r\n");
+        Ok(())
     }
 
     /// Writes a streamed body after a head already in `out`, a piece at a
@@ -2728,30 +2707,22 @@ where
         self.write_flushed(out).await
     }
 
-    /// Reads one whole message.
+    /// Reads one whole message: its head, then the checks that decide whether
+    /// and how its body is read, then the body. The three steps are private
+    /// and run only in this order, once each, since a step skipped or
+    /// repeated would read a body as the next message.
     ///
     /// A server answers a request it refuses before reporting the failure,
     /// since a client that sent something malformed is owed an explanation:
     /// the status [`StartLine::error_status`] picks for a request line it
     /// cannot parse, 400 for a field section, target or `Host` it cannot use
-    /// (RFC 9112 §3.2), 501 for a transfer coding it does not implement (RFC
-    /// 9112 §6.1), 413 for content past [`H1Limits::max_message_body_size`] —
-    /// before any `100 Continue` invites it — and 417 for an expectation it
-    /// cannot meet. It does so only when no earlier request is still awaiting
-    /// its answer, since anything sent then would be read as that answer.
-    ///
-    /// A client takes each response as the answer to the oldest request still
-    /// outstanding, a 1xx other than 101 leaving that request outstanding for
-    /// the final response — RFC 9112 §9.3. A response with no request
-    /// outstanding is refused.
-    ///
-    /// A request body arrives as it was sent, `Content-Encoding` and all: a
-    /// server does not decode what any client can send it, since a few
-    /// kilobytes of coded content can decode into gigabytes. A handler that
-    /// wants the decoded body calls [`Message::decompress`] with a ceiling of
-    /// its choosing. A response body, which only arrives because this end
-    /// asked for it, is decoded up to
-    /// [`H1Limits::max_decompressed_body_size`].
+    /// (RFC 9112 §3.2), 431 for a head past its ceilings, 501 for a transfer
+    /// coding it does not implement (RFC 9112 §6.1), 413 for content past
+    /// [`H1Limits::max_message_body_size`] — before any `100 Continue`
+    /// invites it — and 417 for an expectation it cannot meet. Each step says
+    /// which in the [`Refused`] it fails with. It does so only when no
+    /// earlier request is still awaiting its answer, since anything sent then
+    /// would be read as that answer.
     ///
     /// Whatever the failure, the connection is marked for closing: what is
     /// left in the buffer may be part of the message that failed, and reading
@@ -2759,14 +2730,57 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Closed`] when the peer is done, [`Error::Limit`] when
-    /// the message goes past [`Limits::max_message_size`] or one of the other
-    /// ceilings, [`Error::Protocol`] for the refusals above, and otherwise as
-    /// the parsers above.
+    /// The error of the step that failed.
     pub async fn receive_message(&mut self) -> Result<Message, Error> {
-        let mut refusal: Option<u16> = None;
-
         let received = async {
+            let mut head = self.read_head().await?;
+            let (length, budget) = self.admit(&mut head).await?;
+            self.attach_body(&mut head.message, length, budget).await?;
+            Ok::<Message, Refused>(head.message)
+        }
+        .await;
+
+        let refused = match received {
+            Ok(message) => return Ok(message),
+            Err(refused) => refused,
+        };
+
+        self.closing = true;
+        if let Some(status) = refused.status.filter(|_| self.role.is_server() && self.pending.is_empty()) {
+            let _ = Box::pin(self.reject(status)).await;
+        }
+
+        Err(refused.error)
+    }
+
+    /// Reads the head of the next message: its start line and its field
+    /// section.
+    ///
+    /// A client takes each response as the answer to the oldest request still
+    /// outstanding, a 1xx other than 101 leaving that request outstanding for
+    /// the final response — RFC 9112 §9.3 — and the head says which method
+    /// asked. A response with no request outstanding is refused, and so is a
+    /// response sent to a server or a request sent to a client.
+    ///
+    /// Whatever the failure, the connection is marked for closing, as
+    /// [`H1Connection::receive_message`] explains.
+    ///
+    /// Private on purpose: the three steps only make sense in order, run
+    /// once each per message, as [`H1Connection::receive_message`] runs
+    /// them. Called alone, a second `read_head` would read a body that was
+    /// never framed as the next request — the desync request smuggling is
+    /// made of — and `attach_body` without `admit` would skip the `Host`,
+    /// size and expectation checks.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the status [`StartLine::error_status`] picks for a start
+    /// line [`StartLine::parse_bytes`] refuses, 400 for a response sent to a
+    /// server, and as [`Refused::of`] with 431 for a field section
+    /// [`H1Input::header_block`] refuses. [`Error::Closed`] when the peer is
+    /// done, and the other failures, are owed no answer.
+    async fn read_head(&mut self) -> Result<InboundHead, Refused> {
+        let read = async {
             let max = self.limits.max_start_line_size as usize;
             let timeout = self.limits.read_timeout;
             let server = self.role.is_server();
@@ -2782,34 +2796,26 @@ where
                 length = Line::end(&mut input.buffer, &mut input.reader, max, timeout).await?;
             }
 
-            let mut message = match StartLine::parse_bytes(&input.buffer.as_slice()[..length]) {
-                Ok(message) => {
-                    input.buffer.consume(length + 2);
-                    message
-                }
-                Err(error) => {
-                    refusal = Some(StartLine::error_status_bytes(&input.buffer.as_slice()[..length]));
-                    input.buffer.consume(length + 2);
-                    return Err(error);
-                }
-            };
+            let line = &input.buffer.as_slice()[..length];
+            let parsed = StartLine::parse_bytes(line).map_err(|error| Refused::new(error, StartLine::error_status_bytes(line)));
+            input.buffer.consume(length + 2);
+            let mut message = parsed?;
 
-            if self.role.is_server() && !message.is_request() {
-                refusal = Some(400);
-                return Err(Error::Protocol("a server was sent a response".into()));
+            if server && !message.is_request() {
+                return Err(Refused::new(Error::Protocol("a server was sent a response".into()), 400));
             }
 
-            if self.role.is_client() && message.is_request() {
-                return Err(Error::Protocol("a client was sent a request".into()));
+            if !server && message.is_request() {
+                return Err(Error::Protocol("a client was sent a request".into()).into());
             }
 
             // RFC 9112 §9.3: a response answers the oldest request that has
             // not had its final response yet, so a 1xx leaves that request
             // where it is. A 101 is final for this protocol, which ends here.
-            let method = match message.is_response() {
+            let answering = match message.is_response() {
                 true => {
                     let Some(exchange) = self.pending.front().copied() else {
-                        return Err(Error::Protocol("a response arrived with no request outstanding".into()));
+                        return Err(Error::Protocol("a response arrived with no request outstanding".into()).into());
                     };
 
                     if !message.is_informational() || message.status_code == Some(101) {
@@ -2822,35 +2828,74 @@ where
             };
 
             let limits = self.limits;
-            let (headers, block) = self.reclaim().await?.header_block(&limits).await.inspect_err(|error| refusal = Self::refusal(error, 431))?;
-            let head = length as u64 + 4 + block as u64;
+            let (headers, block) = self.reclaim().await?.header_block(&limits).await.map_err(|error| Refused::of(error, 431))?;
 
             message.headers = headers;
-            message.connection_id = Some(self.id.clone());
-            message.client = self.client;
-            self.security.apply(&mut message);
+            message.stamp(self.id.clone(), self.client, self.security);
 
             self.closing = self.closing || !Persistence::keep_alive(Some(&message.headers), message.version);
 
+            // The start line and its CRLF, then the field block through the
+            // blank line that ends it.
+            let size = length as u64 + 2 + block as u64;
+            Ok(InboundHead { message, answering, size })
+        }
+        .await;
+
+        self.closing = self.closing || read.is_err();
+        read
+    }
+
+    /// Works out how the body after `head` is framed, and — on a server —
+    /// whether the request is one this end will take in.
+    ///
+    /// A server settles the request's routing ([`Routing::settle`]), refuses
+    /// content past [`H1Limits::max_message_body_size`] and an expectation it
+    /// cannot meet, and then answers a `100-continue` expectation, so that
+    /// `100 Continue` invites only content that will be read (RFC 9110
+    /// §10.1.1). Returns the framing and how much of
+    /// [`Limits::max_message_size`] is left for the body and its trailers.
+    ///
+    /// Whatever the failure, the connection is marked for closing, as
+    /// [`H1Connection::receive_message`] explains.
+    ///
+    /// Private on purpose: the three steps only make sense in order, run
+    /// once each per message, as [`H1Connection::receive_message`] runs
+    /// them. Called alone, a second `read_head` would read a body that was
+    /// never framed as the next request — the desync request smuggling is
+    /// made of — and `attach_body` without `admit` would skip the `Host`,
+    /// size and expectation checks.
+    ///
+    /// # Errors
+    ///
+    /// Fails with 431 for a head past [`Limits::max_message_size`], 400 for
+    /// routing [`Routing::settle`] refuses or framing [`BodyLength::of`]
+    /// refuses, 501 for a transfer coding other than `chunked` alone, 413 and
+    /// 417 as above, and with [`Error::Limit`] and no status when more than
+    /// [`H1Connection::pipeline_depth`] requests are already waiting.
+    /// Otherwise as [`H1Connection::send_message`] for the interim response.
+    async fn admit(&mut self, head: &mut InboundHead) -> Result<(BodyLength, u64), Refused> {
+        let admitted = async {
+            let server = self.role.is_server();
+            let message = &mut head.message;
+
             let limit = self.limits.max_message_size;
-            let Some(mut budget) = limit.checked_sub(head) else {
-                refusal = Some(431);
-                return Err(Error::Limit(format!("message head of {head} octets exceeds {limit}")));
+            let Some(budget) = limit.checked_sub(head.size) else {
+                return Err(Refused::new(Error::Limit(format!("message head of {} octets exceeds {limit}", head.size)), 431));
             };
 
-            if self.role.is_server() {
-                Routing::settle(&mut message).inspect_err(|_| refusal = Some(400))?;
+            if server {
+                Routing::settle(message).map_err(|error| Refused::new(error, 400))?;
             }
 
-            let length = BodyLength::of(&message, method).inspect_err(|_| refusal = Some(400))?;
+            let length = BodyLength::of(message, head.answering).map_err(|error| Refused::new(error, 400))?;
 
             // BodyLength::of only needs chunked to come last to find the end;
             // whatever came before it would be handed on still applied, with
             // nothing saying so. RFC 9112 §6.1 answers that with 501.
             let encoded = message.headers.contains("transfer-encoding");
             if encoded && length != BodyLength::None && !BodyLength::understood(&message.headers) {
-                refusal = Some(501);
-                return Err(Error::Protocol("Transfer-Encoding names a coding other than chunked alone".into()));
+                return Err(Refused::new(Error::Protocol("Transfer-Encoding names a coding other than chunked alone".into()), 501));
             }
 
             // RFC 9112 §6.3: a response that runs until the connection closes
@@ -2859,46 +2904,86 @@ where
                 self.closing = true;
             }
 
-            if self.role.is_server() {
-                let ceiling = self.limits.max_message_body_size.min(budget);
-
-                if let BodyLength::Fixed(size) = length
-                    && size > ceiling
-                {
-                    refusal = Some(413);
-                    return Err(Error::Limit(format!("body of {size} octets exceeds {ceiling}")));
-                }
-
-                if Expectation::unmet(Some(&message.headers), message.version) {
-                    refusal = Some(Expectation::FAILED);
-                    return Err(Error::Protocol("the request carries an expectation this server cannot meet".into()));
-                }
-
-                if self.pending.len() >= self.pipeline_depth() {
-                    let reason = format!("more than {} requests are awaiting an answer", self.pipeline_depth());
-                    return Err(Error::Limit(reason));
-                }
-
-                // RFC 9110 §10.1.1: a server that reads a 100-continue
-                // expectation must answer it, with either the interim status
-                // or a final one, before the client will send what follows.
-                // Answering it here rather than leaving it to a handler is
-                // what keeps a client that waits for permission from waiting
-                // out its own deadline — and it is only sent once every check
-                // that could refuse the content has passed. Only when no
-                // earlier request is still unanswered, though: an interim
-                // response answers the oldest request outstanding (RFC 9112
-                // §9.3), and a client not given one sends anyway once its own
-                // wait runs out.
-                if length != BodyLength::None && self.pending.is_empty() && Expectation::requested(Some(&message.headers), message.version) {
-                    let interim = Message::response(Expectation::STATUS, self.version);
-                    Box::pin(self.send_message(interim)).await?;
-                }
+            if !server {
+                return Ok((length, budget));
             }
 
-            // A body small enough to hold, or already here in full, is read
-            // now and handed over whole; anything else is read a piece at a
-            // time as whoever receives the message reads it.
+            let ceiling = self.limits.max_message_body_size.min(budget);
+            if let BodyLength::Fixed(size) = length
+                && size > ceiling
+            {
+                return Err(Refused::new(Error::Limit(format!("body of {size} octets exceeds {ceiling}")), 413));
+            }
+
+            if Expectation::unmet(Some(&message.headers), message.version) {
+                return Err(Refused::new(Error::Protocol("the request carries an expectation this server cannot meet".into()), Expectation::FAILED));
+            }
+
+            if self.pending.len() >= self.pipeline_depth() {
+                let reason = format!("more than {} requests are awaiting an answer", self.pipeline_depth());
+                return Err(Error::Limit(reason).into());
+            }
+
+            // RFC 9110 §10.1.1: a server that reads a 100-continue
+            // expectation must answer it, with either the interim status or
+            // a final one, before the client will send what follows.
+            // Answering it here rather than leaving it to a handler is what
+            // keeps a client that waits for permission from waiting out its
+            // own deadline — and it is only sent once every check that could
+            // refuse the content has passed. Only when no earlier request is
+            // still unanswered, though: an interim response answers the
+            // oldest request outstanding (RFC 9112 §9.3), and a client not
+            // given one sends anyway once its own wait runs out.
+            if length != BodyLength::None && self.pending.is_empty() && Expectation::requested(Some(&message.headers), message.version) {
+                let interim = Message::response(Expectation::STATUS, self.version);
+                Box::pin(self.send_message(interim)).await?;
+            }
+
+            Ok((length, budget))
+        }
+        .await;
+
+        self.closing = self.closing || admitted.is_err();
+        admitted
+    }
+
+    /// Gives `message` the body framed as `length`, spending no more than
+    /// `budget` octets on it and its trailers, and so finishes taking the
+    /// message in.
+    ///
+    /// A body small enough to hold, or already here in full, is read now and
+    /// handed over whole; anything else is read a piece at a time, by a task
+    /// of its own, as whoever receives the message reads it. A server then
+    /// records the request as awaiting its answer — only now, so that a
+    /// request refused on the way is answered by the refusal itself.
+    ///
+    /// A request body arrives as it was sent, `Content-Encoding` and all: a
+    /// server does not decode what any client can send it, since a few
+    /// kilobytes of coded content can decode into gigabytes. A handler that
+    /// wants the decoded body calls [`Message::decompress`] with a ceiling of
+    /// its choosing. A response body, which only arrives because this end
+    /// asked for it, is decoded up to
+    /// [`H1Limits::max_decompressed_body_size`].
+    ///
+    /// Whatever the failure, the connection is marked for closing, as
+    /// [`H1Connection::receive_message`] explains.
+    ///
+    /// Private on purpose: the three steps only make sense in order, run
+    /// once each per message, as [`H1Connection::receive_message`] runs
+    /// them. Called alone, a second `read_head` would read a body that was
+    /// never framed as the next request — the desync request smuggling is
+    /// made of — and `attach_body` without `admit` would skip the `Host`,
+    /// size and expectation checks.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Refused::of`] with 413 for a body read whole that
+    /// [`H1Input::whole`] refuses, with [`Error::Closed`] when the transport
+    /// is gone, and as [`Message::decompress_in_pieces`]. A body read a piece
+    /// at a time fails as it is read instead.
+    async fn attach_body(&mut self, message: &mut Message, length: BodyLength, budget: u64) -> Result<(), Refused> {
+        let attached = async {
+            let mut budget = budget;
             let limits = self.limits;
             let whole = match length {
                 BodyLength::None => true,
@@ -2912,7 +2997,7 @@ where
 
             if whole {
                 let input = self.input.as_mut().ok_or(Error::Closed)?;
-                let (body, trailers) = input.whole(length, &mut budget, &limits).await.inspect_err(|error| refusal = Self::refusal(error, 413))?;
+                let (body, trailers) = input.whole(length, &mut budget, &limits).await.map_err(|error| Refused::of(error, 413))?;
                 message.body = body.map(Body::Data);
                 message.trailers = trailers;
                 input.buffer.reclaim(limits.idle_capacity as usize);
@@ -2932,14 +3017,14 @@ where
                 // it; see `H1Connection::owed`.
                 let owed = Arc::new(std::sync::OnceLock::new());
                 if self.role.is_server() {
-                    self.streamed = Some((self.pending.len(), owed.clone()));
+                    self.streamed = Some(StreamedRequest { ahead: self.pending.len(), owed: owed.clone() });
                 }
 
                 tokio::spawn(async move {
                     let usable = match input.feed(&feed, signal, length, budget, limits).await {
                         Ok(usable) => usable,
                         Err(error) => {
-                            if let Some(status) = Self::refusal(&error, 413) {
+                            if let Some(status) = Refused::status(&error, 413) {
                                 let _ = owed.set(status);
                             }
                             feed.fail(error);
@@ -2954,32 +3039,21 @@ where
                 message.body = Some(Body::Stream(crate::types::BodyStream::incoming(body)));
             }
 
-            // Recorded once the request has been taken in, so that a request
-            // refused on the way is answered by the refusal itself.
-            if let Some(exchange) = self.role.is_server().then(|| Exchange::of(&message)).flatten() {
+            if let Some(exchange) = self.role.is_server().then(|| Exchange::of(message)).flatten() {
                 self.pending.push_back(exchange);
             }
 
             // A coded body still arriving is decoded as it is read, held to
             // the ceiling on what it may decode to; the connection holds it
             // to the ceiling on what it may arrive as.
-            if self.role.is_client() && message.is_compressed() {
-                message.decompress_in_pieces(limits.max_decompressed_body_size, limits.stream_chunk_size)?;
-            }
+            message.decode_received(self.role, limits.max_decompressed_body_size, limits.stream_chunk_size)?;
 
-            Ok::<Message, Error>(message)
+            Ok(())
         }
         .await;
 
-        if received.is_err() {
-            self.closing = true;
-
-            if let Some(status) = refusal.filter(|_| self.role.is_server() && self.pending.is_empty()) {
-                let _ = Box::pin(self.reject(status)).await;
-            }
-        }
-
-        received
+        self.closing = self.closing || attached.is_err();
+        attached
     }
 
     /// Reads a field section on its own, such as a trailer section.

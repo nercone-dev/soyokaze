@@ -18,12 +18,41 @@ message off. Before, a framing error (for example `Content-Length` beside
 octets after the refused head as a new request — which is exactly the smuggled
 request.
 
-The body of `receive_message` is an `async` block whose result is inspected
-once, so there is one place that sets `closing` rather than one per `?`.
-Considered and rejected: a separate private method for the body (the crate's
-rule is that every function is usable on its own, and "receive without
-cleaning up" is not), and setting `closing` at each error site (easy to miss
-one, which is how the original bug happened).
+`receive_message` is three private steps, the receiving counterpart of
+`OutboundFraming::plan` and `write_head` on the sending side:
+
+- `read_head` reads the start line and field section, matches a response to
+  the request it answers, and returns an `InboundHead` (message, the method
+  it answers, octets taken);
+- `admit` works out the framing (`BodyLength::of`) and runs a server's checks
+  — routing, 413, 417, pipeline depth — then answers `100-continue`;
+- `attach_body` reads the body whole or hands it to a feeding task, records
+  the request as awaiting its answer, and sets up a client's decoding.
+
+Each step fails with `Refused { error, status }`: the status a server owes the
+peer travels with the error that caused it (`Refused::new(error, 400)`,
+`Refused::of(error, 431)`, or no status through `From<Error>`).
+`receive_message` sends that status, if the peer is owed one, in one place.
+Before, one ~220-line `async` block wrote an outer `refusal: Option<u16>` from
+nine places through `inspect_err`, and a new `?` that forgot to set it went out
+with no answer — or with the status an earlier step had left behind.
+
+Each step body is an `async` block whose result is inspected once, so each
+step has one place that sets `closing` rather than one per `?`.
+
+The steps were public at first, under the crate's rule that every part is
+usable on its own. Review showed that is unsafe here: a step is only sound in
+order and once per message. Calling `read_head` twice read a `POST` body of
+`GET /admin HTTP/1.1 ...` as a second request (request smuggling through the
+API), and `attach_body` without `admit` skipped the `Host`, 413 and 417
+checks. So they are private, and `receive_message` is the one entry. Safety
+comes before the reuse rule (AGENTS.md's order of priorities). Considered and
+rejected: chaining the steps through types (`admit` consuming the head and
+returning an admitted one, plus the connection remembering a head whose body
+is unread), which would make the steps safe to expose but adds two types and
+a state flag for a reuse nobody has asked for; setting `closing` at each error
+site (easy to miss one, which is how the original bug happened); and carrying
+the status inside `Error` (every version would carry an HTTP/1-only field).
 
 ## A server answers what it refuses, but only when nobody else is waiting
 
@@ -31,7 +60,8 @@ A server refusing a request sends a bare status with `Connection: close`
 (`H1Connection::reject`), as it already did for an unparsable request line:
 400 for a malformed head, `Host` or target, 501 for an unknown transfer coding,
 413 for content past the ceiling, 431 for a field section past it, 417 for an
-unmeetable expectation. `H1Connection::refusal` maps an error to the status.
+unmeetable expectation. `Refused::status` maps an error to the status where
+the step does not name one itself.
 
 The status is sent only when no earlier pipelined request is still awaiting its
 answer: anything sent then would be read by the client as the answer to that
@@ -154,6 +184,31 @@ side (RFC 9112 §9.6). A response to an HTTP/1.0 request on a connection that
 stays up carries `Connection: keep-alive`, without which the HTTP/1.0 client
 closes it (RFC 9112 §9.3); `Exchange` now records the request's version for
 this and for the HTTP/1.0 `Transfer-Encoding` refusal.
+
+## A status line with no space before an empty reason phrase
+
+`StartLine::parse_bytes` reads `HTTP/1.1 200` (no SP after the status code) as
+a status line with an empty reason phrase. RFC 9112 §4:
+`status-line = HTTP-version SP status-code SP [ reason-phrase ]`, and "A server
+MUST send the space ... even when the reason-phrase is absent" — the RFC
+expects servers to get this wrong. The same section lets recipients "parse on
+whitespace-delimited word boundaries and ... ignor[e] preceding or trailing
+whitespace", and has a client ignore the reason phrase. Refusing would lose
+responses from such servers for a part of the line nobody reads.
+
+Why this weakens nothing: the line is already cut at its CRLF by `Line::end`
+before it is parsed, so where the head ends does not depend on it; the status
+code must still be exactly three digits in 100–599, so `HTTP/1.1 2000` or
+`HTTP/1.1 200\t` are still refused, and no line reads as two different status
+codes. The one disagreement possible with another recipient is accept versus
+refuse, never two different readings of the framing. It only concerns status
+lines — a request line still needs both SPs, and a server refuses any status
+line it is sent — so request smuggling is not affected. This end always writes
+the SP and a reason phrase (`StartLine::write`), so a response it forwards
+carries the well-formed line. Only the missing SP is tolerated: other
+whitespace (HTAB, VT, FF, bare CR) as a separator, which §4 also permits, is
+still refused, because those are what §11.1 warns lenient parsers split
+differently.
 
 ## Status codes
 

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::errors::Error;
+use crate::codecs::date::{Civil, HTTPDate};
 use crate::codecs::punycode::Punycode;
 use crate::helpers::sync::Lock;
 use crate::types::{Limits, URL};
@@ -286,8 +287,6 @@ impl SetCookie {
             Some((hour, minute, second))
         }
 
-        const MONTHS: [&[u8; 3]; 12] = [b"jan", b"feb", b"mar", b"apr", b"may", b"jun", b"jul", b"aug", b"sep", b"oct", b"nov", b"dec"];
-
         let mut clock = None;
         let mut day = None;
         let mut month = None;
@@ -300,9 +299,9 @@ impl SetCookie {
                 day = Some(found);
             } else if month.is_none()
                 && token.len() >= 3
-                && let Some(index) = MONTHS.iter().position(|name| token[..3].eq_ignore_ascii_case(*name))
+                && let Some(index) = HTTPDate::MONTHS.iter().position(|name| token[..3].eq_ignore_ascii_case(name.as_bytes()))
             {
-                month = Some(index as u32 + 1);
+                month = Some(index as u8 + 1);
             } else if year.is_none() && let Some((found, _)) = digits(token, 2, 4) {
                 year = Some(found);
             }
@@ -317,27 +316,24 @@ impl SetCookie {
             year += 2000;
         }
 
-        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-        let length = match month {
-            2 if leap => 29,
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            _ => 31,
-        };
-
-        if year < 1601 || day < 1 || day > length || hour > 23 || minute > 59 || second > 59 {
+        // Step 5's bounds on the day and the time of day, and step 6's date
+        // that does not exist, are what `Civil::to_unix` refuses; only the
+        // year's bound is the cookie-date's own.
+        if year < 1601 {
             return None;
         }
 
-        // Days from the civil date, after Howard Hinnant's days_from_civil.
-        let (y, m, d) = (i64::from(year) - i64::from(month <= 2), i64::from(month), i64::from(day));
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        let days = era * 146_097 + doe - 719_468;
+        // Every field fits a u8, having at most two digits.
+        let civil = Civil {
+            year: i64::from(year),
+            month,
+            day: u8::try_from(day).ok()?,
+            hour: u8::try_from(hour).ok()?,
+            minute: u8::try_from(minute).ok()?,
+            second: u8::try_from(second).ok()?,
+        };
 
-        Some(days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
+        civil.to_unix()
     }
 
     /// The cookie's lifetime in seconds from `wall`, the current time as

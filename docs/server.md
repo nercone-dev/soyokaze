@@ -99,6 +99,7 @@ a path; `params()` decodes the query as a form (`+` is a space).
 | Type | Content-Type | Rust | Python |
 |---|---|---|---|
 | `Response` | none | `Response::new(204)` | `Response(204)` |
+| `TextResponse` | as given | `TextResponse::new("text/csv; charset=utf-8", text)` | `TextResponse("text/csv; charset=utf-8", text)` |
 | `PlainTextResponse` | `text/plain; charset=utf-8` | `PlainTextResponse::new("hi")` | `PlainTextResponse("hi")` |
 | `HTMLResponse` | `text/html; charset=utf-8` | `HTMLResponse::new("<p>hi</p>")` | `HTMLResponse("<p>hi</p>")` |
 | `MarkdownResponse` | `text/markdown; charset=utf-8` | `MarkdownResponse::new("# hi")` | `MarkdownResponse("# hi")` |
@@ -106,15 +107,17 @@ a path; `params()` decodes the query as a form (`+` is a space).
 | `FileResponse` | from the extension | `FileResponse::new("index.html")` | `FileResponse("index.html")` |
 | `RedirectResponse` | none; `307` | `RedirectResponse::new("/new")` | `RedirectResponse("/new")` |
 
-Every one is an ordinary `Response` and can be adjusted further. `with_header`
-appends; to replace a field such as `Content-Type`, use `headers.set`:
+Every one is an ordinary `Response` and can be adjusted further; the named
+text responses are `TextResponse`s with their media type filled in. Another
+status code is set with `with_status_code`. `with_header` appends; to replace a
+field such as `Content-Type`, use `headers.set`:
 
 ```rust
 PlainTextResponse::new("gone").with_status_code(410).with_header("cache-control", "no-store")
 ```
 
 ```python
-PlainTextResponse("gone", status_code=410, headers={"cache-control": "no-store"})
+PlainTextResponse("gone").with_status_code(410).with_header("cache-control", "no-store")
 ```
 
 `response.set_cookie(&cookie)` adds a `Set-Cookie` field and
@@ -183,16 +186,26 @@ async def events(request):
             n += 1
             await asyncio.sleep(1)
 
-    return Response(200, headers={"content-type": "text/event-stream"}, body=BodyStream(produce()))
+    return Response(200, headers={"content-type": "text/event-stream"}, body=BodyStream(produce(), None, BodyStream.CAPACITY))
 ```
 
 `BodyStream::new(reader, length)` reads anything that implements
-`tokio::io::AsyncRead`; Python's `BodyStream` also takes an iterable of
-`bytes` or a binary file object. In C, `soyokaze_message_set_body_channel`
+`tokio::io::AsyncRead`. Python's `BodyStream(source, length, capacity)` takes
+an asynchronous iterable, an iterable of `bytes` or a binary file object, and
+feeds it through a channel of `capacity` pieces (`BodyStream.CAPACITY` is 4);
+its `BodySender` has the crate's `send` (awaited) and `blocking_send`. In C, `soyokaze_message_set_body_channel`
 returns a sender that a thread of the caller's feeds with
 `soyokaze_body_sender_send`. `BodySender::abort` (`soyokaze_body_sender_abort`)
 cuts the body off so the peer sees it incomplete; dropping every sender ends
 it normally.
+
+A channel given a length never sends more than that length.
+`BodySender::send` and `blocking_send` refuse a piece that would take the body
+past it with `Error::Limit` and do not send it, so the producer always knows;
+`soyokaze_body_sender_send` returns the limit status. In Python the piece
+raises `LimitError` inside the stream's feeder, and the body is cut off there.
+Once nothing will read the stream, `send` returns `Error::Closed`
+(`ClosedError` in Python), and the Python feeder stops reading its source.
 
 `Limits::send_timeout` (30 minutes by default) bounds the whole of one
 response, streamed body included. Set it to zero on a server whose streams

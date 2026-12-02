@@ -2,7 +2,7 @@
 //! the specifications give them.
 
 use soyokaze::types::{Body, Method, Request, Version};
-use soyokaze::{FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, Message, PlainTextResponse, RedirectResponse, Response, Status};
+use soyokaze::{FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, Message, PlainTextResponse, RedirectResponse, Response, Status, TextResponse};
 
 #[test]
 fn each_response_carries_its_media_type_and_a_200() {
@@ -15,6 +15,8 @@ fn each_response_carries_its_media_type_and_a_200() {
         (MarkdownResponse::new("# hi"), "text/markdown; charset=utf-8"),
         // RFC 8259 §11: application/json has no charset parameter.
         (JSONResponse::new("{}"), "application/json"),
+        // RFC 4180 §3 registers text/csv with an optional charset.
+        (TextResponse::new("text/csv; charset=utf-8", "a,b\n"), "text/csv; charset=utf-8"),
     ];
 
     for (response, content_type) in expected {

@@ -35,7 +35,8 @@ moment it is *created*, so checking it afterwards with `match` is too late.
   (`src/ffi/types.rs`), which reads each entry through `Version::from_code` and
   refuses the whole array if any entry names nothing. Used by
   `soyokaze_port_offers`, `soyokaze_alpn_wire/select/negotiated` and
-  `soyokaze_quic_handshake_negotiated`. `Version::parse_all` now delegates to it.
+  `soyokaze_quic_handshake_negotiated`. (`Version::parse_all`, which for a
+  while delegated to it, has since been removed; `read_all` is the one reader.)
   Rejected: validating and then transmuting the slice. It saves one allocation
   but keeps a cast that is only sound because of a check two lines above it; the
   arrays are a handful of entries long.
@@ -236,9 +237,10 @@ the Python function returns.
   the library's answer, and release the Python wrappers only on success.
 - H2/H3 frame constructors raise `InvalidError` on a null return;
   `FrameHeader.encode` and `Varint.encode` raise on an empty one.
-- `Text.from_verified_ascii[_lowercase]` checks `isascii()` first: the library
-  does not, and non-ASCII input there is UB, which a Python caller must never be
-  able to reach.
+- `Text.from_verified_ascii[_lowercase]`, which skipped the UTF-8 check and
+  made non-ASCII input UB, are gone from the library, the C ABI and Python
+  alike; every `Text` constructor now checks (`from_utf8_lossy`,
+  `from_ascii_lowercase`), so there is nothing left for a caller to get wrong.
 - `Runtime` frees its native runtime on a thread of its own (dropping a runtime
   waits for its blocking callbacks, which may be waiting for the event loop the
   garbage collector is running on). `close()` joins that thread unless called
@@ -337,3 +339,196 @@ under a timeout); a C callback cannot be interrupted.
   takes one piece at a time on the caller's thread, waiting for it, and sets
   `*ended` at the end with the trailers on the message; see
   [streaming.md](../streaming.md#bindings).
+
+## References in the signatures
+
+Every `src/ffi` function used to take raw pointers and dereference them in
+`unsafe` blocks: about 960 blocks, and every one of the 560 functions was an
+`unsafe extern "C" fn`. Most of those blocks did nothing but turn a pointer the
+caller had already promised was null-or-valid into a reference, so the places
+where soundness actually depends on an argument were hard to find among them.
+The ABI now states the promise in the Rust types instead.
+
+### What changed
+
+- **Arguments.** A handle the call only reads is `Option<&T>`, one it changes
+  is `Option<&mut T>`. `Option<&T>` has the layout of `*const T` with null as
+  `None` (guaranteed by the language), so the C declarations are unchanged.
+- **Out parameters** are `Option<&mut MaybeUninit<T>>`, written with
+  `MaybeUninit::write`. `error` is `Option<&mut MaybeUninit<*mut ErrorHandle>>`.
+  The helpers `ErrorHandle::refuse/fail/complete/conclude` take that type, and
+  the raw-pointer versions `ErrorHandle::raise/report` and
+  `Limits::or_default` are gone.
+- **Arrays** are read through `Slice::array(data, count)`, which returns
+  `&[T]` and treats a null `data` as the empty array whatever `count` says
+  (see "The array rule" below).
+- **Safe functions.** A function whose parameters are all references,
+  `Option`-references or plain values, and whose body has no `unsafe` left,
+  is a safe `pub extern "C" fn` with no `# Safety` section: 498 functions now.
+  276 remain `unsafe extern "C" fn`, each with a `# Safety` section saying
+  what it needs.
+- **Every remaining `unsafe` block has a `// SAFETY:` comment** saying why it
+  is sound, enforced by `#![deny(clippy::undocumented_unsafe_blocks)]` at the
+  top of `src/ffi/mod.rs` (an inner attribute there works and keeps the lint
+  with the module; `src/lib.rs` is untouched). `unsafe impl Send/Sync` are
+  covered by the same lint.
+- `unsafe {` went from 960 to 406, `unsafe extern` from 560 to 276. Almost
+  all that is left is `Slice::borrow`/`borrow_text` of a `(data, len)` octet
+  run (≈230), `Owned::free`/`Box::from_raw` of a handle being freed or
+  consumed (≈50), and the `ConnectionHandle`/`WebSocket` accessors (≈20).
+
+### Why `MaybeUninit` for out parameters
+
+C routinely passes an out parameter that points to uninitialised storage
+(`soyokaze_buffer_t out; f(..., &out, ...)`). A `&mut T` must point to a valid
+`T`: for `bool`, enums and references an uninitialised or arbitrary bit
+pattern is undefined behaviour the moment the reference exists, and even for
+plain integers the type would claim something the caller never promised.
+`&mut MaybeUninit<T>` claims only "writable storage for a `T`", which is what
+an out parameter is, and `MaybeUninit::write` writes without reading or
+dropping the old contents. A function that reads its "out" parameter first
+(`soyokaze_h1_field_block_end`'s `searched`) states that it must be
+initialised.
+
+### What stays raw, and why
+
+- **Several out parameters of one type** (`soyokaze_h1_field_parse`,
+  `_field_block_end`, `_chunk_parse_size`, `_chunk_decode`,
+  `soyokaze_static_index_lookup`, `soyokaze_hpack_decoder_resolve`,
+  `soyokaze_qpack_table_probe`, `_encoder_reference`, `_decoder_resolve`,
+  `_encode`, `_encode_fields`, `soyokaze_civil_from_days`) and
+  `soyokaze_message_move_body`. Nothing stops C from passing the same pointer
+  for two of them (`f(..., &n, &n)`), and two `&mut` references to one place
+  are undefined behaviour even if neither is used. Raw pointers written one
+  after the other with `ptr::write` make that harmless. Out parameters of
+  *different* types are converted: C passing one object as two unrelated
+  types already breaks C's own aliasing rules. The header states the rule: an
+  out parameter must not overlap anything else the call reads or writes, and
+  two out parameters of the same type are the one exception.
+- **`ConnectionHandle`.** A waiting call holds `&mut` to the connection while
+  `soyokaze_connection_interrupt` reads the `Interrupt` beside it from another
+  thread. A `&mut ConnectionHandle` (or `&ConnectionHandle`) to the whole
+  struct would overlap the other thread's reference, so the handle stays
+  `*mut`/`*const` and is only reached through `ConnectionHandle::parts`,
+  `::connection` and `::interrupt`, which project to single fields (see
+  "Interrupting a call in flight").
+- **`WebSocket`.** Every call already takes `&WebSocket` (each half behind its
+  own lock, every field `Sync`, checked at compile time in
+  `src/ffi/websocket.rs`), so an `Option<&WebSocket>` signature would be
+  sound. It stays raw, read through the one accessor `WebSocket::get`, to keep
+  the two connection-like handles uniform; converting it later is safe and
+  changes no ABI.
+- **Handles being consumed or freed** (`*mut T` passed to `Box::from_raw`,
+  `Owned::free`, `Arc::from_raw`), **octet runs** `(data, len)`, **arrays**
+  `(pointer, count)`, and arrays written through `out.add(i)`: these are what
+  `unsafe` is for, and each says so under `# Safety`.
+- **Structs that carry raw pointers** (`Port`, `Field`, `ClientConfig`,
+  `ServerConfig`, `ServerLimits`, `TLSConfig`, `ECHEntry`,
+  `HandlerCallbacks`). A function taking one by reference stays `unsafe`: a
+  safe Rust caller could build one with a dangling pointer, and the function
+  would then dereference it. Whatever reads their pointers is an `unsafe fn`
+  for the same reason (`Port::parse`, `Field::parse_all`, `TLSConfig::parse`,
+  `ServerLimits::parse`, `ClientConfig::build`, `ServerConfig::build`,
+  `CallbackHandler::of`).
+
+### The array rule
+
+`Slice::array` is the one way an array is read, and a null pointer is the
+empty array whatever the count says. Before, each call decided for itself:
+some refused `(NULL, n)`, some treated it as empty, and some could reach
+`slice::from_raw_parts(NULL, n)`, which is undefined behaviour. One rule,
+stated in `src/ffi/mod.rs` and the header, is easier to keep than a list of
+exceptions. A call that needs at least one entry still refuses an empty
+array. Behaviour that changed for `(NULL, n > 0)`:
+
+- `Port::parse_all` (`soyokaze_server_serve`, `soyokaze_server_run`) used to
+  refuse null; it is now the empty list. The core `Server::serve`/`run` refuse
+  an empty port list with `Error::Invalid` (`Server::require_ports`), so both
+  calls still return `SOYOKAZE_INVALID` and start nothing; `tests/ffi.rs`
+  checks this for counts 0 and 3.
+- `Version::read_all` (`soyokaze_port_offers`, `soyokaze_alpn_wire/select/
+  negotiated`, `soyokaze_quic_handshake_negotiated`): an empty version list
+  instead of `SOYOKAZE_INVALID`, so `_negotiated` now fails with
+  `SOYOKAZE_VERSION` (nothing to agree on) instead.
+- `Field::parse_all` (`soyokaze_hpack_encode`, `soyokaze_qpack_encode`):
+  encodes an empty field section instead of refusing.
+- `soyokaze_websocket_origin_allowed`: judged against an empty list of
+  origins instead of refused.
+- `soyokaze_qpack_encoder_queue` / `_decoder_queue`: queue nothing and
+  return true instead of false.
+- `soyokaze_identity_new(NULL, n, key)`: an identity with an empty
+  certificate chain instead of NULL.
+- `soyokaze_h2_frame_settings` / `soyokaze_h3_frame_settings`:
+  `(non-NULL, 0)` and `(NULL, n)` are now both the empty list; the path that
+  could reach `from_raw_parts(NULL, ..)` is gone.
+- `soyokaze_cookiejar_learn(jar, url, NULL, n)`: learns nothing and returns
+  true instead of false.
+
+### Other behaviour changes
+
+- `soyokaze_cookiejar_entry` with a null `storage` no longer writes `out`.
+  The entry's slices point into the buffer handed back through `storage`;
+  with nowhere to hand it, the buffer was freed before returning and `out`
+  received dangling pointers. The call now only tests for the cookie.
+- Out parameters that were already refused when null (`soyokaze_qpack_decode`,
+  `soyokaze_qpack_encoder_set_max_capacity` / `_set_capacity_limit`,
+  `soyokaze_message_next_body_piece`, `soyokaze_setcookie_build/parse`) are
+  still refused; ones that were optional (`soyokaze_h2_header_decode`,
+  `soyokaze_websocket_frame_head/decode`, `soyokaze_setcookie_max_age/age`,
+  `soyokaze_qpack_decoder_on_encoder_instruction`) are still optional.
+
+### Found in review
+
+An independent review of the conversion found three things, all fixed:
+
+- **An input pointing into the handle being changed.**
+  `s = soyokaze_headers_get(h, "x"); soyokaze_headers_set(h, "x", s.data,
+  s.len)` is a natural idiom, and it read freed memory: `Headers::set` dropped
+  the old fields before it copied the value, so a heap value was freed under
+  the copy (debug builds abort on the overlap check) and an inline one read the
+  field shifted into its place. `Headers::set` now takes both arguments in
+  before it changes anything. That alone does not make the call sound: with
+  the handle arriving as `&mut`, any read through a pointer into it overlaps
+  the reference. So the rule is now stated in the header and in
+  `src/ffi/mod.rs`: text, octets and arrays passed in must not point into a
+  handle the same call changes. Python always passes copies.
+- **Two out parameters that are one C type on some platforms.**
+  `soyokaze_varint_decode` and `soyokaze_integer_decode` write a `uint64_t`
+  and a `size_t`, which are both `unsigned long` on LP64 Linux. The header lets
+  two out parameters of one type share a pointer, so `f(d, n, &x, &x)` is valid
+  C there, and two `Option<&mut MaybeUninit<_>>` to one place are undefined
+  behaviour. Both are raw pointers again, written one after the other, and
+  the rule now says "one C type as the platform sees it".
+- **One pointer for both outputs of a QPACK encode.**
+  `soyokaze_qpack_encode` / `_encode_fields` with `block == instructions` wrote
+  the instructions over the block, losing (and leaking) a section the encoder
+  had already counted as sent, and still returned true. They now refuse that
+  before the encoder changes.
+
+### Rejected alternatives
+
+- **`&mut T` for out parameters**: undefined behaviour for uninitialised
+  storage (above).
+- **`Option<NonNull<T>>`**: has the same layout, but every use is still an
+  `unsafe` dereference; it documents non-nullness, which these parameters do
+  not have, and removes no `unsafe`.
+- **Keeping every function `unsafe extern "C" fn`**: `unsafe` on a function
+  that needs nothing from its caller beyond what its types say carries no
+  information, and it hid the 276 that do. A Rust caller of a safe one no
+  longer writes an `unsafe` block for it.
+- **Converting the same-type out parameters too**, documenting "must not be
+  the same pointer": the rule would sit in prose where the compiler cannot
+  see it, and breaking it is undefined behaviour rather than a wrong answer;
+  sequential raw writes cost nothing.
+- **Converting `ConnectionHandle` to references**: unsound (above).
+- **Putting the lint on `pub mod ffi` in `src/lib.rs`**: works equally, but
+  the attribute belongs with the module it governs.
+
+### Testing the C forms
+
+The Rust tests call the functions as C does, with raw pointers. `tests/ffi.rs`
+and `tests/fields.rs` declare the changed functions in a `mod c` as
+`unsafe extern "C"` with their C types; `tests/cookies.rs` does the same for
+the three jar calls it uses. They link against the same symbols, so a test
+exercises exactly what a C caller reaches. `tests/ffi.c` builds against the
+header and runs unchanged.

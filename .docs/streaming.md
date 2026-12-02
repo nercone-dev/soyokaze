@@ -80,6 +80,46 @@ the bodies that care about it, and a value to tune.
 A source that fails or ends short of its length must not reach the peer as a
 complete message: a truncated body that looks whole is worse than an error.
 
+A source that delivers *more* than its length must not reach the peer cut to
+fit either. A stream with a length — its own, or one `BodyReader::hold_to` set
+from the message's `Content-Length` — is held to it as follows:
+
+- **Every source ends as soon as the length has been read.** The source is
+  never waited on again: a producer may keep its `BodySender` alive (stored in
+  a struct, or in a loop that exits later), and a reader may be a socket left
+  open. Waiting for them to end would hold an HTTP/1.1 response open — and
+  every keep-alive response behind it — and keep HTTP/2 and HTTP/3 from
+  sending `END_STREAM`.
+- **Excess in the piece that reaches the length** fails the read with
+  `std::io::ErrorKind::InvalidData`, whatever the source.
+- **Channel:** the stream and its senders share a `SendBudget` (octets sent,
+  octets allowed). `BodySender::send` and `blocking_send` spend from it before
+  queuing a piece, and refuse a piece that would run past the length with
+  `Error::Limit`. So the producer is told, nothing is queued, and what fits is
+  still sent. The length reaches the budget wherever it is set:
+  `BodyStream::channel(_, Some(n))`, `BodyStream::with_length`, and
+  `BodyReader::hold_to`. Pieces queued *before* a length was set can exceed
+  it. `SendBudget::overspent` tells the reader at the end, without waiting,
+  and the read fails. Anything sent after the end is refused by the budget,
+  and anything still queued is dropped with the stream (the sender then sees
+  `Error::Closed`).
+- **Reader:** at the end the reader is polled once more for one octet, with a
+  waker that is never woken (`std::task::Waker::noop()`). An octet already
+  ready fails the read. Nothing ready, an end, or an error means the body has
+  ended, so this can never wait. A file is read through `take(length)`, which
+  ends at once.
+- **Incoming** (a body arriving from a peer): the peer's framing already
+  bounds it (HTTP/1.1's `H1Input::feed` reads exactly `Content-Length`;
+  HTTP/2 and HTTP/3 check `Content-Length` against the DATA they receive), so
+  only the in-piece check applies.
+
+Rejected: polling every source once more at the end and waiting for it to
+finish. It caught every excess, but a source that delivered exactly its
+length and stayed open never let the message finish — a liveness regression,
+which ranks above the strictness gained. Also rejected: cutting a source off
+at the length with no check (the original behaviour). A reader was never
+asked whether it had more, and a channel's later pieces were dropped silently.
+
 - HTTP/1.1 stops writing and marks the connection for closing. With
   `Content-Length` the peer sees the connection end short; with chunked it
   never sees the last chunk.
@@ -163,7 +203,7 @@ message begins.
 
 On HTTP/1.1 the server still answers such a request with the status it
 would have refused it with before streaming — 413 past
-`max_message_body_size`, 400 for bad framing (`H1Connection::refusal`).
+`max_message_body_size`, 400 for bad framing (`Refused::status`).
 The body task records the status in a `OnceLock` the connection shares
 (`H1Connection::streamed`, with how many requests are answered before this
 one) *before* it fails the feed, so a handler that answers once its read
@@ -382,7 +422,8 @@ Decisions:
 
 `codecs::date::HTTPDate` reads the three `HTTP-date` forms §5.6.7 requires a
 recipient to accept. The cookie-date parser was not reused: RFC 6265's
-algorithm is deliberately looser and would accept dates HTTP must not.
+algorithm is deliberately looser and would accept dates HTTP must not. Both
+share the calendar, `codecs::date::Civil`; see [Dates](dates.md).
 
 ## Bindings
 
@@ -395,7 +436,9 @@ algorithm is deliberately looser and would accept dates HTTP must not.
 - C: `soyokaze_message_set_body_channel` returns a `BodySender` handle fed with
   `soyokaze_body_sender_send` (blocking, refused with `SOYOKAZE_STATUS_RUNTIME`
   on a runtime thread, where `blocking_send` would panic across the boundary).
-- Python: `BodyStream(source)` takes an async iterable (fed on the event loop
+- Python: `BodyStream(source, length, capacity)` — `length` the declared
+  length or `None`, `capacity` how many pieces may wait in the channel
+  (`BodyStream.CAPACITY` is a sensible value) — takes an async iterable (fed on the event loop
   it was made on, each piece handed over on a worker thread), an iterable, or
   a file object (fed on a thread of its own). Python's `Response` is a plain
   object, so a stream the library already holds — the file

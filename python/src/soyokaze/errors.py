@@ -2,14 +2,22 @@
 
 :class:`Status` mirrors ``soyokaze_status_t``, and each failing status has an
 exception class of its own, all under :class:`Error` — the same grading as the
-crate's ``Error`` enum, plus the two statuses the boundary itself raises.
+crate's ``Error`` enum, plus the two statuses the boundary itself raises
+(:class:`InvalidError` for an argument the boundary refuses, which the crate
+also raises as ``Error::Invalid``, and :class:`RuntimeError`, which only the C
+ABI has).
+
+Each exception carries the crate's payload as :attr:`Error.reason` and reads,
+through ``str()``, exactly as the crate's ``Display`` renders the same
+failure: ``ProtocolError("bad frame")`` reads ``protocol violation: bad
+frame``, just as ``Error::Protocol("bad frame".into())`` does.
 """
 
 import builtins
 import ctypes
 import enum
 
-from typing import Optional, Type
+from typing import Callable, ClassVar, Optional, Tuple, Type
 
 from .ffi import library
 
@@ -30,25 +38,68 @@ class Status(enum.IntEnum):
 
     def message(self) -> str:
         """A fixed description of the status."""
-        return library.soyokaze_status_message(int(self)).text()
+        text: Optional[str] = library.soyokaze_status_message(int(self)).text()
+        return "" if text is None else text
 
 class Error(Exception):
-    """A failure, with the status and message that go with it.
+    """A failure, with the status and reason that go with it.
 
-    ``stream_id`` and ``code`` are set on a :class:`StreamError`, which names
-    the one stream that failed and the protocol error code it was reset with;
-    on every other failure they are ``None``.
+    ``reason`` is the payload the crate's variant carries, without the prefix
+    ``str()`` adds. ``id`` and ``code`` are set on a :class:`StreamError`,
+    which names the one stream that failed and the protocol error code it is
+    reset with — the crate's ``Error::Stream { id, code, reason }``; on every
+    other failure they are ``None``.
     """
 
-    status: Status = Status.INVALID
+    status: ClassVar[Status] = Status.INVALID
 
-    def __init__(self, message: Optional[str] = None, status: Optional[int] = None, stream_id: Optional[int] = None, code: Optional[int] = None, reason: Optional[str] = None) -> None:
-        if status is not None:
-            self.status = Status(status)
-        self.stream_id: Optional[int] = stream_id
-        self.code: Optional[int] = code
-        self.reason: Optional[str] = reason if reason is not None else message
-        super().__init__(message if message is not None else self.status.message())
+    reason: str
+    id: Optional[int]
+    code: Optional[int]
+
+    def __init__(self, reason: str = "", *, id: Optional[int] = None, code: Optional[int] = None, message: Optional[str] = None) -> None:
+        self.reason = reason
+        self.id = id
+        self.code = code
+        super().__init__(message if message is not None else self.render())
+
+    def render(self) -> str:
+        """The failure as the crate's ``Display`` renders it.
+
+        Rendered by the library itself, so the text cannot drift from the
+        crate's. :class:`RuntimeError` has no crate variant behind it and reads
+        as its status's description followed by the reason.
+        """
+        if self.status == Status.RUNTIME:
+            return f"{self.status.message()}: {self.reason}" if self.reason else self.status.message()
+
+        # A reason carrying lone surrogates is still rendered, with them
+        # replaced, rather than failing while the error is being raised.
+        reason = self.reason.encode("utf-8", "replace")
+        if self.status == Status.STREAM:
+            handle = library.soyokaze_error_stream(self.id or 0, self.code or 0, reason, len(reason))
+        else:
+            handle = library.soyokaze_error_new(int(self.status), reason, len(reason))
+        if not handle:
+            return self.reason
+
+        text: Optional[str] = library.soyokaze_error_message(handle).text()
+        library.soyokaze_error_free(handle)
+        return self.reason if text is None else text
+
+    @classmethod
+    def restore(cls, reason: str, id: Optional[int], code: Optional[int], message: str) -> "Error":
+        """The error :meth:`__reduce__` describes, rebuilt as it was."""
+        return cls(reason, id=id, code=code, message=message)
+
+    def __reduce__(self) -> Tuple[Callable[..., "Error"], Tuple[str, Optional[int], Optional[int], str]]:
+        """Pickles and copies the error with its reason, stream and rendering intact.
+
+        The default would call the class with ``str(self)`` alone, which a
+        :class:`StreamError` refuses and every other class would render a
+        second time.
+        """
+        return (type(self).restore, (self.reason, self.id, self.code, str(self)))
 
     @classmethod
     def tls(cls, reason: str) -> "TLSError":
@@ -61,20 +112,21 @@ class Error(Exception):
         return IOError(reason)
 
     @classmethod
-    def stream(cls, stream_id: int, code: int, reason: str) -> "StreamError":
-        """A failure that takes one stream down and leaves the connection running."""
-        return StreamError(reason, stream_id=stream_id, code=code)
+    def stream(cls, id: int, code: int, reason: str) -> "StreamError":
+        """A :class:`StreamError` for stream ``id``, to be reset with ``code``."""
+        return StreamError(reason, id=id, code=code)
 
-    def on_stream(self, stream_id: int, code: int) -> "Error":
+    def on_stream(self, id: int, code: int) -> "Error":
         """Narrows a connection-wide failure to one stream.
 
-        A protocol or limit failure becomes a :class:`StreamError`, so the
-        stream is reset instead of the connection; everything else comes back
-        unchanged, because it is not something one stream can absorb.
+        A protocol or limit failure becomes a :class:`StreamError` carrying
+        the same reason, so the stream is reset instead of the connection;
+        everything else comes back unchanged, because it is not something one
+        stream can absorb.
         """
         if self.status not in (Status.PROTOCOL, Status.LIMIT):
             return self
-        return StreamError(str(self), stream_id=stream_id, code=code)
+        return StreamError(self.reason, id=id, code=code)
 
     @classmethod
     def of(cls, status: int) -> Type["Error"]:
@@ -107,8 +159,8 @@ class Error(Exception):
 
         message: Optional[str] = None
         reason: Optional[str] = None
-        stream_id: Optional[int] = None
-        code: Optional[int] = None
+        stream_id: int = -1
+        code: int = -1
         if error and error.value:
             message = library.soyokaze_error_message(error).text()
             reason = library.soyokaze_error_reason(error).text()
@@ -117,11 +169,10 @@ class Error(Exception):
             library.soyokaze_error_free(error)
 
         raise cls.of(status)(
-            message,
-            status,
-            None if stream_id is None or stream_id < 0 else stream_id,
-            None if code is None or code < 0 else code,
-            reason,
+            "" if reason is None else reason,
+            id=None if stream_id < 0 else stream_id,
+            code=None if code < 0 else code,
+            message=message,
         )
 
 class ClosedError(Error):
@@ -140,9 +191,21 @@ class LimitError(Error):
     status = Status.LIMIT
 
 class StreamError(Error):
-    """One stream failed; the connection itself stays usable."""
+    """One stream failed; the connection itself stays usable.
+
+    ``id`` is the stream that failed and ``code`` the protocol error code to
+    reset it with, both required, as on the crate's ``Error::Stream``.
+    """
 
     status = Status.STREAM
+
+    id: int
+    code: int
+
+    def __init__(self, reason: str = "", *, id: Optional[int] = None, code: Optional[int] = None, message: Optional[str] = None) -> None:
+        if id is None or code is None:
+            raise builtins.TypeError("a StreamError names the stream that failed and the code to reset it with")
+        super().__init__(reason, id=id, code=code, message=message)
 
 class TimeoutError(Error, builtins.TimeoutError):
     """An operation ran past its deadline.
@@ -184,6 +247,11 @@ class InvalidError(Error):
 
 class RuntimeError(Error, builtins.RuntimeError):
     """The runtime could not be built, or the call was made without one.
+
+    The crate's ``Error`` has no such variant: this mirrors the C ABI's
+    ``SOYOKAZE_STATUS_RUNTIME``, which the boundary raises itself when the
+    runtime a call needs is missing or cannot be built, so a status coming
+    back across the boundary always has a class to be raised as.
 
     Also a builtin :class:`RuntimeError`, for the same reason as
     :class:`TimeoutError`.

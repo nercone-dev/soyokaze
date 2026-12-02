@@ -1,4 +1,4 @@
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tokio::io::AsyncWriteExt;
 
 use soyokaze::codecs::compression::Compression;
@@ -32,7 +32,7 @@ fn split(encoded: &[u8]) -> (FrameHeader, &[u8]) {
 fn reencode(frame: &Frame) -> Option<Frame> {
     let encoded = frame.encode();
     let (header, payload) = split(&encoded);
-    Frame::decode(header, payload).ok()
+    Frame::decode(header, Bytes::copy_from_slice(payload)).ok()
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn every_frame_round_trips() {
     let frames = [
         Frame::Data { stream_id: StreamID(1), end_stream: true, data: b"hello".to_vec().into() },
         Frame::Data { stream_id: StreamID(1), end_stream: false, data: Vec::new().into() },
-        Frame::Headers { stream_id: StreamID(3), end_stream: false, end_headers: true, block: vec![0x82].into() },
+        Frame::Headers { stream_id: StreamID(3), end_stream: false, end_headers: true, dependency: None, block: vec![0x82].into() },
         Frame::Priority { stream_id: StreamID(5), dependency: StreamID(3), exclusive: true, weight: 16 },
         Frame::RstStream { stream_id: StreamID(7), error_code: h2::Code::CANCEL },
         Frame::Settings { ack: false, params: vec![(h2::Settings::MAX_FRAME_SIZE, 16_384)] },
@@ -109,7 +109,7 @@ fn padding_is_stripped_from_the_payload() {
     let header = FrameHeader { length: payload.len() as u32, kind: FrameType::Data, flags: h2::Flag::PADDED, stream_id: StreamID(1) };
 
     assert_eq!(
-        Frame::decode(header, &payload).ok(),
+        Frame::decode(header, Bytes::copy_from_slice(&payload)).ok(),
         Some(Frame::Data { stream_id: StreamID(1), end_stream: false, data: b"abc".to_vec().into() }),
     );
 }
@@ -119,10 +119,10 @@ fn refuses_padding_longer_than_the_payload() {
     let payload = [0xff, b'a'];
     let header = FrameHeader { length: payload.len() as u32, kind: FrameType::Data, flags: h2::Flag::PADDED, stream_id: StreamID(1) };
 
-    assert!(Frame::decode(header, &payload).is_err());
+    assert!(Frame::decode(header, Bytes::copy_from_slice(&payload)).is_err());
 
     let empty = FrameHeader { length: 0, kind: FrameType::Data, flags: h2::Flag::PADDED, stream_id: StreamID(1) };
-    assert!(Frame::decode(empty, &[]).is_err(), "a padded frame must carry at least the padding length");
+    assert!(Frame::decode(empty, Bytes::copy_from_slice(&[])).is_err(), "a padded frame must carry at least the padding length");
 }
 
 #[test]
@@ -131,24 +131,24 @@ fn a_priority_prefix_is_stripped_from_a_header_block() {
     let header = FrameHeader { length: payload.len() as u32, kind: FrameType::Headers, flags: h2::Flag::PRIORITY, stream_id: StreamID(1) };
 
     assert_eq!(
-        Frame::decode(header, &payload).ok(),
-        Some(Frame::Headers { stream_id: StreamID(1), end_stream: false, end_headers: false, block: vec![0x82].into() }),
+        Frame::decode(header, Bytes::copy_from_slice(&payload)).ok(),
+        Some(Frame::Headers { stream_id: StreamID(1), end_stream: false, end_headers: false, dependency: Some(StreamID(3)), block: vec![0x82].into() }),
     );
 }
 
 #[test]
 fn refuses_a_frame_whose_length_does_not_match_its_payload() {
     let header = FrameHeader { length: 9, kind: FrameType::Data, flags: 0, stream_id: StreamID(1) };
-    assert!(Frame::decode(header, b"short").is_err());
+    assert!(Frame::decode(header, Bytes::copy_from_slice(b"short")).is_err());
 }
 
 #[test]
 fn refuses_a_frame_on_the_wrong_stream() {
     let on_connection = FrameHeader { length: 0, kind: FrameType::Data, flags: 0, stream_id: StreamID(0) };
-    assert!(Frame::decode(on_connection, &[]).is_err());
+    assert!(Frame::decode(on_connection, Bytes::copy_from_slice(&[])).is_err());
 
     let on_stream = FrameHeader { length: 0, kind: FrameType::Settings, flags: 0, stream_id: StreamID(1) };
-    assert!(Frame::decode(on_stream, &[]).is_err());
+    assert!(Frame::decode(on_stream, Bytes::copy_from_slice(&[])).is_err());
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn refuses_frames_of_the_wrong_fixed_size() {
         for wrong in [length - 1, length + 1] {
             let payload = vec![1u8; wrong];
             let header = FrameHeader { length: wrong as u32, kind, flags: 0, stream_id };
-            assert!(Frame::decode(header, &payload).is_err(), "{kind:?} accepted {wrong} octets");
+            assert!(Frame::decode(header, Bytes::copy_from_slice(&payload)).is_err(), "{kind:?} accepted {wrong} octets");
         }
     }
 }
@@ -168,25 +168,25 @@ fn refuses_frames_of_the_wrong_fixed_size() {
 fn refuses_a_settings_frame_that_is_not_a_run_of_pairs() {
     let payload = [0u8; 7];
     let header = FrameHeader { length: 7, kind: FrameType::Settings, flags: 0, stream_id: StreamID(0) };
-    assert!(Frame::decode(header, &payload).is_err());
+    assert!(Frame::decode(header, Bytes::copy_from_slice(&payload)).is_err());
 
     let acked = FrameHeader { length: 6, kind: FrameType::Settings, flags: h2::Flag::ACK, stream_id: StreamID(0) };
-    assert!(Frame::decode(acked, &[0u8; 6]).is_err());
+    assert!(Frame::decode(acked, Bytes::copy_from_slice(&[0u8; 6])).is_err());
 }
 
 #[test]
 fn refuses_a_zero_window_update() {
     let header = FrameHeader { length: 4, kind: FrameType::WindowUpdate, flags: 0, stream_id: StreamID(1) };
-    assert!(Frame::decode(header, &[0, 0, 0, 0]).is_err());
+    assert!(Frame::decode(header, Bytes::copy_from_slice(&[0, 0, 0, 0])).is_err());
 }
 
 #[test]
 fn refuses_a_goaway_or_push_promise_that_is_too_short() {
     let goaway = FrameHeader { length: 7, kind: FrameType::GoAway, flags: 0, stream_id: StreamID(0) };
-    assert!(Frame::decode(goaway, &[0u8; 7]).is_err());
+    assert!(Frame::decode(goaway, Bytes::copy_from_slice(&[0u8; 7])).is_err());
 
     let promise = FrameHeader { length: 3, kind: FrameType::PushPromise, flags: 0, stream_id: StreamID(1) };
-    assert!(Frame::decode(promise, &[0u8; 3]).is_err());
+    assert!(Frame::decode(promise, Bytes::copy_from_slice(&[0u8; 3])).is_err());
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn decoding_arbitrary_payloads_never_panics() {
                 for stream_id in [StreamID(0), StreamID(1)] {
                     let payload = vec![0xffu8; length];
                     let header = FrameHeader { length: length as u32, kind, flags, stream_id };
-                    let _ = Frame::decode(header, &payload);
+                    let _ = Frame::decode(header, Bytes::copy_from_slice(&payload));
                 }
             }
         }
@@ -490,7 +490,7 @@ async fn refuses_a_preface_that_is_not_the_preface() {
 async fn refuses_a_stream_the_peer_may_not_open() {
     let (mut raw, mut server) = facing(Role::Origin, limits(), Vec::new()).await;
 
-    let block = Frame::Headers { stream_id: StreamID(2), end_stream: true, end_headers: true, block: vec![0x82, 0x86, 0x84].into() };
+    let block = Frame::Headers { stream_id: StreamID(2), end_stream: true, end_headers: true, dependency: None, block: vec![0x82, 0x86, 0x84].into() };
     raw.send(&[block]).await;
 
     assert!(matches!(server.receive().await, Err(Error::Protocol(_))));
@@ -504,6 +504,7 @@ async fn refuses_a_stream_identifier_that_goes_backwards() {
         stream_id,
         end_stream: true,
         end_headers: true,
+        dependency: None,
         // :method GET, :scheme http, :path /, and a literal :authority
         // (RFC 7541 §6.2.2, name index 1), which RFC 9113 §8.3.1 requires.
         block: [&[0x82, 0x86, 0x84, 0x01, 0x0c][..], b"example.test"].concat().into(),
@@ -524,6 +525,49 @@ async fn refuses_a_continuation_that_starts_a_block() {
     raw.send(&[stray]).await;
 
     assert!(matches!(server.receive().await, Err(Error::Protocol(_))));
+}
+
+/// RFC 9113 §6.10 puts no bound on how many CONTINUATION frames a field
+/// block may span, and §4.2 lets each carry any length up to the frame size,
+/// one octet included. A block cut into many one-octet frames — more frames
+/// than the block has fields — is still one well-formed request.
+#[tokio::test]
+async fn a_field_block_in_many_small_continuation_frames_is_reassembled() {
+    let limits = Limits { max_header_count: 8, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, limits, Vec::new()).await;
+
+    let pad = "p".repeat(600);
+    let block = raw.block(&[GET[0], GET[1], GET[2], ("x-pad", &pad)]);
+    assert!(block.len() > 200, "the block is too short to need many frames");
+
+    let mut frames = vec![Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: false, dependency: None, block: block.slice(..1) }];
+    for index in 1..block.len() {
+        frames.push(Frame::Continuation { stream_id: StreamID(1), end_headers: index + 1 == block.len(), block: block.slice(index..index + 1) });
+    }
+    raw.send(&frames).await;
+
+    let (delivered, error) = settle(&server).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].headers.get("x-pad"), Some(pad.as_str()));
+}
+
+/// A CONTINUATION frame may be empty, so the octet ceiling alone does not
+/// end a block that never ends (the CONTINUATION flood, CVE-2024-27316):
+/// such a block is cut off rather than gathered for as long as it is sent.
+#[tokio::test]
+async fn a_flood_of_empty_continuation_frames_is_refused() {
+    let limits = Limits { max_headers_size: 16 * 1024, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, limits, Vec::new()).await;
+
+    let block = raw.block(&GET);
+    let mut frames = vec![Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: false, dependency: None, block }];
+    frames.extend((0..20_000).map(|_| Frame::Continuation { stream_id: StreamID(1), end_headers: false, block: bytes::Bytes::new() }));
+    raw.send(&frames).await;
+
+    let (delivered, error) = settle(&server).await;
+    assert!(delivered.is_empty());
+    assert!(matches!(error, Some(Error::Limit(_))), "an endless field block was gathered: {error:?}");
 }
 
 #[tokio::test]
@@ -617,7 +661,7 @@ async fn a_field_block_and_its_data_leave_in_one_write() {
     let mut opening = BytesMut::new();
     opening.extend_from_slice(h2::PREFACE);
     Frame::Settings { ack: false, params: Vec::new() }.encode_into(&mut opening);
-    Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, block: block.into() }.encode_into(&mut opening);
+    Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block: block.into() }.encode_into(&mut opening);
     client_pipe.write_all(&opening).await.expect("the request did not send");
 
     let transport = Counting { inner: server_pipe, writes: writes.clone() };
@@ -669,7 +713,7 @@ async fn a_response_to_a_stream_the_peer_reset_does_not_resurrect_it() {
     let rounds = 8u64;
     for round in 0..rounds {
         let stream_id = StreamID(round * 2 + 1);
-        Frame::Headers { stream_id, end_stream: true, end_headers: true, block: block.clone().into() }.encode_into(&mut opening);
+        Frame::Headers { stream_id, end_stream: true, end_headers: true, dependency: None, block: block.clone().into() }.encode_into(&mut opening);
     }
     client_pipe.write_all(&opening).await.expect("the requests did not send");
 
@@ -1145,7 +1189,7 @@ async fn h2_answered(method: &str, status_code: u16, attach: impl FnOnce(&mut Me
     let mut opening = BytesMut::new();
     opening.extend_from_slice(h2::PREFACE);
     Frame::Settings { ack: false, params: Vec::new() }.encode_into(&mut opening);
-    Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, block: block.into() }.encode_into(&mut opening);
+    Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block: block.into() }.encode_into(&mut opening);
     client_pipe.write_all(&opening).await.expect("the request did not send");
 
     let request = server.receive().await.expect("the request did not arrive");
@@ -1211,7 +1255,7 @@ async fn nothing_may_come_between_a_field_block_and_its_continuation() {
     let mut opening = BytesMut::new();
     opening.extend_from_slice(h2::PREFACE);
     Frame::Settings { ack: false, params: Vec::new() }.encode_into(&mut opening);
-    Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: false, block: bytes::Bytes::copy_from_slice(first) }
+    Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: false, dependency: None, block: bytes::Bytes::copy_from_slice(first) }
         .encode_into(&mut opening);
 
     // A frame of a type this end does not know, slipped in mid-block.
@@ -1258,9 +1302,9 @@ async fn a_trailer_section_may_not_frame_or_route_the_message() {
         let mut opening = BytesMut::new();
         opening.extend_from_slice(h2::PREFACE);
         Frame::Settings { ack: false, params: Vec::new() }.encode_into(&mut opening);
-        Frame::Headers { stream_id: StreamID(1), end_stream: false, end_headers: true, block: head.into() }.encode_into(&mut opening);
+        Frame::Headers { stream_id: StreamID(1), end_stream: false, end_headers: true, dependency: None, block: head.into() }.encode_into(&mut opening);
         Frame::Data { stream_id: StreamID(1), end_stream: false, data: bytes::Bytes::from_static(b"x") }.encode_into(&mut opening);
-        Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, block: trailers.into() }.encode_into(&mut opening);
+        Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block: trailers.into() }.encode_into(&mut opening);
         client_pipe.write_all(&opening).await.expect("the probe did not send");
 
         let (delivered, error) = settle(&server).await;
@@ -1444,17 +1488,69 @@ async fn a_priority_frame_that_depends_on_its_own_stream_is_refused() {
     assert_eq!(goaway_of(&frames).map(|(_, code)| code), Some(h2::Code::PROTOCOL_ERROR), "{frames:?}");
 }
 
-/// The dependency is read off the raw frame, padding included.
+/// RFC 9113 §6.2: with PADDED and PRIORITY both set, the payload is the Pad
+/// Length, then the Exclusive bit and 31-bit Stream Dependency, the Weight,
+/// the field block, and the padding.
 #[test]
 fn the_dependency_of_a_headers_frame_is_read_past_its_padding() {
-    let mut padded = FrameHeader { length: 8, kind: FrameType::Headers, flags: h2::Flag::PRIORITY | h2::Flag::PADDED, stream_id: StreamID(3) }.encode().to_vec();
-    padded.extend_from_slice(&[0x01, 0x80, 0x00, 0x00, 0x03, 0x0f, 0x82, 0x00]);
-    assert_eq!(Frame::dependency(&padded), Some(StreamID(3)), "the exclusive bit is not part of the stream");
+    let payload = [0x01, 0x80, 0x00, 0x00, 0x03, 0x0f, 0x82, 0x00];
+    let header = FrameHeader { length: 8, kind: FrameType::Headers, flags: h2::Flag::PRIORITY | h2::Flag::PADDED, stream_id: StreamID(3) };
 
-    let mut plain = FrameHeader { length: 1, kind: FrameType::Headers, flags: 0, stream_id: StreamID(3) }.encode().to_vec();
-    plain.push(0x82);
-    assert_eq!(Frame::dependency(&plain), None);
-    assert_eq!(Frame::dependency(&padded[..10]), None, "an incomplete frame names nothing");
+    assert_eq!(
+        Frame::decode(header, Bytes::copy_from_slice(&payload)).ok(),
+        Some(Frame::Headers { stream_id: StreamID(3), end_stream: false, end_headers: false, dependency: Some(StreamID(3)), block: vec![0x82].into() }),
+        "the exclusive bit is not part of the stream identifier",
+    );
+
+    let plain = FrameHeader { length: 1, kind: FrameType::Headers, flags: 0, stream_id: StreamID(3) };
+    assert!(matches!(Frame::decode(plain, Bytes::from_static(&[0x82])), Ok(Frame::Headers { dependency: None, .. })));
+}
+
+/// RFC 9113 §6.2: a HEADERS frame with PRIORITY set carries five octets of
+/// priority before its block; one too short to hold them is malformed.
+#[test]
+fn a_headers_frame_too_short_for_its_priority_is_refused() {
+    for length in 0..5usize {
+        let header = FrameHeader { length: length as u32, kind: FrameType::Headers, flags: h2::Flag::PRIORITY, stream_id: StreamID(1) };
+        assert!(Frame::decode(header, Bytes::from(vec![0u8; length])).is_err(), "{length} octets were taken for a priority");
+    }
+}
+
+/// A dependency written out is read back, with the PRIORITY flag set and the
+/// five priority octets in front of the block (RFC 9113 §6.2).
+#[test]
+fn a_headers_frame_with_a_dependency_round_trips() {
+    let frame = Frame::Headers { stream_id: StreamID(5), end_stream: true, end_headers: true, dependency: Some(StreamID(3)), block: vec![0x82].into() };
+    let encoded = frame.encode();
+
+    assert_ne!(encoded[4] & h2::Flag::PRIORITY, 0, "the PRIORITY flag is not set");
+    assert_eq!(&encoded[h2::FrameHeader::SIZE..], &[0x00, 0x00, 0x00, 0x03, 15, 0x82], "a non-exclusive dependency with the default weight of 16");
+    assert_eq!(reencode(&frame).as_ref(), Some(&frame));
+}
+
+/// RFC 9113 §5.3.1 when the self-dependency is announced by a HEADERS frame
+/// that is padded and continued, so the dependency must be read where §6.2
+/// puts it rather than at a fixed offset.
+#[tokio::test]
+async fn padded_headers_that_depend_on_their_own_stream_are_reset() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+
+    let block = raw.block(&[GET[0], GET[1], GET[2]]);
+    let (first, rest) = block.split_at(1);
+    let mut payload = vec![0x02, 0x00, 0x00, 0x00, 0x01, 0x0f];
+    payload.extend_from_slice(first);
+    payload.extend_from_slice(&[0, 0]);
+    let mut octets = FrameHeader { length: payload.len() as u32, kind: FrameType::Headers, flags: h2::Flag::END_STREAM | h2::Flag::PADDED | h2::Flag::PRIORITY, stream_id: StreamID(1) }.encode().to_vec();
+    octets.extend_from_slice(&payload);
+    let mut continuation = BytesMut::new();
+    Frame::Continuation { stream_id: StreamID(1), end_headers: true, block: Bytes::copy_from_slice(rest) }.encode_into(&mut continuation);
+    octets.extend_from_slice(&continuation);
+    raw.send_octets(&octets).await;
+
+    let (delivered, error) = settle(&server).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(delivered.is_empty(), "a stream that depends on itself was served");
+    assert!(reset_with(&raw.frames().await, 1, h2::Code::PROTOCOL_ERROR));
 }
 
 /// RFC 9113 §3.4: a preface that is not the preface is a connection error of
@@ -1570,14 +1666,14 @@ impl Raw {
     }
 
     fn headers(&mut self, stream_id: u64, fields: &[(&str, &str)], end_stream: bool) -> Frame {
-        Frame::Headers { stream_id: StreamID(stream_id), end_stream, end_headers: true, block: self.block(fields) }
+        Frame::Headers { stream_id: StreamID(stream_id), end_stream, end_headers: true, dependency: None, block: self.block(fields) }
     }
 
     /// Takes every whole frame the inbox holds; frames of unknown type are
     /// stepped over, as RFC 9113 §4.1 has a receiver do.
     fn take(&mut self) -> Vec<Frame> {
         let mut frames = Vec::new();
-        while let Ok(Some((frame, _))) = Frame::take_measured(self.inbox.as_bytes_mut(), Settings::MAXIMUM_FRAME_SIZE) {
+        while let Ok(Some((frame, _))) = Frame::take(self.inbox.as_bytes_mut(), Settings::MAXIMUM_FRAME_SIZE) {
             if let Ok(frame) = frame {
                 frames.push(frame);
             }
@@ -1738,6 +1834,26 @@ async fn a_body_that_does_not_add_up_to_its_content_length_is_refused() {
     }
 }
 
+/// A section with more fields than this end takes has already been decoded,
+/// so the HPACK tables are in step and only its own stream is refused; a
+/// second request on the same connection is still delivered.
+#[tokio::test]
+async fn a_section_past_the_field_count_resets_only_its_own_stream() {
+    let narrow = Limits { max_header_count: 8, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
+
+    let mut fields = GET.to_vec();
+    fields.extend(std::iter::repeat_n(("x-many", "a"), 16));
+    let refused = raw.headers(1, &fields, true);
+    let accepted = raw.headers(3, &GET, true);
+    raw.send(&[refused, accepted]).await;
+
+    let (delivered, error) = settle(&server).await;
+    assert!(error.is_none(), "too many fields on one stream failed the connection with {error:?}");
+    assert!(reset_with(&raw.frames().await, 1, h2::Code::CANCEL), "the stream with too many fields was not reset");
+    assert_eq!(delivered.iter().map(|message| message.stream_id).collect::<Vec<_>>(), [Some(StreamID(3))]);
+}
+
 #[tokio::test]
 async fn a_body_that_adds_up_to_its_content_length_is_delivered() {
     for lengths in [&["3"][..], &["3", "3"][..]] {
@@ -1773,6 +1889,21 @@ async fn a_response_to_head_may_declare_a_length_it_does_not_carry() {
     assert!(error.is_none(), "{error:?}");
     assert_eq!(delivered.len(), 1, "a HEAD response declaring a length was refused");
     assert_eq!(delivered[0].status_code, Some(200));
+}
+
+/// RFC 9113 §5.1.2: "Endpoints MUST NOT exceed the limit set by their peer",
+/// zero included, so a peer that allows no streams gets no request.
+#[tokio::test]
+async fn a_peer_that_allows_no_streams_is_sent_none() {
+    let (mut raw, client) = facing(Role::UserAgent, limits(), vec![(h2::Settings::MAX_CONCURRENT_STREAMS, 0)]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let mut request = Message::request(Method::GET, "/", Version::V2_0);
+    request.headers = Headers::new();
+    let sent = client.send_message(request).await;
+
+    assert!(matches!(sent, Err(Error::Limit(_))), "a stream was opened past a ceiling of zero: {sent:?}");
+    assert!(!raw.frames().await.iter().any(|frame| matches!(frame, Frame::Headers { .. })), "a request went out");
 }
 
 #[tokio::test]
@@ -2162,7 +2293,7 @@ async fn an_overflowed_connection_window_is_reported_as_a_flow_control_error() {
 async fn an_undecodable_field_block_is_reported_as_a_compression_error() {
     let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
 
-    raw.send(&[Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, block: vec![0x80].into() }]).await;
+    raw.send(&[Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block: vec![0x80].into() }]).await;
 
     let (_, error) = settle(&server).await;
     assert!(error.is_some());
@@ -2582,7 +2713,7 @@ async fn a_never_indexed_field_keeps_its_mark_through_a_message() {
     fields.push(HeaderField::new("x-secret", "v").with_never_indexed(true));
     fields.push(HeaderField::new("x-plain", "w"));
     let block = raw.encoder.encode(&fields);
-    raw.send(&[Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, block: block.into() }]).await;
+    raw.send(&[Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block: block.into() }]).await;
 
     let (delivered, error) = settle(&server).await;
     assert!(error.is_none(), "{error:?}");
@@ -2681,7 +2812,7 @@ async fn a_server_goaway_leaves_out_a_request_it_never_handed_over() {
     // Stream 3 opens with a field section still to come, so its request is
     // never handed over.
     let block = raw.block(&GET);
-    raw.send(&[Frame::Headers { stream_id: StreamID(3), end_stream: true, end_headers: false, block }]).await;
+    raw.send(&[Frame::Headers { stream_id: StreamID(3), end_stream: true, end_headers: false, dependency: None, block }]).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     server.close().await;

@@ -126,11 +126,16 @@ class Frame:
     above the framing layer sees it.
     """
 
-    def __init__(self, opcode: int, payload: Union[str, bytes] = b"", fin: bool = True, mask: Optional[bytes] = None) -> None:
+    def __init__(self, opcode: int, payload: Union[str, bytes]) -> None:
+        """A whole, unmasked frame: the crate's ``Frame::new(opcode, payload)``.
+
+        ``fin`` is ``True`` and ``mask`` ``None``; set either afterwards, as
+        the crate's fields are set.
+        """
         self.opcode: Opcode = Opcode(opcode)
         self.payload: Union[str, bytes] = payload
-        self.fin: bool = fin
-        self.mask: Optional[bytes] = mask
+        self.fin: bool = True
+        self.mask: Optional[bytes] = None
 
     @classmethod
     def random(cls, count: int) -> bytes:
@@ -161,18 +166,26 @@ class Frame:
         return bytes(buffer)
 
     @classmethod
-    def decode(cls, data: Union[str, bytes]) -> Optional[Tuple[int, "Frame"]]:
-        """Reads one frame, or ``None`` when more octets are needed.
+    def take(cls, buffer: bytearray) -> Optional["Frame"]:
+        """Takes one whole frame off the front of ``buffer``, unmasking its payload.
 
-        Returns ``(read, frame)``.
+        Returns ``None``, leaving ``buffer`` as it is, when more octets are
+        needed; raises :class:`ProtocolError <soyokaze.errors.ProtocolError>`
+        for a malformed frame, as :meth:`FrameHead.decode` does. The crate's
+        ``Frame::take(&mut BytesMut)``, with a :class:`bytearray` for the
+        buffer.
         """
-        data = ffi.Library.encoded(data)
+        data = bytes(buffer)
         head, payload, read, error = ffi.WebSocketFrameHead(), ffi.Buffer(), ctypes.c_size_t(), Error.out()
         status = library.soyokaze_websocket_frame_decode(data, len(data), ctypes.byref(head), ctypes.byref(payload), ctypes.byref(read), ctypes.byref(error))
         if Status(status) == Status.CLOSED:
             return None
         Error.raise_for(status, error)
-        return read.value, cls(head.opcode, payload.take(), head.fin, bytes(head.mask) if head.masked else None)
+        frame = cls(head.opcode, payload.take())
+        frame.fin = head.fin
+        frame.mask = bytes(head.mask) if head.masked else None
+        del buffer[:read.value]
+        return frame
 
     def encode(self) -> bytes:
         """The frame as it sits on the wire."""
@@ -246,7 +259,7 @@ class WebSocketConnection:
         # still owes the peer goes out here, and a socket already shut down
         # makes this a no-op.
         if self.native:
-            await self.close()
+            await self.close(CloseCode.NORMAL, "")
         return False
 
     @property
@@ -309,7 +322,9 @@ class WebSocketConnection:
             out = ffi.Buffer()
             error = Error.out()
             Error.raise_for(library.soyokaze_websocket_receive(socket, ctypes.byref(fin), ctypes.byref(opcode), ctypes.byref(out), ctypes.byref(error)), error)
-            return Frame(Opcode(opcode.value), out.take(), fin.value)
+            frame = Frame(Opcode(opcode.value), out.take())
+            frame.fin = fin.value
+            return frame
 
         return await self.offload(receive, self.receiving, library.soyokaze_websocket_interrupt_receive)
 
@@ -384,7 +399,7 @@ class WebSocketConnection:
         """The limits this connection is running under."""
         return self.settled_limits
 
-    async def close(self, code: CloseCode = CloseCode.NORMAL, reason: str = "") -> None:
+    async def close(self, code: CloseCode, reason: str) -> None:
         """Closes the connection, running the closing handshake.
 
         The close frame goes out after the sends queued before it. A receive
@@ -464,22 +479,22 @@ class Upgrade:
         return nonce.decode()
 
     @classmethod
-    def request(cls, host: Union[str, bytes], target: Union[str, bytes], key: Union[str, bytes], version: Version = Version.V1_1) -> Message:
-        """The upgrade request that opens a WebSocket."""
+    def request(cls, host: Union[str, bytes], target: Union[str, bytes], key: Union[str, bytes], version: Version) -> Message:
+        """The upgrade request that opens a WebSocket, framed as ``version``."""
         host, target, key = ffi.Library.encoded(host), ffi.Library.encoded(target), ffi.Library.encoded(key)
         handle = library.soyokaze_websocket_upgrade_request(host, len(host), target, len(target), key, len(key), int(version))
         if not handle:
             raise InvalidError("the request was refused")
-        return Message(handle=handle)
+        return Message.adopt(handle)
 
     @classmethod
-    def response(cls, key: Union[str, bytes], version: Version = Version.V1_1) -> Message:
-        """The ``101 Switching Protocols`` that accepts an upgrade."""
+    def response(cls, key: Union[str, bytes], version: Version) -> Message:
+        """The ``101 Switching Protocols`` that accepts an upgrade, framed as ``version``."""
         key = ffi.Library.encoded(key)
         handle = library.soyokaze_websocket_upgrade_response(key, len(key), int(version))
         if not handle:
             raise InvalidError("the key was refused")
-        return Message(handle=handle)
+        return Message.adopt(handle)
 
     @classmethod
     def verify_request(cls, request: Message) -> str:
@@ -502,18 +517,18 @@ class Connect:
     """
 
     @classmethod
-    def request(cls, authority: Union[str, bytes], target: Union[str, bytes], version: Version = Version.V2_0) -> Message:
-        """The extended CONNECT request that opens a WebSocket."""
+    def request(cls, authority: Union[str, bytes], target: Union[str, bytes], version: Version) -> Message:
+        """The extended CONNECT request that opens a WebSocket, over HTTP/2 or HTTP/3."""
         authority, target = ffi.Library.encoded(authority), ffi.Library.encoded(target)
         handle = library.soyokaze_websocket_connect_request(authority, len(authority), target, len(target), int(version))
         if not handle:
             raise InvalidError("the request was refused")
-        return Message(handle=handle)
+        return Message.adopt(handle)
 
     @classmethod
-    def response(cls, version: Version = Version.V2_0) -> Message:
-        """The ``200 OK`` that accepts an extended CONNECT."""
-        return Message(handle=library.soyokaze_websocket_connect_response(int(version)))
+    def response(cls, version: Version) -> Message:
+        """The ``200 OK`` that accepts an extended CONNECT, over HTTP/2 or HTTP/3."""
+        return Message.adopt(library.soyokaze_websocket_connect_response(int(version)))
 
     @classmethod
     def verify_request(cls, request: Message) -> None:
@@ -546,55 +561,67 @@ class Handshake:
         Error.raise_for(library.soyokaze_websocket_verify(request.handle, ctypes.byref(error)), error)
 
     @classmethod
-    def refusal(cls, request: Message, version: Optional[Version] = None) -> Message:
-        """The response that turns a handshake away."""
-        version = request.version if version is None else version
-        return Message(handle=library.soyokaze_websocket_refusal(request.handle, int(version)))
+    def refusal(cls, request: Message, version: Version) -> Message:
+        """The ``426 Upgrade Required`` that turns a handshake away, framed as ``version``."""
+        return Message.adopt(library.soyokaze_websocket_refusal(request.handle, int(version)))
 
     @classmethod
-    def origin_allowed(cls, request: Union[Headers, Request, Message], allowed: Sequence[str], absent: bool = True) -> bool:
+    def origin_allowed(cls, headers: Union[Headers, Request, Message], allowed: Sequence[str], absent: bool) -> bool:
         """Whether a handshake's ``Origin`` is one of ``allowed``, compared ignoring ASCII case.
 
-        ``request`` is the handshake's field section, as the crate's
+        ``headers`` is the handshake's field section, as the crate's
         ``origin_allowed(&request.headers, ...)`` takes it, or for
         convenience the handshake itself: a :class:`Request <soyokaze.types.Request>` —
         inside :meth:`Handler.accept_websocket <api.server.Handler.accept_websocket>`,
         which is where this check belongs — or a low-level :class:`Message`.
         ``absent`` decides a handshake that carries no ``Origin``, which a
         browser always sends (RFC 6455 §4.1), so one without comes from some
-        other client; one that carries more than one is refused (RFC 6455
-        §4.2.2, §10.2).
+        other client; it has no default, as in the crate. One that carries
+        more than one ``Origin`` is refused (RFC 6454 §7.3).
         """
-        if isinstance(request, Message):
-            message = request
+        if isinstance(headers, Message):
+            message = headers
         else:
-            headers = request if isinstance(request, Headers) else request.headers
-            message = Message.from_request(Request(Method.GET, "/", headers=headers))
+            fields = headers if isinstance(headers, Headers) else headers.headers
+            message = Message.from_request(Request(Method.GET, "/", headers=fields))
         encoded = [ffi.Library.encoded(origin) for origin in allowed]
         slices = [ffi.Slice.of(origin) for origin in encoded]
         array = (ffi.Slice * len(slices))(*slices)
         return library.soyokaze_websocket_origin_allowed(message.handle, array, len(slices), absent)
 
     @classmethod
-    def same_origin(cls, request: Union[Request, Message]) -> bool:
+    def same_origin(cls, headers: Headers, secure: bool) -> bool:
         """Whether a handshake's ``Origin`` names the host it was sent to.
 
+        ``headers`` is the handshake's field section and ``secure`` whether
+        it arrived over TLS — ``request.headers`` and
+        ``request.security.secure`` inside :meth:`Handler.accept_websocket
+        <api.server.Handler.accept_websocket>` — as the crate's
+        ``same_origin(&request.headers, request.security.secure)`` takes them.
+
         The origin's host and port are compared with the request's ``Host``
-        (or ``:authority``), ignoring ASCII case and a port that is the
-        scheme's default; a request that arrived over TLS must also come from
-        an ``https`` page. An absent, repeated or ``null`` ``Origin`` is never
-        the same origin. This is the check a server applies by default; a
+        (which also carries a received ``:authority``), ignoring ASCII case
+        and a port that is the scheme's default; when ``secure``, the origin
+        must also be an ``https`` page. An absent, repeated or ``null``
+        ``Origin``, or a request without exactly one ``Host``, is never the
+        same origin. This is the check a server applies by default; a
         :class:`Handler <api.server.Handler>` that sets
         ``websocket_any_origin`` calls it itself to keep same-origin pages.
         """
-        message = request if isinstance(request, Message) else Message.from_request(request)
+        # The C call reads both from a message, so one is built to carry them.
+        message = Message.request(Method.GET, "/", Version.V1_1)
+        for name, value in headers:
+            message.append_header(name, value)
+        message.secure = secure
         return library.soyokaze_websocket_same_origin(message.handle)
 
     @classmethod
-    def forbidden(cls, request: Message, version: Optional[Version] = None) -> Message:
-        """The ``403 Forbidden`` that turns away a handshake from an origin that is not allowed."""
-        version = request.version if version is None else version
-        return Message(handle=library.soyokaze_websocket_forbidden(request.handle, int(version)))
+    def forbidden(cls, request: Message, version: Version) -> Message:
+        """The ``403 Forbidden`` that turns away a handshake from an origin that is not allowed.
+
+        Framed as ``version``, which has no default, as in the crate.
+        """
+        return Message.adopt(library.soyokaze_websocket_forbidden(request.handle, int(version)))
 
     @classmethod
     def token_present(cls, headers: Headers, name: Union[str, bytes], token: Union[str, bytes]) -> bool:

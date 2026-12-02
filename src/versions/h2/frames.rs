@@ -1,8 +1,9 @@
 //! The HTTP/2 frame layer: RFC 9113 §4 and §6.
 //!
 //! Frames on and off the wire, and nothing else. There is no connection here,
-//! no transport and no state machine — [`Frame::parse`] takes octets out of a
-//! buffer and [`Frame::encode_into`] puts them back, so this module can be read,
+//! no transport and no state machine — [`Frame::parse`] and [`Frame::take`]
+//! take octets out of a buffer, [`Frame::decode`] reads one frame whose header
+//! is already known, and [`Frame::encode_into`] puts them back, so this module can be read,
 //! tested and used on its own the way [`hpack`] and [`qpack`] can.
 //!
 //! [`Settings`] is the parameter set the two ends exchange, kept here because a
@@ -201,7 +202,7 @@ impl FrameHeader {
     /// Encodes the header.
     pub fn encode(&self) -> [u8; FrameHeader::SIZE] {
         let length = self.length.to_be_bytes();
-        let stream_id = (self.stream_id.0 as u32 & Settings::MAXIMUM_WINDOW_SIZE).to_be_bytes();
+        let stream_id = (self.stream_id.0 as u32 & Frame::LOW_31_BITS).to_be_bytes();
 
         [
             length[1],
@@ -223,7 +224,7 @@ impl FrameHeader {
     /// has to be read past rather than fail the connection.
     pub fn decode(octets: &[u8; FrameHeader::SIZE]) -> (u32, Option<Self>) {
         let length = u32::from_be_bytes([0, octets[0], octets[1], octets[2]]);
-        let stream_id = u32::from_be_bytes([octets[5], octets[6], octets[7], octets[8]]) & Settings::MAXIMUM_WINDOW_SIZE;
+        let stream_id = u32::from_be_bytes([octets[5], octets[6], octets[7], octets[8]]) & Frame::LOW_31_BITS;
 
         let header = FrameType::from_code(octets[3]).map(|kind| Self {
             length,
@@ -236,9 +237,9 @@ impl FrameHeader {
     }
 }
 
-/// What [`Frame::take_measured`] takes off a buffer: the frame, or the type
-/// code of a frame of unknown type, and the payload length the frame occupied
-/// on the wire, padding included, which is what flow control counts.
+/// What [`Frame::take`] takes off a buffer: the frame, or the type code of a
+/// frame of unknown type, and the payload length the frame occupied on the
+/// wire, padding included, which is what flow control counts.
 pub type Measured = (Result<Frame, u8>, u32);
 
 /// One decoded HTTP/2 frame.
@@ -264,6 +265,15 @@ pub enum Frame {
         end_stream: bool,
         /// Whether the field section is complete.
         end_headers: bool,
+        /// The stream it is said to depend on, when the frame carries the
+        /// `PRIORITY` flag.
+        ///
+        /// Kept because RFC 9113 §5.3.1 makes a stream that depends on itself
+        /// a stream error. The exclusive bit and the weight are not kept:
+        /// nothing here schedules by them, and §5.3.2 deprecates the scheme.
+        /// A frame written with a dependency states it as non-exclusive with
+        /// the default weight of 16.
+        dependency: Option<StreamID>,
         /// The compressed field block, priority information already stripped.
         block: Bytes,
     },
@@ -336,6 +346,12 @@ pub enum Frame {
 }
 
 impl Frame {
+    /// The value of a field that is a reserved bit followed by 31 bits: a
+    /// stream identifier (RFC 9113 §4.1, §6.3, §6.6, §6.8) or a window size
+    /// increment (§6.9). A receiver ignores the reserved bit, and a sender
+    /// leaves it unset, so every such field is masked with this.
+    pub const LOW_31_BITS: u32 = 0x7fff_ffff;
+
     /// Reads a payload that must be exactly `N` octets.
     ///
     /// # Errors
@@ -382,8 +398,10 @@ impl Frame {
     pub fn flags(&self) -> u8 {
         match self {
             Self::Data { end_stream, .. } => u8::from(*end_stream) * Flag::END_STREAM,
-            Self::Headers { end_stream, end_headers, .. } => {
-                (u8::from(*end_stream) * Flag::END_STREAM) | (u8::from(*end_headers) * Flag::END_HEADERS)
+            Self::Headers { end_stream, end_headers, dependency, .. } => {
+                (u8::from(*end_stream) * Flag::END_STREAM)
+                    | (u8::from(*end_headers) * Flag::END_HEADERS)
+                    | (u8::from(dependency.is_some()) * Flag::PRIORITY)
             }
             Self::Settings { ack, .. } | Self::Ping { ack, .. } => u8::from(*ack) * Flag::ACK,
             Self::PushPromise { .. } => Flag::END_HEADERS,
@@ -397,7 +415,17 @@ impl Frame {
         match self {
             Self::Data { data, .. } => out.extend_from_slice(data),
 
-            Self::Headers { block, .. } | Self::Continuation { block, .. } => out.extend_from_slice(block),
+            Self::Headers { dependency, block, .. } => {
+                if let Some(dependency) = dependency {
+                    out.extend_from_slice(&(dependency.0 as u32 & Frame::LOW_31_BITS).to_be_bytes());
+                    // The field holds the weight less one, so 15 is the
+                    // default weight of 16 (RFC 7540 §5.3.5 and §6.2).
+                    out.extend_from_slice(&[15]);
+                }
+                out.extend_from_slice(block);
+            }
+
+            Self::Continuation { block, .. } => out.extend_from_slice(block),
 
             Self::Priority { dependency, exclusive, weight, .. } => {
                 out.extend_from_slice(&(dependency.0 as u32 | u32::from(*exclusive) << 31).to_be_bytes());
@@ -476,78 +504,44 @@ impl Frame {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Limit`] for a frame larger than `max_frame_size`, and
-    /// otherwise as [`Frame::assemble`].
+    /// As [`Frame::take`].
     pub fn parse(buffer: &mut BytesMut, max_frame_size: u32) -> Result<Option<Frame>, Error> {
         loop {
             match Self::take(buffer, max_frame_size)? {
-                Some(Ok(frame)) => return Ok(Some(frame)),
-                Some(Err(_)) => continue,
+                Some((Ok(frame), _)) => return Ok(Some(frame)),
+                Some((Err(_), _)) => continue,
                 None => return Ok(None),
             }
         }
     }
 
     /// [`Frame::parse`], reporting a frame of unknown type rather than reading
-    /// past it.
+    /// past it, and the payload length the frame occupied on the wire.
     ///
-    /// The octets are consumed either way — an unknown frame still has to be
-    /// stepped over — but its type code comes back, so a caller that may not
-    /// have one arrive can say so. That is what gathering a field block needs:
-    /// RFC 9113 §6.10 admits nothing between a HEADERS frame and the
+    /// The octets of an unknown frame are consumed either way — it still has
+    /// to be stepped over — but its type code comes back, so a caller that may
+    /// not have one arrive can say so. That is what gathering a field block
+    /// needs: RFC 9113 §6.10 admits nothing between a HEADERS frame and the
     /// CONTINUATION frames that finish it, and one skipped quietly is one that
     /// got between them unnoticed.
     ///
-    /// # Errors
-    ///
-    /// As [`Frame::parse`].
-    pub fn take(buffer: &mut BytesMut, max_frame_size: u32) -> Result<Option<Result<Frame, u8>>, Error> {
-        Ok(Self::take_measured(buffer, max_frame_size)?.map(|(frame, _)| frame))
-    }
-
-    /// The stream a whole HEADERS frame at the front of `octets` says it
-    /// depends on, when it carries the `PRIORITY` flag.
-    ///
-    /// [`Frame::Headers`] drops the priority fields, since nothing here
-    /// schedules by them; but RFC 9113 §5.3.1 still makes a stream that
-    /// depends on itself a stream error, so a receiver asks this of the raw
-    /// frame before taking it. `None` for any other frame, for one without
-    /// priority, and for one not yet whole or too short to carry the field
-    /// (which [`Frame::take`] then refuses on its own).
-    pub fn dependency(octets: &[u8]) -> Option<StreamID> {
-        let head = <[u8; FrameHeader::SIZE]>::try_from(octets.get(..FrameHeader::SIZE)?).ok()?;
-        let (length, header) = FrameHeader::decode(&head);
-        let header = header?;
-
-        if header.kind != FrameType::Headers || header.flags & Flag::PRIORITY == 0 {
-            return None;
-        }
-
-        let payload = octets.get(FrameHeader::SIZE..FrameHeader::SIZE + length as usize)?;
-        let skip = usize::from(header.flags & Flag::PADDED != 0);
-        let field: [u8; 4] = payload.get(skip..skip + 4)?.try_into().ok()?;
-
-        Some(StreamID((u32::from_be_bytes(field) & Settings::MAXIMUM_WINDOW_SIZE) as u64))
-    }
-
-    /// [`Frame::take`], also reporting the payload length the frame occupied
-    /// on the wire.
-    ///
-    /// That length is what a DATA frame is charged against flow control by:
+    /// The length is what a DATA frame is charged against flow control by:
     /// RFC 9113 §6.1 counts the entire payload, the Pad Length octet and the
     /// padding included, while [`Frame::Data`] carries only the data once
     /// padding is stripped. A receiver that charged the data alone would let a
     /// peer send unbounded padding outside every window.
     ///
+    /// The payload is referenced from the buffer rather than copied.
+    ///
     /// # Errors
     ///
-    /// As [`Frame::take`].
-    pub fn take_measured(buffer: &mut BytesMut, max_frame_size: u32) -> Result<Option<Measured>, Error> {
-        let Some(octets) = buffer.get(..FrameHeader::SIZE) else {
+    /// Returns [`Error::Limit`] for a frame larger than `max_frame_size`, and
+    /// otherwise as [`Frame::decode`].
+    pub fn take(buffer: &mut BytesMut, max_frame_size: u32) -> Result<Option<Measured>, Error> {
+        let Some(&octets) = buffer.first_chunk::<{ FrameHeader::SIZE }>() else {
             return Ok(None);
         };
 
-        let octets = <[u8; FrameHeader::SIZE]>::try_from(octets).unwrap_or([0; FrameHeader::SIZE]);
         let (length, header) = FrameHeader::decode(&octets);
 
         if length > max_frame_size {
@@ -559,38 +553,20 @@ impl Frame {
             return Ok(None);
         }
 
-        let mut frame = buffer.split_to(whole).freeze();
-        let payload = frame.split_off(FrameHeader::SIZE);
+        let payload = buffer.split_to(whole).freeze().split_off(FrameHeader::SIZE);
 
         match header {
-            Some(header) => Frame::decode_shared(header, &payload).map(|frame| Some((Ok(frame), length))),
+            Some(header) => Frame::decode(header, payload).map(|frame| Some((Ok(frame), length))),
             None => Ok(Some((Err(octets[3]), length))),
         }
     }
 
-    /// Decodes a frame, copying its payload.
+    /// Decodes a frame from its header and payload.
     ///
-    /// # Errors
-    ///
-    /// As [`Frame::assemble`].
-    pub fn decode(header: FrameHeader, payload: &[u8]) -> Result<Self, Error> {
-        Self::assemble(header, payload, None)
-    }
-
-    /// [`Frame::decode`] over a shared buffer, so a body is referenced rather
-    /// than copied.
-    ///
-    /// # Errors
-    ///
-    /// As [`Frame::assemble`].
-    pub fn decode_shared(header: FrameHeader, payload: &Bytes) -> Result<Self, Error> {
-        Self::assemble(header, payload.as_ref(), Some(payload))
-    }
-
-    /// Decodes a frame, referencing `shared` where one is given.
-    ///
-    /// Padding is stripped here, and a frame on the wrong kind of stream is
-    /// rejected before its payload is looked at.
+    /// The payload is taken rather than borrowed, so a body or field block is
+    /// a reference into it rather than a copy. Padding is stripped here, and a
+    /// frame on the wrong kind of stream is rejected before its payload is
+    /// looked at.
     ///
     /// # Errors
     ///
@@ -601,7 +577,7 @@ impl Frame {
     /// a fixed-size frame is the wrong size, when a SETTINGS acknowledgement
     /// carries a payload or its length is not a multiple of six, or when a
     /// `WINDOW_UPDATE` increment is zero.
-    pub fn assemble(header: FrameHeader, payload: &[u8], shared: Option<&Bytes>) -> Result<Self, Error> {
+    pub fn decode(header: FrameHeader, payload: Bytes) -> Result<Self, Error> {
         if payload.len() != header.length as usize {
             return Err(Error::Protocol("frame payload does not match its declared length".into()));
         }
@@ -611,20 +587,16 @@ impl Frame {
             return Err(Error::Protocol(format!("{:?} frame on stream {}", header.kind, header.stream_id.0)));
         }
 
-        let borrow = |slice: &[u8]| match shared {
-            Some(whole) => whole.slice_ref(slice),
-            None => Bytes::copy_from_slice(slice),
-        };
-
         let stream_id = header.stream_id;
         let payload = if header.flags & Flag::PADDED != 0 && matches!(header.kind, FrameType::Data | FrameType::Headers | FrameType::PushPromise)
         {
             let padding = *payload.first().ok_or_else(|| Error::Protocol("padded frame is empty".into()))? as usize;
-            payload
-                .get(1..payload.len().checked_sub(padding).ok_or_else(|| {
-                    Error::Protocol("padding is longer than the frame payload".into())
-                })?)
-                .ok_or_else(|| Error::Protocol("padding is longer than the frame payload".into()))?
+            let end = payload
+                .len()
+                .checked_sub(padding)
+                .filter(|end| *end >= 1)
+                .ok_or_else(|| Error::Protocol("padding is longer than the frame payload".into()))?;
+            payload.slice(1..end)
         } else {
             payload
         };
@@ -633,38 +605,43 @@ impl Frame {
             FrameType::Data => Ok(Self::Data {
                 stream_id,
                 end_stream: header.flags & Flag::END_STREAM != 0,
-                data: borrow(payload),
+                data: payload,
             }),
 
             FrameType::Headers => {
-                let block = if header.flags & Flag::PRIORITY != 0 {
-                    payload.get(5..).ok_or_else(|| Error::Protocol("HEADERS is too short for its priority".into()))?
+                let (dependency, block) = if header.flags & Flag::PRIORITY != 0 {
+                    let Some(&[a, b, c, d, _weight]) = payload.first_chunk::<5>() else {
+                        return Err(Error::Protocol("HEADERS is too short for its priority".into()));
+                    };
+                    let dependency = u32::from_be_bytes([a, b, c, d]) & Frame::LOW_31_BITS;
+                    (Some(StreamID(dependency as u64)), payload.slice(5..))
                 } else {
-                    payload
+                    (None, payload)
                 };
 
                 Ok(Self::Headers {
                     stream_id,
                     end_stream: header.flags & Flag::END_STREAM != 0,
                     end_headers: header.flags & Flag::END_HEADERS != 0,
-                    block: borrow(block),
+                    dependency,
+                    block,
                 })
             }
 
             FrameType::Priority => {
-                let [a, b, c, d, weight] = Self::exact::<5>(payload, "PRIORITY")?;
+                let [a, b, c, d, weight] = Self::exact::<5>(&payload, "PRIORITY")?;
                 let dependency = u32::from_be_bytes([a, b, c, d]);
 
                 Ok(Self::Priority {
                     stream_id,
-                    dependency: StreamID((dependency & Settings::MAXIMUM_WINDOW_SIZE) as u64),
+                    dependency: StreamID((dependency & Frame::LOW_31_BITS) as u64),
                     exclusive: dependency & 0x8000_0000 != 0,
                     weight,
                 })
             }
 
             FrameType::RstStream => {
-                let error_code = u32::from_be_bytes(Self::exact::<4>(payload, "RST_STREAM")?);
+                let error_code = u32::from_be_bytes(Self::exact::<4>(&payload, "RST_STREAM")?);
                 Ok(Self::RstStream { stream_id, error_code })
             }
 
@@ -700,14 +677,14 @@ impl Frame {
                 let promised = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 Ok(Self::PushPromise {
                     stream_id,
-                    promised_stream_id: StreamID((promised & Settings::MAXIMUM_WINDOW_SIZE) as u64),
-                    block: borrow(&payload[4..]),
+                    promised_stream_id: StreamID((promised & Frame::LOW_31_BITS) as u64),
+                    block: payload.slice(4..),
                 })
             }
 
             FrameType::Ping => Ok(Self::Ping {
                 ack: header.flags & Flag::ACK != 0,
-                payload: Self::exact::<8>(payload, "PING")?,
+                payload: Self::exact::<8>(&payload, "PING")?,
             }),
 
             FrameType::GoAway => {
@@ -717,14 +694,14 @@ impl Frame {
 
                 let last = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 Ok(Self::GoAway {
-                    last_stream_id: StreamID((last & Settings::MAXIMUM_WINDOW_SIZE) as u64),
+                    last_stream_id: StreamID((last & Frame::LOW_31_BITS) as u64),
                     error_code: u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]),
                     debug_data: payload[8..].to_vec(),
                 })
             }
 
             FrameType::WindowUpdate => {
-                let increment = u32::from_be_bytes(Self::exact::<4>(payload, "WINDOW_UPDATE")?) & Settings::MAXIMUM_WINDOW_SIZE;
+                let increment = u32::from_be_bytes(Self::exact::<4>(&payload, "WINDOW_UPDATE")?) & Frame::LOW_31_BITS;
 
                 if increment == 0 {
                     return Err(Error::Protocol("WINDOW_UPDATE increment is zero".into()));
@@ -736,7 +713,7 @@ impl Frame {
             FrameType::Continuation => Ok(Self::Continuation {
                 stream_id,
                 end_headers: header.flags & Flag::END_HEADERS != 0,
-                block: borrow(payload),
+                block: payload,
             }),
         }
     }

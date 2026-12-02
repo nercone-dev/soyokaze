@@ -6,6 +6,8 @@
 //! read buffer crosses because a caller resuming a connection by hand has to
 //! hand back whatever was read past the end of the last message.
 
+use std::mem::MaybeUninit;
+
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::codecs::fields::Fields as FieldSection;
 use crate::ffi::{Buffer as Octets, Slice};
@@ -51,29 +53,21 @@ pub extern "C" fn soyokaze_read_buffer_with_chunk_size(chunk_size: usize) -> *mu
 /// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_read_buffer_free(buffer: *mut Buffer) {
-    if !buffer.is_null() {
-        drop(unsafe { Box::from_raw(buffer) });
-    }
+    // SAFETY: the caller promises `buffer` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
+    unsafe { crate::ffi::Owned::free(buffer) }
 }
 
 /// How many octets one read asks the transport for.
-///
-/// # Safety
-///
-/// `buffer` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_chunk_size(buffer: *const Buffer) -> usize {
-    unsafe { buffer.as_ref() }.map_or(0, |buffer| buffer.chunk_size())
+pub extern "C" fn soyokaze_read_buffer_chunk_size(buffer: Option<&Buffer>) -> usize {
+    buffer.map_or(0, |buffer| buffer.chunk_size())
 }
 
 /// Sets how many octets one read asks the transport for.
-///
-/// # Safety
-///
-/// As [`soyokaze_read_buffer_chunk_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_set_chunk_size(buffer: *mut Buffer, chunk_size: usize) -> bool {
-    let Some(buffer) = (unsafe { buffer.as_mut() }) else {
+pub extern "C" fn soyokaze_read_buffer_set_chunk_size(buffer: Option<&mut Buffer>, chunk_size: usize) -> bool {
+    let Some(buffer) = buffer else {
         return false;
     };
 
@@ -82,53 +76,33 @@ pub unsafe extern "C" fn soyokaze_read_buffer_set_chunk_size(buffer: *mut Buffer
 }
 
 /// How many octets are waiting to be read out.
-///
-/// # Safety
-///
-/// As [`soyokaze_read_buffer_chunk_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_len(buffer: *const Buffer) -> usize {
-    unsafe { buffer.as_ref() }.map_or(0, |buffer| buffer.len())
+pub extern "C" fn soyokaze_read_buffer_len(buffer: Option<&Buffer>) -> usize {
+    buffer.map_or(0, |buffer| buffer.len())
 }
 
 /// Whether nothing is waiting to be read out.
-///
-/// # Safety
-///
-/// As [`soyokaze_read_buffer_chunk_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_is_empty(buffer: *const Buffer) -> bool {
-    unsafe { buffer.as_ref() }.is_none_or(|buffer| buffer.is_empty())
+pub extern "C" fn soyokaze_read_buffer_is_empty(buffer: Option<&Buffer>) -> bool {
+    buffer.is_none_or(|buffer| buffer.is_empty())
 }
 
 /// Whether the transport underneath has ended.
-///
-/// # Safety
-///
-/// As [`soyokaze_read_buffer_chunk_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_eof(buffer: *const Buffer) -> bool {
-    unsafe { buffer.as_ref() }.is_some_and(|buffer| buffer.eof())
+pub extern "C" fn soyokaze_read_buffer_eof(buffer: Option<&Buffer>) -> bool {
+    buffer.is_some_and(|buffer| buffer.eof())
 }
 
 /// How many octets the buffer has room for without growing.
-///
-/// # Safety
-///
-/// As [`soyokaze_read_buffer_chunk_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_capacity(buffer: *const Buffer) -> usize {
-    unsafe { buffer.as_ref() }.map_or(0, |buffer| buffer.capacity())
+pub extern "C" fn soyokaze_read_buffer_capacity(buffer: Option<&Buffer>) -> usize {
+    buffer.map_or(0, |buffer| buffer.capacity())
 }
 
 /// What is waiting to be read out, borrowed from the buffer.
-///
-/// # Safety
-///
-/// As [`soyokaze_read_buffer_chunk_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_bytes(buffer: *const Buffer) -> Slice {
-    match unsafe { buffer.as_ref() } {
+pub extern "C" fn soyokaze_read_buffer_bytes(buffer: Option<&Buffer>) -> Slice {
+    match buffer {
         Some(buffer) => Slice::new(buffer.as_slice()),
         None => Slice::ABSENT,
     }
@@ -138,11 +112,12 @@ pub unsafe extern "C" fn soyokaze_read_buffer_bytes(buffer: *const Buffer) -> Sl
 ///
 /// # Safety
 ///
-/// As [`soyokaze_read_buffer_chunk_size`], and `data` must either be null or
-/// point to `data_len` readable octets.
+/// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_extend(buffer: *mut Buffer, data: *const u8, data_len: usize) -> bool {
-    let (Some(buffer), Some(data)) = (unsafe { buffer.as_mut() }, unsafe { Slice::borrow(data, data_len) }) else {
+pub unsafe extern "C" fn soyokaze_read_buffer_extend(buffer: Option<&mut Buffer>, data: *const u8, data_len: usize) -> bool {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
+    let (Some(buffer), Some(data)) = (buffer, unsafe { Slice::borrow(data, data_len) }) else {
         return false;
     };
 
@@ -151,13 +126,9 @@ pub unsafe extern "C" fn soyokaze_read_buffer_extend(buffer: *mut Buffer, data: 
 }
 
 /// Drops the first `count` octets, which have been dealt with.
-///
-/// # Safety
-///
-/// As [`soyokaze_read_buffer_chunk_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_consume(buffer: *mut Buffer, count: usize) -> bool {
-    let Some(buffer) = (unsafe { buffer.as_mut() }) else {
+pub extern "C" fn soyokaze_read_buffer_consume(buffer: Option<&mut Buffer>, count: usize) -> bool {
+    let Some(buffer) = buffer else {
         return false;
     };
 
@@ -166,26 +137,18 @@ pub unsafe extern "C" fn soyokaze_read_buffer_consume(buffer: *mut Buffer, count
 }
 
 /// Takes the first `count` octets out, owned by the caller.
-///
-/// # Safety
-///
-/// As [`soyokaze_read_buffer_chunk_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_take(buffer: *mut Buffer, count: usize) -> Octets {
-    match unsafe { buffer.as_mut() } {
+pub extern "C" fn soyokaze_read_buffer_take(buffer: Option<&mut Buffer>, count: usize) -> Octets {
+    match buffer {
         Some(buffer) => Octets::new(buffer.take(count).to_vec()),
         None => Octets::EMPTY,
     }
 }
 
 /// Shrinks the buffer back when it has grown past `idle_capacity` and is idle.
-///
-/// # Safety
-///
-/// As [`soyokaze_read_buffer_chunk_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_read_buffer_reclaim(buffer: *mut Buffer, idle_capacity: usize) -> bool {
-    let Some(buffer) = (unsafe { buffer.as_mut() }) else {
+pub extern "C" fn soyokaze_read_buffer_reclaim(buffer: Option<&mut Buffer>, idle_capacity: usize) -> bool {
+    let Some(buffer) = buffer else {
         return false;
     };
 
@@ -237,6 +200,8 @@ pub extern "C" fn soyokaze_connection_specific_name(index: usize) -> Slice {
 /// `name` must either be null or point to `name_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_connection_specific(name: *const u8, name_len: usize) -> bool {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets, which outlive this call.
     match unsafe { Slice::borrow_text(name, name_len) } {
         Some(name) => Fields::connection_specific(name),
         None => false,
@@ -257,53 +222,43 @@ pub extern "C" fn soyokaze_pseudo_status(status_code: u16) -> Octets {
 ///
 /// Pseudo-fields come first, then the ordinary fields with the
 /// connection-specific ones dropped.
-///
-/// # Safety
-///
-/// `message` must either be null or be a handle that has not been freed, and
-/// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_fields_of_message(message: *const Message, out: *mut *mut FieldSection, error: *mut *mut ErrorHandle) -> Status {
-    let Some(message) = (unsafe { message.as_ref() }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+pub extern "C" fn soyokaze_fields_of_message(message: Option<&Message>, out: Option<&mut MaybeUninit<*mut FieldSection>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    let Some(message) = message else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match Fields::of(message) {
         Ok(fields) => {
-            if !out.is_null() {
-                unsafe { *out = Box::into_raw(Box::new(FieldSection(fields))) };
+            if let Some(out) = out {
+                out.write(Box::into_raw(Box::new(FieldSection(fields))));
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 
 /// Turns a decoded field section back into a message.
 ///
 /// `fields` is read, not consumed.
-///
-/// # Safety
-///
-/// `fields` must either be null or be a handle that has not been freed, and
-/// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_fields_to_message(fields: *const FieldSection, version: i32, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
+pub extern "C" fn soyokaze_fields_to_message(fields: Option<&FieldSection>, version: i32, out: Option<&mut MaybeUninit<*mut Message>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
     let version = Version::of(version);
 
-    let Some(fields) = (unsafe { fields.as_ref() }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+    let Some(fields) = fields else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match Fields::message(&fields.0, version) {
         Ok(message) => {
-            if !out.is_null() {
-                unsafe { *out = Box::into_raw(Box::new(message)) };
+            if let Some(out) = out {
+                out.write(Box::into_raw(Box::new(message)));
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }

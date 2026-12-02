@@ -295,7 +295,7 @@ class Connection:
         def receive(runtime: int, connection: int) -> Message:
             out, error = ctypes.c_void_p(), Error.out()
             Error.raise_for(library.soyokaze_connection_receive(runtime, connection, ctypes.byref(out), ctypes.byref(error)), error)
-            return Message(handle=out)
+            return Message.adopt(out)
 
         return await self.offload(receive)
 
@@ -333,9 +333,10 @@ class Connection:
 class Client:
     """An HTTP client.
 
-    Holds the configuration a connection is made with, and the cookie and
-    HSTS state that outlives one request. It does not pool connections: each
-    :meth:`send` dials, exchanges, and closes.
+    Holds the configuration a connection is made with, the cookie and HSTS
+    state that outlives one request, and a pool of idle connections that
+    :meth:`send` reuses (see the ``pool_idle_*`` fields of
+    :class:`ClientConfig`).
     """
 
     def __init__(self, config: Optional[ClientConfig] = None, runtime: Optional[Runtime] = None) -> None:
@@ -377,15 +378,27 @@ class Client:
         path and query the connection needs, in whichever version the
         connection negotiates. HSTS is applied first, ``Cookie`` is filled in
         from the jar unless the request carries one, and the response's
-        cookies and HSTS policy are taken in. One connection is opened for the
-        request and closed after it; redirects are not followed.
+        cookies and HSTS policy are taken in.
+
+        The connection comes from the client's pool when one to the same
+        origin is idle there, and goes back to it once the exchange is over —
+        for HTTP/1.x, once the response body has been read or let go of. A
+        pooled connection the server closed meanwhile fails the request before
+        any response arrives; the request is then sent again on a fresh
+        connection, but only when its method is idempotent and its body can be
+        sent again (not a stream).
+
+        Redirects are followed up to :attr:`ClientConfig.max_redirects` times —
+        none by default — rewriting the request as RFC 9110 §15.4 describes;
+        past that, or for a redirect that cannot be followed, the redirect is
+        returned as it came.
         """
         owned = Handle(Message.from_request(request).take(), library.soyokaze_message_free, "request")
 
         def send(runtime: int, client: int) -> Message:
             out, error = ctypes.c_void_p(), Error.out()
             Error.raise_for(library.soyokaze_client_send(runtime, client, owned.consume(), ctypes.byref(out), ctypes.byref(error)), error)
-            return Message(handle=out)
+            return Message.adopt(out)
 
         return Response.from_message(await self.offload(send, owned=(owned,)))
 
@@ -452,7 +465,7 @@ class Client:
         def run(runtime: int, pointer: int) -> Message:
             out, error = ctypes.c_void_p(), Error.out()
             Error.raise_for(library.soyokaze_client_request(runtime, self.native.current(), pointer, owned.consume(), ctypes.byref(out), ctypes.byref(error)), error)
-            return Message(handle=out)
+            return Message.adopt(out)
 
         return await Handle.offload(connection.exchange(run), exclusive=connection.native, shared=(connection.runtime.native, self.runtime.native, self.native), owned=(owned,), interrupt=library.soyokaze_connection_interrupt)
 
@@ -541,4 +554,4 @@ class Client:
     def request_finalizer(self, authority: Union[str, bytes]) -> RequestFinalizer:
         """The request finalizer this client would use for an authority."""
         encoded = ffi.Library.encoded(authority)
-        return RequestFinalizer(handle=library.soyokaze_client_request_finalizer(self.handle, encoded, len(encoded)))
+        return RequestFinalizer.adopt(library.soyokaze_client_request_finalizer(self.handle, encoded, len(encoded)))

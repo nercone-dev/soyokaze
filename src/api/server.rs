@@ -651,7 +651,7 @@ impl PrivateDirectory {
         let mut attempts = 0;
         let path = loop {
             let mut random = [0u8; 6];
-            unsafe { boring_sys::RAND_bytes(random.as_mut_ptr(), random.len()) };
+            boring::rand::rand_bytes(&mut random).map_err(Error::tls)?;
             let name: String = random.iter().map(|octet| format!("{octet:02x}")).collect();
             let candidate = parent.join(format!(".uds-{name}"));
 
@@ -680,28 +680,19 @@ impl PrivateDirectory {
     ///
     /// Returns [`Error::IO`] when it cannot be opened or fails the check.
     pub fn open(path: &std::path::Path) -> Result<std::os::fd::OwnedFd, Error> {
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::IO(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path holds a NUL")))?;
+        // The standard library opens every file close-on-exec already.
+        let directory = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?;
+        let status = directory.metadata()?;
 
-        let raw = unsafe { libc::open(name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if raw < 0 {
-            return Err(Error::IO(std::io::Error::last_os_error()));
-        }
-        let descriptor = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
-
-        let mut status: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(descriptor.as_raw_fd(), &mut status) } != 0 {
-            return Err(Error::IO(std::io::Error::last_os_error()));
-        }
-
-        let private = (status.st_mode & libc::S_IFMT) == libc::S_IFDIR && status.st_uid == unsafe { libc::geteuid() } && (status.st_mode & 0o777) == 0o700;
-        if !private {
+        // SAFETY: `geteuid` takes nothing, touches no memory and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        if !status.is_dir() || status.uid() != user || status.permissions().mode() & 0o777 != 0o700 {
             return Err(Error::IO(std::io::Error::other("the private directory is not the one that was made")));
         }
 
-        Ok(descriptor)
+        Ok(directory.into())
     }
 
     /// Where the directory is, by name.
@@ -735,7 +726,12 @@ impl PrivateDirectory {
         let entry = Self::entry(name)?;
         // Only this user can have put anything here, so following a link is
         // moot; AT_SYMLINK_NOFOLLOW is left out because Linux before 6.6
-        // refuses it.
+        // refuses it. The standard library has no call relative to a
+        // directory descriptor, which is what keeps the directory's name out
+        // of it.
+        //
+        // SAFETY: `entry` is a NUL-terminated string that outlives the call,
+        // and the descriptor is open for as long as `self` is.
         if unsafe { libc::fchmodat(self.descriptor.as_raw_fd(), entry.as_ptr(), mode as libc::mode_t, 0) } != 0 {
             return Err(Error::IO(std::io::Error::last_os_error()));
         }
@@ -760,6 +756,9 @@ impl PrivateDirectory {
         let entry = Self::entry(name).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))?;
         let target = std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path holds a NUL"))?;
 
+        // SAFETY: `entry` and `target` are NUL-terminated strings that
+        // outlive the call, and the descriptor is open for as long as `self`
+        // is.
         if unsafe { libc::linkat(self.descriptor.as_raw_fd(), entry.as_ptr(), libc::AT_FDCWD, target.as_ptr(), 0) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -774,6 +773,7 @@ impl Drop for PrivateDirectory {
         use std::os::fd::AsRawFd;
 
         if let Ok(entry) = Self::entry(Self::ENTRY) {
+            // SAFETY: as in `PrivateDirectory::link`.
             unsafe { libc::unlinkat(self.descriptor.as_raw_fd(), entry.as_ptr(), 0) };
         }
 
@@ -1396,12 +1396,31 @@ impl Exchange {
     /// run (RFC 9110 §9.3.6), so it is replaced with `501 Not Implemented`;
     /// a handler that means to tunnel drives the connection itself in
     /// [`Handler::on_connection`].
+    ///
+    /// A message that is not a request — one with no method or no target —
+    /// is answered with `400 Bad Request` and stops the connection.
     pub async fn answer<H: Handler + ?Sized>(handler: Arc<H>, connection: AnyConnection, message: Message, shutdown: Option<Shutdown>) -> Self {
         let mut connection = connection;
         let stream_id = message.stream_id;
 
-        let Ok(request) = Request::try_from(message) else {
-            return Self::Stop(Some(connection));
+        // A message that is not a request — no method, or no target — is a
+        // client error the server cannot process (RFC 9110 §15.5.1). It is
+        // answered, and the connection closed: what came with it, and after
+        // it, cannot be trusted to be framed as it seems.
+        let request = match Request::try_from(message) {
+            Ok(request) => request,
+            Err(_) => {
+                let mut response = Message::response(400, connection.version());
+                response.stream_id = stream_id;
+                // HTTP/1 tells the client the connection will not carry
+                // another request (RFC 9112 §9.6); HTTP/2 and HTTP/3 forbid
+                // the field, and their stream ends with the response anyway.
+                if connection.version().major() == 1 {
+                    response.headers.set("connection", "close");
+                }
+                let _ = connection.send(response).await;
+                return Self::Stop(Some(connection));
+            }
         };
 
         if request.is_websocket() && handler.accept_websocket(&request).await {
@@ -1416,10 +1435,18 @@ impl Exchange {
                     // vanishing. The reader went with the handler, so the
                     // peer's answering close is not waited for.
                     let writer = socket.writer().clone();
-                    if let Ok(request) = Request::try_from(message) {
-                        handler.on_websocket(socket, request).await;
-                    }
-                    let _ = writer.send_close(CloseCode::Normal, "").await;
+                    // The message came from a request, and the handshake
+                    // takes only its body, so it is one still; were it not,
+                    // the socket is closed as a failure (RFC 6455 §7.4.1,
+                    // 1011) rather than as though the handler had finished.
+                    let code = match Request::try_from(message) {
+                        Ok(request) => {
+                            handler.on_websocket(socket, request).await;
+                            CloseCode::Normal
+                        }
+                        Err(_) => CloseCode::InternalError,
+                    };
+                    let _ = writer.send_close(code, "").await;
                     writer.shutdown().await;
                     Self::Stop(None)
                 }
@@ -1637,6 +1664,19 @@ impl ServerHandle {
 }
 
 impl Server {
+    /// Refuses an empty list of ports: a server that listens nowhere can
+    /// never be reached, so asking for one is a mistake rather than a wish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `ports` is empty.
+    pub fn require_ports(ports: &[Port]) -> Result<(), Error> {
+        match ports.is_empty() {
+            true => Err(Error::Invalid("a server needs at least one port to listen on".into())),
+            false => Ok(()),
+        }
+    }
+
     /// Binds every port and starts serving on the current runtime.
     ///
     /// Returns as soon as the ports are bound; the accept loops keep running
@@ -1645,9 +1685,12 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// As [`Server::bind`]. Ports bound before the failure are closed when the
+    /// Returns [`Error::Invalid`] when `ports` is empty, since a server that
+    /// listens nowhere can never be reached, and otherwise as
+    /// [`Server::bind`]. Ports bound before the failure are closed when the
     /// error unwinds.
     pub async fn serve<H: Handler>(&self, handler: H, ports: &[Port]) -> Result<ServerHandle, Error> {
+        Self::require_ports(ports)?;
         let gate = self.config.gate();
 
         let mut listeners = Vec::with_capacity(ports.len());
@@ -1741,13 +1784,14 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::IO`] when a QUIC port is asked for more than one
-    /// worker without reuseport, when a socket cannot be opened, or when a
+    /// Returns [`Error::Invalid`] when `ports` is empty, [`Error::IO`] when a
+    /// QUIC port is asked for more than one worker without reuseport, when a socket cannot be opened, or when a
     /// thread or runtime cannot be created, [`Error::Closed`] when a worker
     /// dies before reporting, and otherwise as [`Server::attach`], whose
     /// failure on any worker is returned here. On failure every thread
     /// already started is wound down first.
     pub fn run<H: Handler>(&self, handler: H, ports: &[Port], workers: usize) -> Result<Cluster, Error> {
+        Self::require_ports(ports)?;
         let workers = workers.max(1);
 
         // A QUIC connection lives on the worker holding its state, so the

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use super::{AddressTokens, InitialHeader, InitialKeys, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICError, QUICHandshake, QUICServerTLS, StatelessResets, UDPBatching};
+use super::{AddressTokens, InitialHeader, InitialKeys, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICError, QUICHandshake, QUICServerTLS, StatelessResets, UDPBatching, UDPRun};
 use crate::versions::common::Error;
 use crate::helpers::sync::{AbortOnDrop, Lock};
 
@@ -1041,25 +1041,20 @@ impl QUICDriver {
     /// treats it as any other lost packet. `quiche`'s suggested send time is
     /// not waited for: pacing is off ([`QUICConfig::quiche`]).
     pub async fn flush(&mut self) {
-        let segments = if self.batching.segmentation() { UDPBatching::MAX_SEGMENTS } else { 1 };
-        let room = segments * QUICConfig::MAX_UDP_PAYLOAD;
+        let limit = if self.batching.segmentation() { UDPBatching::MAX_SEGMENTS } else { 1 };
+        let room = limit * QUICConfig::MAX_UDP_PAYLOAD;
         if self.send.len() < room {
             self.send.resize(room, 0);
         }
 
-        // The run being gathered: its length so far, the length of each of
-        // its packets, and where it goes.
-        let mut filled = 0;
-        let mut segment = 0;
-        let mut to = None;
+        // Each packet is written just after the run being gathered. A run
+        // that is not full holds fewer than `limit` packets, so there is
+        // always room for one more.
+        let mut run = UDPRun::new(limit);
 
         loop {
-            if filled + QUICConfig::MAX_UDP_PAYLOAD > room {
-                self.send_run(filled, segment, to).await;
-                filled = 0;
-            }
-
-            let (len, info) = match self.conn.send(&mut self.send[filled..filled + QUICConfig::MAX_UDP_PAYLOAD]) {
+            let start = run.len;
+            let (len, info) = match self.conn.send(&mut self.send[start..start + QUICConfig::MAX_UDP_PAYLOAD]) {
                 Ok(sent) => sent,
                 Err(quiche::Error::Done) => break,
                 // `quiche` closes the connection itself for most failures,
@@ -1073,38 +1068,31 @@ impl QUICDriver {
                 }
             };
 
-            // A packet joins the run when it goes the same way and is no
-            // longer than the run's packets; a shorter one ends the run.
-            // Anything else goes out after the run, as the start of the next.
-            let joins = filled > 0 && to == Some(info.to) && len <= segment;
-            if filled > 0 && !joins {
-                self.send_run(filled, segment, to).await;
-                self.send.copy_within(filled..filled + len, 0);
-                filled = 0;
+            // A packet that cannot join goes out after the run, as the start
+            // of the next.
+            if !run.try_push(len, info.to) {
+                self.send_run(&run).await;
+                self.send.copy_within(start..start + len, 0);
+                run.clear();
+                run.try_push(len, info.to);
             }
 
-            if filled == 0 {
-                segment = len;
-                to = Some(info.to);
-            }
-            filled += len;
-
-            if len < segment || segments == 1 {
-                self.send_run(filled, segment, to).await;
-                filled = 0;
+            if run.full() {
+                self.send_run(&run).await;
+                run.clear();
             }
         }
 
-        if filled > 0 {
-            self.send_run(filled, segment, to).await;
+        if !run.is_empty() {
+            self.send_run(&run).await;
         }
     }
 
-    /// Sends the first `len` octets of the send buffer, packets of `segment`
-    /// octets each, to `to` — or to the peer of a connected socket.
-    async fn send_run(&self, len: usize, segment: usize, to: Option<SocketAddr>) {
-        let to = if self.connected { None } else { to };
-        let _ = self.batching.send(&self.socket, &self.send[..len], segment, to).await;
+    /// Sends `run` from the front of the send buffer, to where it goes — or
+    /// to the peer of a connected socket.
+    async fn send_run(&self, run: &UDPRun) {
+        let to = if self.connected { None } else { run.to };
+        let _ = self.batching.send(&self.socket, &self.send[..run.len], run.segment, to).await;
     }
 
     /// What happens once the handshake completes: the ID the client first

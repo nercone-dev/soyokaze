@@ -41,8 +41,8 @@ pub fn field_line(data: &[u8]) {
     let line = h1::Field::encode(&name, &value, soyokaze::HeaderCase::Lower)
         .expect("a parsed field line did not write back out");
 
-    let written = line.strip_suffix("\r\n").expect("a written field line is not CRLF terminated");
-    let (again, value_again) = h1::Field::parse_bytes(written.as_bytes()).expect("a written field line did not parse back");
+    let written = line.strip_suffix(b"\r\n").expect("a written field line is not CRLF terminated");
+    let (again, value_again) = h1::Field::parse_bytes(written).expect("a written field line did not parse back");
 
     assert_eq!(again, name, "a round trip changed the field name");
     assert_eq!(value_again, value, "a round trip changed the field value");

@@ -8,6 +8,7 @@
 //! calling for an ordinary exchange; it is here for a caller driving one by
 //! hand.
 
+use crate::codecs::date::{Civil, HTTPDate};
 use crate::ffi::{Buffer, Slice};
 use crate::types::{Message, Role};
 
@@ -16,42 +17,48 @@ pub use crate::finalizer::{DateCache, RequestFinalizer, ResponseFinalizer};
 /// How many octets an HTTP-date is: `Sun, 06 Nov 1994 08:49:37 GMT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_date_length() -> usize {
-    crate::finalizer::DATE_LENGTH
+    HTTPDate::LENGTH
 }
 
 /// The abbreviated day name at `index`, Sunday first, borrowed from the
 /// library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_day_name(index: usize) -> Slice {
-    Slice::maybe(crate::finalizer::DAY_NAMES.get(index).copied())
+    Slice::maybe(HTTPDate::DAYS.get(index).copied())
 }
 
 /// The abbreviated month name at `index`, January first, borrowed from the
 /// library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_month_name(index: usize) -> Slice {
-    Slice::maybe(crate::finalizer::MONTH_NAMES.get(index).copied())
+    Slice::maybe(HTTPDate::MONTHS.get(index).copied())
 }
 
 /// The year, month and day a count of days since the epoch falls on.
 ///
 /// # Safety
 ///
-/// `year`, `month` and `day` must either be null or be writable.
+/// `year`, `month` and `day` must either be null or be writable. They stay
+/// raw pointers because `month` and `day` share a type, and C may pass the
+/// same pointer for both, which two `&mut` references may not be.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_civil_from_days(days: i64, year: *mut i64, month: *mut u32, day: *mut u32) {
-    let (civil_year, civil_month, civil_day) = DateCache::civil_from_days(days);
+    let civil = Civil::from_days(days);
 
     if !year.is_null() {
-        unsafe { *year = civil_year };
+        // SAFETY: not null, and the caller promises it is writable.
+        unsafe { year.write(civil.year) };
     }
 
     if !month.is_null() {
-        unsafe { *month = civil_month };
+        // SAFETY: as for `year`; each write is done before the next starts,
+        // so two arguments naming the same place is harmless.
+        unsafe { month.write(u32::from(civil.month)) };
     }
 
     if !day.is_null() {
-        unsafe { *day = civil_day };
+        // SAFETY: as for `month`.
+        unsafe { day.write(u32::from(civil.day)) };
     }
 }
 
@@ -60,7 +67,7 @@ pub unsafe extern "C" fn soyokaze_civil_from_days(days: i64, year: *mut i64, mon
 /// Always 29 octets: `Sun, 06 Nov 1994 08:49:37 GMT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_http_date(unix_seconds: u64) -> Buffer {
-    Buffer::new(DateCache::format(unix_seconds).into_bytes())
+    Buffer::new(HTTPDate::format(unix_seconds).into_bytes())
 }
 
 /// Builds a [`DateCache`], which renders at most once a second.
@@ -76,6 +83,8 @@ pub extern "C" fn soyokaze_date_cache_new() -> *mut DateCache {
 /// `cache` must come from [`soyokaze_date_cache_new`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_date_cache_free(cache: *mut DateCache) {
+    // SAFETY: the caller promises `cache` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
     unsafe { crate::ffi::Owned::free(cache) }
 }
 
@@ -88,11 +97,9 @@ pub unsafe extern "C" fn soyokaze_date_cache_free(cache: *mut DateCache) {
 ///
 /// `cache` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_date_cache_now(cache: *const DateCache) -> Buffer {
-    match unsafe { cache.as_ref() } {
-        Some(cache) => Buffer::new(cache.now().into_bytes()),
-        None => Buffer::new(DateCache::shared().now().into_bytes()),
-    }
+pub extern "C" fn soyokaze_date_cache_now(cache: Option<&DateCache>) -> Buffer {
+    let cache = cache.unwrap_or(&DateCache);
+    Buffer::new(cache.now().into_bytes())
 }
 
 /// Builds a [`ResponseFinalizer`].
@@ -106,8 +113,8 @@ pub unsafe extern "C" fn soyokaze_date_cache_now(cache: *const DateCache) -> Buf
 ///
 /// [`HSTSPolicy`]: crate::ffi::hsts::HSTSPolicy
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_response_finalizer_new(hsts: *const crate::ffi::hsts::HSTSPolicy) -> *mut ResponseFinalizer {
-    let hsts = unsafe { hsts.as_ref() }.map(|hsts| hsts.parse());
+pub extern "C" fn soyokaze_response_finalizer_new(hsts: Option<&crate::ffi::hsts::HSTSPolicy>) -> *mut ResponseFinalizer {
+    let hsts = hsts.map(|hsts| hsts.parse());
     Box::into_raw(Box::new(ResponseFinalizer::new(hsts)))
 }
 
@@ -119,6 +126,8 @@ pub unsafe extern "C" fn soyokaze_response_finalizer_new(hsts: *const crate::ffi
 /// been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_response_finalizer_free(finalizer: *mut ResponseFinalizer) {
+    // SAFETY: the caller promises `finalizer` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
     unsafe { crate::ffi::Owned::free(finalizer) }
 }
 
@@ -133,12 +142,12 @@ pub unsafe extern "C" fn soyokaze_response_finalizer_free(finalizer: *mut Respon
 /// `finalizer` and `message` must either be null or be handles that have not
 /// been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_response_finalizer_finalize(finalizer: *const ResponseFinalizer, role: i32, secure: bool, message: *mut Message) -> bool {
+pub extern "C" fn soyokaze_response_finalizer_finalize(finalizer: Option<&ResponseFinalizer>, role: i32, secure: bool, message: Option<&mut Message>) -> bool {
     let Some(role) = Role::from_code(role) else {
         return false;
     };
 
-    let (Some(finalizer), Some(message)) = (unsafe { finalizer.as_ref() }, unsafe { message.as_mut() }) else {
+    let (Some(finalizer), Some(message)) = (finalizer, message) else {
         return false;
     };
 
@@ -157,6 +166,8 @@ pub unsafe extern "C" fn soyokaze_response_finalizer_finalize(finalizer: *const 
 /// octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_request_finalizer_new(authority: *const u8, authority_len: usize) -> *mut RequestFinalizer {
+    // SAFETY: the caller promises `authority` is null or points to
+    // `authority_len` readable octets that outlive this call.
     Box::into_raw(Box::new(RequestFinalizer::new(unsafe { Slice::borrow_text(authority, authority_len) })))
 }
 
@@ -168,6 +179,8 @@ pub unsafe extern "C" fn soyokaze_request_finalizer_new(authority: *const u8, au
 /// been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_request_finalizer_free(finalizer: *mut RequestFinalizer) {
+    // SAFETY: the caller promises `finalizer` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
     unsafe { crate::ffi::Owned::free(finalizer) }
 }
 
@@ -177,8 +190,8 @@ pub unsafe extern "C" fn soyokaze_request_finalizer_free(finalizer: *mut Request
 ///
 /// `finalizer` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_request_finalizer_authority(finalizer: *const RequestFinalizer) -> Slice {
-    Slice::maybe(unsafe { finalizer.as_ref() }.and_then(|finalizer| finalizer.authority.as_deref()))
+pub extern "C" fn soyokaze_request_finalizer_authority(finalizer: Option<&RequestFinalizer>) -> Slice {
+    Slice::maybe(finalizer.and_then(|finalizer| finalizer.authority.as_deref()))
 }
 
 /// Puts the finishing fields on a request about to go out.
@@ -189,12 +202,12 @@ pub unsafe extern "C" fn soyokaze_request_finalizer_authority(finalizer: *const 
 ///
 /// As [`soyokaze_response_finalizer_finalize`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_request_finalizer_finalize(finalizer: *const RequestFinalizer, role: i32, message: *mut Message) -> bool {
+pub extern "C" fn soyokaze_request_finalizer_finalize(finalizer: Option<&RequestFinalizer>, role: i32, message: Option<&mut Message>) -> bool {
     let Some(role) = Role::from_code(role) else {
         return false;
     };
 
-    let (Some(finalizer), Some(message)) = (unsafe { finalizer.as_ref() }, unsafe { message.as_mut() }) else {
+    let (Some(finalizer), Some(message)) = (finalizer, message) else {
         return false;
     };
 
@@ -212,13 +225,13 @@ pub unsafe extern "C" fn soyokaze_request_finalizer_finalize(finalizer: *const R
 /// `message` must be a handle that has not been freed, and `cache` and `hsts`
 /// must either be null or be readable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_finalize_response(message: *mut Message, cache: *const DateCache, hsts: *const crate::ffi::hsts::HSTSPolicy) -> bool {
-    let Some(message) = (unsafe { message.as_mut() }) else {
+pub extern "C" fn soyokaze_message_finalize_response(message: Option<&mut Message>, cache: Option<&DateCache>, hsts: Option<&crate::ffi::hsts::HSTSPolicy>) -> bool {
+    let Some(message) = message else {
         return false;
     };
 
-    let policy = unsafe { hsts.as_ref() }.map(|hsts| hsts.parse());
-    let cache = unsafe { cache.as_ref() }.unwrap_or_else(|| DateCache::shared());
+    let policy = hsts.map(|hsts| hsts.parse());
+    let cache = cache.unwrap_or(&DateCache);
 
     message.finalize_response(cache, policy.as_ref());
     true
@@ -236,11 +249,13 @@ pub unsafe extern "C" fn soyokaze_message_finalize_response(message: *mut Messag
 /// `message` must be a handle that has not been freed, and `authority` must be
 /// null or point to `authority_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_finalize_request(message: *mut Message, authority: *const u8, authority_len: usize) -> bool {
-    let Some(message) = (unsafe { message.as_mut() }) else {
+pub unsafe extern "C" fn soyokaze_message_finalize_request(message: Option<&mut Message>, authority: *const u8, authority_len: usize) -> bool {
+    let Some(message) = message else {
         return false;
     };
 
+    // SAFETY: the caller promises `authority` is null or points to
+    // `authority_len` readable octets that outlive this call.
     message.finalize_request(unsafe { Slice::borrow_text(authority, authority_len) });
     true
 }

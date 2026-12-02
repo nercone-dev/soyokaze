@@ -460,6 +460,45 @@ fn cookie_dates_are_read_by_the_rfc_6265_algorithm() {
 }
 
 #[test]
+fn cookie_dates_take_any_token_order_and_delimiters() {
+    // RFC 6265 §5.1.1: tokens are split on delimiters and recognised by
+    // shape, the first of each kind winning, so order does not matter.
+    assert_eq!(SetCookie::date("2021 Jun 9 10:18:14"), Some(1_623_233_894));
+    assert_eq!(SetCookie::date("09-Jun-2021 10:18:14"), Some(1_623_233_894));
+    assert_eq!(SetCookie::date("10:18:14/2021/june/09"), Some(1_623_233_894), "a month is matched by its first three letters");
+    assert_eq!(SetCookie::date("  ;Wed, 09 JUN 2021 10:18:14 GMT;  "), Some(1_623_233_894), "leading and trailing delimiters, any case");
+    assert_eq!(SetCookie::date("1 jan 70 0:0:0"), Some(0), "time fields may be one digit");
+    assert_eq!(SetCookie::date("1st Jan 1970 00:00:00Z"), Some(0), "a token may run on after its digits");
+    assert_eq!(SetCookie::date("00:00:00 01 Jan 1970 12:34:56"), Some(0), "the first time wins");
+}
+
+#[test]
+fn cookie_dates_widen_two_digit_years() {
+    // RFC 6265 §5.1.1 steps 3 and 4: 70 to 99 are 19xx, 0 to 69 are 20xx.
+    assert_eq!(SetCookie::date("Thu, 01 Jan 70 00:00:00 GMT"), Some(0));
+    assert_eq!(SetCookie::date("Fri, 31 Dec 99 23:59:59 GMT"), Some(946_684_799));
+    assert_eq!(SetCookie::date("Sat, 01 Jan 00 00:00:00 GMT"), Some(946_684_800));
+    assert_eq!(SetCookie::date("Tue, 01 Jan 69 00:00:00 GMT"), Some(3_124_224_000));
+}
+
+#[test]
+fn cookie_dates_out_of_range_are_refused() {
+    // RFC 6265 §5.1.1 step 5's bounds, and step 6's date that does not exist.
+    assert_eq!(SetCookie::date("Mon, 01 Jan 1601 00:00:00 GMT"), Some(-11_644_473_600), "1601 is the first year allowed");
+    assert_eq!(SetCookie::date("Jan 1 100 00:00:00"), None, "a three-digit year is not widened, and is before 1601");
+    assert_eq!(SetCookie::date("Thu, 32 Jan 1970 00:00:00 GMT"), None, "day 32");
+    assert_eq!(SetCookie::date("Thu, 00 Jan 1970 00:00:00 GMT"), None, "day 0");
+    assert_eq!(SetCookie::date("Thu, 01 Jan 1970 00:60:00 GMT"), None, "minute 60");
+    assert_eq!(SetCookie::date("Thu, 01 Jan 1970 00:00:60 GMT"), None, "second 60");
+    assert_eq!(SetCookie::date("Thu, 29 Feb 2024 00:00:00 GMT"), Some(1_709_164_800), "2024 is a leap year");
+    assert_eq!(SetCookie::date("Thu, 29 Feb 1900 00:00:00 GMT"), None, "1900 is not a leap year");
+    assert_eq!(SetCookie::date("Wed, 31 Apr 2021 00:00:00 GMT"), None, "April has 30 days");
+    assert_eq!(SetCookie::date("Jan 1970 00:00:00"), None, "a day is required");
+    assert_eq!(SetCookie::date("01 1970 00:00:00"), None, "a month is required");
+    assert_eq!(SetCookie::date("01 Jan 00:00:00"), None, "a year is required");
+}
+
+#[test]
 fn cookie_prefixes_are_enforced() {
     // RFC 6265bis §4.1.3.
     let jar = CookieJar::new();
@@ -695,7 +734,18 @@ fn a_list_skips_what_is_not_a_rule() {
 /// jar handle as on a client's.
 #[test]
 fn a_list_reaches_a_jar_through_the_c_interface() {
-    use soyokaze::ffi::cookies::{soyokaze_cookiejar_free, soyokaze_cookiejar_is_public_suffix, soyokaze_cookiejar_new, soyokaze_cookiejar_set_public_suffixes};
+    use soyokaze::cookies::CookieJar;
+    use soyokaze::ffi::cookies::soyokaze_cookiejar_free;
+
+    // Declared as C sees them, so the test passes raw pointers as a C caller
+    // does rather than the references the Rust signatures take. The jar is
+    // opaque to C, which only ever holds a pointer to it.
+    #[allow(improper_ctypes)]
+    unsafe extern "C" {
+        fn soyokaze_cookiejar_new(limits: *const soyokaze::ffi::types::Limits) -> *mut CookieJar;
+        fn soyokaze_cookiejar_is_public_suffix(jar: *const CookieJar, domain: *const u8, domain_len: usize) -> bool;
+        fn soyokaze_cookiejar_set_public_suffixes(jar: *const CookieJar, text: *const u8, text_len: usize) -> bool;
+    }
 
     let jar = unsafe { soyokaze_cookiejar_new(std::ptr::null()) };
     let domain = |text: &str| unsafe { soyokaze_cookiejar_is_public_suffix(jar, text.as_ptr(), text.len()) };

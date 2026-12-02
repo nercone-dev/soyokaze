@@ -101,9 +101,6 @@ pub struct H2Limits {
     pub progress_octets: u64,
 }
 
-impl H2Limits {
-}
-
 impl Default for H2Limits {
     fn default() -> Self {
         Limits::default().into()
@@ -155,16 +152,13 @@ use crate::helpers::sync;
 /// Where a stream is in its lifetime.
 ///
 /// A stream is half-closed once one side has finished, and closed once both
-/// have. The two reserved states belong to server push, which is disabled
-/// here, so they are never entered.
+/// have. RFC 9113 §5.1 also has two reserved states, which only server push
+/// enters; push is disabled here (`SETTINGS_ENABLE_PUSH` is 0 and a
+/// PUSH_PROMISE is refused), so they have no variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamState {
     /// Nothing has been sent on it yet.
     Idle,
-    /// Reserved by a push this end promised.
-    ReservedLocal,
-    /// Reserved by a push the peer promised.
-    ReservedRemote,
     /// Both ends may still send.
     Open,
     /// This end has finished sending.
@@ -472,7 +466,7 @@ impl H2Stream {
 struct Gathering {
     stream_id: StreamID,
     end_stream: bool,
-    frames: u64,
+    continuations: u64,
 }
 
 /// The HTTP/2 protocol for one connection, without the transport.
@@ -510,14 +504,12 @@ pub struct H2Session {
     /// which is what GOAWAY names as possibly processed.
     delivered_peer_stream_id: u64,
     goaway: Option<u32>,
-    goaway_last: Option<StreamID>,
     goaway_sent: bool,
 
     deliveries: VecDeque<Delivery>,
     undelivered: VecDeque<StreamID>,
     sending: VecDeque<StreamID>,
 
-    dependency: Option<StreamID>,
     gathering: Option<Gathering>,
     gathered: Vec<u8>,
     held: u64,
@@ -590,12 +582,10 @@ impl H2Session {
             highest_peer_stream_id: 0,
             delivered_peer_stream_id: 0,
             goaway: None,
-            goaway_last: None,
             goaway_sent: false,
             deliveries: VecDeque::new(),
             undelivered: VecDeque::new(),
             sending: VecDeque::new(),
-            dependency: None,
             gathering: None,
             gathered: Vec::new(),
             held: 0,
@@ -723,11 +713,12 @@ impl H2Session {
     /// How many streams this end may open at once.
     ///
     /// The peer's advertised ceiling where it gave one, and
-    /// [`Limits::max_concurrent_streams`] otherwise. Never zero, so that a
-    /// peer advertising none cannot deadlock the connection.
+    /// [`Limits::max_concurrent_streams`] otherwise. A peer may advertise
+    /// zero, and RFC 9113 §5.1.2 forbids exceeding it, so no stream is opened
+    /// until it raises the ceiling; opening one is refused rather than
+    /// waited for, so this cannot deadlock.
     pub fn local_stream_ceiling(&self) -> usize {
-        let advertised = self.settings_remote.max_concurrent_streams.unwrap_or(self.limits.max_concurrent_streams);
-        (advertised as usize).max(1)
+        self.settings_remote.max_concurrent_streams.unwrap_or(self.limits.max_concurrent_streams) as usize
     }
 
     /// Whether the session has finished: GOAWAY was sent or received and no
@@ -772,18 +763,12 @@ impl H2Session {
         let max_frame_size = self.settings_local.max_frame_size;
 
         loop {
-            // Asked of the raw octets, since the frame drops its priority
-            // fields; see `Frame::dependency`.
-            let dependency = Frame::dependency(self.buffer.as_slice());
-
-            let (frame, length) = match Frame::take_measured(self.buffer.as_bytes_mut(), max_frame_size) {
+            let (frame, length) = match Frame::take(self.buffer.as_bytes_mut(), max_frame_size) {
                 Ok(Some(taken)) => taken,
                 Ok(None) => break,
                 Err(Error::Limit(reason)) => return Err(self.fault(Code::FRAME_SIZE_ERROR, Error::Limit(reason))),
                 Err(error) => return Err(error),
             };
-
-            self.dependency = dependency;
 
             match (frame, self.gathering.is_some()) {
                 (Ok(frame), false) => self.handle(frame, length)?,
@@ -805,7 +790,7 @@ impl H2Session {
     /// Acts on one frame outside a field block.
     ///
     /// `length` is the frame's payload length on the wire, which DATA is
-    /// charged against flow control by; see [`Frame::take_measured`].
+    /// charged against flow control by; see [`Frame::take`].
     ///
     /// # Errors
     ///
@@ -871,8 +856,7 @@ impl H2Session {
 
             Frame::PushPromise { .. } => Err(Error::Protocol("PUSH_PROMISE arrived with push disabled".into())),
 
-            Frame::Headers { stream_id, end_stream, end_headers, block } => {
-                let dependency = self.dependency.take();
+            Frame::Headers { stream_id, end_stream, end_headers, dependency, block } => {
                 self.begin_stream(stream_id)?;
 
                 // RFC 9113 §5.3.1: a stream may not depend on itself. The
@@ -889,7 +873,7 @@ impl H2Session {
 
                 self.gathered.clear();
                 self.gathered.extend_from_slice(&block);
-                self.gathering = Some(Gathering { stream_id, end_stream, frames: 1 });
+                self.gathering = Some(Gathering { stream_id, end_stream, continuations: 0 });
                 self.check_gathered()
             }
 
@@ -922,7 +906,7 @@ impl H2Session {
             return Err(Error::Protocol("a field block was interrupted".into()));
         }
 
-        gathering.frames += 1;
+        gathering.continuations += 1;
         self.gathered.extend_from_slice(&block);
         self.check_gathered()?;
 
@@ -949,19 +933,35 @@ impl H2Session {
     /// # Errors
     ///
     /// Returns [`Error::Limit`] when the block goes past
-    /// [`Limits::max_headers_size`] or spans more than
-    /// [`Limits::max_header_count`] frames — a CONTINUATION flood otherwise
-    /// costs unbounded memory.
+    /// [`Limits::max_headers_size`], or when its CONTINUATION frames' headers
+    /// alone would: see [`H2Session::max_continuations`].
     fn check_gathered(&self) -> Result<(), Error> {
         if self.gathered.len() as u64 > self.limits.max_headers_size {
             return Err(Error::Limit(format!("field block exceeds {} octets", self.limits.max_headers_size)));
         }
 
-        if self.gathering.as_ref().is_some_and(|gathering| gathering.frames > self.limits.max_header_count as u64) {
-            return Err(Error::Limit(format!("field block spans more than {} CONTINUATION frames", self.limits.max_header_count)));
+        let ceiling = self.max_continuations();
+        if self.gathering.as_ref().is_some_and(|gathering| gathering.continuations > ceiling) {
+            return Err(Error::Limit(format!("field block spans more than {ceiling} CONTINUATION frames")));
         }
 
         Ok(())
+    }
+
+    /// The most CONTINUATION frames one field block may span.
+    ///
+    /// The octet ceiling alone does not bound them, since a CONTINUATION
+    /// frame may be empty: a peer could otherwise send them without end and
+    /// never pass [`Limits::max_headers_size`] (the CONTINUATION flood of
+    /// CVE-2024-27316 and its kin). Each one still costs a nine-octet frame
+    /// header on the wire, so the bound is how many of those headers fit in
+    /// [`Limits::max_headers_size`]: a block may not spend more on framing
+    /// than it may spend on fields. A real peer is nowhere near it, since
+    /// every frame but the last can carry at least 16,384 octets (RFC 9113
+    /// §4.2), and the work a flood can force is no more than that of
+    /// receiving the largest block allowed.
+    pub fn max_continuations(&self) -> u64 {
+        self.limits.max_headers_size / FrameHeader::SIZE as u64
     }
 
     /// Takes in the peer's RST_STREAM.
@@ -1009,7 +1009,9 @@ impl H2Session {
     /// [`Settings::MAXIMUM_WINDOW_SIZE`] (RFC 9113 §6.9.2) — that one and an
     /// initial window above the maximum recorded as `FLOW_CONTROL_ERROR`.
     pub fn apply_settings(&mut self, params: Vec<(u16, u32)>) -> Result<(), Error> {
-        let window_before = self.settings_remote.initial_window_size;
+        // How far SETTINGS_INITIAL_WINDOW_SIZE moved, across every time the
+        // frame set it.
+        let mut change = 0i64;
 
         // The smallest table size this frame passed through, and the one it
         // settled on: RFC 7541 §4.2 has the encoder announce both.
@@ -1020,11 +1022,10 @@ impl H2Session {
                 return Err(Error::Protocol("a server may not enable push".into()));
             }
 
-            if let Err(error) = self.settings_remote.apply(id, value) {
-                return Err(match id {
-                    Settings::INITIAL_WINDOW_SIZE => self.fault(Code::FLOW_CONTROL_ERROR, error),
-                    _ => error,
-                });
+            match self.settings_remote.apply(id, value) {
+                Ok(moved) => change += moved,
+                Err(error) if id == Settings::INITIAL_WINDOW_SIZE => return Err(self.fault(Code::FLOW_CONTROL_ERROR, error)),
+                Err(error) => return Err(error),
             }
 
             if id == Settings::HEADER_TABLE_SIZE {
@@ -1032,7 +1033,6 @@ impl H2Session {
             }
         }
 
-        let change = self.settings_remote.initial_window_size as i64 - window_before as i64;
         if change != 0 {
             let mut overflowed = false;
 
@@ -1123,15 +1123,14 @@ impl H2Session {
     ///
     /// RFC 9113 §6.8: streams this end opened above `last_stream_id` were
     /// never processed and never will be, so they are dropped here, and no
-    /// new stream is opened afterwards. A later GOAWAY may only lower the
-    /// identifier, so the lowest seen is the one kept.
+    /// new stream is opened afterwards. A later GOAWAY therefore needs no
+    /// memory of an earlier one: whatever the earlier one dropped is gone,
+    /// and nothing was opened since, so a later identifier that is higher —
+    /// which §6.8 forbids — finds nothing more to keep.
     pub fn went_away(&mut self, last_stream_id: StreamID, error_code: u32) {
-        let last = self.goaway_last.map_or(last_stream_id.0, |seen| seen.0.min(last_stream_id.0));
-
         self.goaway = Some(error_code);
-        self.goaway_last = Some(StreamID(last));
 
-        let unprocessed: Vec<StreamID> = self.streams.keys().copied().filter(|stream_id| stream_id.0 > last && self.ours(*stream_id)).collect();
+        let unprocessed: Vec<StreamID> = self.streams.keys().copied().filter(|stream_id| stream_id.0 > last_stream_id.0 && self.ours(*stream_id)).collect();
 
         for stream_id in unprocessed {
             // REFUSED_STREAM is the code RFC 9113 §8.7 gives a request that
@@ -1237,15 +1236,11 @@ impl H2Session {
         };
 
         if let Some(reason) = ceiling {
-            self.replenish(None);
-            self.forget(stream_id, || Error::Limit(reason.clone()));
-            self.remember_reset(stream_id);
-            self.queue(&Frame::RstStream { stream_id, error_code: Code::CANCEL });
-            return self.spend_reset();
+            return self.exceeded(stream_id, reason);
         }
 
         // Octets for a reader that let go are dropped, and their credit
-        // given straight back.
+        // given straight back below.
         let length = data.len() as u64;
         let accepted = match &stream.feed {
             Some(feed) => feed.push(data),
@@ -1255,8 +1250,6 @@ impl H2Session {
             }
         };
 
-        // Octets for a reader that let go are dropped, and their credit
-        // given straight back below.
         if accepted {
             self.held += length;
         }
@@ -1342,8 +1335,7 @@ impl H2Session {
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when the section will not decode (recorded
-    /// as `COMPRESSION_ERROR`), [`Error::Limit`] past
-    /// [`Limits::max_header_count`], and otherwise as
+    /// as `COMPRESSION_ERROR`), and otherwise as
     /// [`H2Session::finish_head`], [`H2Session::finish_trailers`] and
     /// [`H2Session::reject`].
     pub fn finish_headers(&mut self, stream_id: StreamID, block: &[u8], end_stream: bool) -> Result<(), Error> {
@@ -1352,10 +1344,6 @@ impl H2Session {
             Err(error) => return Err(self.fault(Code::COMPRESSION_ERROR, error.into())),
         };
 
-        if decoded.len() > self.limits.max_header_count as usize {
-            return Err(Error::Limit(format!("more than {} header fields", self.limits.max_header_count)));
-        }
-
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Ok(());
         };
@@ -1363,12 +1351,14 @@ impl H2Session {
         stream.head += block.len() as u64;
         let (received, receivable, tunnel, final_head) = (stream.received(), stream.state.receivable(), stream.tunnel, stream.final_head);
 
+        // The section is decoded and the HPACK tables are in step, so a limit
+        // passed concerns this stream alone.
+        if decoded.len() > self.limits.max_header_count as usize {
+            return self.exceeded(stream_id, format!("more than {} header fields", self.limits.max_header_count));
+        }
+
         if received > self.limits.max_message_size {
-            let reason = format!("message exceeds {} octets", self.limits.max_message_size);
-            self.forget(stream_id, || Error::Limit(reason.clone()));
-            self.remember_reset(stream_id);
-            self.queue(&Frame::RstStream { stream_id, error_code: Code::CANCEL });
-            return self.spend_reset();
+            return self.exceeded(stream_id, format!("message exceeds {} octets", self.limits.max_message_size));
         }
 
         if !receivable {
@@ -1426,39 +1416,37 @@ impl H2Session {
 
         message.stream_id = Some(stream_id);
 
+        // RFC 9113 §8.1: an informational response precedes the final one,
+        // so it cannot end the stream.
+        if message.is_informational() && end_stream {
+            return self.malformed(stream_id, "an informational response ended the stream");
+        }
+
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Ok(());
         };
 
-        if message.is_request() {
-            stream.method = message.method;
-            stream.accepted = message.accepted();
-        }
+        stream.state = if stream.state == StreamState::Idle { StreamState::Open } else { stream.state };
 
         if message.is_informational() {
-            // RFC 9113 §8.1: an informational response precedes the final
-            // one, so it cannot end the stream.
-            if end_stream {
-                return self.malformed(stream_id, "an informational response ended the stream");
-            }
+            // A client waiting on its own stream wants only the final
+            // response; one receiving in line is shown the interim ones too.
+            let shown = stream.responder.is_none();
 
             // An interim response advances nothing, so a peer cannot send
             // them forever: each is charged to the idle budget.
             self.idle()?;
 
-            let Some(stream) = self.streams.get_mut(&stream_id) else {
-                return Ok(());
-            };
-
-            stream.state = if stream.state == StreamState::Idle { StreamState::Open } else { stream.state };
-
-            // A client waiting on its own stream wants only the final
-            // response; one receiving in line is shown the interim ones too.
-            if stream.responder.is_none() {
+            if shown {
                 self.deliveries.push_back(Delivery::Message(message));
             }
 
             return Ok(());
+        }
+
+        if message.is_request() {
+            stream.method = message.method;
+            stream.accepted = message.accepted();
         }
 
         // RFC 9113 §8.1.1: DATA must add up to `Content-Length`. A response
@@ -1478,19 +1466,14 @@ impl H2Session {
             }
         };
 
-        // A final field section is a stream advanced, so it buys back one unit.
-        self.progress(self.limits.progress_octets);
-
-        let Some(stream) = self.streams.get_mut(&stream_id) else {
-            return Ok(());
-        };
-
         stream.expected = expected;
         stream.final_head = true;
         stream.tunnel = tunneling;
-        stream.state = if stream.state == StreamState::Idle { StreamState::Open } else { stream.state };
         stream.pending = Some(message);
         self.undelivered.push_back(stream_id);
+
+        // A final field section is a stream advanced, so it buys back one unit.
+        self.progress(self.limits.progress_octets);
 
         if end_stream {
             return self.finish_stream(stream_id);
@@ -1799,7 +1782,7 @@ impl H2Session {
         }
 
         // RFC 9113 §5.1.1: stream identifiers are 31 bits and never reused.
-        if self.next_stream_id > Settings::MAXIMUM_WINDOW_SIZE as u64 {
+        if self.next_stream_id > u64::from(Frame::LOW_31_BITS) {
             return Err(Error::Closed);
         }
 
@@ -1953,7 +1936,17 @@ impl H2Session {
     /// the peer provoked goes through [`H2Session::reject`], which does.
     pub fn reset(&mut self, stream_id: StreamID, error_code: u32) {
         let reason = format!("the stream was reset with error code {error_code:#x}");
-        self.forget(stream_id, || Error::stream(stream_id, u64::from(error_code), reason.clone()));
+        self.cancel(stream_id, error_code, || Error::stream(stream_id, u64::from(error_code), reason.clone()));
+    }
+
+    /// Drops one stream, failing whoever waits on it with the error `make`
+    /// builds, and sends RST_STREAM with `error_code`.
+    ///
+    /// The stream is remembered as reset, so frames already in flight on it
+    /// are ignored (RFC 9113 §5.1), and the flow control credit its unread
+    /// octets held is given back to the connection.
+    pub fn cancel(&mut self, stream_id: StreamID, error_code: u32, make: impl Fn() -> Error) {
+        self.forget(stream_id, make);
         self.remember_reset(stream_id);
         self.queue(&Frame::RstStream { stream_id, error_code });
         self.replenish(None);
@@ -1976,6 +1969,17 @@ impl H2Session {
         self.spend_reset()
     }
 
+    /// Resets a stream whose message passed one of this end's limits, telling
+    /// whoever waits on it with [`Error::Limit`].
+    ///
+    /// # Errors
+    ///
+    /// As [`H2Session::spend_reset`].
+    pub fn exceeded(&mut self, stream_id: StreamID, reason: String) -> Result<(), Error> {
+        self.cancel(stream_id, Code::CANCEL, || Error::Limit(reason.clone()));
+        self.spend_reset()
+    }
+
     /// Resets a stream whose message is malformed (RFC 9113 §8.1.1).
     ///
     /// A malformed request or response is a stream error of type
@@ -1989,14 +1993,11 @@ impl H2Session {
     ///
     /// As [`H2Session::reject`].
     pub fn malformed(&mut self, stream_id: StreamID, reason: impl Into<String>) -> Result<(), Error> {
-        let reason = reason.into();
+        let reason: String = reason.into();
+        let error = || Error::stream(stream_id, u64::from(Code::PROTOCOL_ERROR), reason.clone());
 
-        self.tell_in_line(stream_id, Error::stream(stream_id, Code::PROTOCOL_ERROR as u64, reason.clone()));
-
-        self.forget(stream_id, || Error::stream(stream_id, Code::PROTOCOL_ERROR as u64, reason.clone()));
-        self.remember_reset(stream_id);
-        self.queue(&Frame::RstStream { stream_id, error_code: Code::PROTOCOL_ERROR });
-        self.replenish(None);
+        self.tell_in_line(stream_id, error());
+        self.cancel(stream_id, Code::PROTOCOL_ERROR, error);
         self.spend_reset()
     }
 
@@ -2882,24 +2883,22 @@ impl H2Connection {
         H2Tunnel { connection: self.clone(), stream_id, inbound, pending: Bytes::new(), writing: None, finished: false }
     }
 
-    /// Stamps a received message with what the connection knows of itself,
-    /// and undoes a response's content coding on a client.
+    /// A guard that resets `stream_id` with `INTERNAL_ERROR` when it is
+    /// dropped, unless it was disarmed.
     ///
-    /// Only a client decodes on its own: a server leaves a request body
-    /// coded, so a peer cannot make it inflate a small body into a large one
-    /// by asking (see `.docs/security/messages.md`).
+    /// A send left part way — its future dropped at the send deadline, or the
+    /// task answering the stream gone — must still end the stream, or the
+    /// peer waits on it and it holds a concurrency slot for the life of the
+    /// connection.
+    pub fn abandon(&self, stream_id: StreamID) -> sync::SendOnDrop<Command, StreamID> {
+        sync::SendOnDrop::new(self.commands.clone(), stream_id, |stream_id| Command::Reset { stream_id, code: Code::INTERNAL_ERROR })
+    }
+
+    /// [`Message::stamp`] and [`Message::decode_received`], the two steps
+    /// every message this connection hands over takes.
     fn stamp(&self, message: &mut Message) -> Result<(), Error> {
-        message.connection_id = Some(self.id.clone());
-        message.client = self.client;
-        self.security.apply(message);
-
-        if self.role.is_client() && message.is_compressed() {
-            // A coded body still arriving is decoded as it is read, held to
-            // the ceiling on what it may decode to.
-            message.decompress_in_pieces(self.limits.max_decompressed_body_size, self.limits.stream_chunk_size)?;
-        }
-
-        Ok(())
+        message.stamp(self.id.clone(), self.client, self.security);
+        message.decode_received(self.role, self.limits.max_decompressed_body_size, self.limits.stream_chunk_size)
     }
 
     /// Tells the connection that a body it handed over whole has been taken,
@@ -2946,7 +2945,7 @@ impl H2Connection {
         // Checked before a stream is opened or anything written, so a refused
         // trailer section leaves nothing half sent and no stream behind.
         if let Some(trailers) = &message.trailers {
-            trailers.fields().iter().try_for_each(common::Fields::check_trailer)?;
+            common::Fields::check_trailers(trailers)?;
         }
 
         let described = match message.stream_id {
@@ -2966,26 +2965,16 @@ impl H2Connection {
         // the `HEAD` case, and the status itself for the rest.
         let framed = !message.is_bodyless(described.method);
 
-        // RFC 9110 §8.6: a 1xx and a 204 carry no Content-Length; a response
-        // to HEAD and a 304 may carry the one a GET would have.
-        let measurable = !matches!(message.status_code, Some(100..=199 | 204));
-
-        let mut reader = message.take_stream(self.limits.stream_chunk_size)?;
-        if let Some(reader) = &mut reader
-            && measurable
-            && let Some(length) = common::Fields::measure(&mut message.headers, reader.length())?
-        {
-            reader.hold_to(length);
-        }
-        let reader = reader.filter(|_| framed);
+        message.measure_stream()?;
+        let reader = message.take_stream(self.limits.stream_chunk_size)?.filter(|_| framed);
 
         let fields = common::Fields::of(&message)?;
 
         let data = message.body.take().and_then(|body| body.inline()).filter(|data| framed && !data.is_empty());
         let trailers = message.trailers.take().filter(|trailers| framed && !trailers.is_empty()).map(|trailers| trailers.fields().to_vec());
 
-        let tunneling = message.method == Some(Method::CONNECT) || (matches!(message.status_code, Some(200..=299)) && described.method == Some(Method::CONNECT));
-        let open = tunneling || message.is_informational();
+        let carried = if message.is_request() { message.method } else { described.method };
+        let open = message.opens_tunnel(carried) || message.is_informational();
 
         let streamed = reader.is_some();
         let (trailers, later) = if streamed { (None, trailers) } else { (trailers, None) };
@@ -3007,7 +2996,7 @@ impl H2Connection {
         if let Some(reader) = reader {
             // Whatever ends the body other than its own end — the deadline
             // dropping this future, say — resets the stream.
-            let mut abandon = H2Abandon::new(self, stream_id);
+            let mut abandon = self.abandon(stream_id);
             self.send_stream(stream_id, reader, later, open).await?;
             abandon.disarm();
         }
@@ -3105,50 +3094,6 @@ impl Connection for H2Connection {
         let (reply, closed) = oneshot::channel();
         if self.command(Command::Close { reply }).await.is_ok() {
             let _ = closed.await;
-        }
-    }
-}
-
-/// Resets a stream when it is dropped, unless it was disarmed.
-///
-/// A send left part way — its future dropped at the send deadline, or the
-/// task answering the stream gone — must still end the stream, or the peer
-/// waits on it and it holds a concurrency slot for the life of the
-/// connection. Dropping cannot await, so the reset is queued if there is room
-/// and handed to a task otherwise. The counterpart of HTTP/3's
-/// [`H3Abandon`](crate::versions::h3::H3Abandon).
-pub struct H2Abandon {
-    commands: mpsc::Sender<Command>,
-    stream_id: StreamID,
-    armed: bool,
-}
-
-impl H2Abandon {
-    /// Arms a reset of `stream_id` with `INTERNAL_ERROR`.
-    pub fn new(connection: &H2Connection, stream_id: StreamID) -> Self {
-        Self { commands: connection.commands.clone(), stream_id, armed: true }
-    }
-
-    /// Leaves the stream alone when this is dropped.
-    pub fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for H2Abandon {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-
-        let command = Command::Reset { stream_id: self.stream_id, code: Code::INTERNAL_ERROR };
-        if let Err(mpsc::error::TrySendError::Full(command)) = self.commands.try_send(command)
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let commands = self.commands.clone();
-            runtime.spawn(async move {
-                let _ = commands.send(command).await;
-            });
         }
     }
 }

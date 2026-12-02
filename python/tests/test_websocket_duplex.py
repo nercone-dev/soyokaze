@@ -13,7 +13,7 @@ from typing import Awaitable, Callable, List, Tuple
 import pytest
 
 import soyokaze
-from soyokaze import Client, Handler, Message, Port, Request, Response, Server, Version
+from soyokaze import Client, Handler, Headers, Message, Port, Request, Response, Server, Version
 from soyokaze.api.server import ServerHandle
 from soyokaze.websocket import CloseCode, Frame, Handshake, Opcode, Upgrade, WebSocketConnection
 
@@ -61,7 +61,7 @@ async def test_a_send_goes_out_while_another_task_waits_to_receive():
         await asyncio.wait_for(socket.send_message(Opcode.TEXT, "hello"), PATIENCE)
         assert await asyncio.wait_for(receiving, PATIENCE) == (Opcode.TEXT, b"hello")
 
-        await asyncio.wait_for(socket.close(), PATIENCE)
+        await asyncio.wait_for(socket.close(CloseCode.NORMAL, ""), PATIENCE)
     finally:
         await handle.close(5)
 
@@ -89,7 +89,7 @@ async def test_sends_and_receives_interleave_in_order():
         received = await asyncio.wait_for(receiving, PATIENCE)
         assert received == [message.encode() for message in messages], "same-direction calls keep the order they were asked in"
 
-        await asyncio.wait_for(socket.close(), PATIENCE)
+        await asyncio.wait_for(socket.close(CloseCode.NORMAL, ""), PATIENCE)
     finally:
         await handle.close(5)
 
@@ -105,7 +105,7 @@ async def test_concurrent_sends_never_interleave_frames():
         received = await asyncio.wait_for(receiving, PATIENCE)
         assert [payload for _, payload in received] == payloads, "each message arrives whole, in the order the sends were asked for"
 
-        await asyncio.wait_for(socket.close(), PATIENCE)
+        await asyncio.wait_for(socket.close(CloseCode.NORMAL, ""), PATIENCE)
     finally:
         await handle.close(5)
 
@@ -155,7 +155,7 @@ async def test_a_cancelled_receive_leaves_sending_working():
         with pytest.raises(soyokaze.Error):
             await asyncio.wait_for(socket.receive_message(), PATIENCE)
 
-        await asyncio.wait_for(socket.close(), PATIENCE)
+        await asyncio.wait_for(socket.close(CloseCode.NORMAL, ""), PATIENCE)
     finally:
         await handle.close(5)
 
@@ -181,7 +181,7 @@ async def test_the_server_side_runs_full_duplex_too():
         await socket.send_message(Opcode.TEXT, "reply")
         assert await asyncio.wait_for(socket.receive_message(), PATIENCE) == (Opcode.TEXT, b"got reply")
 
-        await asyncio.wait_for(socket.close(), PATIENCE)
+        await asyncio.wait_for(socket.close(CloseCode.NORMAL, ""), PATIENCE)
     finally:
         await handle.close(5)
 
@@ -199,7 +199,7 @@ async def test_a_frame_the_protocol_forbids_is_refused_and_the_socket_keeps_work
 
         await asyncio.wait_for(socket.send_message(Opcode.TEXT, "fine"), PATIENCE)
         assert await asyncio.wait_for(socket.receive_message(), PATIENCE) == (Opcode.TEXT, b"fine")
-        await asyncio.wait_for(socket.close(), PATIENCE)
+        await asyncio.wait_for(socket.close(CloseCode.NORMAL, ""), PATIENCE)
     finally:
         await handle.close(5)
 
@@ -211,13 +211,13 @@ async def test_leaving_the_context_after_the_peer_closed_finishes_the_handshake(
             opcode, _ = await asyncio.wait_for(socket.receive_message(), PATIENCE)
             assert opcode == Opcode.CLOSE
         # Closing again after the handshake is done does nothing.
-        await asyncio.wait_for(socket.close(), PATIENCE)
+        await asyncio.wait_for(socket.close(CloseCode.NORMAL, ""), PATIENCE)
     finally:
         await handle.close(5)
 
 def handshake_from(*origins: str) -> Message:
     """An upgrade request carrying ``origins`` as its ``Origin`` fields."""
-    request = Upgrade.request("example.test", "/chat", Upgrade.nonce())
+    request = Upgrade.request("example.test", "/chat", Upgrade.nonce(), Version.V1_1)
     for origin in origins:
         request.append_header("origin", origin)
     return request
@@ -225,37 +225,41 @@ def handshake_from(*origins: str) -> Message:
 def test_an_origin_is_matched_against_the_allowed_list():
     allowed = ["https://app.example"]
 
-    assert Handshake.origin_allowed(handshake_from("https://app.example"), allowed)
-    assert Handshake.origin_allowed(handshake_from("HTTPS://App.Example"), allowed), "RFC 6454: scheme and host compare without case"
-    assert not Handshake.origin_allowed(handshake_from("https://evil.example"), allowed)
-    assert not Handshake.origin_allowed(handshake_from("https://app.example:8443"), allowed), "a different port is a different origin"
-    assert not Handshake.origin_allowed(handshake_from("https://app.example", "https://evil.example"), allowed), "RFC 6454 §7.3: only one Origin"
+    assert Handshake.origin_allowed(handshake_from("https://app.example"), allowed, True)
+    assert Handshake.origin_allowed(handshake_from("HTTPS://App.Example"), allowed, True), "RFC 6454: scheme and host compare without case"
+    assert not Handshake.origin_allowed(handshake_from("https://evil.example"), allowed, True)
+    assert not Handshake.origin_allowed(handshake_from("https://app.example:8443"), allowed, True), "a different port is a different origin"
+    assert not Handshake.origin_allowed(handshake_from("https://app.example", "https://evil.example"), allowed, True), "RFC 6454 §7.3: only one Origin"
 
 def test_a_missing_origin_follows_the_policy():
-    assert Handshake.origin_allowed(handshake_from(), ["https://app.example"])
-    assert not Handshake.origin_allowed(handshake_from(), ["https://app.example"], absent=False)
+    assert Handshake.origin_allowed(handshake_from(), ["https://app.example"], True)
+    assert not Handshake.origin_allowed(handshake_from(), ["https://app.example"], False)
 
 def test_a_forbidden_origin_is_answered_with_403():
     request = handshake_from("https://evil.example")
-    response = Handshake.forbidden(request)
+    response = Handshake.forbidden(request, Version.V1_1)
     assert response.status_code == 403, "RFC 6455 §4.2.2"
     assert response.version == Version.V1_1
 
-def handshake_to(host: str, origin: str, secure: bool) -> Message:
-    """An upgrade request to ``host`` from ``origin``, over TLS when ``secure``."""
-    request = Upgrade.request(host, "/chat", Upgrade.nonce())
+def handshake_to(host: str, origin: str) -> Headers:
+    """The field section of an upgrade request to ``host`` from ``origin``."""
+    request = Upgrade.request(host, "/chat", Upgrade.nonce(), Version.V1_1)
     request.append_header("origin", origin)
-    request.secure = secure
-    return request
+    return request.headers
 
 def test_the_same_origin_is_the_host_and_port_the_request_was_sent_to():
-    assert Handshake.same_origin(handshake_to("example.test", "https://example.test", True))
-    assert Handshake.same_origin(handshake_to("example.test:443", "https://example.test", True)), "RFC 6454 §6.2 omits the default port"
-    assert Handshake.same_origin(handshake_to("example.test", "https://example.test", False)), "a TLS-terminating proxy hands an https page's request on as plaintext"
-    assert not Handshake.same_origin(handshake_to("example.test", "http://example.test", True)), "over TLS the page must be https"
-    assert not Handshake.same_origin(handshake_to("example.test", "https://evil.example", True))
-    assert not Handshake.same_origin(handshake_to("example.test", "https://example.test:8443", True)), "a different port is a different origin"
-    assert not Handshake.same_origin(handshake_to("example.test", "null", True))
+    # Handshake::same_origin(headers, secure), RFC 6454 §4 and §6.2.
+    assert Handshake.same_origin(handshake_to("example.test", "https://example.test"), True)
+    assert Handshake.same_origin(handshake_to("example.test:443", "https://example.test"), True), "RFC 6454 §6.2 omits the default port"
+    assert Handshake.same_origin(handshake_to("example.test", "https://example.test"), False), "a TLS-terminating proxy hands an https page's request on as plaintext"
+    assert Handshake.same_origin(handshake_to("example.test", "http://example.test"), False)
+    assert not Handshake.same_origin(handshake_to("example.test", "http://example.test"), True), "over TLS the page must be https"
+    assert not Handshake.same_origin(handshake_to("example.test", "https://evil.example"), True)
+    assert not Handshake.same_origin(handshake_to("example.test", "https://example.test:8443"), True), "a different port is a different origin"
+    assert not Handshake.same_origin(handshake_to("example.test", "null"), True)
+    assert not Handshake.same_origin(Headers([("host", "example.test")]), True), "no Origin is never the same origin"
+    assert not Handshake.same_origin(Headers([("host", "example.test"), ("origin", "https://example.test"), ("origin", "https://example.test")]), True), "a repeated Origin is never the same origin"
+    assert not Handshake.same_origin(Headers([("origin", "https://example.test")]), True), "no Host is never the same origin"
 
 async def upgrade_status(port: int, origin: str) -> bytes:
     """The status line a server answers a raw HTTP/1.1 upgrade from ``origin`` with."""

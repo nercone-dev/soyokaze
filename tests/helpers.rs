@@ -504,6 +504,103 @@ fn the_field_value_classifier_agrees_with_a_byte_at_a_time_reading() {
     }
 }
 
+/// Every run the word-at-a-time scans are swept with: each length from 0 to
+/// 80 — every way a run splits into whole words, a tail, and an overlapping
+/// last word — starting on a word boundary of its buffer, one past one, and
+/// one short of the next, holding `filler` throughout and then every octet
+/// value at every position in turn.
+fn sweep(filler: u8, mut check: impl FnMut(&[u8])) {
+    let mut backing = [0u8; 80 + scan::LANES];
+
+    for length in 0..=80usize {
+        for align in [0, 1, scan::LANES - 1] {
+            backing.fill(!filler);
+            let text = &mut backing[align..align + length];
+            text.fill(filler);
+            check(text);
+
+            for at in 0..length {
+                for value in 0..=255u8 {
+                    text[at] = value;
+                    check(text);
+                }
+                text[at] = filler;
+            }
+        }
+    }
+}
+
+#[test]
+fn the_word_scans_agree_with_a_byte_at_a_time_reading_at_every_length_and_offset() {
+    // RFC 9110 §5.5: a field value is VCHAR, obs-text, SP and HTAB; any other
+    // control octet, and DEL, is not one.
+    fn classify(text: &[u8]) -> u8 {
+        let control = text.iter().any(|octet| (*octet < 0x20 && *octet != b'\t') || *octet == 0x7f);
+        let obs_text = text.iter().any(|octet| *octet >= 0x80);
+        (control as u8) | (obs_text as u8) << 1
+    }
+
+    // RFC 9110 §5.6.2 VCHAR (%x21-7E) and obs-text (%x80-FF).
+    fn visible(text: &[u8]) -> bool {
+        text.iter().all(|octet| *octet > 0x20 && *octet != 0x7f)
+    }
+
+    // A visible ASCII filler, and an obs-text one.
+    for filler in [b'x', 0xff] {
+        sweep(filler, |text| {
+            let classified = classify(text);
+            assert_eq!(scan::classify_field_value(text), classified, "classify_field_value {text:?}");
+            assert_eq!(scan::all_visible(text), visible(text), "all_visible {text:?}");
+            assert_eq!(scan::find(text, b'\t'), text.iter().position(|octet| *octet == b'\t'), "find in {text:?}");
+        });
+    }
+}
+
+#[test]
+fn same_agrees_with_a_byte_at_a_time_comparison_at_every_length_and_offset() {
+    for filler in [b'x', 0xff] {
+        // The right-hand run starts at another offset than the left-hand one.
+        for offset in [0, 3] {
+            let right = vec![filler; 80 + offset];
+            let right = &right[offset..];
+
+            sweep(filler, |left| {
+                let right = &right[..left.len()];
+                assert_eq!(scan::same(left, right), left == right, "{left:?} against {right:?}");
+                if let Some((_, shorter)) = right.split_last() {
+                    assert!(!scan::same(left, shorter), "runs of different lengths are never the same");
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn copy_writes_exactly_the_source_at_every_length_and_offset() {
+    let mut source_backing = [0u8; 80 + scan::LANES];
+    for (index, octet) in source_backing.iter_mut().enumerate() {
+        *octet = index as u8 ^ 0xa5;
+    }
+
+    for length in 0..=80usize {
+        for from in 0..scan::LANES {
+            for to in 0..scan::LANES {
+                for slack in [0usize, 1, 7, 8, 33] {
+                    let source = &source_backing[from..from + length];
+                    let mut backing = vec![0x5au8; to + length + slack];
+                    let destination = &mut backing[to..];
+
+                    scan::copy(destination, source);
+
+                    assert_eq!(&destination[..length], source, "{length} octets from {from} to {to}");
+                    assert!(destination[length..].iter().all(|octet| *octet == 0x5a), "octets past {length} were written");
+                    assert!(backing[..to].iter().all(|octet| *octet == 0x5a), "octets before the destination were written");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_field_value_carrying_obs_text_still_parses() {
     let block = b"x-note: caf\xc3\xa9\r\nx-broken: caf\xe9\r\n";
@@ -862,18 +959,6 @@ fn lossy_text_agrees_with_the_standard_library() {
     }
 }
 
-/// A caller's claim about the valid prefix is not trusted past what is true.
-#[test]
-fn lossy_text_after_an_overstated_prefix_stays_utf8() {
-    use soyokaze::helpers::text::Text;
-
-    let octets = [b'a', 0xff, b'b'];
-    for valid in 0..=octets.len() + 1 {
-        assert_eq!(Text::from_utf8_lossy_after(&octets, valid).as_str(), "a\u{FFFD}b", "valid = {valid}");
-    }
-}
-
-
 /// RFC 9110 §6.5.1 names the kinds of field that "cannot be processed outside
 /// the header section": framing, routing, authentication, request modifiers,
 /// response controls and content format. One or more of each is forbidden in
@@ -917,4 +1002,33 @@ fn trailers_may_not_carry_fields_needed_before_the_content() {
     for name in ["content-digest", "repr-digest", "server-timing", "grpc-status", "grpc-message", "x-checksum"] {
         assert!(!Fields::forbidden_trailer(name), "{name:?} is meant for trailers but was refused");
     }
+}
+
+#[tokio::test]
+async fn a_send_on_drop_sends_its_message_unless_disarmed() {
+    use soyokaze::helpers::sync::SendOnDrop;
+
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<u32>(1);
+    let same = |message: u32| message;
+
+    drop(SendOnDrop::new(sender.clone(), 1, same));
+    assert_eq!(receiver.try_recv(), Ok(1));
+
+    let mut disarmed = SendOnDrop::new(sender.clone(), 2, same);
+    disarmed.disarm();
+    drop(disarmed);
+    assert!(receiver.try_recv().is_err());
+
+    let mut replaced = SendOnDrop::new(sender.clone(), 3, same);
+    replaced.disarm();
+    replaced.replace(4);
+    drop(replaced);
+    assert_eq!(receiver.try_recv(), Ok(4));
+
+    // A full channel cannot take the message at once; it is made, handed to
+    // a task, and arrives once there is room.
+    sender.try_send(5).expect("the channel was full");
+    drop(SendOnDrop::new(sender.clone(), 6, |message: u32| message * 10));
+    assert_eq!(receiver.recv().await, Some(5));
+    assert_eq!(receiver.recv().await, Some(60));
 }

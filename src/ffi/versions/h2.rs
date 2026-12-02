@@ -6,6 +6,8 @@
 //! that names it and read back through the accessors — the same shape the
 //! QPACK instructions take.
 
+use std::mem::MaybeUninit;
+
 use bytes::Bytes;
 
 use crate::ffi::errors::{ErrorHandle, Status};
@@ -99,14 +101,10 @@ pub extern "C" fn soyokaze_h2_limits_default() -> H2Limits {
 
 /// The limits a [`Limits`] narrows an HTTP/2 connection to.
 ///
-/// # Safety
-///
-/// `limits` must either be null or point to a readable [`Limits`].
-///
 /// [`Limits`]: crate::ffi::types::Limits
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_limits_of(limits: *const crate::ffi::types::Limits) -> H2Limits {
-    H2Limits::build(&crate::versions::h2::H2Limits::from(unsafe { crate::ffi::types::Limits::or_default(limits) }))
+pub extern "C" fn soyokaze_h2_limits_of(limits: Option<&crate::ffi::types::Limits>) -> H2Limits {
+    H2Limits::build(&crate::versions::h2::H2Limits::from(crate::ffi::types::Limits::parse_or_default(limits)))
 }
 
 /// The octets an HTTP/2 connection opens with, borrowed from the library.
@@ -335,10 +333,11 @@ pub extern "C" fn soyokaze_h2_header_encode(header: Header) -> Buffer {
 ///
 /// # Safety
 ///
-/// `data` must point to at least [`soyokaze_h2_header_size`] readable octets,
-/// and `out` and `length` must either be null or be writable.
+/// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_header_decode(data: *const u8, data_len: usize, out: *mut Header, length: *mut u32) -> bool {
+pub unsafe extern "C" fn soyokaze_h2_header_decode(data: *const u8, data_len: usize, out: Option<&mut MaybeUninit<Header>>, length: Option<&mut MaybeUninit<u32>>) -> bool {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let Some(data) = (unsafe { Slice::borrow(data, data_len) }) else {
         return false;
     };
@@ -349,23 +348,21 @@ pub unsafe extern "C" fn soyokaze_h2_header_decode(data: *const u8, data_len: us
 
     let (payload_length, header) = FrameHeader::decode(octets);
 
-    if !length.is_null() {
-        unsafe { *length = payload_length };
+    if let Some(length) = length {
+        length.write(payload_length);
     }
 
     let Some(header) = header else {
         return false;
     };
 
-    if !out.is_null() {
-        unsafe {
-            *out = Header {
-                length: header.length,
-                kind: Kind::build(header.kind) as i32,
-                flags: header.flags,
-                stream_id: header.stream_id.0,
-            }
-        };
+    if let Some(out) = out {
+        out.write(Header {
+            length: header.length,
+            kind: Kind::build(header.kind) as i32,
+            flags: header.flags,
+            stream_id: header.stream_id.0,
+        });
     }
 
     true
@@ -380,6 +377,8 @@ pub unsafe extern "C" fn soyokaze_h2_header_decode(data: *const u8, data_len: us
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_data(stream_id: u64, end_stream: bool, data: *const u8, data_len: usize) -> *mut Frame {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
     Frame::boxed(data.len(), || Frame::Data { stream_id: StreamID(stream_id), end_stream, data: Bytes::copy_from_slice(data) })
 }
@@ -393,8 +392,10 @@ pub unsafe extern "C" fn soyokaze_h2_frame_data(stream_id: u64, end_stream: bool
 /// `block` must either be null or point to `block_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_headers(stream_id: u64, end_stream: bool, end_headers: bool, block: *const u8, block_len: usize) -> *mut Frame {
+    // SAFETY: the caller promises `block` is null or points to `block_len`
+    // readable octets, which outlive this call.
     let block = unsafe { Slice::borrow(block, block_len) }.unwrap_or_default();
-    Frame::boxed(block.len(), || Frame::Headers { stream_id: StreamID(stream_id), end_stream, end_headers, block: Bytes::copy_from_slice(block) })
+    Frame::boxed(block.len(), || Frame::Headers { stream_id: StreamID(stream_id), end_stream, end_headers, dependency: None, block: Bytes::copy_from_slice(block) })
 }
 
 /// Builds a `PRIORITY` frame.
@@ -422,13 +423,13 @@ pub extern "C" fn soyokaze_h2_frame_rst_stream(stream_id: u64, error_code: u32) 
 /// `params` must either be null or point to `count` readable pairs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_settings(ack: bool, params: *const Parameter, count: usize) -> *mut Frame {
-    let count = if params.is_null() { 0 } else { count };
+    // SAFETY: `params` is null or points to `count` pairs, as the caller
+    // promises.
+    let params = unsafe { Slice::array(params, count) };
 
-    if count > Settings::MAXIMUM_FRAME_SIZE as usize / 6 {
+    if params.len() > Settings::MAXIMUM_FRAME_SIZE as usize / 6 {
         return std::ptr::null_mut();
     }
-
-    let params: &[Parameter] = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(params, count) } };
 
     Frame::boxed(params.len() * 6, || Frame::Settings { ack, params: params.iter().map(|parameter| (parameter.id, parameter.value)).collect() })
 }
@@ -452,6 +453,8 @@ pub struct Parameter {
 /// `block` must either be null or point to `block_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_push_promise(stream_id: u64, promised_stream_id: u64, block: *const u8, block_len: usize) -> *mut Frame {
+    // SAFETY: the caller promises `block` is null or points to `block_len`
+    // readable octets, which outlive this call.
     let block = unsafe { Slice::borrow(block, block_len) }.unwrap_or_default();
     Frame::boxed(block.len().saturating_add(4), || Frame::PushPromise { stream_id: StreamID(stream_id), promised_stream_id: StreamID(promised_stream_id), block: Bytes::copy_from_slice(block) })
 }
@@ -465,6 +468,8 @@ pub unsafe extern "C" fn soyokaze_h2_frame_push_promise(stream_id: u64, promised
 /// `payload` must either be null or point to eight readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_ping(ack: bool, payload: *const u8) -> *mut Frame {
+    // SAFETY: the caller promises `payload` is null or points to `8` readable
+    // octets, which outlive this call.
     let payload = match unsafe { Slice::borrow(payload, 8) } {
         Some(payload) => match <[u8; 8]>::try_from(payload) {
             Ok(payload) => payload,
@@ -486,6 +491,8 @@ pub unsafe extern "C" fn soyokaze_h2_frame_ping(ack: bool, payload: *const u8) -
 /// octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_goaway(last_stream_id: u64, error_code: u32, debug_data: *const u8, debug_data_len: usize) -> *mut Frame {
+    // SAFETY: the caller promises `debug_data` is null or points to
+    // `debug_data_len` readable octets, which outlive this call.
     let debug_data = unsafe { Slice::borrow(debug_data, debug_data_len) }.unwrap_or_default();
     Frame::boxed(debug_data.len().saturating_add(8), || Frame::GoAway { last_stream_id: StreamID(last_stream_id), error_code, debug_data: debug_data.to_vec() })
 }
@@ -505,6 +512,8 @@ pub extern "C" fn soyokaze_h2_frame_window_update(stream_id: u64, increment: u32
 /// `block` must either be null or point to `block_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_continuation(stream_id: u64, end_headers: bool, block: *const u8, block_len: usize) -> *mut Frame {
+    // SAFETY: the caller promises `block` is null or points to `block_len`
+    // readable octets, which outlive this call.
     let block = unsafe { Slice::borrow(block, block_len) }.unwrap_or_default();
     Frame::boxed(block.len(), || Frame::Continuation { stream_id: StreamID(stream_id), end_headers, block: Bytes::copy_from_slice(block) })
 }
@@ -517,55 +526,39 @@ pub unsafe extern "C" fn soyokaze_h2_frame_continuation(stream_id: u64, end_head
 /// [`soyokaze_h2_frame_decode`], and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h2_frame_free(frame: *mut Frame) {
-    if !frame.is_null() {
-        drop(unsafe { Box::from_raw(frame) });
-    }
+    // SAFETY: the caller promises `frame` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
+    unsafe { crate::ffi::Owned::free(frame) }
 }
 
 /// Which frame this is.
 ///
 /// A null handle reads as `DATA`.
-///
-/// # Safety
-///
-/// `frame` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_kind(frame: *const Frame) -> Kind {
-    match unsafe { frame.as_ref() } {
+pub extern "C" fn soyokaze_h2_frame_kind(frame: Option<&Frame>) -> Kind {
+    match frame {
         Some(frame) => Kind::build(frame.kind()),
         None => Kind::Data,
     }
 }
 
 /// The stream the frame names, or zero for the connection as a whole.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_stream_id(frame: *const Frame) -> u64 {
-    unsafe { frame.as_ref() }.map_or(0, |frame| frame.stream_id().0)
+pub extern "C" fn soyokaze_h2_frame_stream_id(frame: Option<&Frame>) -> u64 {
+    frame.map_or(0, |frame| frame.stream_id().0)
 }
 
 /// The flags the frame carries.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_flags(frame: *const Frame) -> u8 {
-    unsafe { frame.as_ref() }.map_or(0, |frame| frame.flags())
+pub extern "C" fn soyokaze_h2_frame_flags(frame: Option<&Frame>) -> u8 {
+    frame.map_or(0, |frame| frame.flags())
 }
 
 /// The octets a `DATA`, `HEADERS`, `PUSH_PROMISE`, `CONTINUATION`, `PING` or
 /// `GOAWAY` frame carries, borrowed from the handle.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_bytes(frame: *const Frame) -> Slice {
-    match unsafe { frame.as_ref() } {
+pub extern "C" fn soyokaze_h2_frame_bytes(frame: Option<&Frame>) -> Slice {
+    match frame {
         Some(Frame::Data { data, .. }) => Slice::new(data),
         Some(Frame::Headers { block, .. }) => Slice::new(block),
         Some(Frame::PushPromise { block, .. }) => Slice::new(block),
@@ -577,13 +570,9 @@ pub unsafe extern "C" fn soyokaze_h2_frame_bytes(frame: *const Frame) -> Slice {
 }
 
 /// The error code a `RST_STREAM` or `GOAWAY` carries, or `-1`.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_error_code(frame: *const Frame) -> i64 {
-    match unsafe { frame.as_ref() } {
+pub extern "C" fn soyokaze_h2_frame_error_code(frame: Option<&Frame>) -> i64 {
+    match frame {
         Some(Frame::RstStream { error_code, .. }) => *error_code as i64,
         Some(Frame::GoAway { error_code, .. }) => *error_code as i64,
         _ => -1,
@@ -594,13 +583,9 @@ pub unsafe extern "C" fn soyokaze_h2_frame_error_code(frame: *const Frame) -> i6
 ///
 /// That is the last stream still to be processed, the stream being promised,
 /// or the stream depended on, whichever the frame is.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_other_stream_id(frame: *const Frame) -> i64 {
-    match unsafe { frame.as_ref() } {
+pub extern "C" fn soyokaze_h2_frame_other_stream_id(frame: Option<&Frame>) -> i64 {
+    match frame {
         Some(Frame::GoAway { last_stream_id, .. }) => last_stream_id.0 as i64,
         Some(Frame::PushPromise { promised_stream_id, .. }) => promised_stream_id.0 as i64,
         Some(Frame::Priority { dependency, .. }) => dependency.0 as i64,
@@ -609,49 +594,33 @@ pub unsafe extern "C" fn soyokaze_h2_frame_other_stream_id(frame: *const Frame) 
 }
 
 /// The credit a `WINDOW_UPDATE` adds, or `-1`.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_increment(frame: *const Frame) -> i64 {
-    match unsafe { frame.as_ref() } {
+pub extern "C" fn soyokaze_h2_frame_increment(frame: Option<&Frame>) -> i64 {
+    match frame {
         Some(Frame::WindowUpdate { increment, .. }) => *increment as i64,
         _ => -1,
     }
 }
 
 /// The weight a `PRIORITY` carries, or `-1`.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_weight(frame: *const Frame) -> i32 {
-    match unsafe { frame.as_ref() } {
+pub extern "C" fn soyokaze_h2_frame_weight(frame: Option<&Frame>) -> i32 {
+    match frame {
         Some(Frame::Priority { weight, .. }) => *weight as i32,
         _ => -1,
     }
 }
 
 /// Whether a `PRIORITY` calls its dependency exclusive.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_exclusive(frame: *const Frame) -> bool {
-    matches!(unsafe { frame.as_ref() }, Some(Frame::Priority { exclusive: true, .. }))
+pub extern "C" fn soyokaze_h2_frame_exclusive(frame: Option<&Frame>) -> bool {
+    matches!(frame, Some(Frame::Priority { exclusive: true, .. }))
 }
 
 /// How many parameters a `SETTINGS` frame carries.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_parameter_count(frame: *const Frame) -> usize {
-    match unsafe { frame.as_ref() } {
+pub extern "C" fn soyokaze_h2_frame_parameter_count(frame: Option<&Frame>) -> usize {
+    match frame {
         Some(Frame::Settings { params, .. }) => params.len(),
         _ => 0,
     }
@@ -660,13 +629,9 @@ pub unsafe extern "C" fn soyokaze_h2_frame_parameter_count(frame: *const Frame) 
 /// The parameter at `index` in a `SETTINGS` frame.
 ///
 /// An index past the end reads as an identifier and value of zero.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_parameter(frame: *const Frame, index: usize) -> Parameter {
-    match unsafe { frame.as_ref() } {
+pub extern "C" fn soyokaze_h2_frame_parameter(frame: Option<&Frame>, index: usize) -> Parameter {
+    match frame {
         Some(Frame::Settings { params, .. }) => match params.get(index) {
             Some(&(id, value)) => Parameter { id, value },
             None => Parameter { id: 0, value: 0 },
@@ -676,26 +641,18 @@ pub unsafe extern "C" fn soyokaze_h2_frame_parameter(frame: *const Frame, index:
 }
 
 /// Encodes the frame, header and payload, owned by the caller.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_encode(frame: *const Frame) -> Buffer {
-    match unsafe { frame.as_ref() } {
+pub extern "C" fn soyokaze_h2_frame_encode(frame: Option<&Frame>) -> Buffer {
+    match frame {
         Some(frame) => Buffer::new(frame.encode()),
         None => Buffer::EMPTY,
     }
 }
 
 /// Encodes the frame's payload alone, owned by the caller.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_frame_kind`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_payload(frame: *const Frame) -> Buffer {
-    match unsafe { frame.as_ref() } {
+pub extern "C" fn soyokaze_h2_frame_payload(frame: Option<&Frame>) -> Buffer {
+    match frame {
         Some(frame) => Buffer::new(frame.payload()),
         None => Buffer::EMPTY,
     }
@@ -715,9 +672,11 @@ pub unsafe extern "C" fn soyokaze_h2_frame_payload(frame: *const Frame) -> Buffe
 /// `data` must either be null or point to `data_len` readable octets, and
 /// `out` and `read` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_frame_decode(data: *const u8, data_len: usize, max_frame_size: u32, out: *mut *mut Frame, read: *mut usize, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_h2_frame_decode(data: *const u8, data_len: usize, max_frame_size: u32, out: Option<&mut MaybeUninit<*mut Frame>>, read: Option<&mut MaybeUninit<usize>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let Some(data) = (unsafe { Slice::borrow(data, data_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     let mut buffer = bytes::BytesMut::from(data);
@@ -725,20 +684,20 @@ pub unsafe extern "C" fn soyokaze_h2_frame_decode(data: *const u8, data_len: usi
 
     let outcome = Frame::parse(&mut buffer, max_frame_size);
 
-    if !read.is_null() {
-        unsafe { *read = before - buffer.len() };
+    if let Some(read) = read {
+        read.write(before - buffer.len());
     }
 
     match outcome {
         Ok(Some(frame)) => {
-            if !out.is_null() {
-                unsafe { *out = Box::into_raw(Box::new(frame)) };
+            if let Some(out) = out {
+                out.write(Box::into_raw(Box::new(frame)));
             }
 
             Status::Ok
         }
         Ok(None) => Status::Closed,
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 
@@ -810,26 +769,18 @@ pub extern "C" fn soyokaze_h2_settings_peer() -> H2Settings {
 }
 
 /// How many parameters these settings would be sent as.
-///
-/// # Safety
-///
-/// `settings` must either be null or point to readable settings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_settings_parameter_count(settings: *const H2Settings) -> usize {
-    match unsafe { settings.as_ref() } {
+pub extern "C" fn soyokaze_h2_settings_parameter_count(settings: Option<&H2Settings>) -> usize {
+    match settings {
         Some(settings) => settings.parse().parameters().len(),
         None => 0,
     }
 }
 
 /// The parameter at `index` these settings would be sent as.
-///
-/// # Safety
-///
-/// As [`soyokaze_h2_settings_parameter_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_settings_parameter(settings: *const H2Settings, index: usize) -> Parameter {
-    let Some(settings) = (unsafe { settings.as_ref() }) else {
+pub extern "C" fn soyokaze_h2_settings_parameter(settings: Option<&H2Settings>, index: usize) -> Parameter {
+    let Some(settings) = settings else {
         return Parameter { id: 0, value: 0 };
     };
 
@@ -845,15 +796,10 @@ pub unsafe extern "C" fn soyokaze_h2_settings_parameter(settings: *const H2Setti
 /// Only `SETTINGS_INITIAL_WINDOW_SIZE` moves a window; everything else writes
 /// zero. A parameter this library does not know is accepted and ignored, which
 /// is what the protocol asks for.
-///
-/// # Safety
-///
-/// `settings` must either be null or point to writable settings, and
-/// `window_delta` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h2_settings_apply(settings: *mut H2Settings, id: u16, value: u32, window_delta: *mut i64, error: *mut *mut ErrorHandle) -> Status {
-    let Some(settings) = (unsafe { settings.as_mut() }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+pub extern "C" fn soyokaze_h2_settings_apply(settings: Option<&mut H2Settings>, id: u16, value: u32, window_delta: Option<&mut MaybeUninit<i64>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    let Some(settings) = settings else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     let mut parsed = settings.parse();
@@ -862,13 +808,13 @@ pub unsafe extern "C" fn soyokaze_h2_settings_apply(settings: *mut H2Settings, i
         Ok(delta) => {
             *settings = H2Settings::build(&parsed);
 
-            if !window_delta.is_null() {
-                unsafe { *window_delta = delta };
+            if let Some(window_delta) = window_delta {
+                window_delta.write(delta);
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 

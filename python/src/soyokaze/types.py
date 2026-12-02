@@ -24,10 +24,10 @@ import json
 import threading
 import traceback
 
-from typing import TYPE_CHECKING, Any, AsyncIterable, AsyncIterator, BinaryIO, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, AsyncIterable, AsyncIterator, BinaryIO, Callable, ClassVar, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, TypeAlias, TypeVar, Union, cast
 
 from . import ffi
-from .errors import Error, InvalidError, ProtocolError, Status
+from .errors import ClosedError, Error, InvalidError, ProtocolError
 from .ffi import library
 from .codecs.compression import Compression
 from .runtime import Handle, Runtime, offload
@@ -534,11 +534,19 @@ class Message:
     rather than racing it.
     """
 
-    def __init__(self, version: Version = Version.V1_1, handle: Optional[Union[int, ctypes.c_void_p]] = None) -> None:
-        """An empty message, or a wrapper around an existing native handle."""
-        handle = cast(Optional[int], getattr(handle, "value", handle))
-        pointer = handle if handle is not None else library.soyokaze_message_new(int(version))
-        self.native: Handle = Handle(pointer, library.soyokaze_message_free, "message")
+    native: Handle
+
+    def __init__(self, version: Version) -> None:
+        """An empty message framed as ``version``: the crate's ``Message::new``."""
+        self.native = Handle(library.soyokaze_message_new(int(Version(version))), library.soyokaze_message_free, "message")
+
+    @classmethod
+    def adopt(cls, handle: Union[int, ctypes.c_void_p]) -> "Message":
+        """A wrapper taking ownership of an existing native message handle."""
+        pointer = cast(Optional[int], getattr(handle, "value", handle))
+        message = cls.__new__(cls)
+        message.native = Handle(pointer, library.soyokaze_message_free, "message")
+        return message
 
     def __del__(self) -> None:
         native = getattr(self, "native", None)
@@ -573,18 +581,18 @@ class Message:
         return await Handle.offload(lambda: call(runtime.native.current(), self.native.current()), exclusive=self.native, shared=(runtime.native,))
 
     @classmethod
-    def request(cls, method: Method, target: Union[str, bytes], version: Version = Version.V1_1) -> "Message":
-        """A request for ``target``."""
+    def request(cls, method: Method, target: Union[str, bytes], version: Version) -> "Message":
+        """A request for ``target``, framed as ``version``."""
         encoded = ffi.Library.encoded(target)
-        handle = library.soyokaze_message_request(int(Method(method)), encoded, len(encoded), int(version))
+        handle = library.soyokaze_message_request(int(Method(method)), encoded, len(encoded), int(Version(version)))
         if not handle:
             raise InvalidError("the target was refused")
-        return cls(handle=handle)
+        return cls.adopt(handle)
 
     @classmethod
-    def response(cls, status_code: int, version: Version = Version.V1_1) -> "Message":
-        """A response carrying ``status_code``."""
-        return cls(handle=library.soyokaze_message_response(status_code, int(version)))
+    def response(cls, status_code: int, version: Version) -> "Message":
+        """A response carrying ``status_code``, framed as ``version``."""
+        return cls.adopt(library.soyokaze_message_response(status_code, int(Version(version))))
 
     @classmethod
     def version_code(cls, version: Optional[Version]) -> int:
@@ -869,34 +877,38 @@ class Message:
         return library.soyokaze_message_remove_trailer(self.handle, encoded, len(encoded))
 
     @classmethod
-    def upgrade_required(cls, request: "Message", version: Optional["Version"] = None, protocol: str = "HTTP/2.0") -> "Message":
-        """The ``426 Upgrade Required`` for a request in a version this end will not speak.
+    def upgrade_required(cls, request: "Message", version: "Version", protocol: str) -> "Message":
+        """The ``426 Upgrade Required`` sent when an upgrade does not check out.
 
-        ``request`` is read, not consumed.
+        Tells the client which ``protocol`` is expected, so it can retry
+        correctly; the ``Upgrade`` and ``Connection`` fields only go on
+        HTTP/1.x, where they mean anything. ``request`` is read, not consumed.
         """
         encoded = ffi.Library.encoded(protocol)
-        handle = library.soyokaze_response_upgrade_required(request.handle, int(Version.V1_1 if version is None else Version(version)), encoded, len(encoded))
+        handle = library.soyokaze_response_upgrade_required(request.handle, int(Version(version)), encoded, len(encoded))
         if not handle:
             raise InvalidError("the protocol was refused")
-        return cls(handle=handle)
+        return cls.adopt(handle)
 
-    def finalize_response(self, date: Optional["DateCache"] = None, hsts: Optional["HSTSPolicy"] = None) -> None:
+    def finalize_response(self, date: "DateCache", hsts: Optional["HSTSPolicy"]) -> None:
         """Stamps the fields a response is expected to carry onto this message.
 
-        The ``Date`` field comes from ``date``, or from the shared cache when
-        none is given; ``hsts`` stamps a ``Strict-Transport-Security``.
+        The ``Date`` field comes from ``date``; ``hsts`` stamps a
+        ``Strict-Transport-Security`` on a message that went over a secure
+        transport, and ``None`` stamps none.
         """
         policy = None if hsts is None else ffi.HSTSPolicy(hsts.max_age, hsts.include_subdomains, hsts.preload)
-        library.soyokaze_message_finalize_response(self.handle, None if date is None else date.handle, None if policy is None else ctypes.byref(policy))
+        library.soyokaze_message_finalize_response(self.handle, date.handle, None if policy is None else ctypes.byref(policy))
 
-    def finalize_request(self, authority: str) -> None:
-        """Fills in the authority a request is expected to carry.
+    def finalize_request(self, authority: Optional[str]) -> None:
+        """Fills in the fields a request is expected to carry.
 
-        Writes ``Host`` for HTTP/1.x and ``:authority`` above it, and leaves
-        whichever is already there alone.
+        Writes ``Host`` for HTTP/1.x and ``:authority`` above it, and
+        ``Accept-Encoding``; whichever is already there is left alone.
+        ``None`` leaves the authority out, for a caller that knows none.
         """
-        encoded = ffi.Library.encoded(authority)
-        library.soyokaze_message_finalize_request(self.handle, encoded, len(encoded))
+        encoded = None if authority is None else ffi.Library.encoded(authority)
+        library.soyokaze_message_finalize_request(self.handle, encoded, 0 if encoded is None else len(encoded))
 
     @classmethod
     def from_request(cls, request: "Request") -> "Message":
@@ -1154,14 +1166,16 @@ class Limits:
 class BodySender:
     """The feeding end of a native body stream: the crate's ``BodySender``.
 
-    Used by :class:`BodyStream`. :meth:`send` blocks, so it is called on a
-    thread of its own, never on the event loop; :meth:`end` and
-    :meth:`abort` never block.
+    Used by :class:`BodyStream`. As in the crate, :meth:`send` is awaited
+    and :meth:`blocking_send` blocks the calling thread, so the latter is
+    called on a thread of its own, never on the event loop; :meth:`end` and
+    :meth:`abort` never block. :meth:`end` is what dropping the crate's
+    sender does.
 
     The native handle is freed by :meth:`end` or :meth:`abort`, which may be
-    called from another thread while a :meth:`send` is still running — a
-    feeding task cancelled while it waits does exactly that. The handle is
-    then freed by that :meth:`send` as it returns, never under it.
+    called from another thread while a send is still running — a feeding
+    task cancelled while it waits does exactly that. The handle is then
+    freed by that send as it returns, never under it.
     """
 
     def __init__(self, pointer: int) -> None:
@@ -1170,27 +1184,35 @@ class BodySender:
         self.busy: int = 0
         self.closing: Optional[Tuple[bool, str]] = None
 
-    def send(self, data: bytes) -> bool:
+    async def send(self, data: bytes) -> None:
         """Sends one piece, waiting while the stream is full.
 
-        Returns ``False`` once nothing will read the stream — the peer went
-        away, the send failed, or the stream was ended — so the producer knows
-        to stop.
+        :meth:`blocking_send`, made on a worker thread so the event loop
+        keeps running; it raises what that raises.
+        """
+        await offload(self.blocking_send, data)
+
+    def blocking_send(self, data: bytes) -> None:
+        """:meth:`send`, blocking the calling thread instead of awaiting.
+
+        Raises :class:`ClosedError <soyokaze.errors.ClosedError>` once
+        nothing will read the stream — the peer went away, the send failed,
+        or the stream was ended or aborted — so the producer knows to stop,
+        as the crate's ``send`` returns ``Error::Closed``. Raises
+        :class:`LimitError <soyokaze.errors.LimitError>` for a piece that
+        would take the body past the length the stream was given, as the
+        crate's ``send`` returns ``Error::Limit``; the piece is not sent, so
+        the body is never cut to fit without the producer knowing.
         """
         with self.guard:
             pointer = self.pointer
             if pointer is None or self.closing is not None:
-                return False
+                raise ClosedError()
             self.busy += 1
         try:
             error = Error.out()
             status = library.soyokaze_body_sender_send(pointer, data, len(data), ctypes.byref(error))
-            if status == Status.CLOSED:
-                if error.value:
-                    library.soyokaze_error_free(error)
-                return False
             Error.raise_for(status, error)
-            return True
         finally:
             with self.guard:
                 self.busy -= 1
@@ -1228,7 +1250,7 @@ class BodySender:
         else:
             library.soyokaze_body_sender_free(pointer)
 
-BodySource = Union[AsyncIterable[bytes], Iterable[bytes], BinaryIO]
+BodySource: TypeAlias = Union[AsyncIterable[bytes], Iterable[bytes], BinaryIO]
 """What a :class:`BodyStream` reads its pieces from."""
 
 class BodyStream:
@@ -1247,19 +1269,29 @@ class BodyStream:
     be delivered exactly; ``None`` frames the body as chunked over HTTP/1.1
     and ends it with the stream over HTTP/2 and HTTP/3. ``capacity`` is how
     many pieces may wait before the source is paused, which is what keeps a
-    fast source from running ahead of a slow peer.
+    fast source from running ahead of a slow peer; :attr:`CAPACITY` is a
+    sensible value.
+
+    The crate's ``BodyStream::new(reader, length)`` and
+    ``BodyStream::channel(capacity, length)`` in one: the source is Python
+    code, so it is always fed through the crate's channel, whose capacity is
+    given here.
 
     A source that raises cuts the body off, so the peer sees an incomplete
     message rather than one that looks complete; the traceback goes to stderr.
+    So does a source that yields more than ``length``: the piece that would
+    pass it is refused with :class:`LimitError` (the crate's
+    ``BodySender::send`` returning ``Error::Limit``) and the body is cut off
+    there.
     A stream can be sent once.
     """
 
-    CAPACITY: int = 4
-    """The pieces that may wait by default."""
-    PIECE: int = 64 * 1024
+    CAPACITY: ClassVar[int] = 4
+    """A sensible ``capacity``: enough pieces to keep a peer busy, few enough to hold little."""
+    PIECE: ClassVar[int] = 64 * 1024
     """How much is read from a file object at a time."""
 
-    def __init__(self, source: "BodySource", length: Optional[int] = None, capacity: int = CAPACITY) -> None:
+    def __init__(self, source: "BodySource", length: Optional[int], capacity: int) -> None:
         if capacity < 1:
             raise InvalidError("a stream holds at least one piece")
         if length is not None and length < 0:
@@ -1315,8 +1347,10 @@ class BodyStream:
         """
         try:
             async for piece in self.source:  # type: ignore[union-attr]
-                if not await offload(sender.send, bytes(piece)):
-                    return
+                await sender.send(bytes(piece))
+        except ClosedError:
+            # Nothing reads the stream any more: stop producing.
+            return
         except BaseException as error:
             if isinstance(error, Exception):
                 traceback.print_exc()
@@ -1330,8 +1364,10 @@ class BodyStream:
         """Feeds a source that is not asynchronous through ``sender``."""
         try:
             for piece in self.pieces():
-                if not sender.send(piece):
-                    return
+                sender.blocking_send(piece)
+        except ClosedError:
+            # Nothing reads the stream any more: stop producing.
+            return
         except BaseException as error:
             traceback.print_exc()
             sender.abort(f"the source failed: {error!r}")
@@ -1361,7 +1397,7 @@ class NativeBody:
     @classmethod
     def adopt(cls, message: "Message") -> "NativeBody":
         """Moves ``message``'s body onto a message of the body's own."""
-        holder = Message()
+        holder = Message(message.version)
         library.soyokaze_message_move_body(holder.handle, message.handle)
         return cls(holder)
 
@@ -1415,7 +1451,7 @@ class NativeBody:
                 return
             yield piece
 
-Body = Union[None, bytes, str, pathlib.Path, BodyStream, NativeBody]
+Body: TypeAlias = Union[None, bytes, str, pathlib.Path, BodyStream, NativeBody]
 """A payload: the crate's ``Option<Body>``.
 
 ``None`` is no body, ``bytes`` is ``Body::Data``, ``str`` is ``Body::Text``, a
@@ -1494,9 +1530,16 @@ class Request(Payload):
     def __init__(self, method: Union["Method", str], target: str, *, headers: Optional[Union[Headers, Mapping[str, str], Iterable[Tuple[str, str]]]] = None, body: Body = None, version: Optional["Version"] = None, trailers: Optional[Headers] = None, compression: Optional[Compression] = None) -> None:
         """A request for ``target``, framed as HTTP/1.1 until a connection says otherwise.
 
-        ``method`` is a :class:`Method` or its name.
+        ``method`` is a :class:`Method` or its name; a name that spells out
+        no method raises :class:`InvalidError`, since the crate's ``Request``
+        always holds one.
         """
-        self.method: Method = Method.parse(method) if isinstance(method, str) else Method(method)
+        if isinstance(method, str):
+            parsed = Method.parse(method)
+            if parsed is None:
+                raise InvalidError(f"{method!r} is not a method")
+            method = parsed
+        self.method: Method = Method(method)
         self.target: str = target
         self.version: Version = Version.V1_1 if version is None else Version(version)
         self.headers: Headers = headers.copy() if isinstance(headers, Headers) else Headers(headers)
@@ -1613,11 +1656,11 @@ class Response(Payload):
     ready-made responses in :mod:`responses` are subclasses that set the
     ``Content-Type``::
 
-        return PlainTextResponse("not here", status_code=404)
+        return PlainTextResponse("not here").with_status_code(404)
         return Response(204)
     """
 
-    def __init__(self, status_code: int = 200, *, headers: Optional[Union[Headers, Mapping[str, str], Iterable[Tuple[str, str]]]] = None, body: Body = None, version: Optional["Version"] = None, trailers: Optional[Headers] = None, compression: Optional[Compression] = None) -> None:
+    def __init__(self, status_code: int, *, headers: Optional[Union[Headers, Mapping[str, str], Iterable[Tuple[str, str]]]] = None, body: Body = None, version: Optional["Version"] = None, trailers: Optional[Headers] = None, compression: Optional[Compression] = None) -> None:
         """A response with this status code.
 
         ``compression`` is ``None`` by default, which sends the body as it
@@ -1656,7 +1699,7 @@ class Response(Payload):
 
     def reason(self) -> str:
         """The reason phrase conventionally paired with the status code."""
-        return library.soyokaze_status_reason(self.status_code).text() or ""
+        return library.soyokaze_status_reason(self.status_code).text() or "Unknown"
 
     def is_informational(self) -> bool:
         """Whether the status code is 1xx."""

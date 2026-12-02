@@ -9,6 +9,8 @@
 //! prefixed integer, the string literal either format writes a name or a value
 //! as, and the reverse index a static table is looked up through.
 
+use std::mem::MaybeUninit;
+
 use crate::ffi::{Buffer, Slice};
 use crate::codecs::fields::{HeaderField, StaticIndex};
 
@@ -64,13 +66,9 @@ impl Error {
     }
 
     /// Writes an error through an out parameter, which may be null.
-    ///
-    /// # Safety
-    ///
-    /// `out` must either be null or be writable.
-    pub unsafe fn report(out: *mut Error, error: Self) {
-        if !out.is_null() {
-            unsafe { *out = error };
+    pub fn report(out: Option<&mut MaybeUninit<Error>>, error: Self) {
+        if let Some(out) = out {
+            out.write(error);
         }
     }
 
@@ -108,28 +106,26 @@ pub struct Field {
 impl Field {
     /// Reads `count` fields out of a C array.
     ///
-    /// `None` when the array is null with a non-zero count, or any name or
-    /// value is null or not UTF-8.
+    /// A null array is empty, as [`Slice::array`] reads every array. `None`
+    /// when any name or value is null or not UTF-8.
     ///
     /// # Safety
     ///
     /// `fields` must either be null or point to `count` readable [`Field`]
     /// values whose own pointers are valid.
     pub unsafe fn parse_all(fields: *const Field, count: usize) -> Option<Vec<HeaderField>> {
-        if fields.is_null() {
-            return (count == 0).then(Vec::new);
-        }
+        // SAFETY: passed on from this function's own contract.
+        let fields = unsafe { Slice::array(fields, count) };
 
-        let mut parsed = Vec::with_capacity(count);
-
-        for index in 0..count {
-            let field = unsafe { *fields.add(index) };
-            let name = unsafe { Slice::borrow_text(field.name.data, field.name.len) }?;
-            let value = unsafe { Slice::borrow_text(field.value.data, field.value.len) }?;
-            parsed.push(HeaderField::new(name, value));
-        }
-
-        Some(parsed)
+        fields
+            .iter()
+            .map(|field| {
+                // SAFETY: each field's name and value point to their stated
+                // number of readable octets, as the caller promises.
+                let (name, value) = unsafe { (Slice::borrow_text(field.name.data, field.name.len)?, Slice::borrow_text(field.value.data, field.value.len)?) };
+                Some(HeaderField::new(name, value))
+            })
+            .collect()
     }
 }
 
@@ -159,6 +155,9 @@ pub extern "C" fn soyokaze_field_sensitive_name(index: usize) -> Slice {
 /// readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_field_size(name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> usize {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets; `value` is null or points to `value_len` readable
+    // octets; all of which outlive this call.
     let (Some(name), Some(value)) = (unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
         return 0;
     };
@@ -173,6 +172,8 @@ pub unsafe extern "C" fn soyokaze_field_size(name: *const u8, name_len: usize, v
 /// `name` must either be null or point to `name_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_field_is_sensitive(name: *const u8, name_len: usize) -> bool {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets, which outlive this call.
     let Some(name) = (unsafe { Slice::borrow_text(name, name_len) }) else {
         return false;
     };
@@ -198,8 +199,11 @@ pub extern "C" fn soyokaze_fields_new() -> *mut Fields {
 /// `fields` must either be null or be a handle that has not been freed, and
 /// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_fields_append(fields: *mut Fields, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
-    let (Some(fields), Some(name), Some(value)) = (unsafe { fields.as_mut() }, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
+pub unsafe extern "C" fn soyokaze_fields_append(fields: Option<&mut Fields>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets; `value` is null or points to `value_len` readable
+    // octets; all of which outlive this call.
+    let (Some(fields), Some(name), Some(value)) = (fields, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
 
@@ -214,39 +218,27 @@ pub unsafe extern "C" fn soyokaze_fields_append(fields: *mut Fields, name: *cons
 /// `fields` must come from a decode call and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_fields_free(fields: *mut Fields) {
-    if !fields.is_null() {
-        drop(unsafe { Box::from_raw(fields) });
-    }
+    // SAFETY: the caller promises `fields` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
+    unsafe { crate::ffi::Owned::free(fields) }
 }
 
 /// How many fields the section holds.
-///
-/// # Safety
-///
-/// `fields` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_fields_count(fields: *const Fields) -> usize {
-    unsafe { fields.as_ref() }.map_or(0, |fields| fields.0.len())
+pub extern "C" fn soyokaze_fields_count(fields: Option<&Fields>) -> usize {
+    fields.map_or(0, |fields| fields.0.len())
 }
 
 /// The name of the field at `index`, borrowed from `fields`.
-///
-/// # Safety
-///
-/// As [`soyokaze_fields_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_fields_name(fields: *const Fields, index: usize) -> Slice {
-    Slice::maybe(unsafe { fields.as_ref() }.and_then(|fields| fields.0.get(index)).map(|field| field.name.as_str()))
+pub extern "C" fn soyokaze_fields_name(fields: Option<&Fields>, index: usize) -> Slice {
+    Slice::maybe(fields.and_then(|fields| fields.0.get(index)).map(|field| field.name.as_str()))
 }
 
 /// The value of the field at `index`, borrowed from `fields`.
-///
-/// # Safety
-///
-/// As [`soyokaze_fields_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_fields_value(fields: *const Fields, index: usize) -> Slice {
-    Slice::maybe(unsafe { fields.as_ref() }.and_then(|fields| fields.0.get(index)).map(|field| field.value.as_str()))
+pub extern "C" fn soyokaze_fields_value(fields: Option<&Fields>, index: usize) -> Slice {
+    Slice::maybe(fields.and_then(|fields| fields.0.get(index)).map(|field| field.value.as_str()))
 }
 
 /// Whether the field at `index` is never-indexed: it arrived in a
@@ -254,13 +246,9 @@ pub unsafe extern "C" fn soyokaze_fields_value(fields: *const Fields, index: usi
 /// §6.2.3, RFC 9204 §4.5.4).
 ///
 /// False for an index past the end.
-///
-/// # Safety
-///
-/// As [`soyokaze_fields_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_fields_never_indexed(fields: *const Fields, index: usize) -> bool {
-    unsafe { fields.as_ref() }.and_then(|fields| fields.0.get(index)).is_some_and(|field| field.never_indexed)
+pub extern "C" fn soyokaze_fields_never_indexed(fields: Option<&Fields>, index: usize) -> bool {
+    fields.and_then(|fields| fields.0.get(index)).is_some_and(|field| field.never_indexed)
 }
 
 /// Marks the field at `index` never-indexed or not, returning whether there
@@ -270,13 +258,9 @@ pub unsafe extern "C" fn soyokaze_fields_never_indexed(fields: *const Fields, in
 /// `soyokaze_qpack_encode_fields` then sends it in a never-indexed
 /// representation. Credentials (`soyokaze_field_is_sensitive`) are sent that
 /// way whatever this says.
-///
-/// # Safety
-///
-/// `fields` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_fields_set_never_indexed(fields: *mut Fields, index: usize, never_indexed: bool) -> bool {
-    let Some(field) = unsafe { fields.as_mut() }.and_then(|fields| fields.0.get_mut(index)) else {
+pub extern "C" fn soyokaze_fields_set_never_indexed(fields: Option<&mut Fields>, index: usize, never_indexed: bool) -> bool {
+    let Some(field) = fields.and_then(|fields| fields.0.get_mut(index)) else {
         return false;
     };
 
@@ -315,34 +299,41 @@ pub extern "C" fn soyokaze_integer_encode(value: u64, prefix_bits: u8, flags: u8
 /// # Safety
 ///
 /// `data` must either be null or point to `data_len` readable octets, and
-/// `out`, `read` and `error` must either be null or be writable.
+/// `out`, `read` and `error` must either be null or be writable. `out` and
+/// `read` stay raw pointers: `uint64_t` and `size_t` are one C type on LP64
+/// platforms such as Linux, so C may pass the same pointer for both, which
+/// two `&mut` references may not be. Should it, `read` wins.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_integer_decode(data: *const u8, data_len: usize, prefix_bits: u8, out: *mut u64, read: *mut usize, error: *mut Error) -> bool {
+pub unsafe extern "C" fn soyokaze_integer_decode(data: *const u8, data_len: usize, prefix_bits: u8, out: *mut u64, read: *mut usize, error: Option<&mut MaybeUninit<Error>>) -> bool {
     if !crate::codecs::fields::Integer::valid_prefix(prefix_bits) {
-        unsafe { Error::report(error, Error::Invalid) };
+        Error::report(error, Error::Invalid);
         return false;
     }
 
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let Some(data) = (unsafe { Slice::borrow(data, data_len) }) else {
-        unsafe { Error::report(error, Error::Invalid) };
+        Error::report(error, Error::Invalid);
         return false;
     };
 
     match crate::codecs::fields::Integer::decode(data, prefix_bits) {
         Ok((consumed, value)) => {
             if !out.is_null() {
-                unsafe { *out = value };
+                // SAFETY: not null, and the caller promises it is writable.
+                unsafe { out.write(value) };
             }
 
             if !read.is_null() {
-                unsafe { *read = consumed };
+                // SAFETY: not null, and the caller promises it is writable.
+                unsafe { read.write(consumed) };
             }
 
-            unsafe { Error::report(error, Error::Ok) };
+            Error::report(error, Error::Ok);
             true
         }
         Err(failure) => {
-            unsafe { Error::report(error, Error::of(&failure)) };
+            Error::report(error, Error::of(&failure));
             false
         }
     }
@@ -355,6 +346,8 @@ pub unsafe extern "C" fn soyokaze_integer_decode(data: *const u8, data_len: usiz
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_string_prefers_huffman(data: *const u8, data_len: usize) -> bool {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     crate::codecs::fields::StringLiteral::prefers_huffman(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default())
 }
 
@@ -384,6 +377,8 @@ pub unsafe extern "C" fn soyokaze_string_encode(data: *const u8, data_len: usize
         return Buffer::EMPTY;
     }
 
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
     let mut out = Vec::new();
     crate::codecs::fields::StringLiteral::encode(&mut out, data, prefix_bits, flags, huffman);
@@ -401,6 +396,8 @@ pub unsafe extern "C" fn soyokaze_string_encode_shorter(data: *const u8, data_le
         return Buffer::EMPTY;
     }
 
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
     let mut out = Vec::new();
     crate::codecs::fields::StringLiteral::encode_shorter(&mut out, data, prefix_bits, flags);
@@ -417,32 +414,34 @@ pub unsafe extern "C" fn soyokaze_string_encode_shorter(data: *const u8, data_le
 /// `data` must either be null or point to `data_len` readable octets, and
 /// `out`, `read` and `error` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_string_decode(data: *const u8, data_len: usize, prefix_bits: u8, out: *mut Buffer, read: *mut usize, error: *mut Error) -> bool {
+pub unsafe extern "C" fn soyokaze_string_decode(data: *const u8, data_len: usize, prefix_bits: u8, out: Option<&mut MaybeUninit<Buffer>>, read: Option<&mut MaybeUninit<usize>>, error: Option<&mut MaybeUninit<Error>>) -> bool {
     if prefix_bits == 0 || prefix_bits > crate::codecs::fields::StringLiteral::MAX_PREFIX_BITS {
-        unsafe { Error::report(error, Error::Invalid) };
+        Error::report(error, Error::Invalid);
         return false;
     }
 
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let Some(data) = (unsafe { Slice::borrow(data, data_len) }) else {
-        unsafe { Error::report(error, Error::Invalid) };
+        Error::report(error, Error::Invalid);
         return false;
     };
 
     match crate::codecs::fields::StringLiteral::decode(data, prefix_bits) {
         Ok((consumed, octets)) => {
-            if !out.is_null() {
-                unsafe { *out = Buffer::new(octets) };
+            if let Some(out) = out {
+                out.write(Buffer::new(octets));
             }
 
-            if !read.is_null() {
-                unsafe { *read = consumed };
+            if let Some(read) = read {
+                read.write(consumed);
             }
 
-            unsafe { Error::report(error, Error::Ok) };
+            Error::report(error, Error::Ok);
             true
         }
         Err(failure) => {
-            unsafe { Error::report(error, Error::of(&failure)) };
+            Error::report(error, Error::of(&failure));
             false
         }
     }
@@ -470,18 +469,25 @@ pub type Index = StaticIndex;
 /// and `value` must point to their stated number of readable octets, and
 /// `name_index` and `exact` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_static_index_lookup(index: *const Index, name: *const u8, name_len: usize, value: *const u8, value_len: usize, name_index: *mut i64, exact: *mut i64) -> bool {
-    let (Some(index), Some(name), Some(value)) = (unsafe { index.as_ref() }, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
+pub unsafe extern "C" fn soyokaze_static_index_lookup(index: Option<&Index>, name: *const u8, name_len: usize, value: *const u8, value_len: usize, name_index: *mut i64, exact: *mut i64) -> bool {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets; `value` is null or points to `value_len` readable
+    // octets; all of which outlive this call.
+    let (Some(index), Some(name), Some(value)) = (index, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
 
     let (first, matched) = index.lookup(name, value);
 
     if !name_index.is_null() {
+        // SAFETY: `name_index` is writable when it is not null, as the caller
+        // promises.
         unsafe { *name_index = first.map_or(-1, |first| first as i64) };
     }
 
     if !exact.is_null() {
+        // SAFETY: `exact` is writable when it is not null, as the caller
+        // promises.
         unsafe { *exact = matched.map_or(-1, |matched| matched as i64) };
     }
 

@@ -6,6 +6,7 @@
 //! [`crate::cookies`] arranges them. The jar reads the clock itself, so the
 //! caller never passes a timestamp.
 
+use std::mem::MaybeUninit;
 use std::time::Instant;
 
 use crate::ffi::types::Limits;
@@ -30,6 +31,8 @@ pub extern "C" fn soyokaze_cookie_new() -> *mut Cookie {
 /// `value` must either be null or point to `value_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_cookie_parse(value: *const u8, value_len: usize) -> *mut Cookie {
+    // SAFETY: the caller promises `value` is null or points to `value_len`
+    // readable octets, which outlive this call.
     match unsafe { Slice::borrow_text(value, value_len) } {
         Some(value) => Box::into_raw(Box::new(Cookie::parse(value))),
         None => std::ptr::null_mut(),
@@ -44,39 +47,27 @@ pub unsafe extern "C" fn soyokaze_cookie_parse(value: *const u8, value_len: usiz
 /// and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_cookie_free(cookie: *mut Cookie) {
-    if !cookie.is_null() {
-        drop(unsafe { Box::from_raw(cookie) });
-    }
+    // SAFETY: the caller promises `cookie` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
+    unsafe { crate::ffi::Owned::free(cookie) }
 }
 
 /// How many pairs the field holds.
-///
-/// # Safety
-///
-/// `cookie` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookie_count(cookie: *const Cookie) -> usize {
-    unsafe { cookie.as_ref() }.map_or(0, |cookie| cookie.pairs.len())
+pub extern "C" fn soyokaze_cookie_count(cookie: Option<&Cookie>) -> usize {
+    cookie.map_or(0, |cookie| cookie.pairs.len())
 }
 
 /// The name of the pair at `index`, borrowed from `cookie`.
-///
-/// # Safety
-///
-/// As [`soyokaze_cookie_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookie_name(cookie: *const Cookie, index: usize) -> Slice {
-    Slice::maybe(unsafe { cookie.as_ref() }.and_then(|cookie| cookie.pairs.get(index)).map(|(name, _)| name.as_str()))
+pub extern "C" fn soyokaze_cookie_name(cookie: Option<&Cookie>, index: usize) -> Slice {
+    Slice::maybe(cookie.and_then(|cookie| cookie.pairs.get(index)).map(|(name, _)| name.as_str()))
 }
 
 /// The value of the pair at `index`, borrowed from `cookie`.
-///
-/// # Safety
-///
-/// As [`soyokaze_cookie_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookie_value(cookie: *const Cookie, index: usize) -> Slice {
-    Slice::maybe(unsafe { cookie.as_ref() }.and_then(|cookie| cookie.pairs.get(index)).map(|(_, value)| value.as_str()))
+pub extern "C" fn soyokaze_cookie_value(cookie: Option<&Cookie>, index: usize) -> Slice {
+    Slice::maybe(cookie.and_then(|cookie| cookie.pairs.get(index)).map(|(_, value)| value.as_str()))
 }
 
 /// The value stored under this exact name, borrowed from `cookie`.
@@ -88,12 +79,14 @@ pub unsafe extern "C" fn soyokaze_cookie_value(cookie: *const Cookie, index: usi
 /// `cookie` must either be null or be a handle that has not been freed, and
 /// `name` must point to `name_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookie_get(cookie: *const Cookie, name: *const u8, name_len: usize) -> Slice {
+pub unsafe extern "C" fn soyokaze_cookie_get(cookie: Option<&Cookie>, name: *const u8, name_len: usize) -> Slice {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets, which outlive this call.
     let Some(name) = (unsafe { Slice::borrow_text(name, name_len) }) else {
         return Slice::ABSENT;
     };
 
-    Slice::maybe(unsafe { cookie.as_ref() }.and_then(|cookie| cookie.get(name)))
+    Slice::maybe(cookie.and_then(|cookie| cookie.get(name)))
 }
 
 /// Adds a pair at the end.
@@ -106,8 +99,11 @@ pub unsafe extern "C" fn soyokaze_cookie_get(cookie: *const Cookie, name: *const
 /// `cookie` must either be null or be a handle that has not been freed, and
 /// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookie_append(cookie: *mut Cookie, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
-    let (Some(cookie), Some(name), Some(value)) = (unsafe { cookie.as_mut() }, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) })
+pub unsafe extern "C" fn soyokaze_cookie_append(cookie: Option<&mut Cookie>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets; `value` is null or points to `value_len` readable
+    // octets; all of which outlive this call.
+    let (Some(cookie), Some(name), Some(value)) = (cookie, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) })
     else {
         return false;
     };
@@ -117,13 +113,9 @@ pub unsafe extern "C" fn soyokaze_cookie_append(cookie: *mut Cookie, name: *cons
 }
 
 /// Writes the pairs back out as a `Cookie` field value, owned by the caller.
-///
-/// # Safety
-///
-/// As [`soyokaze_cookie_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookie_build(cookie: *const Cookie) -> Buffer {
-    match unsafe { cookie.as_ref() } {
+pub extern "C" fn soyokaze_cookie_build(cookie: Option<&Cookie>) -> Buffer {
+    match cookie {
         Some(cookie) => Buffer::new(cookie.build().into_bytes()),
         None => Buffer::EMPTY,
     }
@@ -138,6 +130,9 @@ pub unsafe extern "C" fn soyokaze_cookie_build(cookie: *const Cookie) -> Buffer 
 /// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_setcookie_new(name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> *mut SetCookie {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets; `value` is null or points to `value_len` readable
+    // octets; all of which outlive this call.
     let (Some(name), Some(value)) = (unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
         return std::ptr::null_mut();
     };
@@ -149,25 +144,20 @@ pub unsafe extern "C" fn soyokaze_setcookie_new(name: *const u8, name_len: usize
 ///
 /// # Safety
 ///
-/// `value` must point to `value_len` readable octets, and `out` must be
-/// writable.
+/// `value` must either be null or point to `value_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_parse(value: *const u8, value_len: usize, out: *mut *mut SetCookie, error: *mut *mut ErrorHandle) -> Status {
-    if out.is_null() {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
-    }
-
-    let Some(value) = (unsafe { Slice::borrow_text(value, value_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+pub unsafe extern "C" fn soyokaze_setcookie_parse(value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<*mut SetCookie>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    let Some(out) = out else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
-    match SetCookie::parse(value) {
-        Ok(cookie) => {
-            unsafe { *out = Box::into_raw(Box::new(cookie)) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    // SAFETY: the caller promises `value` is null or points to `value_len`
+    // readable octets that outlive this call.
+    let Some(value) = (unsafe { Slice::borrow_text(value, value_len) }) else {
+        return ErrorHandle::refuse(error, Status::Invalid);
+    };
+
+    ErrorHandle::complete(out, error, SetCookie::parse(value).map(|cookie| Box::into_raw(Box::new(cookie))))
 }
 
 /// Releases a [`SetCookie`].
@@ -178,39 +168,27 @@ pub unsafe extern "C" fn soyokaze_setcookie_parse(value: *const u8, value_len: u
 /// `soyokaze_setcookie_parse` and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_setcookie_free(cookie: *mut SetCookie) {
-    if !cookie.is_null() {
-        drop(unsafe { Box::from_raw(cookie) });
-    }
+    // SAFETY: the caller promises `cookie` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
+    unsafe { crate::ffi::Owned::free(cookie) }
 }
 
 /// The cookie name, borrowed from `cookie`.
-///
-/// # Safety
-///
-/// `cookie` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_name(cookie: *const SetCookie) -> Slice {
-    Slice::maybe(unsafe { cookie.as_ref() }.map(|cookie| cookie.name.as_str()))
+pub extern "C" fn soyokaze_setcookie_name(cookie: Option<&SetCookie>) -> Slice {
+    Slice::maybe(cookie.map(|cookie| cookie.name.as_str()))
 }
 
 /// The cookie value, borrowed from `cookie`.
-///
-/// # Safety
-///
-/// As [`soyokaze_setcookie_name`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_value(cookie: *const SetCookie) -> Slice {
-    Slice::maybe(unsafe { cookie.as_ref() }.map(|cookie| cookie.value.as_str()))
+pub extern "C" fn soyokaze_setcookie_value(cookie: Option<&SetCookie>) -> Slice {
+    Slice::maybe(cookie.map(|cookie| cookie.value.as_str()))
 }
 
 /// The `Expires` attribute, verbatim, or absent when there is none.
-///
-/// # Safety
-///
-/// As [`soyokaze_setcookie_name`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_expires(cookie: *const SetCookie) -> Slice {
-    Slice::maybe(unsafe { cookie.as_ref() }.and_then(|cookie| cookie.expires.as_deref()))
+pub extern "C" fn soyokaze_setcookie_expires(cookie: Option<&SetCookie>) -> Slice {
+    Slice::maybe(cookie.and_then(|cookie| cookie.expires.as_deref()))
 }
 
 /// Reads the `Max-Age` attribute through `out`, returning whether it is set.
@@ -223,66 +201,46 @@ pub unsafe extern "C" fn soyokaze_setcookie_expires(cookie: *const SetCookie) ->
 /// `cookie` must either be null or be a handle that has not been freed, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_max_age(cookie: *const SetCookie, out: *mut i64) -> bool {
-    let Some(max_age) = unsafe { cookie.as_ref() }.and_then(|cookie| cookie.max_age) else {
+pub extern "C" fn soyokaze_setcookie_max_age(cookie: Option<&SetCookie>, out: Option<&mut MaybeUninit<i64>>) -> bool {
+    let Some(max_age) = cookie.and_then(|cookie| cookie.max_age) else {
         return false;
     };
 
-    if !out.is_null() {
-        unsafe { *out = max_age };
+    if let Some(out) = out {
+        out.write(max_age);
     }
 
     true
 }
 
 /// The `Domain` attribute, or absent when the cookie is host-only.
-///
-/// # Safety
-///
-/// As [`soyokaze_setcookie_name`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_domain(cookie: *const SetCookie) -> Slice {
-    Slice::maybe(unsafe { cookie.as_ref() }.and_then(|cookie| cookie.domain.as_deref()))
+pub extern "C" fn soyokaze_setcookie_domain(cookie: Option<&SetCookie>) -> Slice {
+    Slice::maybe(cookie.and_then(|cookie| cookie.domain.as_deref()))
 }
 
 /// The `Path` attribute, or absent when the default path applies.
-///
-/// # Safety
-///
-/// As [`soyokaze_setcookie_name`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_path(cookie: *const SetCookie) -> Slice {
-    Slice::maybe(unsafe { cookie.as_ref() }.and_then(|cookie| cookie.path.as_deref()))
+pub extern "C" fn soyokaze_setcookie_path(cookie: Option<&SetCookie>) -> Slice {
+    Slice::maybe(cookie.and_then(|cookie| cookie.path.as_deref()))
 }
 
 /// Whether the `Secure` attribute is set.
-///
-/// # Safety
-///
-/// As [`soyokaze_setcookie_name`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_secure(cookie: *const SetCookie) -> bool {
-    unsafe { cookie.as_ref() }.is_some_and(|cookie| cookie.secure)
+pub extern "C" fn soyokaze_setcookie_secure(cookie: Option<&SetCookie>) -> bool {
+    cookie.is_some_and(|cookie| cookie.secure)
 }
 
 /// Whether the `HttpOnly` attribute is set.
-///
-/// # Safety
-///
-/// As [`soyokaze_setcookie_name`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_httponly(cookie: *const SetCookie) -> bool {
-    unsafe { cookie.as_ref() }.is_some_and(|cookie| cookie.http_only)
+pub extern "C" fn soyokaze_setcookie_httponly(cookie: Option<&SetCookie>) -> bool {
+    cookie.is_some_and(|cookie| cookie.http_only)
 }
 
 /// The `SameSite` attribute: `0` Strict, `1` Lax, `2` None, `-1` unset.
-///
-/// # Safety
-///
-/// As [`soyokaze_setcookie_name`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_samesite(cookie: *const SetCookie) -> i32 {
-    match unsafe { cookie.as_ref() }.and_then(|cookie| cookie.same_site) {
+pub extern "C" fn soyokaze_setcookie_samesite(cookie: Option<&SetCookie>) -> i32 {
+    match cookie.and_then(|cookie| cookie.same_site) {
         Some(SameSite::Strict) => 0,
         Some(SameSite::Lax) => 1,
         Some(SameSite::None) => 2,
@@ -297,8 +255,10 @@ pub unsafe extern "C" fn soyokaze_setcookie_samesite(cookie: *const SetCookie) -
 /// `cookie` must either be null or be a handle that has not been freed, and
 /// `value` must point to `value_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_set_value(cookie: *mut SetCookie, value: *const u8, value_len: usize) -> bool {
-    let (Some(cookie), Some(value)) = (unsafe { cookie.as_mut() }, unsafe { Slice::borrow_text(value, value_len) }) else {
+pub unsafe extern "C" fn soyokaze_setcookie_set_value(cookie: Option<&mut SetCookie>, value: *const u8, value_len: usize) -> bool {
+    // SAFETY: the caller promises `value` is null or points to `value_len`
+    // readable octets, which outlive this call.
+    let (Some(cookie), Some(value)) = (cookie, unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
 
@@ -312,8 +272,8 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_value(cookie: *mut SetCookie, va
 ///
 /// As [`soyokaze_setcookie_set_value`], except that a null `value` is allowed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_set_expires(cookie: *mut SetCookie, value: *const u8, value_len: usize) -> bool {
-    let Some(cookie) = (unsafe { cookie.as_mut() }) else {
+pub unsafe extern "C" fn soyokaze_setcookie_set_expires(cookie: Option<&mut SetCookie>, value: *const u8, value_len: usize) -> bool {
+    let Some(cookie) = cookie else {
         return false;
     };
 
@@ -322,6 +282,8 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_expires(cookie: *mut SetCookie, 
         return true;
     }
 
+    // SAFETY: the caller promises `value` is null or points to `value_len`
+    // readable octets, which outlive this call.
     let Some(value) = (unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
@@ -331,13 +293,9 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_expires(cookie: *mut SetCookie, 
 }
 
 /// Sets the `Max-Age` attribute, or clears it when `present` is false.
-///
-/// # Safety
-///
-/// `cookie` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_set_max_age(cookie: *mut SetCookie, present: bool, max_age: i64) -> bool {
-    let Some(cookie) = (unsafe { cookie.as_mut() }) else {
+pub extern "C" fn soyokaze_setcookie_set_max_age(cookie: Option<&mut SetCookie>, present: bool, max_age: i64) -> bool {
+    let Some(cookie) = cookie else {
         return false;
     };
 
@@ -351,8 +309,8 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_max_age(cookie: *mut SetCookie, 
 ///
 /// As [`soyokaze_setcookie_set_expires`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_set_domain(cookie: *mut SetCookie, value: *const u8, value_len: usize) -> bool {
-    let Some(cookie) = (unsafe { cookie.as_mut() }) else {
+pub unsafe extern "C" fn soyokaze_setcookie_set_domain(cookie: Option<&mut SetCookie>, value: *const u8, value_len: usize) -> bool {
+    let Some(cookie) = cookie else {
         return false;
     };
 
@@ -361,6 +319,8 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_domain(cookie: *mut SetCookie, v
         return true;
     }
 
+    // SAFETY: the caller promises `value` is null or points to `value_len`
+    // readable octets, which outlive this call.
     let Some(value) = (unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
@@ -375,8 +335,8 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_domain(cookie: *mut SetCookie, v
 ///
 /// As [`soyokaze_setcookie_set_expires`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_set_path(cookie: *mut SetCookie, value: *const u8, value_len: usize) -> bool {
-    let Some(cookie) = (unsafe { cookie.as_mut() }) else {
+pub unsafe extern "C" fn soyokaze_setcookie_set_path(cookie: Option<&mut SetCookie>, value: *const u8, value_len: usize) -> bool {
+    let Some(cookie) = cookie else {
         return false;
     };
 
@@ -385,6 +345,8 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_path(cookie: *mut SetCookie, val
         return true;
     }
 
+    // SAFETY: the caller promises `value` is null or points to `value_len`
+    // readable octets, which outlive this call.
     let Some(value) = (unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
@@ -394,13 +356,9 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_path(cookie: *mut SetCookie, val
 }
 
 /// Sets or clears the `Secure` attribute.
-///
-/// # Safety
-///
-/// As [`soyokaze_setcookie_set_max_age`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_set_secure(cookie: *mut SetCookie, secure: bool) -> bool {
-    let Some(cookie) = (unsafe { cookie.as_mut() }) else {
+pub extern "C" fn soyokaze_setcookie_set_secure(cookie: Option<&mut SetCookie>, secure: bool) -> bool {
+    let Some(cookie) = cookie else {
         return false;
     };
 
@@ -409,13 +367,9 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_secure(cookie: *mut SetCookie, s
 }
 
 /// Sets or clears the `HttpOnly` attribute.
-///
-/// # Safety
-///
-/// As [`soyokaze_setcookie_set_max_age`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_set_httponly(cookie: *mut SetCookie, http_only: bool) -> bool {
-    let Some(cookie) = (unsafe { cookie.as_mut() }) else {
+pub extern "C" fn soyokaze_setcookie_set_httponly(cookie: Option<&mut SetCookie>, http_only: bool) -> bool {
+    let Some(cookie) = cookie else {
         return false;
     };
 
@@ -426,13 +380,9 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_httponly(cookie: *mut SetCookie,
 /// Sets the `SameSite` attribute: `0` Strict, `1` Lax, `2` None, `-1` unset.
 ///
 /// Any other number is refused.
-///
-/// # Safety
-///
-/// As [`soyokaze_setcookie_set_max_age`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_set_samesite(cookie: *mut SetCookie, same_site: i32) -> bool {
-    let Some(cookie) = (unsafe { cookie.as_mut() }) else {
+pub extern "C" fn soyokaze_setcookie_set_samesite(cookie: Option<&mut SetCookie>, same_site: i32) -> bool {
+    let Some(cookie) = cookie else {
         return false;
     };
 
@@ -454,22 +404,12 @@ pub unsafe extern "C" fn soyokaze_setcookie_set_samesite(cookie: *mut SetCookie,
 /// `cookie` must be a handle that has not been freed, and `out` must be
 /// writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_build(cookie: *const SetCookie, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status {
-    let Some(cookie) = (unsafe { cookie.as_ref() }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+pub extern "C" fn soyokaze_setcookie_build(cookie: Option<&SetCookie>, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    let (Some(cookie), Some(out)) = (cookie, out) else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
-    if out.is_null() {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
-    }
-
-    match cookie.build() {
-        Ok(value) => {
-            unsafe { *out = Buffer::new(value.into_bytes()) };
-            Status::Ok
-        }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
-    }
+    ErrorHandle::complete(out, error, cookie.build().map(|value| Buffer::new(value.into_bytes())))
 }
 
 /// Builds an empty [`CookieJar`].
@@ -481,8 +421,8 @@ pub unsafe extern "C" fn soyokaze_setcookie_build(cookie: *const SetCookie, out:
 ///
 /// `limits` must either be null or point to a readable [`Limits`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookiejar_new(limits: *const Limits) -> *mut CookieJar {
-    Box::into_raw(Box::new(CookieJar::new().with_limits(unsafe { Limits::or_default(limits) })))
+pub extern "C" fn soyokaze_cookiejar_new(limits: Option<&Limits>) -> *mut CookieJar {
+    Box::into_raw(Box::new(CookieJar::new().with_limits(Limits::parse_or_default(limits))))
 }
 
 /// Releases a [`CookieJar`].
@@ -492,9 +432,9 @@ pub unsafe extern "C" fn soyokaze_cookiejar_new(limits: *const Limits) -> *mut C
 /// `jar` must come from `soyokaze_cookiejar_new` and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_cookiejar_free(jar: *mut CookieJar) {
-    if !jar.is_null() {
-        drop(unsafe { Box::from_raw(jar) });
-    }
+    // SAFETY: the caller promises `jar` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
+    unsafe { crate::ffi::Owned::free(jar) }
 }
 
 /// Takes in the `Set-Cookie` values a response for `url` carried.
@@ -508,18 +448,19 @@ pub unsafe extern "C" fn soyokaze_cookiejar_free(jar: *mut CookieJar) {
 /// must point to `value_count` readable slices whose own pointers are valid
 /// UTF-8 text.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookiejar_learn(jar: *const CookieJar, url: *const URL, values: *const Slice, value_count: usize) -> bool {
-    let (Some(jar), Some(url)) = (unsafe { jar.as_ref() }, unsafe { url.as_ref() }) else {
+pub unsafe extern "C" fn soyokaze_cookiejar_learn(jar: Option<&CookieJar>, url: Option<&URL>, values: *const Slice, value_count: usize) -> bool {
+    let (Some(jar), Some(url)) = (jar, url) else {
         return false;
     };
 
-    if values.is_null() && value_count > 0 {
-        return false;
-    }
+    // SAFETY: the caller promises `values` is null or points to
+    // `value_count` readable slices that outlive this call.
+    let values = unsafe { Slice::array(values, value_count) };
 
-    let mut parsed = Vec::with_capacity(value_count);
-    for index in 0..value_count {
-        let slice = unsafe { *values.add(index) };
+    let mut parsed = Vec::with_capacity(values.len());
+    for slice in values {
+        // SAFETY: the caller promises each slice's `data` is null or points
+        // to `len` readable octets that outlive this call.
         let Some(value) = (unsafe { Slice::borrow_text(slice.data, slice.len) }) else {
             return false;
         };
@@ -533,14 +474,9 @@ pub unsafe extern "C" fn soyokaze_cookiejar_learn(jar: *const CookieJar, url: *c
 /// The `Cookie` field value for a request to `url`, owned by the caller.
 ///
 /// An empty buffer with a null pointer means no cookie matched.
-///
-/// # Safety
-///
-/// `jar` and `url` must each either be null or be handles that have not been
-/// freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookiejar_cookie(jar: *const CookieJar, url: *const URL) -> Buffer {
-    let (Some(jar), Some(url)) = (unsafe { jar.as_ref() }, unsafe { url.as_ref() }) else {
+pub extern "C" fn soyokaze_cookiejar_cookie(jar: Option<&CookieJar>, url: Option<&URL>) -> Buffer {
+    let (Some(jar), Some(url)) = (jar, url) else {
         return Buffer::EMPTY;
     };
 
@@ -564,8 +500,10 @@ pub unsafe extern "C" fn soyokaze_cookiejar_cookie(jar: *const CookieJar, url: *
 /// `jar` must either be null or be a handle that has not been freed, and
 /// `text` must point to `text_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookiejar_set_public_suffixes(jar: *const CookieJar, text: *const u8, text_len: usize) -> bool {
-    let (Some(jar), Some(text)) = (unsafe { jar.as_ref() }, unsafe { Slice::borrow_text(text, text_len) }) else {
+pub unsafe extern "C" fn soyokaze_cookiejar_set_public_suffixes(jar: Option<&CookieJar>, text: *const u8, text_len: usize) -> bool {
+    // SAFETY: the caller promises `text` is null or points to `text_len`
+    // readable octets, which outlive this call.
+    let (Some(jar), Some(text)) = (jar, unsafe { Slice::borrow_text(text, text_len) }) else {
         return false;
     };
 
@@ -583,8 +521,10 @@ pub unsafe extern "C" fn soyokaze_cookiejar_set_public_suffixes(jar: *const Cook
 /// `jar` must either be null or be a handle that has not been freed, and
 /// `domain` must point to `domain_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookiejar_is_public_suffix(jar: *const CookieJar, domain: *const u8, domain_len: usize) -> bool {
-    let (Some(jar), Some(domain)) = (unsafe { jar.as_ref() }, unsafe { Slice::borrow_text(domain, domain_len) }) else {
+pub unsafe extern "C" fn soyokaze_cookiejar_is_public_suffix(jar: Option<&CookieJar>, domain: *const u8, domain_len: usize) -> bool {
+    // SAFETY: the caller promises `domain` is null or points to `domain_len`
+    // readable octets, which outlive this call.
+    let (Some(jar), Some(domain)) = (jar, unsafe { Slice::borrow_text(domain, domain_len) }) else {
         return false;
     };
 
@@ -592,13 +532,9 @@ pub unsafe extern "C" fn soyokaze_cookiejar_is_public_suffix(jar: *const CookieJ
 }
 
 /// Drops every cookie that has expired.
-///
-/// # Safety
-///
-/// `jar` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookiejar_prune(jar: *const CookieJar) {
-    if let Some(jar) = unsafe { jar.as_ref() } {
+pub extern "C" fn soyokaze_cookiejar_prune(jar: Option<&CookieJar>) {
+    if let Some(jar) = jar {
         jar.prune(Instant::now());
     }
 }
@@ -639,6 +575,8 @@ pub extern "C" fn soyokaze_samesite_name(same_site: i32) -> Slice {
 /// `name` must either be null or point to `name_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_samesite_parse(name: *const u8, name_len: usize) -> i32 {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets, which outlive this call.
     match unsafe { Slice::borrow_text(name, name_len) }.and_then(SameSite::parse) {
         Some(same_site) => same_site as i32,
         None => -1,
@@ -667,16 +605,17 @@ impl SameSite {
 ///
 /// # Safety
 ///
-/// `text` must either be null or point to `text_len` readable octets, and
-/// `out` must either be null or be writable.
+/// `text` must either be null or point to `text_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_age(text: *const u8, text_len: usize, out: *mut i64) -> bool {
+pub unsafe extern "C" fn soyokaze_setcookie_age(text: *const u8, text_len: usize, out: Option<&mut MaybeUninit<i64>>) -> bool {
+    // SAFETY: the caller promises `text` is null or points to `text_len`
+    // readable octets that outlive this call.
     let Some(age) = unsafe { Slice::borrow_text(text, text_len) }.and_then(SetCookie::age) else {
         return false;
     };
 
-    if !out.is_null() {
-        unsafe { *out = age };
+    if let Some(out) = out {
+        out.write(age);
     }
 
     true
@@ -690,6 +629,9 @@ pub unsafe extern "C" fn soyokaze_setcookie_age(text: *const u8, text_len: usize
 /// readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_cookie_path_matches(target: *const u8, target_len: usize, path: *const u8, path_len: usize) -> bool {
+    // SAFETY: the caller promises `target` is null or points to `target_len`
+    // readable octets; `path` is null or points to `path_len` readable octets;
+    // all of which outlive this call.
     let (Some(target), Some(path)) = (unsafe { Slice::borrow_text(target, target_len) }, unsafe { Slice::borrow_text(path, path_len) }) else {
         return false;
     };
@@ -705,6 +647,8 @@ pub unsafe extern "C" fn soyokaze_cookie_path_matches(target: *const u8, target_
 /// `target` must either be null or point to `target_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_cookie_default_path(target: *const u8, target_len: usize) -> Buffer {
+    // SAFETY: the caller promises `target` is null or points to `target_len`
+    // readable octets, which outlive this call.
     match unsafe { Slice::borrow_text(target, target_len) } {
         Some(target) => Buffer::new(crate::cookies::StoredCookie::default_path(target).into_bytes()),
         None => Buffer::EMPTY,
@@ -712,36 +656,24 @@ pub unsafe extern "C" fn soyokaze_cookie_default_path(target: *const u8, target_
 }
 
 /// How many cookies the jar is holding.
-///
-/// # Safety
-///
-/// `jar` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookiejar_count(jar: *const CookieJar) -> usize {
-    match unsafe { jar.as_ref() } {
+pub extern "C" fn soyokaze_cookiejar_count(jar: Option<&CookieJar>) -> usize {
+    match jar {
         Some(jar) => crate::helpers::sync::Lock::on(&jar.entries).len(),
         None => 0,
     }
 }
 
 /// How many cookies the jar may hold.
-///
-/// # Safety
-///
-/// As [`soyokaze_cookiejar_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookiejar_max_cookies(jar: *const CookieJar) -> u32 {
-    unsafe { jar.as_ref() }.map_or(0, |jar| jar.limits.max_cookies)
+pub extern "C" fn soyokaze_cookiejar_max_cookies(jar: Option<&CookieJar>) -> u32 {
+    jar.map_or(0, |jar| jar.limits.max_cookies)
 }
 
 /// How many cookies the jar may hold for one domain.
-///
-/// # Safety
-///
-/// As [`soyokaze_cookiejar_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookiejar_max_cookies_per_domain(jar: *const CookieJar) -> u16 {
-    unsafe { jar.as_ref() }.map_or(0, |jar| jar.limits.max_cookies_per_domain)
+pub extern "C" fn soyokaze_cookiejar_max_cookies_per_domain(jar: Option<&CookieJar>) -> u16 {
+    jar.map_or(0, |jar| jar.limits.max_cookies_per_domain)
 }
 
 /// A stored cookie, as the jar holds it.
@@ -776,13 +708,11 @@ pub struct StoredCookie {
 /// `storage`, which the caller frees with `soyokaze_buffer_free` once it is
 /// done with the entry. Returns whether there was a cookie at `index`.
 ///
-/// # Safety
-///
-/// As [`soyokaze_cookiejar_count`], and `out` and `storage` must either be
-/// null or be writable.
+/// A null `storage` writes nothing through `out`, since the entry would point
+/// into text nobody keeps; the call then only tests for the cookie.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cookiejar_entry(jar: *const CookieJar, index: usize, out: *mut StoredCookie, storage: *mut Buffer) -> bool {
-    let Some(jar) = (unsafe { jar.as_ref() }) else {
+pub extern "C" fn soyokaze_cookiejar_entry(jar: Option<&CookieJar>, index: usize, out: Option<&mut MaybeUninit<StoredCookie>>, storage: Option<&mut MaybeUninit<Buffer>>) -> bool {
+    let Some(jar) = jar else {
         return false;
     };
 
@@ -790,6 +720,12 @@ pub unsafe extern "C" fn soyokaze_cookiejar_entry(jar: *const CookieJar, index: 
 
     let Some(entry) = entries.get(index) else {
         return false;
+    };
+
+    // With nowhere to keep the text, `out` is left alone: its slices would
+    // point into a buffer freed on return.
+    let Some(storage) = storage else {
+        return true;
     };
 
     let mut octets = Vec::with_capacity(entry.name.len() + entry.value.len() + entry.domain.len() + entry.path.len());
@@ -806,26 +742,23 @@ pub unsafe extern "C" fn soyokaze_cookiejar_entry(jar: *const CookieJar, index: 
     };
 
     let buffer = Buffer::new(octets);
-    let view = |(at, len): (usize, usize)| Slice { data: unsafe { buffer.data.add(at) }, len };
+    // `wrapping_add` keeps this safe: the offsets lie within the buffer, and
+    // an empty buffer's null pointer stays null with every offset zero.
+    let view = |(at, len): (usize, usize)| Slice { data: buffer.data.wrapping_add(at), len };
 
-    if !out.is_null() {
-        unsafe {
-            *out = StoredCookie {
-                name: view(spans[0]),
-                value: view(spans[1]),
-                domain: view(spans[2]),
-                host_only: entry.host_only,
-                path: view(spans[3]),
-                secure: entry.secure,
-                expires_in,
-            }
-        };
+    if let Some(out) = out {
+        out.write(StoredCookie {
+            name: view(spans[0]),
+            value: view(spans[1]),
+            domain: view(spans[2]),
+            host_only: entry.host_only,
+            path: view(spans[3]),
+            secure: entry.secure,
+            expires_in,
+        });
     }
 
-    match storage.is_null() {
-        true => unsafe { crate::ffi::soyokaze_buffer_free(buffer) },
-        false => unsafe { *storage = buffer },
-    }
+    storage.write(buffer);
 
     true
 }

@@ -80,8 +80,8 @@ fn response() -> Message {
 }
 
 /// A request as it arrives on an HTTP/3 stream.
-fn wire_request(peer: &mut H3Session, stream_id: u64) -> Bytes {
-    let block = peer.encoder.encode(stream_id, &Section::request().fields);
+fn wire_request(peer: &mut QpackEncoder, stream_id: u64) -> Bytes {
+    let block = peer.encode(stream_id, &Section::request().fields);
 
     let mut out = BytesMut::with_capacity(block.len() + 8);
     H3Frame::Headers(block.into()).encode_into(&mut out);
@@ -195,7 +195,7 @@ fn message_framing() {
     let encoded = frame.encode();
 
     group.footprint("websocket::Frame::encode (4 KiB)", ROUNDS, |_| frame.encode());
-    group.footprint("websocket::Frame::decode (4 KiB)", ROUNDS, |_| WsFrame::decode(&encoded));
+    group.footprint("websocket::Frame::take (4 KiB)", ROUNDS, |_| WsFrame::take(&mut bytes::BytesMut::from(&encoded[..])));
 
     // A content coding is the one place a per-request cost is meant to be
     // large, and the octets column is the only one that says how large.
@@ -219,7 +219,7 @@ fn http3_cycle() {
     let mut group = Group::new("http/3 request cycle allocations");
     let mut response = response();
 
-    let mut peer = session(Role::UserAgent);
+    let mut peer = QpackEncoder::new();
     let mut server = session(Role::Origin);
     let mut outbound = BytesMut::with_capacity(4096);
 
@@ -235,7 +235,7 @@ fn http3_cycle() {
         server.retire(stream);
     });
 
-    let mut peer = session(Role::UserAgent);
+    let mut peer = QpackEncoder::new();
     let mut server = session(Role::Origin);
     let mut outbound = BytesMut::with_capacity(4096);
 

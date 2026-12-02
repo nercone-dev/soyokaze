@@ -6,6 +6,8 @@
 //! [`crate::hsts`]. The store reads the clock itself, so the caller
 //! never passes a timestamp.
 
+use std::mem::MaybeUninit;
+
 use std::time::Instant;
 
 use crate::ffi::types::Limits;
@@ -62,18 +64,20 @@ impl HSTSPolicy {
 /// `value` must either be null or point to `value_len` readable octets, and
 /// `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hsts_policy_parse(value: *const u8, value_len: usize, out: *mut HSTSPolicy) -> bool {
-    if out.is_null() {
+pub unsafe extern "C" fn soyokaze_hsts_policy_parse(value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<HSTSPolicy>>) -> bool {
+    let Some(out) = out else {
         return false;
-    }
+    };
 
+    // SAFETY: the caller promises `value` is null or points to `value_len`
+    // readable octets, which outlive this call.
     let Some(value) = (unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
 
     match crate::hsts::HSTSPolicy::parse(value) {
         Some(policy) => {
-            unsafe { *out = HSTSPolicy::build(&policy) };
+            out.write(HSTSPolicy::build(&policy));
             true
         }
         None => false,
@@ -81,13 +85,9 @@ pub unsafe extern "C" fn soyokaze_hsts_policy_parse(value: *const u8, value_len:
 }
 
 /// Writes the policy out as a field value, owned by the caller.
-///
-/// # Safety
-///
-/// `policy` must either be null or point to a readable [`HSTSPolicy`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hsts_policy_build(policy: *const HSTSPolicy) -> Buffer {
-    match unsafe { policy.as_ref() } {
+pub extern "C" fn soyokaze_hsts_policy_build(policy: Option<&HSTSPolicy>) -> Buffer {
+    match policy {
         Some(policy) => Buffer::new(policy.parse().build().into_bytes()),
         None => Buffer::EMPTY,
     }
@@ -97,13 +97,9 @@ pub unsafe extern "C" fn soyokaze_hsts_policy_build(policy: *const HSTSPolicy) -
 ///
 /// A null `limits` takes every default. The store reads the clock itself, so
 /// lifetimes count from the moment a policy is learned.
-///
-/// # Safety
-///
-/// `limits` must either be null or point to a readable [`Limits`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hsts_store_new(limits: *const Limits) -> *mut HSTSStore {
-    Box::into_raw(Box::new(HSTSStore::new().with_limits(unsafe { Limits::or_default(limits) })))
+pub extern "C" fn soyokaze_hsts_store_new(limits: Option<&Limits>) -> *mut HSTSStore {
+    Box::into_raw(Box::new(HSTSStore::new().with_limits(Limits::parse_or_default(limits))))
 }
 
 /// Releases an [`HSTSStore`].
@@ -113,9 +109,9 @@ pub unsafe extern "C" fn soyokaze_hsts_store_new(limits: *const Limits) -> *mut 
 /// `store` must come from `soyokaze_hsts_store_new` and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_hsts_store_free(store: *mut HSTSStore) {
-    if !store.is_null() {
-        drop(unsafe { Box::from_raw(store) });
-    }
+    // SAFETY: the caller promises `store` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
+    unsafe { crate::ffi::Owned::free(store) }
 }
 
 /// Takes in the `Strict-Transport-Security` field a response carried.
@@ -129,8 +125,11 @@ pub unsafe extern "C" fn soyokaze_hsts_store_free(store: *mut HSTSStore) {
 /// `store` must be a handle that has not been freed, and `host` and `header`
 /// must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hsts_store_learn(store: *const HSTSStore, host: *const u8, host_len: usize, header: *const u8, header_len: usize, secure: bool) -> bool {
-    let (Some(store), Some(host), Some(header)) = (unsafe { store.as_ref() }, unsafe { Slice::borrow_text(host, host_len) }, unsafe { Slice::borrow_text(header, header_len) })
+pub unsafe extern "C" fn soyokaze_hsts_store_learn(store: Option<&HSTSStore>, host: *const u8, host_len: usize, header: *const u8, header_len: usize, secure: bool) -> bool {
+    // SAFETY: the caller promises `host` is null or points to `host_len`
+    // readable octets; `header` is null or points to `header_len` readable
+    // octets; all of which outlive this call.
+    let (Some(store), Some(host), Some(header)) = (store, unsafe { Slice::borrow_text(host, host_len) }, unsafe { Slice::borrow_text(header, header_len) })
     else {
         return false;
     };
@@ -146,8 +145,10 @@ pub unsafe extern "C" fn soyokaze_hsts_store_learn(store: *const HSTSStore, host
 /// `store` must either be null or be a handle that has not been freed, and
 /// `host` must point to `host_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hsts_store_is_known_host(store: *const HSTSStore, host: *const u8, host_len: usize) -> bool {
-    let (Some(store), Some(host)) = (unsafe { store.as_ref() }, unsafe { Slice::borrow_text(host, host_len) }) else {
+pub unsafe extern "C" fn soyokaze_hsts_store_is_known_host(store: Option<&HSTSStore>, host: *const u8, host_len: usize) -> bool {
+    // SAFETY: the caller promises `host` is null or points to `host_len`
+    // readable octets, which outlive this call.
+    let (Some(store), Some(host)) = (store, unsafe { Slice::borrow_text(host, host_len) }) else {
         return false;
     };
 
@@ -155,13 +156,9 @@ pub unsafe extern "C" fn soyokaze_hsts_store_is_known_host(store: *const HSTSSto
 }
 
 /// Drops every entry that has expired.
-///
-/// # Safety
-///
-/// `store` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hsts_store_prune(store: *const HSTSStore) {
-    if let Some(store) = unsafe { store.as_ref() } {
+pub extern "C" fn soyokaze_hsts_store_prune(store: Option<&HSTSStore>) {
+    if let Some(store) = store {
         store.prune(Instant::now());
     }
 }
@@ -189,6 +186,8 @@ pub extern "C" fn soyokaze_hsts_policy_new(max_age: i64) -> HSTSPolicy {
 /// `host` must either be null or point to `host_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_hsts_normalize(host: *const u8, host_len: usize) -> Buffer {
+    // SAFETY: the caller promises `host` is null or points to `host_len`
+    // readable octets, which outlive this call.
     match unsafe { Slice::borrow_text(host, host_len) }.and_then(HSTSStore::normalize) {
         Some(host) => Buffer::new(host.into_bytes()),
         None => Buffer::EMPTY,
@@ -196,24 +195,16 @@ pub unsafe extern "C" fn soyokaze_hsts_normalize(host: *const u8, host_len: usiz
 }
 
 /// How many hosts the store is remembering.
-///
-/// # Safety
-///
-/// `store` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hsts_store_len(store: *const HSTSStore) -> usize {
-    match unsafe { store.as_ref() } {
+pub extern "C" fn soyokaze_hsts_store_len(store: Option<&HSTSStore>) -> usize {
+    match store {
         Some(store) => crate::helpers::sync::Lock::on(&store.entries).len(),
         None => 0,
     }
 }
 
 /// How many hosts the store may remember.
-///
-/// # Safety
-///
-/// As [`soyokaze_hsts_store_len`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hsts_store_max_entries(store: *const HSTSStore) -> u32 {
-    unsafe { store.as_ref() }.map_or(0, |store| store.limits.max_hsts_entries)
+pub extern "C" fn soyokaze_hsts_store_max_entries(store: Option<&HSTSStore>) -> u32 {
+    store.map_or(0, |store| store.limits.max_hsts_entries)
 }

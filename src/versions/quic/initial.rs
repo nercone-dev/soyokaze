@@ -43,8 +43,13 @@ pub struct InitialHeader {
 impl InitialKeys {
     /// QUIC version 1 (RFC 9000).
     pub const VERSION: u32 = 1;
-    /// The salt Initial secrets are extracted with in QUIC version 1 (RFC
-    /// 9001 §5.2).
+    /// `initial_salt` of QUIC version 1 (RFC 9001 §5.2).
+    ///
+    /// This is not a secret and must not be one: RFC 9001 fixes this value
+    /// for every implementation, so that any observer can remove the
+    /// protection of an Initial packet. It is what lets a server read and
+    /// answer one before a handshake exists, and replacing it with a random
+    /// or configured value would only make every peer unable to read us.
     pub const SALT: [u8; 20] = [0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a];
     /// In octets, the AEAD tag every protected payload ends with.
     pub const TAG_LEN: usize = 16;
@@ -91,53 +96,53 @@ impl InitialKeys {
     }
 
     fn derive(dcid: &[u8], direction: &str) -> Result<Self, Error> {
-        let initial = Self::extract(&Self::SALT, dcid)?;
-        let secret = Self::expand_label(&initial, direction, 32)?;
-
-        let mut keys = Self { key: [0; 16], iv: [0; 12], hp: [0; 16] };
-        keys.key.copy_from_slice(&Self::expand_label(&secret, "quic key", 16)?);
-        keys.iv.copy_from_slice(&Self::expand_label(&secret, "quic iv", 12)?);
-        keys.hp.copy_from_slice(&Self::expand_label(&secret, "quic hp", 16)?);
-        Ok(keys)
+        let secret: [u8; 32] = Self::expand_label(&Self::secret(dcid)?, direction)?;
+        Ok(Self { key: Self::expand_label(&secret, "quic key")?, iv: Self::expand_label(&secret, "quic iv")?, hp: Self::expand_label(&secret, "quic hp")? })
     }
 
-    /// HKDF-Extract with SHA-256 (RFC 5869 §2.2): the HMAC of `ikm` under
-    /// `salt`.
+    /// `initial_secret` for a client whose first Initial went to `dcid`
+    /// (RFC 9001 §5.2): HKDF-Extract with SHA-256 (RFC 5869 §2.2) of `dcid`
+    /// under [`InitialKeys::SALT`], which is the HMAC of `dcid` keyed with
+    /// the salt.
     ///
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when the HMAC fails.
-    pub fn extract(salt: &[u8], ikm: &[u8]) -> Result<[u8; 32], Error> {
-        boring::hash::hmac_sha256(salt, ikm).map_err(Error::tls)
+    pub fn secret(dcid: &[u8]) -> Result<[u8; 32], Error> {
+        boring::hash::hmac_sha256(&Self::SALT, dcid).map_err(Error::tls)
     }
 
     /// HKDF-Expand-Label with SHA-256 and an empty context (RFC 8446 §7.1),
-    /// for an output of at most 32 octets — one HKDF-Expand block (RFC 5869
-    /// §2.3), which is all QUIC's Initial keys need.
+    /// for an output of `N` octets. `N` is at most 32, one HKDF-Expand block
+    /// (RFC 5869 §2.3), which is all QUIC's Initial keys need; a larger `N`
+    /// does not compile.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Invalid`] for an output longer than 32 octets or a
-    /// label longer than 249, and [`Error::TLS`] when the HMAC fails.
-    pub fn expand_label(secret: &[u8], label: &str, len: usize) -> Result<Vec<u8>, Error> {
-        if len > 32 {
-            return Err(Error::Invalid("HKDF-Expand-Label is only written here for one block".into()));
-        }
+    /// Returns [`Error::Invalid`] for a label longer than 249 octets, and
+    /// [`Error::TLS`] when the HMAC fails.
+    pub fn expand_label<const N: usize>(secret: &[u8], label: &str) -> Result<[u8; N], Error> {
+        const { assert!(N <= 32, "HKDF-Expand-Label is only written here for one block") };
 
-        let label = format!("tls13 {label}");
-        let label_len = u8::try_from(label.len()).map_err(|_| Error::Invalid("an HKDF label is at most 255 octets".into()))?;
+        const PREFIX: &[u8] = b"tls13 ";
+        let Ok(label_len) = u8::try_from(PREFIX.len() + label.len()) else {
+            return Err(Error::Invalid("an HKDF label is at most 255 octets".into()));
+        };
 
         // HkdfLabel { uint16 length; opaque label<7..255>; opaque context<0..255>; },
         // followed by HKDF-Expand's counter octet for the first block.
-        let mut info = Vec::with_capacity(2 + 1 + label.len() + 1 + 1);
-        info.extend_from_slice(&(len as u16).to_be_bytes());
+        let mut info = Vec::with_capacity(2 + 1 + usize::from(label_len) + 1 + 1);
+        info.extend_from_slice(&(N as u16).to_be_bytes());
         info.push(label_len);
+        info.extend_from_slice(PREFIX);
         info.extend_from_slice(label.as_bytes());
         info.push(0);
         info.push(1);
 
         let block = boring::hash::hmac_sha256(secret, &info).map_err(Error::tls)?;
-        Ok(block[..len].to_vec())
+        let mut out = [0u8; N];
+        out.copy_from_slice(&block[..N]);
+        Ok(out)
     }
 
     /// The AEAD nonce for packet number `pn` (RFC 9001 §5.3): the IV with
@@ -329,6 +334,9 @@ impl InitialHeader {
     /// The packet type bits of a 0-RTT packet in version 1, in place in the
     /// first octet.
     pub const ZERO_RTT: u8 = 0x10;
+    /// The packet type bits of a Retry in version 1, in place in the first
+    /// octet.
+    pub const RETRY: u8 = 0x30;
 
     /// The packets coalesced in one datagram (RFC 9000 §12.2), as ranges of
     /// it, each with whether it is a version 1 0-RTT packet.
@@ -357,36 +365,8 @@ impl InitialHeader {
     /// The length of the version 1 long-header packet at the front of
     /// `packet`, when it has one that fits.
     fn long_length(packet: &[u8]) -> Option<usize> {
-        let first = *packet.first()?;
-        if first & 0xc0 != 0xc0 || packet.get(1..5)? != InitialKeys::VERSION.to_be_bytes() {
-            return None;
-        }
-
-        let mut at = 5usize;
-        let dcid_len = usize::from(*packet.get(at)?);
-        at += 1 + dcid_len;
-        let scid_len = usize::from(*packet.get(at)?);
-        at += 1 + scid_len;
-
-        // Only an Initial carries a token (RFC 9000 §17.2.2); a Retry has
-        // no Length and is never coalesced by a client.
-        match first & 0x30 {
-            0x00 => {
-                let (used, token_len) = Varint::decode(packet.get(at..)?);
-                if used == 0 {
-                    return None;
-                }
-                at = at.checked_add(used)?.checked_add(usize::try_from(token_len).ok()?)?;
-            }
-            0x30 => return None,
-            _ => {}
-        }
-
-        let (used, length) = Varint::decode(packet.get(at..)?);
-        if used == 0 {
-            return None;
-        }
-        let end = at.checked_add(used)?.checked_add(usize::try_from(length).ok()?)?;
+        let header = LongHeader::parse(packet)?;
+        let end = header.pn_offset.checked_add(header.length)?;
         (end <= packet.len()).then_some(end)
     }
 
@@ -395,8 +375,60 @@ impl InitialHeader {
     /// packet type other than Initial in version 1, a connection ID longer
     /// than 20 octets, or a header cut short.
     pub fn parse(packet: &[u8]) -> Option<Self> {
+        if *packet.first()? & 0x30 != InitialKeys::INITIAL {
+            return None;
+        }
+
+        Self::parse_long(packet)
+    }
+
+    /// Reads the version 1 long header at the front of `packet`, whatever
+    /// its type but Retry (RFC 9000 §17.2): the connection IDs, the token
+    /// that only an Initial carries (empty for the others), and the Length
+    /// field. `None` when it is not one, when a connection ID is longer than
+    /// 20 octets, or when the header is cut short.
+    ///
+    /// A Retry has no Length field and is never coalesced, so it is not read
+    /// here.
+    pub fn parse_long(packet: &[u8]) -> Option<Self> {
+        let header = LongHeader::parse(packet)?;
+        Some(Self { version: header.version, dcid: header.dcid.to_vec(), scid: header.scid.to_vec(), token: header.token.to_vec(), pn_offset: header.pn_offset, length: header.length })
+    }
+}
+
+/// A version 1 long header (RFC 9000 §17.2), read in place: what
+/// [`InitialHeader::parse_long`] reads, with the connection IDs and the token
+/// borrowed from the packet rather than copied.
+///
+/// Splitting a datagram into its coalesced packets
+/// ([`InitialHeader::packets`]) needs only where each one ends, so it reads
+/// this and allocates nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongHeader<'a> {
+    /// The version the packet names.
+    pub version: u32,
+    /// The Destination Connection ID.
+    pub dcid: &'a [u8],
+    /// The Source Connection ID.
+    pub scid: &'a [u8],
+    /// The token, which only an Initial carries; empty for the others.
+    pub token: &'a [u8],
+    /// Where the packet number starts.
+    pub pn_offset: usize,
+    /// The Length field: the packet number and the protected payload.
+    pub length: usize,
+}
+
+impl<'a> LongHeader<'a> {
+    /// Reads the version 1 long header at the front of `packet`, whatever
+    /// its type but Retry, or `None` when it is not one, when a connection
+    /// ID is longer than 20 octets, or when the header is cut short.
+    ///
+    /// A Retry has no Length field and is never coalesced, so it is not read
+    /// here.
+    pub fn parse(packet: &'a [u8]) -> Option<Self> {
         let first = *packet.first()?;
-        if first & 0xc0 != 0xc0 || first & 0x30 != InitialKeys::INITIAL << 4 {
+        if first & 0xc0 != 0xc0 {
             return None;
         }
 
@@ -406,27 +438,35 @@ impl InitialHeader {
         }
 
         let mut at: usize = 5;
-        let mut take = |len: usize| -> Option<&[u8]> {
+        let mut take = |len: usize| -> Option<&'a [u8]> {
             let part = packet.get(at..at.checked_add(len)?)?;
             at += len;
             Some(part)
         };
 
         let dcid_len = usize::from(*take(1)?.first()?);
-        let dcid = take(dcid_len)?.to_vec();
+        let dcid = take(dcid_len)?;
         let scid_len = usize::from(*take(1)?.first()?);
-        let scid = take(scid_len)?.to_vec();
+        let scid = take(scid_len)?;
         if dcid_len > 20 || scid_len > 20 {
             return None;
         }
 
-        let (used, token_len) = Varint::decode(packet.get(at..)?);
-        if used == 0 {
-            return None;
-        }
-        at += used;
-        let token = packet.get(at..at.checked_add(usize::try_from(token_len).ok()?)?)?.to_vec();
-        at += token.len();
+        // The packet type bits, in place in the first octet.
+        let token = match first & 0x30 {
+            InitialKeys::INITIAL => {
+                let (used, token_len) = Varint::decode(packet.get(at..)?);
+                if used == 0 {
+                    return None;
+                }
+                at += used;
+                let token = packet.get(at..at.checked_add(usize::try_from(token_len).ok()?)?)?;
+                at += token.len();
+                token
+            }
+            InitialHeader::RETRY => return None,
+            _ => &[],
+        };
 
         let (used, length) = Varint::decode(packet.get(at..)?);
         if used == 0 {

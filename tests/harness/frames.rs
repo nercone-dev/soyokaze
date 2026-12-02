@@ -31,7 +31,7 @@ pub fn http2(data: &[u8]) {
     }
 
     let header = h2::FrameHeader { length: payload.len() as u32, ..header };
-    let Ok(frame) = h2::Frame::decode(header, payload) else {
+    let Ok(frame) = h2::Frame::decode(header, bytes::Bytes::copy_from_slice(payload)) else {
         return;
     };
 
@@ -49,7 +49,7 @@ pub fn http2(data: &[u8]) {
     let (_, header) = h2::FrameHeader::decode(&octets);
     let header = header.expect("a re-encoded frame named a frame type that does not exist");
 
-    let again = h2::Frame::decode(header, &encoded[h2::FrameHeader::SIZE..]);
+    let again = h2::Frame::decode(header, bytes::Bytes::copy_from_slice(&encoded[h2::FrameHeader::SIZE..]));
     assert_eq!(again.ok(), Some(frame), "an HTTP/2 frame did not survive re-encoding");
 }
 
@@ -83,15 +83,23 @@ pub fn varints(data: &[u8]) {
     assert_eq!(quic::Varint::decode(&out), (out.len(), value), "varint {value} did not survive re-encoding");
 }
 
+/// Reads one frame from `data` with [`websocket::Frame::take`], returning how
+/// many octets it took.
+pub fn websocket_decode(data: &[u8]) -> Result<Option<(usize, websocket::Frame)>, soyokaze::Error> {
+    let mut buffer = BytesMut::from(data);
+    let frame = websocket::Frame::take(&mut buffer)?;
+    Ok(frame.map(|frame| (data.len() - buffer.len(), frame)))
+}
+
 pub fn websocket(data: &[u8]) {
-    let Ok(Some((consumed, frame))) = websocket::Frame::decode(data) else {
+    let Ok(Some((consumed, frame))) = websocket_decode(data) else {
         return;
     };
 
     assert!(consumed <= data.len(), "the frame decoder ran past the end of the input");
 
     let encoded = frame.encode();
-    let again = websocket::Frame::decode(&encoded);
+    let again = websocket_decode(&encoded);
 
     assert_eq!(
         again.ok().flatten(),

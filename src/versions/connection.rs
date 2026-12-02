@@ -216,8 +216,8 @@ impl AnyConnection {
     pub fn guard(&self, stream_id: StreamID) -> Option<StreamGuard> {
         match self {
             Self::H1(_) => None,
-            Self::H2(connection) => Some(StreamGuard::H2(crate::versions::h2::H2Abandon::new(connection, stream_id))),
-            Self::H3(connection) => Some(StreamGuard::H3(crate::versions::h3::H3Abandon::new(connection.commands.clone(), stream_id))),
+            Self::H2(connection) => Some(StreamGuard::H2(connection.abandon(stream_id))),
+            Self::H3(connection) => Some(StreamGuard::H3(connection.abandon(stream_id))),
         }
     }
 
@@ -365,9 +365,9 @@ macro_rules! forward {
 /// dropped, unless it was disarmed.
 pub enum StreamGuard {
     /// An HTTP/2 stream.
-    H2(crate::versions::h2::H2Abandon),
+    H2(crate::helpers::sync::SendOnDrop<crate::versions::h2::Command, StreamID>),
     /// An HTTP/3 stream.
-    H3(crate::versions::h3::H3Abandon),
+    H3(crate::helpers::sync::SendOnDrop<crate::versions::h3::H3Command, (StreamID, u64)>),
 }
 
 impl StreamGuard {

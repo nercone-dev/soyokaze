@@ -37,6 +37,30 @@
 //!   consuming a handle frees it itself, and the caller must not.
 //! - A null handle is treated as absent wherever that is meaningful, and is
 //!   never dereferenced.
+//! - Every other pointer argument is null or points to a live, aligned value
+//!   of its type. The Rust signatures say so themselves wherever they can: a
+//!   handle the call reads arrives as `Option<&T>`, one it changes as
+//!   `Option<&mut T>`, and an out parameter as `Option<&mut MaybeUninit<T>>`,
+//!   since C may hand over uninitialised memory to be written. A function
+//!   whose arguments are all of these, or plain values, is a safe `extern
+//!   "C" fn`; one that still takes a raw pointer it dereferences — an octet
+//!   run, an array, a handle it consumes, a `ConnectionHandle` or
+//!   `WebSocket`, or two out parameters of one type — is `unsafe` and says
+//!   what it needs under `# Safety`. An out parameter must not overlap
+//!   anything else the same call reads or writes; two out parameters of one
+//!   C type are the exception, and are kept raw for that reason. "One C
+//!   type" is as the platform sees it: `uint64_t` and `size_t` are one type
+//!   on LP64 Linux, so a `u64` and a `usize` out parameter stay raw too.
+//! - Text, octets and arrays passed in must not point into a handle the same
+//!   call takes as `&mut`: the reference would overlap memory read through
+//!   another pointer, and the change may move or free it. The cores still
+//!   take their inputs in before changing anything where they can
+//!   (`Headers::set` copies the value before it drops the old fields), but
+//!   the rule is what makes the call sound.
+//! - An array goes in as a pointer and a count, read through [`Slice::array`]:
+//!   a null pointer is the empty array whatever the count says. A call that
+//!   needs at least one entry refuses an empty array as it would any other
+//!   unusable argument.
 //! - A call that takes a handle through a non-const pointer may change it, so
 //!   it must not run alongside any other call on the same handle; calls that
 //!   take it through a const pointer may run together. Freeing a handle while
@@ -170,6 +194,8 @@ impl Slice {
             return None;
         }
 
+        // SAFETY: `data` is not null, and the caller promises it points to
+        // `len` readable octets that outlive the returned slice.
         Some(unsafe { std::slice::from_raw_parts(data, len) })
     }
 
@@ -182,7 +208,38 @@ impl Slice {
     ///
     /// As [`Slice::borrow`].
     pub unsafe fn borrow_text<'a>(data: *const u8, len: usize) -> Option<&'a str> {
+        // SAFETY: passed on from this function's own contract.
         std::str::from_utf8(unsafe { Self::borrow(data, len) }?).ok()
+    }
+
+    /// Borrows a C array of `count` elements of any type starting at `data`.
+    ///
+    /// A null `data` is the empty array whatever `count` says. This is the
+    /// one rule every call taking a pointer and a count follows, so a caller
+    /// with nothing to pass may pass null and any count. Unlike
+    /// [`Slice::borrow`], null does not stand for an absent value here: a
+    /// call that has to tell "no array" from "an empty one" checks for null
+    /// itself.
+    ///
+    /// Nothing is allocated, so an absurd `count` costs nothing before it is
+    /// checked. The elements are borrowed as they lie, so `T` must be a type
+    /// every bit pattern C can leave in it is valid for — numbers, pointers,
+    /// the `#[repr(C)]` structs built of them — never a Rust enum, which is
+    /// read as its number and converted with `from_code`.
+    ///
+    /// # Safety
+    ///
+    /// `data` must either be null or point to `count` readable, initialised
+    /// and aligned elements that outlive the returned slice and are not
+    /// changed while it is held.
+    pub unsafe fn array<'a, T>(data: *const T, count: usize) -> &'a [T] {
+        if data.is_null() || count == 0 {
+            return &[];
+        }
+
+        // SAFETY: `data` is not null, and the caller promises it points to
+        // `count` readable elements that outlive the slice.
+        unsafe { std::slice::from_raw_parts(data, count) }
     }
 }
 
@@ -232,6 +289,9 @@ impl Buffer {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_buffer_free(buffer: Buffer) {
     if !buffer.data.is_null() {
+        // SAFETY: `buffer.data` is not null, and the caller promises the buffer
+        // came from `Buffer::new` untouched and is freed once, so its pointer,
+        // length and capacity are those of a `Vec<u8>` nobody else owns.
         drop(unsafe { Vec::from_raw_parts(buffer.data, buffer.len, buffer.capacity) });
     }
 }
@@ -250,6 +310,10 @@ pub extern "C" fn soyokaze_version() -> Slice {
 /// travels as an [`Owned`] instead, so it is freed if it never arrives.
 pub struct SendPtr<T: ?Sized>(pub *mut T);
 
+// SAFETY: moving a pointer to another thread reads nothing through it; whoever
+// dereferences it there does so in `unsafe` code that answers for it, and the
+// one pointer carried this way is the C caller's `context`, which it promised
+// may be reached from any thread.
 unsafe impl<T: ?Sized> Send for SendPtr<T> {}
 
 /// A boxed value on its way to or from C, freed if nobody takes it.
@@ -263,6 +327,8 @@ unsafe impl<T: ?Sized> Send for SendPtr<T> {}
 /// frees the handle rather than leaking it.
 pub struct Owned<T>(*mut T);
 
+// SAFETY: an `Owned<T>` is the only owner of its box, as `Box<T>` is, so it may
+// cross threads whenever `T` may.
 unsafe impl<T: Send> Send for Owned<T> {}
 
 impl<T> Owned<T> {
@@ -291,6 +357,9 @@ impl<T> Owned<T> {
     /// The value, unboxed, or `None` when the handle was null.
     pub fn take(self) -> Option<T> {
         let handle = std::ptr::NonNull::new(self.into_raw())?;
+        // SAFETY: the pointer is not null, and an `Owned` only ever holds null
+        // or a box from `Box::into_raw` it alone owns; `into_raw` has given
+        // that ownership up, so it is taken back once.
         Some(*unsafe { Box::from_raw(handle.as_ptr()) })
     }
 
@@ -301,6 +370,8 @@ impl<T> Owned<T> {
     ///
     /// As [`Owned::from_raw`].
     pub unsafe fn free(handle: *mut T) {
+        // SAFETY: passed on from this function's own contract, which is
+        // `from_raw`'s.
         drop(unsafe { Self::from_raw(handle) });
     }
 }
@@ -308,6 +379,8 @@ impl<T> Owned<T> {
 impl<T> Drop for Owned<T> {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: not null, and an `Owned` only ever holds null or a box
+            // from `Box::into_raw` it alone owns, which is dropped once, here.
             drop(unsafe { Box::from_raw(self.0) });
         }
     }
@@ -413,5 +486,7 @@ pub extern "C" fn soyokaze_runtime_new(workers: u32) -> *mut Runtime {
 /// `runtime` must come from [`soyokaze_runtime_new`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_runtime_free(runtime: *mut Runtime) {
+    // SAFETY: the caller promises `runtime` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
     unsafe { Owned::free(runtime) }
 }

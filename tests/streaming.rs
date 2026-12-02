@@ -636,6 +636,148 @@ mod reader {
         assert!(read.is_err(), "an aborted body must not read as complete: {read:?}");
     }
 
+    /// Reads `stream` to its end, held to `held` octets as a message's
+    /// `Content-Length` would hold it, with pieces of up to `piece` octets.
+    async fn read_held(stream: BodyStream, held: Option<u64>, piece: usize) -> Result<Bytes, std::io::Error> {
+        let mut reader = BodyReader::new(stream, piece).expect("the reader did not build");
+        if let Some(held) = held {
+            reader.hold_to(held);
+        }
+        reader.collect().await
+    }
+
+    /// A channel stream fed `pieces` and then closed.
+    async fn fed(pieces: &[&'static [u8]], length: Option<u64>) -> BodyStream {
+        let (sender, stream) = BodyStream::channel(pieces.len().max(1), length);
+        for piece in pieces {
+            sender.send(*piece).await.expect("the reader is gone");
+        }
+        stream
+    }
+
+    /// An incoming body that arrived as `pieces`, declared `length` long.
+    fn arrived(pieces: &[&'static [u8]], length: Option<u64>) -> BodyStream {
+        let (feed, body) = soyokaze::body::BodyFeed::channel(soyokaze::StreamID(0), soyokaze::body::BodySignal::new(), length);
+        for piece in pieces {
+            assert!(feed.push(Bytes::from_static(piece)));
+        }
+        feed.finish(None);
+        BodyStream::incoming(body)
+    }
+
+    /// RFC 9110 §8.6: `Content-Length` is the length of the content, so a
+    /// source that runs past it would send something other than what it
+    /// produced. Octets past the length are refused — never cut to fit —
+    /// when they come in the piece that reaches the length, when a reader
+    /// already has them ready at the end, and when a channel was sent them
+    /// before its length was set. (A channel given its length first refuses
+    /// them to the sender; see below. A body arriving from a peer is bounded
+    /// by the peer's framing.)
+    #[tokio::test]
+    async fn a_source_that_delivers_more_than_its_length_is_refused_whatever_it_is() {
+        let refused = |read: Result<Bytes, std::io::Error>, what: &str| {
+            let error = read.expect_err(&format!("{what}: a body longer than its length was sent cut to fit"));
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{what}: {error}");
+        };
+
+        // A reader held to a length, read in pieces smaller and larger than it.
+        for piece in [1, 4, 5, 1024] {
+            refused(read_held(BodyStream::new(&b"12345678"[..], None), Some(4), piece).await, &format!("reader held, pieces of {piece}"));
+            refused(read_held(BodyStream::new(&b"12345678"[..], Some(4)), None, piece).await, &format!("reader with a length, pieces of {piece}"));
+        }
+
+        // A channel, with the extra octets in the same piece and in a later one.
+        refused(read_held(fed(&[b"12345678"], None).await, Some(4), 1024).await, "channel, one piece");
+        refused(read_held(fed(&[b"1234", b"5678"], None).await, Some(4), 1024).await, "channel, a later piece sent before the length was set");
+
+        // A body arriving from a peer.
+        refused(read_held(arrived(&[b"12345678"], Some(4)), None, 1024).await, "incoming, one piece");
+    }
+
+    /// A channel with a length refuses the producer a piece that would run
+    /// past it, so the producer learns of it, rather than the piece being
+    /// dropped at the other end. What fits is still sent.
+    #[tokio::test]
+    async fn a_send_past_the_length_fails_for_the_sender() {
+        let (sender, stream) = BodyStream::channel(4, Some(4));
+        sender.send(&b"12"[..]).await.expect("a piece within the length was refused");
+        assert!(matches!(sender.send(&b"345"[..]).await, Err(soyokaze::Error::Limit(_))), "a piece past the length was accepted");
+        sender.send(&b"34"[..]).await.expect("a piece that fits after a refused one was refused");
+        assert!(matches!(sender.send(&b"5"[..]).await, Err(soyokaze::Error::Limit(_))), "an octet past the length was accepted");
+        sender.send(Bytes::new()).await.expect("an empty piece never runs past anything");
+
+        // A length set later — from a message's Content-Length — holds the
+        // sender to it from then on.
+        let (late, unheld) = BodyStream::channel(4, None);
+        let mut reader = BodyReader::new(unheld, 1024).expect("the reader did not build");
+        reader.hold_to(2);
+        assert!(matches!(late.send(&b"123"[..]).await, Err(soyokaze::Error::Limit(_))), "a piece past a length set later was accepted");
+
+        // The blocking form, from a thread of its own.
+        let (blocking, _held) = BodyStream::channel(4, Some(1));
+        let refused = std::thread::spawn(move || blocking.blocking_send(&b"12"[..])).join().expect("the producer thread panicked");
+        assert!(matches!(refused, Err(soyokaze::Error::Limit(_))), "a blocking send past the length was accepted");
+
+        let read = read_held(stream, None, 1024).await;
+        assert_eq!(read.expect("the body within its length failed").as_ref(), b"1234");
+        drop(sender);
+    }
+
+    /// A body ends once its length has been read, whether or not the source
+    /// has: a producer that keeps its sender, or a reader left open, must not
+    /// hold the message — and every message behind it — open for good.
+    #[tokio::test]
+    async fn a_body_of_exactly_its_length_ends_while_its_source_is_still_open() {
+        let within = |read| tokio::time::timeout(std::time::Duration::from_secs(5), read);
+
+        let (sender, stream) = BodyStream::channel(4, Some(4));
+        sender.send(&b"1234"[..]).await.expect("the reader is gone");
+        let read = within(read_held(stream, None, 1024)).await.expect("the body waited for its sender to be dropped");
+        assert_eq!(read.expect("an exact-length channel body failed").as_ref(), b"1234");
+        assert!(sender.is_closed(), "the stream is gone once read, so the producer can tell");
+
+        let (sender, stream) = BodyStream::channel(4, None);
+        sender.send(&b"1234"[..]).await.expect("the reader is gone");
+        let read = within(read_held(stream, Some(4), 1024)).await.expect("a held channel body waited for its sender to be dropped");
+        assert_eq!(read.expect("a held exact-length channel body failed").as_ref(), b"1234");
+        drop(sender);
+
+        let (mut writer, open) = tokio::io::duplex(64);
+        writer.write_all(b"1234").await.expect("the fixture did not write");
+        let read = within(read_held(BodyStream::new(open, None), Some(4), 1024)).await.expect("the body waited for its reader to end");
+        assert_eq!(read.expect("an exact-length reader body failed").as_ref(), b"1234");
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn a_source_that_delivers_exactly_its_length_reads_whole() {
+        for piece in [1, 4, 1024] {
+            let read = read_held(BodyStream::new(&b"1234"[..], None), Some(4), piece).await;
+            assert_eq!(read.expect("a reader of exactly its length failed").as_ref(), b"1234");
+        }
+
+        let read = read_held(fed(&[b"12", b"34"], None).await, Some(4), 1024).await;
+        assert_eq!(read.expect("a channel of exactly its length failed").as_ref(), b"1234");
+
+        let read = read_held(arrived(&[b"12", b"34"], Some(4)), None, 1024).await;
+        assert_eq!(read.expect("an incoming body of exactly its length failed").as_ref(), b"1234");
+
+        let read = read_held(BodyStream::new(&b""[..], None), Some(0), 1024).await;
+        assert_eq!(read.expect("an empty reader held to nothing failed").as_ref(), b"");
+    }
+
+    #[tokio::test]
+    async fn a_source_that_ends_short_of_its_length_is_refused_whatever_it_is() {
+        let short = |read: Result<Bytes, std::io::Error>, what: &str| {
+            let error = read.expect_err(&format!("{what}: a body shorter than its length read as complete"));
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{what}: {error}");
+        };
+
+        short(read_held(BodyStream::new(&b"12"[..], None), Some(4), 1024).await, "reader");
+        short(read_held(fed(&[b"12"], None).await, Some(4), 1024).await, "channel");
+        short(read_held(arrived(&[b"12"], Some(4)), None, 1024).await, "incoming");
+    }
+
     #[test]
     fn a_capacity_past_what_a_channel_holds_is_held_to_it() {
         // Must not panic, which across the C ABI would abort the process.

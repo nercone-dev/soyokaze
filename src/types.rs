@@ -16,7 +16,7 @@ use crate::codecs::fields::HeaderField;
 use crate::helpers::scan;
 use crate::helpers::text::Text;
 use crate::tls::Security;
-use crate::versions::common::Fields;
+use crate::versions::common::Authority;
 
 /// The transport family a version runs over, and a port carries.
 ///
@@ -130,14 +130,14 @@ impl URL {
     /// the `:` a port hangs off and the brackets an IPv6 literal wears, since
     /// the authority is written with them.
     ///
-    /// This is the same definition a received `:authority` is held to,
-    /// [`Fields::is_authority`]: RFC 3986 §3.2's `host [ ":" port ]` with no
+    /// This is the same definition a received authority is held to,
+    /// [`Authority::split`]: RFC 3986 §3.2's `host [ ":" port ]` with no
     /// userinfo. One definition for both directions means this crate never
     /// sends an authority it would refuse to receive.
     ///
-    /// [`Fields::is_authority`]: crate::versions::common::Fields::is_authority
+    /// [`Authority::split`]: crate::versions::common::Authority::split
     pub fn is_authority(authority: &str) -> bool {
-        Fields::is_authority(authority)
+        Authority::split(authority).is_some()
     }
 
     /// Whether a string may be sent as the host of an authority.
@@ -150,15 +150,15 @@ impl URL {
     /// wears brackets and is unwrapped before this is asked.
     ///
     /// The host is a non-empty RFC 3986 §3.2.2 `reg-name`, read by
-    /// [`Fields::is_reg_name`]: unreserved, sub-delims and percent-encoded
+    /// [`Authority::is_reg_name`]: unreserved, sub-delims and percent-encoded
     /// octets, where a `%` has to be followed by two hexadecimal digits. A
     /// host outside ASCII has to arrive already in its IDNA (`xn--`) form;
     /// passing raw UTF-8 to a resolver would reach whatever that resolver
     /// makes of it.
     ///
-    /// [`Fields::is_reg_name`]: crate::versions::common::Fields::is_reg_name
+    /// [`Authority::is_reg_name`]: crate::versions::common::Authority::is_reg_name
     pub fn is_host(host: &str) -> bool {
-        !host.is_empty() && Fields::is_reg_name(host.as_bytes())
+        Authority::is_reg_name(host)
     }
 
     /// The schemes [`URL::parse`] accepts: the ones this crate can dial.
@@ -972,10 +972,21 @@ pub struct BodyStream {
 /// Where a [`BodyStream`]'s octets come from.
 enum Source {
     Reader(std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>),
-    /// The pieces, and the reason the producer gave if it aborted.
-    Channel(tokio::sync::mpsc::Receiver<Bytes>, std::sync::Arc<std::sync::OnceLock<String>>),
+    /// The pieces, the reason the producer gave if it aborted, and what the
+    /// producer may still send.
+    Channel(tokio::sync::mpsc::Receiver<Bytes>, std::sync::Arc<std::sync::OnceLock<String>>, std::sync::Arc<std::sync::Mutex<SendBudget>>),
     /// A body arriving from a peer.
     Incoming(crate::body::IncomingBody),
+}
+
+impl Source {
+    /// Tells the producer of a channel how many octets it may send in all;
+    /// any other source is bounded where it is read.
+    fn hold_to(&self, length: u64) {
+        if let Self::Channel(_, _, budget) = self {
+            crate::helpers::sync::Lock::on(budget).limit = Some(length);
+        }
+    }
 }
 
 impl BodyStream {
@@ -989,16 +1000,22 @@ impl BodyStream {
     ///
     /// `capacity` is the number of pieces the channel holds before
     /// [`BodySender::send`] waits for the connection to take one, which is
-    /// what keeps a fast producer from running ahead of a slow peer. The
-    /// stream ends when every sender has been dropped.
+    /// what keeps a fast producer from running ahead of a slow peer. A stream
+    /// with a length — `length`, or one set later by
+    /// [`BodyStream::with_length`] or [`BodyReader::hold_to`] — ends as soon
+    /// as that many octets have been read, whether or not a sender is still
+    /// alive, and [`BodySender::send`] refuses octets past it. One without
+    /// ends when every sender has been dropped.
     ///
     /// `capacity` is held between one and [`tokio::sync::Semaphore::MAX_PERMITS`],
     /// the most a channel can hold.
     pub fn channel(capacity: usize, length: Option<u64>) -> (BodySender, Self) {
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS));
         let aborted = std::sync::Arc::new(std::sync::OnceLock::new());
-        let stream = Self { source: std::sync::Mutex::new(Source::Channel(receiver, std::sync::Arc::clone(&aborted))), length, coding: None, steady: false };
-        (BodySender { sender, aborted }, stream)
+        let budget = std::sync::Arc::new(std::sync::Mutex::new(SendBudget::new(length)));
+        let source = Source::Channel(receiver, std::sync::Arc::clone(&aborted), std::sync::Arc::clone(&budget));
+        let stream = Self { source: std::sync::Mutex::new(source), length, coding: None, steady: false };
+        (BodySender { sender, aborted, budget }, stream)
     }
 
     /// A stream over a body arriving from a peer, as long as the peer
@@ -1138,8 +1155,9 @@ impl BodyStream {
     /// one being coded is left alone, since the declared length would
     /// describe the coded octets rather than the ones read.
     pub fn with_length(mut self, length: u64) -> Self {
-        if self.coding.is_none() {
-            self.length = self.length.or(Some(length));
+        if self.coding.is_none() && self.length.is_none() {
+            self.length = Some(length);
+            self.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).hold_to(length);
         }
         self
     }
@@ -1190,6 +1208,7 @@ impl Eq for BodyStream {}
 pub struct BodySender {
     sender: tokio::sync::mpsc::Sender<Bytes>,
     aborted: std::sync::Arc<std::sync::OnceLock<String>>,
+    budget: std::sync::Arc<std::sync::Mutex<SendBudget>>,
 }
 
 impl BodySender {
@@ -1197,10 +1216,15 @@ impl BodySender {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Closed`] once the stream has been dropped — the peer
-    /// went away or the send failed — so a producer knows to stop.
+    /// Returns [`Error::Limit`] for a piece that would take the body past
+    /// the length it was given, which is not sent — so the body that goes
+    /// out is never cut to fit without the producer knowing — and
+    /// [`Error::Closed`] once the stream has been dropped — the peer went
+    /// away or the send failed — so a producer knows to stop.
     pub async fn send(&self, data: impl Into<Bytes>) -> Result<(), Error> {
-        self.sender.send(data.into()).await.map_err(|_| Error::Closed)
+        let data = data.into();
+        crate::helpers::sync::Lock::on(&self.budget).spend(data.len() as u64)?;
+        self.sender.send(data).await.map_err(|_| Error::Closed)
     }
 
     /// [`BodySender::send`], blocking the thread instead of awaiting.
@@ -1212,7 +1236,9 @@ impl BodySender {
     ///
     /// As [`BodySender::send`].
     pub fn blocking_send(&self, data: impl Into<Bytes>) -> Result<(), Error> {
-        self.sender.blocking_send(data.into()).map_err(|_| Error::Closed)
+        let data = data.into();
+        crate::helpers::sync::Lock::on(&self.budget).spend(data.len() as u64)?;
+        self.sender.blocking_send(data).map_err(|_| Error::Closed)
     }
 
     /// Fails the stream, so that the body is cut off rather than ended.
@@ -1235,6 +1261,52 @@ impl BodySender {
     /// Whether the stream is gone, so that nothing sent would be read.
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()
+    }
+}
+
+/// How many octets the producer of a [`BodyStream::channel`] has sent, and
+/// how many it may send in all.
+///
+/// [`BodySender::send`] spends from it before a piece is queued, so a piece
+/// that would run past the length is refused to the producer rather than cut
+/// off at the other end. A length set only after pieces were queued can
+/// find more already sent than it allows, which [`SendBudget::overspent`]
+/// tells the reader.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SendBudget {
+    /// The octets sent so far.
+    pub sent: u64,
+    /// The octets that may be sent in all, when the body has a length.
+    pub limit: Option<u64>,
+}
+
+impl SendBudget {
+    /// A budget of `limit` octets, or of any number for `None`.
+    pub fn new(limit: Option<u64>) -> Self {
+        Self { sent: 0, limit }
+    }
+
+    /// Counts `octets` more as sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Limit`], counting nothing, when they would take what
+    /// was sent past the limit.
+    pub fn spend(&mut self, octets: u64) -> Result<(), Error> {
+        let sent = self.sent.saturating_add(octets);
+        if let Some(limit) = self.limit
+            && sent > limit
+        {
+            return Err(Error::Limit(format!("{octets} more octets would take the body past its length of {limit}")));
+        }
+
+        self.sent = sent;
+        Ok(())
+    }
+
+    /// Whether more was sent than the limit allows.
+    pub fn overspent(&self) -> bool {
+        self.limit.is_some_and(|limit| self.sent > limit)
     }
 }
 
@@ -1300,12 +1372,17 @@ impl BodyReader {
 
     /// Holds a stream that was given no length to `length` octets.
     ///
+    /// Held to exactly that many: the body ends once they have been read,
+    /// and [`BodyReader::next`] fails on a source that ends short of it or
+    /// delivers more; see [`BodyReader::next`].
+    ///
     /// A stream being coded is left alone, since `length` would describe the
     /// coded octets rather than the ones read; so is one that has a length,
     /// which is checked against `length` by whoever declared it.
     pub fn hold_to(&mut self, length: u64) {
         if self.remaining.is_none() && self.encoder.is_none() {
             self.remaining = Some(length);
+            self.source.hold_to(length);
         }
     }
 
@@ -1368,8 +1445,15 @@ impl BodyReader {
     ///
     /// Returns the source's own error, [`std::io::ErrorKind::UnexpectedEof`]
     /// when a stream with a length ends short of it, and
-    /// [`std::io::ErrorKind::InvalidData`] when a channel delivers more than
+    /// [`std::io::ErrorKind::InvalidData`] when a stream delivers more than
     /// its length, or when coding fails.
+    ///
+    /// A stream with a length ends as soon as that many octets have been
+    /// read, without waiting on the source. Octets past it fail the read when
+    /// they arrive in the same piece; and, at the end, when a reader already
+    /// has more ready, or a channel was sent more before its length was set.
+    /// A channel's [`BodySender`] is refused anything past the length, and
+    /// a body arriving from a peer is bounded by the peer's own framing.
     pub async fn next(&mut self, wait: bool) -> Result<Piece, std::io::Error> {
         loop {
             if self.ended {
@@ -1433,11 +1517,34 @@ impl BodyReader {
     }
 
     /// Polls the source for its next octets, holding them to the length.
+    ///
+    /// Once the length has been read the body ends there and then: the
+    /// source is never waited on again, since a source that delivered
+    /// exactly its length need not end — a [`BodySender`] kept alive, a
+    /// socket left open — and waiting for it would hold the message open for
+    /// good. What can be learnt without waiting is still checked; see
+    /// [`BodyReader::next`].
     fn poll_read(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<Option<Bytes>, std::io::Error>> {
         use std::task::Poll;
 
         if self.remaining == Some(0) {
-            return Poll::Ready(Ok(None));
+            let overrun = match &mut self.source {
+                // Asked once, with a waker that is never woken: a reader that
+                // has nothing ready is taken as having ended.
+                Source::Reader(reader) => {
+                    let mut probe = [0u8; 1];
+                    let mut window = tokio::io::ReadBuf::new(&mut probe);
+                    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                    matches!(reader.as_mut().poll_read(&mut context, &mut window), Poll::Ready(Ok(())) if !window.filled().is_empty())
+                }
+                Source::Channel(_, _, budget) => crate::helpers::sync::Lock::on(budget).overspent(),
+                Source::Incoming(_) => false,
+            };
+
+            return Poll::Ready(match overrun {
+                true => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the stream delivered more than its length")),
+                false => Ok(None),
+            });
         }
 
         let room = match self.remaining {
@@ -1448,26 +1555,22 @@ impl BodyReader {
         let read = match &mut self.source {
             Source::Reader(reader) => {
                 self.buffer.clear();
-                self.buffer.reserve(room);
+                self.buffer.resize(room, 0);
 
-                let spare = &mut self.buffer.spare_capacity_mut()[..room];
-                let mut window = tokio::io::ReadBuf::uninit(spare);
+                let mut window = tokio::io::ReadBuf::new(&mut self.buffer[..]);
+                let polled = reader.as_mut().poll_read(context, &mut window);
+                let filled = window.filled().len();
+                self.buffer.truncate(filled);
 
-                match reader.as_mut().poll_read(context, &mut window) {
+                match polled {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Ready(Ok(())) => {
-                        let filled = window.filled().len();
-                        // SAFETY: `ReadBuf` reports `filled` octets of the
-                        // spare capacity it was handed as initialised.
-                        unsafe { self.buffer.set_len(filled) };
-                        (filled > 0).then(|| self.buffer.split().freeze())
-                    }
+                    Poll::Ready(Ok(())) => (filled > 0).then(|| self.buffer.split().freeze()),
                 }
             }
             // A loop rather than a recursive call, so that any number of
             // empty pieces in a row costs no stack.
-            Source::Channel(receiver, aborted) => loop {
+            Source::Channel(receiver, aborted, _) => loop {
                 if let Some(reason) = aborted.get() {
                     return Poll::Ready(Err(std::io::Error::other(reason.clone())));
                 }
@@ -1479,37 +1582,30 @@ impl BodyReader {
                     Poll::Ready(None) if aborted.get().is_some() => continue,
                     Poll::Ready(None) => break None,
                     Poll::Ready(Some(data)) if data.is_empty() => continue,
-                    Poll::Ready(Some(data)) => {
-                        if self.remaining.is_some_and(|remaining| data.len() as u64 > remaining) {
-                            return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the stream delivered more than its length")));
-                        }
-                        break Some(data);
-                    }
+                    Poll::Ready(Some(data)) => break Some(data),
                 }
             },
             Source::Incoming(body) => match body.poll_next(context) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(data))) => {
-                    if self.remaining.is_some_and(|remaining| data.len() as u64 > remaining) {
-                        return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the body delivered more than its length")));
-                    }
-                    Some(data)
-                }
+                Poll::Ready(Some(Ok(data))) => Some(data),
                 Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(std::io::Error::other(error))),
                 Poll::Ready(None) => None,
             },
         };
 
         match (read, self.remaining) {
+            (Some(data), Some(remaining)) if data.len() as u64 > remaining => {
+                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the stream delivered more than its length")))
+            }
             (Some(data), remaining) => {
                 self.remaining = remaining.map(|remaining| remaining - data.len() as u64);
                 Poll::Ready(Ok(Some(data)))
             }
+            (None, None) => Poll::Ready(Ok(None)),
             (None, Some(remaining)) => Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 format!("the stream ended {remaining} octets short of its length"),
             ))),
-            (None, None) => Poll::Ready(Ok(None)),
         }
     }
 
@@ -1695,7 +1791,10 @@ impl Headers {
     ///
     /// The new field goes at the end. The name is lowercased on the way in.
     pub fn set(&mut self, name: impl Into<Text>, value: impl Into<Text>) {
+        // Both are taken in before any field is dropped, so a value that was
+        // read out of these very fields is copied while it still exists.
         let mut name = name.into();
+        let value = value.into();
         name.make_ascii_lowercase();
 
         if !self.absent(&name) {

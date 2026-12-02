@@ -1,8 +1,9 @@
 //! The HTTP/3 frame layer and stream typing: RFC 9114 §7 and §6.2.
 //!
 //! Frames on and off the wire, and nothing else. There is no connection here,
-//! no QUIC and no state machine — [`Frame::parse`] takes octets out of a buffer
-//! and [`Frame::encode_into`] puts them back, so this module can be read,
+//! no QUIC and no state machine — [`Frame::parse`] takes octets out of a buffer,
+//! [`FrameReader`] reads them off a stream as they arrive, and
+//! [`Frame::encode_into`] puts them back, so this module can be read,
 //! tested and used on its own the way [`hpack`] and [`qpack`] can. It is the
 //! HTTP/3 counterpart of [`h2::frames`], and is arranged the same way.
 //!
@@ -90,7 +91,10 @@ impl Code {
 /// Every failure the frame layer reports is a connection error, and RFC 9114
 /// names a different code for each kind — a malformed payload, a frame
 /// reserved by HTTP/2, a bad setting — so the code travels with the failure
-/// rather than being guessed at further up.
+/// rather than being guessed at further up. The one exception is
+/// `EXCESSIVE_LOAD` from [`FrameReader::next_piece`]: a frame too long to hold is a
+/// limit of this end's, not a violation, and the caller decides whether it
+/// costs the stream or the connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameError {
     /// The HTTP/3 error code from [`Code`].
@@ -241,40 +245,25 @@ impl Frame {
     /// (RFC 9114 §7.2.8), and otherwise as [`Frame::build`].
     pub fn take(buffer: &mut BytesMut) -> Result<Option<Frame>, FrameError> {
         loop {
-            let (consumed, code, length) = {
-                let data = &buffer[..];
-                let (taken, code) = Varint::decode(data);
-                let (took, length) = Varint::decode(&data[taken.min(data.len())..]);
-
-                if taken == 0 || took == 0 {
-                    (0, 0, 0)
-                } else {
-                    // A varint length reaches 2^62, past `usize` on a 32-bit
-                    // target, so it is converted with a check rather than
-                    // truncated into a shorter, wrong frame.
-                    let total = usize::try_from(length).ok().and_then(|length| (taken + took).checked_add(length));
-                    let Some(total) = total else {
-                        return Err(FrameError::new(Code::FRAME_ERROR, format!("frame length {length} cannot be addressed")));
-                    };
-
-                    if data.len() < total { (0, 0, 0) } else { (taken + took, code, total - taken - took) }
-                }
+            let Some(header) = FrameHeader::parse(buffer) else {
+                return Ok(None);
             };
 
-            if consumed == 0 {
+            let kind = header.kind()?;
+            let length = header.addressable_length()?;
+            let Some(total) = header.size.checked_add(length) else {
+                return Err(FrameError::new(Code::FRAME_ERROR, format!("frame length {length} cannot be addressed")));
+            };
+
+            if buffer.len() < total {
                 return Ok(None);
             }
 
-            if FrameType::RESERVED.contains(&code) {
-                return Err(FrameError::new(Code::FRAME_UNEXPECTED, format!("frame type {code:#x} is reserved")));
-            }
+            let mut frame = buffer.split_to(total).freeze();
+            let payload = frame.split_off(header.size);
 
-            let mut frame = buffer.split_to(consumed + length).freeze();
-            let payload = frame.split_off(consumed);
-
-            match FrameType::from_code(code) {
-                Some(kind) => return Frame::build(kind, &payload, Some(&payload)).map(Some),
-                None => continue,
+            if let Some(kind) = kind {
+                return Frame::build(kind, &payload, Some(&payload)).map(Some);
             }
         }
     }
@@ -474,6 +463,243 @@ impl Frame {
                 Ok(Self::PushPromise { push_id, block: borrow(&payload[consumed..]) })
             }
         }
+    }
+}
+
+/// The type and length that open every frame (RFC 9114 §7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    /// The frame's type code, which may name a type this library does not know.
+    pub code: u64,
+    /// How many payload octets follow the header.
+    pub length: u64,
+    /// How many octets the type and length take on the wire.
+    pub size: usize,
+}
+
+impl FrameHeader {
+    /// Reads the type and length off the front of `data`.
+    ///
+    /// `None` when they have not both arrived yet.
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let (taken, code) = Varint::decode(data);
+        if taken == 0 {
+            return None;
+        }
+
+        let (took, length) = Varint::decode(&data[taken..]);
+        if took == 0 {
+            return None;
+        }
+
+        Some(Self { code, length, size: taken + took })
+    }
+
+    /// The frame type the header names, or `None` for a type this library
+    /// does not know, whose frame is to be skipped (RFC 9114 §9).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FrameError`] of `FRAME_UNEXPECTED` for a
+    /// [`FrameType::RESERVED`] type, which means the peer is speaking HTTP/2
+    /// (RFC 9114 §7.2.8).
+    pub fn kind(&self) -> Result<Option<FrameType>, FrameError> {
+        if FrameType::RESERVED.contains(&self.code) {
+            return Err(FrameError::new(Code::FRAME_UNEXPECTED, format!("frame type {:#x} is reserved", self.code)));
+        }
+
+        Ok(FrameType::from_code(self.code))
+    }
+
+    /// [`FrameHeader::length`] as a `usize`, for a payload that is to be held
+    /// in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FrameError`] of `FRAME_ERROR` when the length does not fit
+    /// in a `usize`, as a varint length past 2^32 does on a 32-bit target; it
+    /// is refused rather than truncated into a shorter, wrong frame.
+    pub fn addressable_length(&self) -> Result<usize, FrameError> {
+        usize::try_from(self.length).map_err(|_| FrameError::new(Code::FRAME_ERROR, format!("frame length {} cannot be addressed", self.length)))
+    }
+}
+
+/// What a [`FrameReader`] hands on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FramePiece {
+    /// A whole frame of a known type other than DATA.
+    Frame(Frame),
+    /// The next octets of a DATA frame's payload, as they arrived.
+    ///
+    /// Every DATA frame yields one piece as soon as its header has been
+    /// read, holding whatever of the payload came with it, which may be
+    /// nothing; each later piece holds at least one octet.
+    Data(Bytes),
+    /// A frame of a type this library does not know has begun. Its payload
+    /// is discarded as it arrives (RFC 9114 §9); the code is given so a
+    /// caller can tell such a frame from the one it expected, as the control
+    /// stream must (§6.2.1).
+    Unknown(u64),
+}
+
+/// Where a [`FrameReader`] stands in the stream it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// Between frames, waiting for the next header.
+    Header,
+    /// Inside a DATA frame, with this many payload octets still to come.
+    Data(u64),
+    /// Inside a frame of unknown type, with this many octets still to discard.
+    Skip(u64),
+    /// Gathering the payload of a frame of this kind and length.
+    Whole(FrameType, usize),
+}
+
+/// Reads frames off one stream as its octets arrive.
+///
+/// [`Frame::take`] needs a frame to have arrived whole before it parses it.
+/// That is the right shape for a buffer known to hold whole frames, and the
+/// wrong one for a stream: a DATA frame may be as long as the body, and an
+/// unknown frame as long as the peer likes. So this reader holds only what it
+/// must:
+///
+/// - a frame header, until both of its varints are in;
+/// - the payload of a known frame other than DATA, which is only useful
+///   whole, up to the `max_frame_size` it was made with;
+///
+/// and hands DATA payload on as it arrives ([`FramePiece::Data`]) and
+/// discards an unknown frame's payload as it arrives
+/// ([`FramePiece::Unknown`]). What it holds is therefore bounded by
+/// `max_frame_size`, a header, and the octets of the last
+/// [`FrameReader::feed`].
+#[derive(Debug)]
+pub struct FrameReader {
+    buffer: BytesMut,
+    reading: Reading,
+    max_frame_size: u64,
+}
+
+impl FrameReader {
+    /// A reader at the start of a stream, holding whole frames of at most
+    /// `max_frame_size` payload octets.
+    pub fn new(max_frame_size: u64) -> Self {
+        Self { buffer: BytesMut::new(), reading: Reading::Header, max_frame_size }
+    }
+
+    /// Takes in octets that arrived on the stream.
+    ///
+    /// They are only held: [`FrameReader::next_piece`] parses them.
+    pub fn feed(&mut self, data: &[u8]) {
+        self.buffer.extend_from_slice(data);
+    }
+
+    /// How many octets are held and not yet handed on.
+    pub fn buffered(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Whether the reader stands between frames with nothing held, which is
+    /// the only place a stream may end (RFC 9114 §7.1).
+    pub fn at_boundary(&self) -> bool {
+        self.reading == Reading::Header && self.buffer.is_empty()
+    }
+
+    /// Takes the next piece out of what has arrived.
+    ///
+    /// `None` when nothing more can be handed on until more octets arrive.
+    /// Called until it returns `None` after every [`FrameReader::feed`],
+    /// this keeps the reader within the bound the type describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FrameError`] of `EXCESSIVE_LOAD` for a frame that would
+    /// have to be held whole and is longer than `max_frame_size` — refused
+    /// from its header, before any of it is held; whether that ends the
+    /// stream or the connection is the caller's to decide — and otherwise as
+    /// [`FrameHeader::kind`], [`FrameHeader::addressable_length`] and
+    /// [`Frame::build`]. After an error the reader is of no further use.
+    pub fn next_piece(&mut self) -> Result<Option<FramePiece>, FrameError> {
+        loop {
+            match self.reading {
+                Reading::Header => {
+                    let Some(header) = FrameHeader::parse(&self.buffer) else {
+                        return Ok(None);
+                    };
+
+                    let kind = header.kind()?;
+                    let _ = self.buffer.split_to(header.size);
+
+                    match kind {
+                        None => {
+                            self.reading = Reading::Skip(header.length);
+                            return Ok(Some(FramePiece::Unknown(header.code)));
+                        }
+                        Some(FrameType::Data) => {
+                            return Ok(Some(FramePiece::Data(self.take_data(header.length))));
+                        }
+                        Some(kind) => {
+                            if header.length > self.max_frame_size {
+                                let reason = format!("a {kind:?} frame of {} octets exceeds {}", header.length, self.max_frame_size);
+                                return Err(FrameError::new(Code::EXCESSIVE_LOAD, reason));
+                            }
+                            self.reading = Reading::Whole(kind, header.addressable_length()?);
+                        }
+                    }
+                }
+
+                Reading::Data(remaining) => {
+                    if remaining == 0 {
+                        self.reading = Reading::Header;
+                        continue;
+                    }
+                    if self.buffer.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(FramePiece::Data(self.take_data(remaining))));
+                }
+
+                Reading::Skip(remaining) => {
+                    let discard = Self::available(remaining, self.buffer.len());
+                    let _ = self.buffer.split_to(discard);
+
+                    let remaining = remaining - discard as u64;
+                    if remaining > 0 {
+                        self.reading = Reading::Skip(remaining);
+                        return Ok(None);
+                    }
+                    self.reading = Reading::Header;
+                }
+
+                Reading::Whole(kind, length) => {
+                    if self.buffer.len() < length {
+                        return Ok(None);
+                    }
+
+                    let payload = self.buffer.split_to(length).freeze();
+                    self.reading = Reading::Header;
+                    return Frame::build(kind, &payload, Some(&payload)).map(|frame| Some(FramePiece::Frame(frame)));
+                }
+            }
+        }
+    }
+
+    /// Takes as much of a DATA payload with `remaining` octets to come as has
+    /// arrived, and notes what is left.
+    fn take_data(&mut self, remaining: u64) -> Bytes {
+        let taken = Self::available(remaining, self.buffer.len());
+        let left = remaining - taken as u64;
+
+        self.reading = match left {
+            0 => Reading::Header,
+            left => Reading::Data(left),
+        };
+
+        self.buffer.split_to(taken).freeze()
+    }
+
+    /// The smaller of `wanted` and `held`, as a `usize`.
+    fn available(wanted: u64, held: usize) -> usize {
+        usize::try_from(wanted).map_or(held, |wanted| wanted.min(held))
     }
 }
 

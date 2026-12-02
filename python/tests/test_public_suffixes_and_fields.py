@@ -49,19 +49,19 @@ def test_the_list_follows_its_wildcard_and_exception_rules() -> None:
 def test_a_never_indexed_field_is_decoded_marked_and_forwarded_marked() -> None:
     # RFC 7541 C.2.3: "password: secret" as a literal never indexed.
     block = bytes.fromhex("100870617373776f726406736563726574")
-    decoded: List[HeaderField] = hpack.Decoder().decode_fields(block)
+    decoded: List[HeaderField] = hpack.Decoder().decode(block)
     assert decoded == [HeaderField("password", "secret", never_indexed=True)]
 
-    forwarded = hpack.Encoder().encode_fields(decoded)
+    forwarded = hpack.Encoder().encode(decoded)
     assert forwarded[0] & 0xF0 == 0x10, "RFC 7541 6.2.3: intermediaries use the same representation"
 
     encoder, decoder = qpack.Encoder(), qpack.Decoder()
-    section, instructions = encoder.encode_fields(0, decoded)
+    section, instructions = encoder.encode(0, decoded)
     assert instructions == b""
-    fields, _ = decoder.decode_fields(0, section)
+    fields, _ = decoder.decode(0, section)
     assert fields == decoded, "RFC 9204 4.5.4: the N bit survives"
 
 def test_an_unmarked_field_carries_no_mark() -> None:
     encoder = hpack.Encoder()
     fields = [HeaderField("x-plain", "v")]
-    assert hpack.Decoder().decode_fields(encoder.encode_fields(fields)) == fields
+    assert hpack.Decoder().decode(encoder.encode(fields)) == fields

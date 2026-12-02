@@ -113,7 +113,7 @@ async def test_several_messages_go_over_one_connection():
             assert connection.role.is_client(), "a connection the client opened sends requests"
 
             for index in range(3):
-                response = await client.request(connection, Message.request(Method.GET, f"/turn/{index}"))
+                response = await client.request(connection, Message.request(Method.GET, f"/turn/{index}", soyokaze.Version.V1_1))
                 assert await response.body() == f"/turn/{index}".encode()
                 assert Response.from_message(response).status_code == 200
                 assert connection.reusable()
@@ -148,7 +148,7 @@ async def test_send_and_receive_expose_the_raw_exchange():
     try:
         client = Client(ClientConfig(secure=False))
         async with await client.open(URL(origin)) as connection:
-            await connection.send(Message.request(Method.GET, "/raw"))
+            await connection.send(Message.request(Method.GET, "/raw", soyokaze.Version.V1_1))
             response = await connection.receive()
             assert response.status_code == 200
             assert await response.body() == b"/raw"
@@ -320,7 +320,7 @@ async def test_a_unix_socket_is_bound_at_the_default_mode():
         assert response.startswith(b"HTTP/1.1 200"), f"the socket must serve the request it was dialled with: {response[:32]!r}"
         assert response.endswith(b"/hello")
     finally:
-        await handle.close()
+        await handle.close(None)
         path.unlink(missing_ok=True)
 
 async def test_a_unix_socket_is_bound_at_the_configured_mode():
@@ -329,7 +329,7 @@ async def test_a_unix_socket_is_bound_at_the_configured_mode():
         assert server.uds_mode == 0o600
         assert stat.S_IMODE(path.stat().st_mode) == 0o600, "a unix socket must be bound at the mode it was configured with"
     finally:
-        await handle.close()
+        await handle.close(None)
         path.unlink(missing_ok=True)
 
 async def test_a_unix_socket_mode_of_zero_leaves_the_umask_its_say():
@@ -344,7 +344,7 @@ async def test_a_unix_socket_mode_of_zero_leaves_the_umask_its_say():
         assert server.uds_mode == 0
         assert stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(bare.stat().st_mode), "a mode of zero must leave the socket as the umask made it"
     finally:
-        await handle.close()
+        await handle.close(None)
         listener.close()
         path.unlink(missing_ok=True)
         bare.unlink(missing_ok=True)

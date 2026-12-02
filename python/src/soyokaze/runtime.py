@@ -43,14 +43,14 @@ import contextlib
 import inspect
 import threading
 
-from typing import Any, Callable, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar
+from typing import Any, Callable, ClassVar, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar
 
 from .errors import InvalidError, RuntimeError
 from .ffi import library
 
 T = TypeVar("T")
 
-GUARD = threading.Lock()
+GUARD: threading.Lock = threading.Lock()
 """Guards building the shared runtime and the shared pool.
 
 Either is built on first use, and first use can be two threads at once — a
@@ -458,7 +458,7 @@ class Threads:
     :class:`Limits`: soyokaze.types.Limits
     """
 
-    WORKERS = 1024
+    WORKERS: ClassVar[int] = 1024
     """How many calls may be waiting at once before further ones queue."""
 
     shared: Optional[concurrent.futures.ThreadPoolExecutor] = None

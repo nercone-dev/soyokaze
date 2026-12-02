@@ -1,7 +1,9 @@
 //! Locking and deadlines.
 //!
 //! [`Lock`] treats a poisoned mutex as an ordinary one, and [`Timeout`] runs an
-//! operation under a deadline, reporting [`Elapsed`] when it passes. Nothing
+//! operation under a deadline, reporting [`Elapsed`] when it passes.
+//! [`AbortOnDrop`] and [`SendOnDrop`] undo a step when the future that took it
+//! is dropped. Nothing
 //! here knows what the deadline was for: a caller that wants its own error
 //! converts, as [`Error`] does.
 //!
@@ -134,6 +136,63 @@ impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+    }
+}
+
+/// A message sent on a channel when this is dropped, unless it was disarmed.
+///
+/// For a step that must be undone however the work around it ends — an
+/// error, a panic, or its future being dropped at a deadline. A stream left
+/// part way, for one, still has to be reset, or the peer waits on it and it
+/// holds a slot for the life of the connection.
+///
+/// What is held is `M`, made into the channel's `T` by `make` only when it is
+/// sent. A channel's message type is often a large enum, and this lives in
+/// the future of whatever it guards, so it holds only the few octets that
+/// differ (a stream identifier, say) rather than a whole `T`.
+///
+/// Dropping cannot await, so the message is queued if the channel has room
+/// and handed to a task otherwise. With no runtime to hand it to, or once the
+/// receiver has gone, the message is dropped: there is no one left to act on it.
+#[derive(Debug)]
+pub struct SendOnDrop<T: Send + 'static, M> {
+    sender: tokio::sync::mpsc::Sender<T>,
+    message: Option<M>,
+    make: fn(M) -> T,
+}
+
+impl<T: Send + 'static, M> SendOnDrop<T, M> {
+    /// Arms `make(message)` to be sent on `sender` when this is dropped.
+    pub fn new(sender: tokio::sync::mpsc::Sender<T>, message: M, make: fn(M) -> T) -> Self {
+        Self { sender, message: Some(message), make }
+    }
+
+    /// Sends `message` instead of the one armed, arming it if it was disarmed.
+    pub fn replace(&mut self, message: M) {
+        self.message = Some(message);
+    }
+
+    /// Sends nothing when this is dropped.
+    pub fn disarm(&mut self) {
+        self.message = None;
+    }
+}
+
+impl<T: Send + 'static, M> Drop for SendOnDrop<T, M> {
+    fn drop(&mut self) {
+        let Some(message) = self.message.take() else {
+            return;
+        };
+
+        let message = (self.make)(message);
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(message)) = self.sender.try_send(message)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let sender = self.sender.clone();
+            runtime.spawn(async move {
+                let _ = sender.send(message).await;
+            });
         }
     }
 }

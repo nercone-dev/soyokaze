@@ -37,10 +37,9 @@ use boring::ssl::{
     AlpnError, CertificateCompressionAlgorithm, CertificateCompressor, SslAcceptor, SslConnector, SslContextBuilder, SslEchKeys,
     SslMethod, SslOptions, SslVerifyMode, SslVersion,
 };
-use boring::stack::Stack;
 use boring::x509::store::{X509Store, X509StoreBuilder};
 use boring::x509::X509;
-use foreign_types::{ForeignType, ForeignTypeRef};
+use foreign_types::ForeignTypeRef;
 
 use crate::errors::Error;
 use crate::types::{ALPN, Message, Version};
@@ -137,16 +136,24 @@ impl Security {
     /// codes, and whether the peer's first flight was accepted as early data. A
     /// code the session does not report is left absent rather than guessed at.
     pub fn of(ssl: &boring::ssl::SslRef) -> Self {
-        let version = unsafe { boring_sys::SSL_version(ssl.as_ptr()) };
-        let group = unsafe { boring_sys::SSL_get_curve_id(ssl.as_ptr()) };
+        let tls_version = match ssl.version2() {
+            Some(SslVersion::TLS1_3) => Some(TLSVersion::V1_3),
+            Some(SslVersion::TLS1_2) => Some(TLSVersion::V1_2),
+            _ => None,
+        };
+
+        // SAFETY: `ssl` is a live connection for the length of the call, and
+        // `SSL_early_data_accepted` only reads it. `boring` has no safe way
+        // to ask this.
+        let early_data = unsafe { boring_sys::SSL_early_data_accepted(ssl.as_ptr()) } != 0;
 
         Self {
             secure: true,
-            early_data: unsafe { boring_sys::SSL_early_data_accepted(ssl.as_ptr()) } != 0,
+            early_data,
 
             tls: true,
-            tls_version: u16::try_from(version).ok().filter(|version| *version != 0).map(TLSVersion),
-            tls_group: (group != 0).then_some(TLSGroup(group)),
+            tls_version,
+            tls_group: ssl.curve().filter(|group| *group != 0).map(TLSGroup),
             tls_cipher: ssl.current_cipher().map(|cipher| TLSCipher(cipher.protocol_id())),
 
             ..Self::default()
@@ -547,6 +554,11 @@ impl TLSConfig {
             let equal = if prefer_server { 0 } else { boring_sys::SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT as u32 };
             let flags: Vec<u32> = (0..tls13.len()).map(|index| if index + 1 < tls13.len() { equal } else { 0 }).collect();
 
+            // `boring` has no safe call for the TLS 1.3 suites.
+            //
+            // SAFETY: `tls13` and `flags` are both `tls13.len()` long and
+            // outlive the call, which copies them; `builder` is a live
+            // context.
             if unsafe { boring_sys::SSL_CTX_set1_tls13_ciphers(builder.as_ptr(), tls13.as_ptr(), flags.as_ptr(), tls13.len()) } != 1 {
                 return Err(Error::tls(boring::error::ErrorStack::get()));
             }
@@ -628,7 +640,7 @@ impl TLSConfig {
             builder.set_options(SslOptions::NO_TICKET);
         }
 
-        unsafe { boring_sys::SSL_CTX_set_early_data_enabled(builder.as_ptr(), i32::from(self.early_data)) };
+        Self::set_early_data(builder, self.early_data);
 
         if self.certificate_compression {
             builder.add_certificate_compression_algorithm(ZlibCertificateCompressor).map_err(Error::tls)?;
@@ -640,7 +652,14 @@ impl TLSConfig {
     /// Turns early data off on a context, whatever [`TLSConfig::install`]
     /// set.
     pub fn disable_early_data(builder: &mut SslContextBuilder) {
-        unsafe { boring_sys::SSL_CTX_set_early_data_enabled(builder.as_ptr(), 0) };
+        Self::set_early_data(builder, false);
+    }
+
+    /// Turns early data on or off on a context.
+    pub fn set_early_data(builder: &mut SslContextBuilder, enabled: bool) {
+        // SAFETY: `builder` is a live context, and the call only sets a flag
+        // on it. `boring` has no safe call for this.
+        unsafe { boring_sys::SSL_CTX_set_early_data_enabled(builder.as_ptr(), i32::from(enabled)) };
     }
 
     /// Points a context at the roots it should verify against.
@@ -873,15 +892,17 @@ impl TicketKey {
     pub const IV_LEN: usize = 16;
 
     /// A key of fresh random octets, made at `now`.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: BoringSSL's `RAND_bytes` aborts the process rather
+    /// than fail, so `boring` never reports a failure from it. Should that
+    /// change, this panics rather than hand out a key of zeroes.
     pub fn generate(now: std::time::Instant) -> Self {
         let mut key = Self { name: [0; Self::NAME_LEN], hmac_key: [0; 32], aes_key: [0; 32], created: now };
 
-        // RAND_bytes cannot fail in BoringSSL: it aborts the process rather
-        // than hand out weak randomness.
-        unsafe {
-            boring_sys::RAND_bytes(key.name.as_mut_ptr(), key.name.len());
-            boring_sys::RAND_bytes(key.hmac_key.as_mut_ptr(), key.hmac_key.len());
-            boring_sys::RAND_bytes(key.aes_key.as_mut_ptr(), key.aes_key.len());
+        for part in [&mut key.name[..], &mut key.hmac_key[..], &mut key.aes_key[..]] {
+            boring::rand::rand_bytes(part).expect("BoringSSL's RAND_bytes does not fail");
         }
 
         key
@@ -893,29 +914,24 @@ impl TicketKey {
     }
 
     /// Sets up the cipher and MAC contexts BoringSSL hands a ticket key
-    /// callback, to seal (`encrypt`) or open a ticket with this key.
+    /// callback, to seal (`encrypt`) or open a ticket with this key and `iv`.
     ///
     /// Returns whether BoringSSL accepted both.
-    ///
-    /// # Safety
-    ///
-    /// `iv` must point to [`TicketKey::IV_LEN`] readable octets, and `cipher`
-    /// and `hmac` must be the initialised contexts BoringSSL passed to the
-    /// callback.
-    pub unsafe fn initialise(&self, iv: *const u8, cipher: *mut boring_sys::EVP_CIPHER_CTX, hmac: *mut boring_sys::HMAC_CTX, encrypt: bool) -> bool {
-        unsafe {
-            boring_sys::HMAC_Init_ex(hmac, self.hmac_key.as_ptr().cast(), self.hmac_key.len(), boring_sys::EVP_sha256(), std::ptr::null_mut()) == 1
-                && boring_sys::EVP_CipherInit_ex(cipher, boring_sys::EVP_aes_256_cbc(), std::ptr::null_mut(), self.aes_key.as_ptr(), iv, i32::from(encrypt)) == 1
-        }
+    pub fn initialise(&self, iv: &[u8; TicketKey::IV_LEN], cipher: &mut boring::symm::CipherCtxRef, hmac: &mut boring::hmac::HmacCtxRef, encrypt: bool) -> bool {
+        let aes = boring::symm::Cipher::aes_256_cbc();
+        let ciphered = match encrypt {
+            true => cipher.init_encrypt(&aes, &self.aes_key, iv),
+            false => cipher.init_decrypt(&aes, &self.aes_key, iv),
+        };
+
+        ciphered.is_ok() && hmac.init(&self.hmac_key, &boring::hash::MessageDigest::sha256()).is_ok()
     }
 }
 
 impl Drop for TicketKey {
     fn drop(&mut self) {
-        unsafe {
-            boring_sys::OPENSSL_cleanse(self.hmac_key.as_mut_ptr().cast(), self.hmac_key.len());
-            boring_sys::OPENSSL_cleanse(self.aes_key.as_mut_ptr().cast(), self.aes_key.len());
-        }
+        Secret::cleanse(&mut self.hmac_key);
+        Secret::cleanse(&mut self.aes_key);
     }
 }
 
@@ -996,94 +1012,57 @@ impl TicketKeys {
         keyring.current.as_ref().map_or([0; TicketKey::NAME_LEN], |key| key.name)
     }
 
-    /// The `SSL_CTX` ex-data slot a context's keys are kept in.
-    ///
-    /// Allocated once per process, the first time it is asked for. `None`
-    /// when BoringSSL had no slot to give.
-    pub fn index() -> Option<boring::ex_data::Index<boring::ssl::SslContext, std::sync::Arc<TicketKeys>>> {
-        static INDEX: std::sync::OnceLock<Option<boring::ex_data::Index<boring::ssl::SslContext, std::sync::Arc<TicketKeys>>>> = std::sync::OnceLock::new();
-        *INDEX.get_or_init(|| boring::ssl::SslContext::new_ex_index().ok())
-    }
-
     /// Makes a context seal and open its session tickets with these keys.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TLS`] when BoringSSL has no ex-data slot to keep the
-    /// keys in.
+    /// Never, at present; kept fallible so that a context that cannot take
+    /// the keys can say so.
     pub fn install(self: &std::sync::Arc<Self>, builder: &mut SslContextBuilder) -> Result<(), Error> {
-        let index = Self::index().ok_or_else(|| Error::TLS("no ex-data slot for the session ticket keys".into()))?;
-        builder.replace_ex_data(index, std::sync::Arc::clone(self));
-        unsafe { boring_sys::SSL_CTX_set_tlsext_ticket_key_cb(builder.as_ptr(), Some(Self::callback)) };
+        let keys = std::sync::Arc::clone(self);
+
+        // SAFETY: `boring` leaves it to the callback to fill in the key name
+        // and IV and set up both contexts, which `TicketKeys::answer` does
+        // whenever it reports success.
+        unsafe { builder.set_ticket_key_callback(move |_, name, iv, cipher, hmac, encrypt| keys.answer(name, iv, cipher, hmac, encrypt)) };
         Ok(())
     }
 
     /// Answers one call of BoringSSL's ticket key callback.
     ///
-    /// Sealing (`encrypt`) writes the current key's name and a fresh IV, and
-    /// returns 1, or -1 when the contexts cannot be set up. Opening looks the
-    /// name up and returns 1 for the current key, 2 for the previous one —
-    /// which asks BoringSSL to issue a fresh ticket under the current key —
-    /// 0 for a name that is not known (the ticket is ignored and a full
-    /// handshake follows), and -1 when the contexts cannot be set up.
-    ///
-    /// # Safety
-    ///
-    /// The pointers must be the ones BoringSSL passed to the callback:
-    /// `key_name` [`TicketKey::NAME_LEN`] octets, and `iv` at least
-    /// [`TicketKey::IV_LEN`], both writable when sealing.
-    pub unsafe fn answer(&self, key_name: *mut u8, iv: *mut u8, cipher: *mut boring_sys::EVP_CIPHER_CTX, hmac: *mut boring_sys::HMAC_CTX, encrypt: bool) -> i32 {
+    /// Sealing (`encrypt`) writes the current key's name and a fresh IV and
+    /// succeeds, or fails the handshake when the contexts cannot be set up.
+    /// Opening looks the name up and succeeds for the current key, asks for
+    /// a fresh ticket under the current key for the previous one, falls back
+    /// to a full handshake for a name that is not known, and fails the
+    /// handshake when the contexts cannot be set up.
+    pub fn answer(&self, name: &mut [u8; TicketKey::NAME_LEN], iv: &mut [u8; TicketKey::IV_LEN], cipher: &mut boring::symm::CipherCtxRef, hmac: &mut boring::hmac::HmacCtxRef, encrypt: bool) -> boring::ssl::TicketKeyCallbackResult {
+        use boring::ssl::TicketKeyCallbackResult as Answer;
+
         let mut keyring = crate::helpers::sync::Lock::on(&self.keyring);
         keyring.rotate(std::time::Instant::now(), self.rotation);
 
-        if encrypt {
-            let Some(key) = keyring.current.as_ref() else {
-                return -1;
-            };
-
-            unsafe {
-                std::ptr::copy_nonoverlapping(key.name.as_ptr(), key_name, TicketKey::NAME_LEN);
-                boring_sys::RAND_bytes(iv, TicketKey::IV_LEN);
+        let (key, answer) = match encrypt {
+            true => {
+                let Some(key) = keyring.current.as_ref() else {
+                    return Answer::Error;
+                };
+                *name = key.name;
+                if boring::rand::rand_bytes(iv).is_err() {
+                    return Answer::Error;
+                }
+                (key, Answer::Success)
             }
-
-            return if unsafe { key.initialise(iv, cipher, hmac, true) } { 1 } else { -1 };
-        }
-
-        let name = unsafe { std::slice::from_raw_parts(key_name, TicketKey::NAME_LEN) };
-
-        let (key, renew) = match (&keyring.current, &keyring.previous) {
-            (Some(key), _) if key.name == name => (key, false),
-            (_, Some(key)) if key.name == name => (key, true),
-            _ => return 0,
+            false => match (&keyring.current, &keyring.previous) {
+                (Some(key), _) if key.name == *name => (key, Answer::Success),
+                (_, Some(key)) if key.name == *name => (key, Answer::DecryptSuccessRenew),
+                _ => return Answer::Noop,
+            },
         };
 
-        match unsafe { key.initialise(iv, cipher, hmac, false) } {
-            true if renew => 2,
-            true => 1,
-            false => -1,
-        }
-    }
-
-    /// The ticket key callback [`TicketKeys::install`] gives a context.
-    ///
-    /// Finds the keys through the context the connection was made from, and
-    /// hands over to [`TicketKeys::answer`]. A context with no keys in its
-    /// slot fails the handshake (-1) rather than seal anything with keys it
-    /// does not have.
-    ///
-    /// # Safety
-    ///
-    /// Called only by BoringSSL, with the arguments its
-    /// `SSL_CTX_set_tlsext_ticket_key_cb` documents.
-    pub unsafe extern "C" fn callback(ssl: *mut boring_sys::SSL, key_name: *mut u8, iv: *mut u8, cipher: *mut boring_sys::EVP_CIPHER_CTX, hmac: *mut boring_sys::HMAC_CTX, encrypt: std::os::raw::c_int) -> std::os::raw::c_int {
-        let Some(index) = Self::index() else {
-            return -1;
-        };
-
-        let ssl = unsafe { boring::ssl::SslRef::from_ptr(ssl) };
-        match ssl.ssl_context().ex_data(index) {
-            Some(keys) => unsafe { keys.answer(key_name, iv, cipher, hmac, encrypt != 0) },
-            None => -1,
+        match key.initialise(iv, cipher, hmac, encrypt) {
+            true => answer,
+            false => Answer::Error,
         }
     }
 }
@@ -1153,6 +1132,8 @@ impl Secret {
     /// Overwrites `bytes` with zeroes in a way the compiler may not optimise
     /// out, as BoringSSL's `OPENSSL_cleanse` promises.
     pub fn cleanse(bytes: &mut [u8]) {
+        // SAFETY: `bytes` is writable for its whole length, which is what is
+        // passed.
         unsafe { boring_sys::OPENSSL_cleanse(bytes.as_mut_ptr().cast(), bytes.len()) };
     }
 }
@@ -1179,26 +1160,12 @@ impl Identity {
     /// does not open it, it carries no certificate for its key, or its
     /// contents will not re-encode.
     pub fn from_pkcs12(raw: &[u8], passphrase: &str) -> Result<Self, Error> {
-        let archive = Pkcs12::from_der(raw).map_err(Error::tls)?;
-        let passphrase = std::ffi::CString::new(passphrase).map_err(Error::tls)?;
+        let parsed = Pkcs12::from_der(raw).and_then(|archive| archive.parse2(passphrase)).map_err(Error::tls)?;
 
-        let mut key = std::ptr::null_mut();
-        let mut leaf = std::ptr::null_mut();
-        let mut rest = std::ptr::null_mut();
-
-        let opened = unsafe { boring_sys::PKCS12_parse(archive.as_ptr(), passphrase.as_ptr(), &mut key, &mut leaf, &mut rest) };
-
-        let key = (!key.is_null()).then(|| unsafe { PKey::<Private>::from_ptr(key) });
-        let leaf = (!leaf.is_null()).then(|| unsafe { X509::from_ptr(leaf) });
-        let rest = (!rest.is_null()).then(|| unsafe { Stack::<X509>::from_ptr(rest) });
-
-        if opened != 1 {
-            return Err(Error::tls(boring::error::ErrorStack::get()));
-        }
-
-        let (Some(key), Some(leaf)) = (key, leaf) else {
+        let (Some(key), Some(leaf)) = (parsed.pkey, parsed.cert) else {
             return Err(Error::TLS("the PKCS#12 archive carries no certificate for its key".into()));
         };
+        let rest = parsed.ca;
 
         let mut certificates = vec![leaf.to_der().map_err(Error::tls)?];
 
@@ -1416,11 +1383,13 @@ impl ECHKeys {
     ///
     /// As [`ECHKeys::encode`].
     pub fn generate(public_name: &str, config_id: u8) -> Result<Self, Error> {
+        let pair = PKey::generate(boring::pkey::Id::X25519).map_err(Error::tls)?;
         let mut public = [0u8; 32];
         let mut private = [0u8; 32];
-        unsafe { boring_sys::X25519_keypair(public.as_mut_ptr(), private.as_mut_ptr()) };
-
-        let keys = Self::encode(public_name, config_id, &public).map(|config| Self { config, private_key: private.to_vec() });
+        let keys = match (pair.raw_public_key(&mut public), pair.raw_private_key(&mut private)) {
+            (Ok(public), Ok(private)) => Self::encode(public_name, config_id, public).map(|config| Self { config, private_key: private.to_vec() }),
+            (Err(error), _) | (_, Err(error)) => Err(Error::tls(error)),
+        };
         Secret::cleanse(&mut private);
         keys
     }

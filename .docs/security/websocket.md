@@ -246,6 +246,13 @@ peer, and send nothing. Once the transport is shut down (`CloseState::shut_down`
 1000 after an error does not overwrite the code, and does not wait out the
 linger timeout on a peer that already broke the protocol.
 
+The close code for a bad close payload comes from `Frame::verify_close`
+itself, which returns `Err((CloseCode, Error))`: 1007 for a reason that is
+not UTF-8, 1002 for everything else (a single octet, a code that may not be
+sent — whatever follows it). `receive_message` used to work the code out by
+reading the payload a second time, repeating the checks in a different order;
+two copies of one rule are two chances for them to disagree.
+
 Rejected: leaving it to the caller (each would have to map errors to codes,
 and the Autobahn run shows the natural handler gets it wrong); a dedicated
 error variant per fault (the code is decided where the fault is found, so
@@ -276,6 +283,24 @@ octet that cannot lead to a valid sequence — `F4 90` (past U+10FFFF) and
 the encoding allows. `finish()` refuses text that ends mid-code-point.
 Because the check lives in `receive`, raw-frame users get it too; text was
 always required to be UTF-8.
+
+### One way to read a whole frame
+
+`Frame::take(&mut BytesMut)` is the only parser of a whole frame: it splits
+the payload out of the buffer and unmasks it in place, with no copy.
+`Frame::decode(&[u8])`, which copied the payload out of a slice, repeated
+it line for line and was removed. Octets in a slice are read with
+`FrameHead::decode`, which leaves the payload where it is (the C
+`soyokaze_websocket_frame_decode` does that, unmasks one copy of the payload
+for the caller, and kept its ABI — it used to copy the payload twice), or
+copied into a `BytesMut` first (the tests and benchmarks).
+
+Rejected: keeping both with a shared helper (still two entry points for one
+job); keeping `decode` and dropping `take` (every receive would copy).
+
+The message being reassembled is one `Option<(Opcode, BytesMut, usize)>` —
+opcode, payload so far, frames so far — rather than the payload and a
+separate `fragment_count` that had to be reset by hand in step with it.
 
 Rejected: re-validating the reassembled buffer from the start on each
 fragment (quadratic on many-fragment messages), and validating in place in

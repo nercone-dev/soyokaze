@@ -137,3 +137,30 @@ Rejected:
 - Exposing the final URL on `Response`. It would add a field to a public
   struct; a caller who needs it follows redirects itself with
   `Client::redirect`, which is public for that.
+
+## Happy Eyeballs (Client::race)
+
+`Client::race` runs RFC 8305 §5 over the addresses `Client::interleave`
+ordered (§4): one attempt starts, each further one starts when
+`connection_attempt_delay` passes with nothing finished or at once when an
+attempt fails, the first success wins, and the attempts still running are
+dropped, which cancels them. A delay that `Timeout::duration` rejects (zero,
+negative, not finite) starts every attempt at once.
+
+It is a loop: each turn starts the next attempt, then `tokio::select!` waits
+for either the first attempt to finish (a `poll_fn` over the pending ones,
+which takes the finished one out) or — while addresses remain — the delay.
+`biased` looks at the attempts first, so a success that is ready is never
+passed over to start another. It replaced a single hand-written `poll_fn`
+that carried `failed`, `timer` and `next` between polls.
+
+Rejected: `tokio::task::JoinSet`. Spawned attempts must be `Send + 'static`,
+and the QUIC attempt borrows the client (`self.dial_quic(host, ..)`), so it
+would have to be cloned into every attempt, and an abandoned attempt would
+only be cancelled once `JoinSet` is dropped rather than when the future is.
+`FuturesUnordered` would do the "first of many" part but needs the `futures`
+crate, which nothing else uses.
+
+The tests (`tests/client.rs`) run on Tokio's paused clock, so the delays are
+checked exactly: starts 0, 250, 500, 750 ms apart; a failure 100 ms in starts
+the next at 100 ms, which gets a full delay of its own; every loser dropped.

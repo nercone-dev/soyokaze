@@ -91,7 +91,7 @@ impl HSTSPolicy {
             Self::append(&mut out, &mut written, b"; preload");
         }
 
-        Text::from_ascii(&out[..written])
+        Text::from_utf8_lossy(&out[..written])
     }
 
     /// Reads a `Strict-Transport-Security` field value.

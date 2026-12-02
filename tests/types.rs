@@ -113,6 +113,70 @@ fn a_partial_response_is_not_decoded() {
     assert_eq!(response.headers.get("content-encoding"), Some("gzip"));
 }
 
+/// RFC 9110 §8.4: decoding is the recipient's choice. A client undoes a
+/// response's coding; a server hands a request body over as it arrived.
+#[test]
+fn only_a_client_decodes_what_it_receives() {
+    let coded = Compression::Gzip.encode(b"hello world").expect("encoding failed");
+    let received = |status: Option<u16>| {
+        let mut message = match status {
+            Some(status) => Message::response(status, Version::V2_0),
+            None => Message::request(Method::POST, "/", Version::V2_0),
+        };
+        message.headers.append("content-encoding", "gzip");
+        message.body = Some(Body::Data(coded.clone()));
+        message
+    };
+
+    let mut response = received(Some(200));
+    response.decode_received(Role::UserAgent, 1 << 20, 1024).expect("decoding failed");
+    assert_eq!(response.headers.get("content-encoding"), None);
+    assert_eq!(response.body, Some(Body::Data(Bytes::from_static(b"hello world"))));
+
+    let mut request = received(None);
+    request.decode_received(Role::Origin, 1 << 20, 1024).expect("a server must leave the body alone");
+    assert_eq!(request.headers.get("content-encoding"), Some("gzip"));
+    assert_eq!(request.body, Some(Body::Data(coded.clone())));
+}
+
+/// RFC 9110 §8.6: a sender that knows a stream's length says it in
+/// `Content-Length`, never on a 1xx or a 204, and a `Content-Length` that is
+/// not the length of the content is refused rather than sent.
+#[test]
+fn a_stream_is_measured_into_content_length() {
+    let stream = |length: Option<u64>| Body::Stream(soyokaze::types::BodyStream::new(&b"hello"[..], length));
+
+    let mut response = Message::response(200, Version::V2_0);
+    response.body = Some(stream(Some(5)));
+    response.measure_stream().expect("measuring failed");
+    assert_eq!(response.headers.get_all("content-length").collect::<Vec<_>>(), ["5"]);
+
+    for status in [103, 204] {
+        let mut response = Message::response(status, Version::V2_0);
+        response.body = Some(stream(Some(5)));
+        response.measure_stream().expect("measuring failed");
+        assert_eq!(response.headers.get("content-length"), None, "{status}");
+    }
+
+    let mut held = Message::response(200, Version::V2_0);
+    held.headers.append("content-length", "5");
+    held.body = Some(stream(None));
+    held.measure_stream().expect("measuring failed");
+    assert!(matches!(&held.body, Some(Body::Stream(stream)) if stream.length() == Some(5)));
+
+    let mut wrong = Message::response(200, Version::V2_0);
+    wrong.headers.append("content-length", "4");
+    wrong.body = Some(stream(Some(5)));
+    assert!(matches!(wrong.measure_stream(), Err(Error::Protocol(_))));
+
+    // An inline body is framed by its own length and left alone.
+    let mut inline = Message::response(200, Version::V2_0);
+    inline.body = Some(Body::Data(Bytes::from_static(b"hello")));
+    inline.measure_stream().expect("measuring failed");
+    assert_eq!(inline.headers.get("content-length"), None);
+    assert_eq!(inline.body, Some(Body::Data(Bytes::from_static(b"hello"))));
+}
+
 #[test]
 fn fills_in_the_default_port_and_target() {
     let http = URL::parse("http://example.test").expect("a bare URL did not parse");
@@ -941,6 +1005,11 @@ fn an_authority_to_send_is_a_host_and_an_optional_port() {
     assert!(!URL::is_authority("example.test:http"), "a port is digits");
     assert!(!URL::is_authority("[2001:db8::1"), "an IP-literal is closed");
     assert!(!URL::is_authority("ex%zzmple.test"));
+    // One reading for every version: an IP literal is an IPv6 address alone,
+    // as an HTTP/1.1 Host field is read, so neither IPvFuture nor a zone
+    // reaches an `:authority` that HTTP/1.1 would have refused.
+    assert!(!URL::is_authority("[v1.x]"), "IPvFuture names nothing this crate can reach");
+    assert!(!URL::is_authority("[fe80::1%25eth0]"), "a zone means nothing to another host");
 }
 
 #[test]

@@ -1311,3 +1311,50 @@ fn a_nat64_address_counts_as_the_ipv4_client_it_carries() {
     let outside = std::net::IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0xc000, 0x0221));
     assert!(outside.is_ipv6() && gate.key(outside).is_ipv6(), "a network-specific prefix is not the well-known one");
 }
+
+/// A server asked to listen nowhere could never be reached, so the request
+/// is refused rather than answered with a server nothing can connect to.
+#[tokio::test]
+async fn a_server_with_no_ports_is_refused() {
+    async fn hello(_: Request) -> Response {
+        Response::new(200)
+    }
+
+    let served = Server::default().serve(hello, &[]).await;
+    assert!(matches!(served, Err(soyokaze::Error::Invalid(_))), "serving no ports was accepted");
+
+    let ran = Server::default().run(hello, &[], 1);
+    assert!(matches!(ran, Err(soyokaze::Error::Invalid(_))), "running on no ports was accepted");
+}
+
+/// RFC 9110 §15.5.1: a message the server cannot take for a request — no
+/// method, or a method and no target — is a client error, and is owed a
+/// `400 Bad Request` rather than a connection that just ends.
+#[tokio::test]
+async fn a_message_that_is_not_a_request_is_answered_with_400() {
+    use soyokaze::api::server::Exchange;
+    use soyokaze::types::{Method, Version};
+    use soyokaze::versions::connection::Transport;
+    use soyokaze::versions::h1::H1Connection;
+
+    let mut no_target = Message::new(Version::V1_1);
+    no_target.method = Some(Method::GET);
+
+    for message in [Message::new(Version::V1_1), no_target] {
+        let (mut peer, transport) = tokio::io::duplex(64 * 1024);
+        let transport: Box<dyn Transport> = Box::new(transport);
+        let id = soyokaze::ConnectionID(Bytes::from_static(b"test"));
+        let connection = AnyConnection::H1(H1Connection::new(transport, soyokaze::Role::Origin, id, soyokaze::Limits::default()));
+
+        let handler = Arc::new(|_: Request| async { Response::new(200) });
+        let exchange = Exchange::answer(handler, connection, message, None).await;
+        assert!(matches!(exchange, Exchange::Stop(Some(_))), "the connection is to be closed after the answer");
+        drop(exchange);
+
+        let mut answer = Vec::new();
+        peer.read_to_end(&mut answer).await.expect("the answer did not arrive");
+        assert!(answer.starts_with(b"HTTP/1.1 400 "), "{:?}", String::from_utf8_lossy(&answer));
+        // RFC 9112 §9.6: the client is told the connection closes after it.
+        assert!(String::from_utf8_lossy(&answer).to_ascii_lowercase().contains("\r\nconnection: close\r\n"), "{:?}", String::from_utf8_lossy(&answer));
+    }
+}

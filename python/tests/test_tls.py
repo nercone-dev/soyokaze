@@ -20,7 +20,7 @@ def test_ech_keys_publish_a_parsable_config_list():
     assert parsed.configs[0].maximum_name_length == 64
 
 def test_ech_keys_rebuild_from_their_parts():
-    keys = ECHKeys.generate("public.example")
+    keys = ECHKeys.generate("public.example", 1)
     rebuilt = ECHKeys(keys.config, keys.private_key)
 
     assert rebuilt.config_list() == keys.config_list()

@@ -1087,9 +1087,10 @@ mod initial_packets {
     /// A.1.
     #[test]
     fn the_initial_keys_are_derived_as_appendix_a_gives_them() {
-        assert_eq!(&InitialKeys::extract(&InitialKeys::SALT, &octets(DCID)).unwrap()[..], &octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44")[..]);
-        assert_eq!(InitialKeys::expand_label(&octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"), "client in", 32).unwrap(), octets("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea"));
-        assert_eq!(InitialKeys::expand_label(&octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"), "server in", 32).unwrap(), octets("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b"));
+        assert_eq!(&InitialKeys::SALT[..], &octets("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")[..]);
+        assert_eq!(&InitialKeys::secret(&octets(DCID)).unwrap()[..], &octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44")[..]);
+        assert_eq!(&InitialKeys::expand_label::<32>(&octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"), "client in").unwrap()[..], &octets("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")[..]);
+        assert_eq!(&InitialKeys::expand_label::<32>(&octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"), "server in").unwrap()[..], &octets("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")[..]);
 
         let client = InitialKeys::client(&octets(DCID)).unwrap();
         assert_eq!(&client.key()[..], &octets("1f369613dd76d5467730efcbe3b1a22d")[..]);
@@ -1187,6 +1188,29 @@ mod initial_packets {
         assert_eq!(InitialHeader::packets(&[0xd0, 0, 0, 0, 1, 0, 0, 9, 1]), vec![(0..9, true)]);
         assert_eq!(InitialHeader::packets(&[0xd0, 0, 0, 0, 2, 0, 0, 1, 1]), vec![(0..9, false)]);
         assert!(InitialHeader::packets(&[]).is_empty());
+
+        // RFC 9000 §17.2: a version 1 connection ID is at most 20 octets, so
+        // a header claiming 21 is not one, and its Length is not trusted to
+        // split the datagram.
+        let mut long_id = vec![0xe0, 0, 0, 0, 1, 21];
+        long_id.extend_from_slice(&[0xaa; 21]);
+        long_id.extend_from_slice(&[0, 1, 9, 0x40, 1, 2]);
+        assert_eq!(InitialHeader::packets(&long_id), vec![(0..long_id.len(), false)]);
+    }
+
+    /// The header read in place names the same parts of the RFC 9001 A.2
+    /// client Initial as the owned one, borrowed from the packet itself.
+    #[test]
+    fn a_long_header_read_in_place_agrees_with_the_owned_one() {
+        let packet = octets(CLIENT_INITIAL);
+        let owned = InitialHeader::parse_long(&packet).expect("the Initial did not parse");
+        let borrowed = soyokaze::versions::quic::LongHeader::parse(&packet).expect("the Initial did not parse in place");
+
+        assert_eq!(borrowed.dcid, &owned.dcid[..]);
+        assert_eq!(borrowed.scid, &owned.scid[..]);
+        assert_eq!(borrowed.token, &owned.token[..]);
+        assert_eq!((borrowed.version, borrowed.pn_offset, borrowed.length), (owned.version, owned.pn_offset, owned.length));
+        assert!(std::ptr::eq(borrowed.dcid.as_ptr(), packet[6..].as_ptr()), "the connection ID was copied");
     }
 
     #[test]
@@ -1917,6 +1941,128 @@ mod udp_batching {
             sending.send(&sender, &run(), 100, None).await.expect("the run did not go out");
             check(&arrivals(&UDPBatching::none(), &receiver).await);
         });
+    }
+
+    mod runs {
+        //! `UDPRun` gathers only what one segmented send may carry. Linux
+        //! `udp(7)`, `UDP_SEGMENT`: every datagram of the send is the
+        //! segment size but the last, which may be shorter, all go to one
+        //! address, and there are at most `UDP_MAX_SEGMENTS` (64) of them —
+        //! a kernel refuses more with `EINVAL`.
+
+        use std::net::SocketAddr;
+
+        use soyokaze::versions::quic::{UDPBatching, UDPRun};
+
+        fn address(port: u16) -> SocketAddr {
+            SocketAddr::from(([127, 0, 0, 1], port))
+        }
+
+        #[test]
+        fn equal_packets_to_one_address_join_up_to_the_limit() {
+            let mut run = UDPRun::new(3);
+            assert!(run.is_empty() && !run.full());
+
+            for _ in 0..3 {
+                assert!(run.try_push(100, address(1)));
+            }
+            assert!(run.full(), "three of three");
+            assert!(!run.try_push(100, address(1)), "a fourth packet is past the limit");
+            assert_eq!((run.len, run.segment, run.count, run.to), (300, 100, 3, Some(address(1))));
+
+            run.clear();
+            assert!(run.is_empty() && run.limit == 3);
+        }
+
+        #[test]
+        fn a_shorter_packet_ends_the_run_and_a_longer_one_cannot_join() {
+            let mut run = UDPRun::new(10);
+            assert!(run.try_push(100, address(1)));
+            assert!(!run.try_push(101, address(1)), "only the last datagram may differ, and only by being shorter");
+            assert!(run.try_push(40, address(1)));
+            assert!(run.full(), "nothing may follow a shorter datagram");
+            assert!(!run.try_push(40, address(1)));
+        }
+
+        #[test]
+        fn a_packet_to_another_address_cannot_join() {
+            let mut run = UDPRun::new(10);
+            assert!(run.try_push(100, address(1)));
+            assert!(!run.try_push(100, address(2)));
+        }
+
+        #[test]
+        fn a_run_holds_at_least_one_packet() {
+            let mut run = UDPRun::new(0);
+            assert!(run.try_push(100, address(1)));
+            assert!(run.full());
+        }
+
+        #[test]
+        fn the_endpoint_limit_is_one_the_kernel_takes() {
+            assert!((1..=64).contains(&UDPBatching::MAX_SEGMENTS));
+        }
+
+        /// Gathers `packets` the way an endpoint flushes — a packet that
+        /// cannot join sends the run and starts the next, a full run is sent
+        /// at once — and checks every run sent against `udp(7)`, and that
+        /// every packet went out once, in order.
+        #[test]
+        fn every_run_gathered_is_one_segmented_send() {
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = |bound: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % bound
+            };
+
+            for limit in [1, 2, 10, 64] {
+                let packets: Vec<(usize, SocketAddr)> = (0..5000)
+                    .map(|_| {
+                        // Mostly full packets, as a busy connection sends,
+                        // with small ones and a second address mixed in.
+                        let len = match next(4) {
+                            0 => 1 + next(60) as usize,
+                            _ => 1200 + next(2) as usize,
+                        };
+                        (len, address(1 + next(8).min(1) as u16))
+                    })
+                    .collect();
+
+                let mut sent: Vec<Vec<(usize, SocketAddr)>> = Vec::new();
+                let mut gathered: Vec<(usize, SocketAddr)> = Vec::new();
+                let mut run = UDPRun::new(limit);
+
+                for &(len, to) in &packets {
+                    if !run.try_push(len, to) {
+                        sent.push(std::mem::take(&mut gathered));
+                        run.clear();
+                        assert!(run.try_push(len, to), "an empty run takes any packet");
+                    }
+                    gathered.push((len, to));
+                    assert_eq!(run.len, gathered.iter().map(|(len, _)| len).sum::<usize>());
+
+                    if run.full() {
+                        sent.push(std::mem::take(&mut gathered));
+                        run.clear();
+                    }
+                }
+                sent.push(gathered);
+                sent.retain(|run| !run.is_empty());
+
+                for run in &sent {
+                    assert!(run.len() <= limit, "a run holds at most {limit} datagrams");
+                    let (segment, to) = run[0];
+                    let (last, body) = run.split_last().unwrap();
+                    assert!(run.iter().all(|(_, address)| *address == to), "a run goes to one address");
+                    assert!(body.iter().all(|(len, _)| *len == segment), "all but the last are the segment size");
+                    assert!(last.0 <= segment, "the last may only be shorter");
+                }
+
+                assert_eq!(sent.concat(), packets, "every packet goes out once, in order");
+            }
+        }
     }
 }
 

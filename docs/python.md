@@ -37,15 +37,65 @@ it is because the language does:
 |---|---|---|
 | A body | `Option<Body>`: `Data`, `Text`, `File` | `None`, `bytes`, `str`, `pathlib.Path` |
 | A ready-made response | `PlainTextResponse::new("hi")` returns a `Response` | `PlainTextResponse("hi")` is a `Response` subclass |
-| Status and fields at construction | `.with_status_code(404).with_header(...)` | `status_code=404, headers={...}` (the `with_` methods work too) |
+| Fields at construction | `.with_header(...)` | `headers={...}` as well (the `with_` methods work too); a status code only through `with_status_code`, except on a plain `Response(status_code)` |
 | JSON | `JSONResponse::new(text)`; no `json()` | `JSONResponse(obj)`; `await request.json()` |
 | A WebSocket message | `WebSocketMessage::Text` / `Binary` | `str` / `bytes` |
 | `Message` from a request | `Message::from(request)` | `Message.from_request(request)` |
 | A request from a `Message` | `Request::try_from(message)` | `Request.from_message(message)` |
 | A field section | methods only | methods, plus `headers["name"]`, `in`, `del` |
+| A streamed body | `BodyStream::new(reader, length)` or `BodyStream::channel(capacity, length)` | `BodyStream(source, length, capacity)`: the source is Python code, so it is always fed through the crate's channel |
+| A struct with `Default` | `Settings { max_frame_size, ..Settings::default() }` | `Settings.default()`, then set the attribute; the constructor takes every field |
+| A buffer frames are taken from | `Frame::take(&mut BytesMut)` | `Frame.take(bytearray)` |
+| Closing on scope exit | none: call `close(timeout)` | `async with` closes a `ServerHandle` or `Cluster` with `close(None)` |
 
 `Request` and `Response` are plain Python objects; they cross into the
 library only when a request is sent or a response returned.
+
+Arguments the crate requires are required here too: there are no
+Python-only defaults for a version (`Message.request(method, target,
+version)`, `Persistence.keep_alive(headers, version)`), a header case
+(`Field.encode(name, value, case)`), a passphrase, an ECH `config_id`, the
+`secure` flag of `HSTSStore.learn` or `Handshake.same_origin(headers,
+secure)`, the limits of a `Gate`, the `timeout` of `ServerHandle.close` and
+`Cluster.close`, or a `BodyStream`'s `length` and `capacity`. Parameter names
+are the crate's as well, and a call that returns a `Result` in the crate
+raises its error here: `BodySender.send` raises `ClosedError` once nothing
+reads the stream.
+
+The ready-made responses take what their `new` takes —
+`TextResponse(content_type, content)`, `PlainTextResponse(content)`,
+`RedirectResponse(location)` and so on — and are subclasses of `Response`; the
+named text responses are subclasses of `TextResponse`. They take one keyword
+the crate's do not, `headers=`.
+
+`headers=` on a ready-made response adds each field to the response, with
+one exception: a `Content-Type` passed there replaces the label, and a
+`Location` passed to `RedirectResponse` replaces the redirect's own, since
+each of those fields carries a single value (RFC 9110 §8.3, §10.2.2). The
+crate's ready-made responses take no headers; there the same is done with
+`response.headers.set("content-type", ...)`.
+
+Where a crate function takes `impl Into<...>`, the Python one takes either
+type: `CookieJar` takes a `CookieLimits` or a full `Limits`, and `HSTSStore`
+an `HSTSLimits` or a full `Limits`. A `parse` that returns `Option` in the
+crate returns `None` here rather than raising (`HSTSPolicy.parse`,
+`Method.parse`).
+
+A few differences come from the C ABI the bindings are built on rather than
+from the language, and may go away as it grows:
+
+- `codecs.date` has only `Civil.from_days`, `HTTPDate.format` and the
+  `DAYS`, `MONTHS` and `LENGTH` constants. Reading an `HTTP-date`
+  (`HTTPDate::parse`) and the rest of `Civil` are not there.
+- `qpack.Encoder.encode` returns `(block, instructions)`: the encoder stream
+  octets come back with the field section.
+- `hpack.Encoder.encode_field` refuses a field marked `never_indexed` (unless
+  its name is one that is never indexed anyway); `encode` keeps the mark.
+- `qpack.Decoder.resolve` and `resolve_name` take no Required Insert Count:
+  they resolve as the crate does for a reference outside any field section.
+- `h2.Frame.Headers` has no `dependency`: frames are built without one.
+- `Handshake.origin_allowed` also takes a `Request` or `Message` in place of
+  its field section.
 
 ## Servers
 
@@ -70,7 +120,9 @@ async with await server.serve(hello, [Port.TCP(8443), Port.QUIC(8443)]) as handl
 - A handler that raises, or returns something that is not a `Response`,
   answers with a bare `500`, and the traceback is printed to stderr.
 - WebSockets: see [WebSocket](websocket.md#accepting).
-- `ServerHandle` is an async context manager; leaving it awaits `close()`.
+- `await handle.close(timeout)` stops the server, aborting connections still
+  running after `timeout` seconds (`None` waits for them). `ServerHandle` is
+  also an async context manager; leaving it awaits `close(None)`.
   `handle.port` is the port the first listener bound, which is how to learn a
   port the kernel chose.
 - `await Server.run(handler, ports, workers)` runs on several threads and
@@ -136,6 +188,20 @@ read rather than looking complete.
 Every failure raises a subclass of `soyokaze.Error`: `ClosedError`,
 `ProtocolError`, `LimitError`, `StreamError`, `TimeoutError`, `TLSError`,
 `VersionError`, `IOError` and `InvalidError` (`TimeoutError` and `IOError`
-shadow the built-in names), plus `soyokaze.errors.RuntimeError`, which is not re-exported
-from `soyokaze`. `StreamError` means one stream failed and the connection is still
-usable.
+shadow the built-in names, and are subclasses of them), plus
+`soyokaze.errors.RuntimeError`, which is not re-exported from `soyokaze`.
+`StreamError` means one stream failed and the connection is still usable; its
+`id` and `code` are the stream and the error code it is reset with, as on the
+crate's `Error::Stream { id, code, reason }`.
+
+An exception reads, through `str()`, exactly as the crate's `Display`
+renders the same failure (`protocol violation: ...`, `stream 3 failed with
+0x8: ...`), and `error.reason` is the variant's payload without that prefix.
+`Error.on_stream(id, code)` narrows a `ProtocolError` or `LimitError` to a
+`StreamError` carrying the same reason, as `Error::on_stream` does.
+
+`soyokaze.errors.RuntimeError` has no crate variant behind it: it is the C
+ABI's `SOYOKAZE_STATUS_RUNTIME`, which the boundary raises when the runtime a
+call needs is missing or cannot be built. A deadline that passed is
+`soyokaze.helpers.sync.Elapsed`, a `soyokaze.TimeoutError`, as the crate's
+`Elapsed` converts into `Error::Timeout`.

@@ -110,7 +110,7 @@ async def test_a_handler_that_raises_is_answered_with_a_500(capsys: pytest.Captu
     assert "secret detail" in capsys.readouterr().err
 
 async def test_a_handler_that_returns_no_response_is_answered_with_a_500(capsys: pytest.CaptureFixture):
-    answers: List[Any] = ["a string", None, 200, soyokaze.Message.response(200)]
+    answers: List[Any] = ["a string", None, 200, soyokaze.Message.response(200, soyokaze.Version.V1_1)]
 
     def wrong(request: Request) -> Any:
         return answers[int(request.param("index") or 0)]
@@ -177,7 +177,7 @@ async def test_a_handler_may_answer_with_any_ready_made_response():
         def on_request(self, request: Request) -> Response:
             if request.path() == "/html":
                 return HTMLResponse("<p>x</p>")
-            return soyokaze.RedirectResponse("/html", status_code=308)
+            return soyokaze.RedirectResponse("/html").with_status_code(308)
 
     handle, origin = await serve(Pages())
     async with handle:
@@ -197,7 +197,7 @@ async def test_send_carries_the_method_headers_and_body_and_returns_a_response(t
 
     async def record(request: Request) -> Response:
         seen.append((request.method, request.target, await request.bytes(), request.headers.get("x-a")))
-        return PlainTextResponse("done", status_code=201)
+        return PlainTextResponse("done").with_status_code(201)
 
     path = tmp_path / "upload"
     path.write_bytes(b"from a file")
@@ -284,7 +284,7 @@ async def test_a_websocket_reads_and_writes_text_as_str_and_binary_as_bytes():
             back = await asyncio.wait_for(socket.read(), PATIENCE)
             assert back == message and type(back) is type(message), repr(message)
 
-        await asyncio.wait_for(socket.close(), PATIENCE)
+        await asyncio.wait_for(socket.close(CloseCode.NORMAL, ""), PATIENCE)
 
     assert len(handler.upgrades) == 1, "on_websocket is handed the request that asked for the upgrade"
     upgrade = handler.upgrades[0]
@@ -337,7 +337,7 @@ async def test_a_read_on_the_server_returns_none_once_the_client_has_closed():
     async with handle:
         socket = await Client().websocket(f"ws://127.0.0.1:{handle.port}/")
         await socket.write(b"one")
-        await asyncio.wait_for(socket.close(), PATIENCE)
+        await asyncio.wait_for(socket.close(CloseCode.NORMAL, ""), PATIENCE)
         await asyncio.wait_for(ended.wait(), PATIENCE)
 
     assert heard == [b"one", None]
@@ -373,7 +373,7 @@ async def test_a_function_handler_accepts_no_websocket():
 
     async def plain(request: Request) -> Response:
         seen.append(request)
-        return PlainTextResponse("no", status_code=400)
+        return PlainTextResponse("no").with_status_code(400)
 
     handle, _ = await serve(plain)
     async with handle:
@@ -386,7 +386,7 @@ async def test_accept_websocket_is_where_the_origin_is_checked():
 
     class Guarded(Echo):
         def accept_websocket(self, request: Request) -> bool:
-            return Handshake.origin_allowed(request, ["https://app.example"], absent=False)
+            return Handshake.origin_allowed(request, ["https://app.example"], False)
 
     handler = Guarded()
     handle, _ = await serve(handler)

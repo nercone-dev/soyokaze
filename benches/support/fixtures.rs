@@ -259,7 +259,7 @@ impl Wire {
     /// A field block, each line terminated, without the empty line that ends
     /// it.
     pub fn block(section: &Section) -> Vec<u8> {
-        Self::lines(section).iter().flat_map(|line| format!("{line}\r\n").into_bytes()).collect()
+        Self::headers(&section.headers())
     }
 
     /// A field block with the empty line that ends a head.
@@ -267,15 +267,6 @@ impl Wire {
         let mut block = Self::block(section);
         block.extend_from_slice(b"\r\n");
         block
-    }
-
-    /// The field lines of a section, as they appear on the wire.
-    pub fn lines(section: &Section) -> Vec<String> {
-        section
-            .headers()
-            .iter()
-            .map(|(name, value)| format!("{}: {value}", HeaderCase::Title.apply(name)))
-            .collect()
     }
 
     /// The wire form of a header set, as a block of terminated lines.

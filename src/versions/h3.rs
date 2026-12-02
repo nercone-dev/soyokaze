@@ -118,7 +118,7 @@ impl From<Limits> for H3Limits {
 
 pub mod frames;
 
-pub use frames::{Code, Frame, FrameError, FrameType, Settings, StreamKind};
+pub use frames::{Code, Frame, FrameError, FrameHeader, FramePiece, FrameReader, FrameType, Settings, StreamKind};
 
 use crate::codecs::compression::Compression;
 use crate::codecs::fields::HeaderField;
@@ -129,83 +129,189 @@ use crate::tls::Security;
 use crate::versions::connection::{Connection, Stream};
 use crate::versions::common::{self, Error};
 use crate::versions::quic::{QUICNegotiated, QUICApplication, QUICConnection, QUICError, QUICHandshake, QUICOutcome, QUICTransport, QUICStreamID, StreamRead, StreamWrite, Varint};
-use crate::helpers::sync::{Lock, Timeout};
+use crate::helpers::sync::{Lock, SendOnDrop, Timeout};
+
+/// How far the peer's side of a request stream has got.
+///
+/// A message is assembled on the stream, handed over whole or with its body
+/// still to come, and its stream read to the end; or the stream becomes a
+/// tunnel. A trailer section arriving (`trailed`) and the peer
+/// ending the stream ([`StreamState::eof`]) can happen at more than one of
+/// these points, so they are kept beside it rather than in it.
+///
+/// [`Receiving::Body`] holds a [`Message`] in line, which makes it much the
+/// largest variant. Boxing it would cost an allocation for every message
+/// received, which is the wrong trade on the path every request takes.
+#[derive(Default)]
+#[allow(clippy::large_enum_variant)]
+pub enum Receiving {
+    /// Waiting for the final field section. An interim (1xx) response is
+    /// handed over as it arrives and leaves the stream here.
+    #[default]
+    Head,
+    /// The final field section has arrived, and the message waits here while
+    /// its body gathers in the stream, to be handed over whole once the
+    /// stream ends or with its body to follow ([`H3Session::deliver`]).
+    Body(Message),
+    /// The message was handed over before its body ended.
+    Handed {
+        /// Where the rest of the body goes; taken once the body has failed.
+        feed: Option<BodyFeed>,
+        /// A trailer section that arrived after the handover, kept until the
+        /// stream ends.
+        trailers: Option<crate::types::Headers>,
+    },
+    /// The stream has become a tunnel and carries nothing but DATA from here
+    /// on (RFC 9114 §4.4).
+    Tunnel,
+    /// The whole message has been handed over and the stream read to its end.
+    Delivered,
+}
+
+impl Receiving {
+    /// Whether every field section the stream will carry has been decoded:
+    /// its message is delivered whole, or it is a tunnel, which carries no
+    /// section after its first.
+    pub fn read(&self) -> bool {
+        matches!(self, Self::Delivered | Self::Tunnel)
+    }
+
+    /// Where the body of a message handed over before its end goes.
+    pub fn feed(&self) -> Option<&BodyFeed> {
+        match self {
+            Self::Handed { feed, .. } => feed.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Takes [`Receiving::feed`], leaving none.
+    pub fn take_feed(&mut self) -> Option<BodyFeed> {
+        match self {
+            Self::Handed { feed, .. } => feed.take(),
+            _ => None,
+        }
+    }
+}
+
+/// How far this end's side of a request stream has got.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Sending {
+    /// Nothing has been sent.
+    #[default]
+    Idle,
+    /// A field section has gone out and the stream stays open after it: an
+    /// interim (1xx) response, which the final one follows, or a message
+    /// that opened a tunnel.
+    Open,
+    /// The field section has gone out and the body follows a piece at a
+    /// time ([`H3Command::Data`], [`H3Command::Finish`]).
+    Streaming,
+    /// This end has finished sending.
+    Finished,
+    /// The peer asked this end to stop sending (STOP_SENDING), and nothing
+    /// more is written to the stream.
+    Stopped,
+}
+
+impl Sending {
+    /// Whether this end will send nothing more on the stream.
+    pub fn done(&self) -> bool {
+        matches!(self, Self::Finished | Self::Stopped)
+    }
+}
 
 /// What is known about one request stream.
-#[derive(Default)]
 pub struct StreamState {
-    /// Octets received but not yet parsed into frames.
-    pub buffer: BytesMut,
+    /// The frames arriving on the stream, as far as they have been read.
+    frames: FrameReader,
     /// DATA payloads gathered so far and not yet handed over, as they arrived.
     ///
     /// Kept as the payloads themselves rather than copied into one buffer: a
-    /// payload is already a view of [`StreamState::buffer`], so a body that
-    /// arrives in one DATA frame — the common case — is handed over without
+    /// payload is already a view of the octets read off the stream, so a body
+    /// that arrives in one piece — the common case — is handed over without
     /// being copied again. [`StreamState::take_body`] joins them otherwise.
-    pub body: Vec<Bytes>,
+    body: Vec<Bytes>,
     /// How many octets [`StreamState::body`] holds.
-    pub held: u64,
+    held: u64,
     /// How many DATA octets have arrived over the stream's life, which is
     /// what `Content-Length` is checked against.
-    pub received: u64,
+    received: u64,
     /// The length `Content-Length` declared, when the message declared one
     /// and is one that must carry it out (RFC 9114 §4.1.2).
-    pub expected: Option<u64>,
-    /// The message being assembled, once its field section has decoded.
-    pub message: Option<Message>,
+    expected: Option<u64>,
     /// The request method, kept so a tunnel can be recognised.
-    pub method: Option<Method>,
+    method: Option<Method>,
     /// The best coding the request said it would take, kept so the response
     /// can be coded in something the peer reads.
-    pub accepted: Option<Compression>,
+    accepted: Option<Compression>,
     /// A field block waiting on QPACK insertions that have not arrived.
-    pub pending: Option<Bytes>,
+    pending: Option<Bytes>,
+    /// How far the peer's side has got.
+    receiving: Receiving,
+    /// How far this end's side has got.
+    sending: Sending,
     /// Whether the peer has finished sending on this stream.
-    pub eof: bool,
-    /// Whether the message has been handed to the caller.
-    pub delivered: bool,
-    /// Whether this end has finished sending on this stream.
-    pub finished: bool,
-    /// Whether the stream has become a tunnel, and so carries nothing but
-    /// DATA frames from here on (RFC 9114 §4.4).
-    pub raw: bool,
+    eof: bool,
     /// Whether the trailer section has arrived, after which the stream may
     /// carry no further HEADERS or DATA (RFC 9114 §4.1).
-    pub trailed: bool,
+    trailed: bool,
     /// Whether any of the stream arrived in TLS early data, and so may be a
     /// replay.
-    pub early: bool,
-    /// Whether a response has been sent, which distinguishes a reset that
-    /// wasted work from one that did not.
-    pub responded: bool,
-    /// Whether this end is sending a body on the stream a piece at a time,
-    /// so that its HEADERS went out without ending it.
-    pub streaming: bool,
-    /// Whether the peer asked this end to stop sending on the stream
-    /// (STOP_SENDING), after which nothing more is written to it.
-    pub stopped: bool,
-    /// Whether the message was handed over before its body ended, so the
-    /// body follows through [`StreamState::feed`].
-    pub handed: bool,
-    /// Where the body goes once the message has been handed over.
-    pub feed: Option<BodyFeed>,
-    /// The trailer section of a message handed over before its body ended,
-    /// kept until the stream ends.
-    pub trailers: Option<crate::types::Headers>,
+    early: bool,
 }
 
 impl StreamState {
+    /// A stream with nothing received or sent, holding a frame that must be
+    /// read whole — a field section — to at most `max_frame_size` octets.
+    pub fn new(max_frame_size: u64) -> Self {
+        Self {
+            frames: FrameReader::new(max_frame_size),
+            body: Vec::new(),
+            held: 0,
+            received: 0,
+            expected: None,
+            method: None,
+            accepted: None,
+            pending: None,
+            receiving: Receiving::Head,
+            sending: Sending::Idle,
+            eof: false,
+            trailed: false,
+            early: false,
+        }
+    }
+
+    /// How far the peer's side of the stream has got.
+    pub fn receiving(&self) -> &Receiving {
+        &self.receiving
+    }
+
+    /// How far this end's side of the stream has got.
+    pub fn sending(&self) -> Sending {
+        self.sending
+    }
+
+    /// Whether the peer has finished sending on the stream.
+    pub fn eof(&self) -> bool {
+        self.eof
+    }
+
     /// Whether the stream is finished with and its state can be dropped.
     ///
     /// An accepted tunnel never finishes this way, since its response leaves
     /// the stream open; one whose `CONNECT` was refused does.
     pub fn spent(&self) -> bool {
-        self.finished && self.eof && self.delivered
+        self.sending.done() && self.eof && self.receiving.read()
+    }
+
+    /// Octets received on the stream and not yet parsed into frames.
+    pub fn unparsed(&self) -> u64 {
+        self.frames.buffered() as u64
     }
 
     /// Body octets received and not yet taken by whoever reads them.
     pub fn unread(&self) -> u64 {
-        self.held + self.feed.as_ref().map_or(0, BodyFeed::queued)
+        self.held + self.receiving.feed().map_or(0, BodyFeed::queued)
     }
 
     /// Takes the DATA payloads gathered so far as one run of octets.
@@ -237,76 +343,76 @@ impl StreamState {
 /// `take_*` ones, leaving the caller to do the actual sending.
 pub struct H3Session {
     /// Which end of the connection this is.
-    pub role: Role,
+    role: Role,
     /// The connection's identifier.
-    pub id: ConnectionID,
+    id: ConnectionID,
     /// The address the peer connected from, stamped on every request received.
-    pub client: Option<std::net::SocketAddr>,
+    client: Option<std::net::SocketAddr>,
     /// The limits this connection holds itself to.
-    pub limits: H3Limits,
+    limits: H3Limits,
 
     /// The settings this end advertised.
-    pub settings_local: Settings,
+    settings_local: Settings,
     /// The settings the peer advertised, once its SETTINGS has arrived.
-    pub settings_remote: Option<Settings>,
+    settings_remote: Option<Settings>,
     /// [`H3Session::settings_remote`] as the paired [`H3Connection`] sees it.
     ///
     /// The session lives in the worker, so a handle that has to wait for the
     /// peer's SETTINGS — a client about to send an extended CONNECT, which
     /// RFC 9220 §3 forbids until the server has allowed it — learns them
     /// through this rather than by asking the worker over and over.
-    pub settings_announced: tokio::sync::watch::Sender<Option<Settings>>,
+    settings_announced: tokio::sync::watch::Sender<Option<Settings>>,
 
     /// The QPACK encoder for outgoing field sections.
-    pub encoder: Encoder,
+    encoder: Encoder,
     /// The QPACK decoder for incoming ones.
-    pub decoder: Decoder,
+    decoder: Decoder,
 
     /// State for each request stream.
-    pub streams: common::StreamMap<StreamID, StreamState>,
+    streams: common::StreamMap<StreamID, StreamState>,
     /// When each blocked stream became blocked, for the timeout.
     ///
     /// Which streams are blocked, and on what, is the decoder's own
     /// bookkeeping; the wall clock is a connection concern, so it is kept
     /// here.
-    pub blocked_since: common::StreamMap<StreamID, std::time::Instant>,
+    blocked_since: common::StreamMap<StreamID, std::time::Instant>,
     /// Messages that are ready to be handed over: complete, or with their
     /// field section in and their body to follow.
-    pub ready: VecDeque<Message>,
+    ready: VecDeque<Message>,
     /// Streams whose final field section has arrived and whose message has
     /// not been handed over yet; see [`H3Session::deliver`].
-    pub undelivered: VecDeque<StreamID>,
+    undelivered: VecDeque<StreamID>,
     /// How the readers of bodies still arriving wake the worker.
-    pub signal: std::sync::Arc<BodySignal>,
+    signal: std::sync::Arc<BodySignal>,
 
     /// An upper bound on [`H3Session::buffered`]; see [`H3Session::overbuffered`].
-    pub buffered_bound: u64,
+    buffered_bound: u64,
 
-    /// Partial octets received on the peer's control stream.
-    pub control_recv: BytesMut,
+    /// The frames arriving on the peer's control stream.
+    control: FrameReader,
 
     /// The next bidirectional stream this end will open.
-    pub next_stream_id: u64,
+    next_stream_id: u64,
     /// The highest request stream the peer has opened so far.
-    pub highest_peer_stream_id: u64,
+    highest_peer_stream_id: u64,
     /// How many request streams the peer has opened over the connection's
     /// lifetime, checked against [`Limits::max_requests_per_connection`].
-    pub total_streams: u64,
+    total_streams: u64,
 
     /// The identifier from the GOAWAY the peer sent, once one has arrived.
     ///
     /// The peer will take no request above it, so once the streams drain the
     /// connection is done; the worker closes it and the handle reports
     /// [`Error::Closed`], exactly as HTTP/2 does when its GOAWAY drains.
-    pub goaway: Option<u64>,
+    goaway: Option<u64>,
     /// The push identifier from a client's GOAWAY, at a server, once one has
     /// arrived; kept only to hold later ones to it.
-    pub goaway_received: Option<u64>,
+    goaway_received: Option<u64>,
     /// The identifier from the GOAWAY this end sent, once one has.
     ///
     /// Requests at or above it are refused with `REQUEST_REJECTED`, which
     /// tells the peer they were not processed and may be retried elsewhere.
-    pub goaway_sent: Option<u64>,
+    goaway_sent: Option<u64>,
 
     /// The HTTP/3 or QPACK error code the connection is to be closed with,
     /// once a violation has decided one.
@@ -316,30 +422,24 @@ pub struct H3Session {
     /// records it here as it reports the violation, through
     /// [`H3Session::violation`], and the worker closes with it. The first
     /// violation is the one that counts.
-    pub closing: Option<u64>,
+    closing: Option<u64>,
 
-    /// Whether every stream that takes octets is to be stamped as early data.
-    ///
-    /// The worker never sets it: it learns which streams 0-RTT packets
-    /// filled ([`H3Session::early_streams`]). Kept for a caller driving a
-    /// session by hand.
-    pub early_data: bool,
     /// The streams that held octets when datagrams taken in during early
     /// data had been processed ([`H3Session::arrived_early`]). Whatever they
     /// carry is stamped as early data whenever it is read, so octets that
     /// arrived in 0-RTT are marked even if they are read after the handshake.
     /// Filled only while early data lasts, so bounded by the streams a
     /// client may open in it.
-    pub early_streams: std::collections::HashSet<StreamID>,
+    early_streams: std::collections::HashSet<StreamID>,
 
     /// The field list an outgoing message is framed from, kept between
     /// messages so that framing one costs no list of its own.
-    pub fields: Vec<HeaderField>,
+    fields: Vec<HeaderField>,
     /// The field block an outgoing section is encoded into, kept for the same
     /// reason and given back through [`common::Buffer::reclaim_octets`].
-    pub block: Vec<u8>,
+    block: Vec<u8>,
     /// The streams an insertion has just unblocked, kept for the same reason.
-    pub unblocked: Vec<u64>,
+    unblocked: Vec<u64>,
 
     /// What the transport underneath turned out to be, stamped on every
     /// message this session hands over.
@@ -349,11 +449,11 @@ pub struct H3Session {
     /// the worker, long after the handle has been handed to the caller. One
     /// cell means [`Connection::security`] and [`Message::security`] cannot
     /// disagree.
-    pub security: std::sync::Arc<std::sync::Mutex<Security>>,
+    security: std::sync::Arc<std::sync::Mutex<Security>>,
     /// Set once the peer's GOAWAY has stopped new requests, shared with the
     /// paired [`H3Connection`] so that [`Connection::reusable`] answers no as
     /// soon as it arrives rather than once the connection has drained.
-    pub going_away: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    going_away: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl H3Session {
@@ -396,7 +496,7 @@ impl H3Session {
             undelivered: VecDeque::new(),
             signal: BodySignal::new(),
             buffered_bound: 0,
-            control_recv: BytesMut::new(),
+            control: FrameReader::new(limits.max_headers_size),
             next_stream_id,
             highest_peer_stream_id: 0,
             total_streams: 0,
@@ -404,7 +504,6 @@ impl H3Session {
             goaway_received: None,
             goaway_sent: None,
             closing: None,
-            early_data: false,
             early_streams: std::collections::HashSet::new(),
             fields: Vec::new(),
             block: Vec::new(),
@@ -416,11 +515,115 @@ impl H3Session {
 
     /// Attaches the address the peer connected from.
     ///
-    /// QUIC knows it before the handshake runs, unlike [`H3Session::security`],
+    /// QUIC knows it before the handshake runs, unlike `security`,
     /// so it needs no shared cell: the paired [`H3Connection`] takes a copy.
     pub fn with_client(mut self, client: Option<std::net::SocketAddr>) -> Self {
         self.client = client;
         self
+    }
+
+    /// Which end of the connection this is.
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    /// The limits this connection holds itself to.
+    pub fn limits(&self) -> &H3Limits {
+        &self.limits
+    }
+
+    /// The settings this end advertised.
+    pub fn settings_local(&self) -> &Settings {
+        &self.settings_local
+    }
+
+    /// The settings the peer advertised, once its SETTINGS has arrived.
+    pub fn settings_remote(&self) -> Option<&Settings> {
+        self.settings_remote.as_ref()
+    }
+
+    /// A receiver that sees [`H3Session::settings_remote`] as soon as the
+    /// peer's SETTINGS arrives, even once the session has moved into a worker.
+    pub fn announced_settings(&self) -> tokio::sync::watch::Receiver<Option<Settings>> {
+        self.settings_announced.subscribe()
+    }
+
+    /// The QPACK encoder for outgoing field sections.
+    pub fn encoder(&self) -> &Encoder {
+        &self.encoder
+    }
+
+    /// The QPACK decoder for incoming field sections.
+    pub fn decoder(&self) -> &Decoder {
+        &self.decoder
+    }
+
+    /// The QPACK decoder, to queue instructions for the decoder stream
+    /// ([`Decoder::queue`]) beyond those the session queues itself.
+    pub fn decoder_mut(&mut self) -> &mut Decoder {
+        &mut self.decoder
+    }
+
+    /// What is known about a request stream, while it is held.
+    pub fn stream(&self, stream_id: StreamID) -> Option<&StreamState> {
+        self.streams.get(&stream_id)
+    }
+
+    /// [`H3Session::stream`], to take what has gathered on it
+    /// ([`StreamState::take_body`]).
+    pub fn stream_mut(&mut self, stream_id: StreamID) -> Option<&mut StreamState> {
+        self.streams.get_mut(&stream_id)
+    }
+
+    /// How many request streams are held.
+    pub fn stream_count(&self) -> usize {
+        self.streams.len()
+    }
+
+    /// How many request streams wait on QPACK insertions that have not
+    /// arrived.
+    pub fn blocked_count(&self) -> usize {
+        self.blocked_since.len()
+    }
+
+    /// The identifier from the peer's GOAWAY, at a client, once one has
+    /// arrived; see [`H3Session::on_goaway`].
+    pub fn goaway(&self) -> Option<u64> {
+        self.goaway
+    }
+
+    /// The push identifier from a client's GOAWAY, at a server, once one has
+    /// arrived.
+    pub fn goaway_received(&self) -> Option<u64> {
+        self.goaway_received
+    }
+
+    /// The identifier from the GOAWAY this end sent, once one has.
+    pub fn goaway_sent(&self) -> Option<u64> {
+        self.goaway_sent
+    }
+
+    /// The code the connection is to be closed with, once a violation has
+    /// decided one; see [`H3Session::violation`].
+    pub fn closing(&self) -> Option<u64> {
+        self.closing
+    }
+
+    /// How many request streams the peer has opened over the connection's
+    /// lifetime.
+    pub fn total_streams(&self) -> u64 {
+        self.total_streams
+    }
+
+    /// The highest request stream the peer has opened so far.
+    pub fn highest_peer_stream_id(&self) -> u64 {
+        self.highest_peer_stream_id
+    }
+
+    /// Whether octets on `stream_id` arrived in early data; see
+    /// [`H3Session::arrived_early`].
+    pub fn arrived_early_on(&self, stream_id: StreamID) -> bool {
+        self.early_streams.contains(&stream_id)
     }
 
     /// The fewest octets a field block is given room for.
@@ -437,8 +640,17 @@ impl H3Session {
     ///
     /// Returns the [`Error`] to report; see [`H3Session::closing`].
     pub fn violation(&mut self, code: u64, reason: impl Into<String>) -> Error {
+        self.closing_with(code, Error::Protocol(reason.into()))
+    }
+
+    /// Records `code` as the one the connection closes with over `error`,
+    /// and returns `error`; see [`H3Session::closing`].
+    ///
+    /// For a connection error that is not a protocol violation, but still
+    /// has a code of its own that [`Code::of`] would not give it.
+    pub fn closing_with(&mut self, code: u64, error: Error) -> Error {
         self.closing.get_or_insert(code);
-        Error::Protocol(reason.into())
+        error
     }
 
     /// [`H3Session::violation`] for a frame the frame layer refused.
@@ -460,8 +672,14 @@ impl H3Session {
     pub fn open(&mut self) -> StreamID {
         let stream_id = StreamID(self.next_stream_id);
         self.next_stream_id += QUICStreamID::STEP;
-        self.streams.entry(stream_id).or_default();
+        self.stream_entry(stream_id);
         stream_id
+    }
+
+    /// The state of `stream_id`, made fresh when the stream is new.
+    fn stream_entry(&mut self, stream_id: StreamID) -> &mut StreamState {
+        let max_frame_size = self.limits.max_headers_size;
+        self.streams.entry(stream_id).or_insert_with(|| StreamState::new(max_frame_size))
     }
 
     /// How many request streams may be held at once.
@@ -496,10 +714,9 @@ impl H3Session {
     pub fn abandon(&mut self, stream_id: StreamID) -> Option<StreamState> {
         let state = self.forget(stream_id);
 
-        // Delivered means every field section the stream will carry has been
-        // decoded and acknowledged: a message at its end, or a tunnel, which
-        // carries no section after its first.
-        let read = state.as_ref().is_some_and(|state| state.delivered);
+        // Every field section the stream will carry has been decoded and
+        // acknowledged; see [`Receiving::read`].
+        let read = state.as_ref().is_some_and(|state| state.receiving.read());
 
         if !read && self.settings_local.qpack_max_table_capacity > 0 {
             self.decoder.queue(&[DecoderInstruction::StreamCancellation { stream_id: stream_id.0 }]);
@@ -608,7 +825,7 @@ impl H3Session {
         // trailer section leaves the QPACK state and the stream untouched,
         // exactly as HTTP/2 refuses it before opening a stream.
         if let Some(trailers) = &message.trailers {
-            trailers.fields().iter().try_for_each(common::Fields::check_trailer)?;
+            common::Fields::check_trailers(trailers)?;
         }
 
         let accepted = message.is_response().then(|| self.streams.get(&stream_id)?.accepted).flatten();
@@ -624,20 +841,7 @@ impl H3Session {
         // settled here, where the field section is.
         let streaming = framed && matches!(message.body, Some(Body::Stream(_)));
 
-        // Measured whether or not the body follows, so that a response to
-        // HEAD carries the length a GET would have been sent — but never on a
-        // 1xx or a 204, which RFC 9110 §8.6 forbids it on.
-        if matches!(message.body, Some(Body::Stream(_)))
-            && !matches!(message.status_code, Some(100..=199 | 204))
-            && let Some(Body::Stream(stream)) = message.body.take()
-        {
-            let length = common::Fields::measure(&mut message.headers, stream.length());
-            message.body = Some(Body::Stream(match length {
-                Ok(Some(length)) => stream.with_length(length),
-                Ok(None) => stream,
-                Err(error) => return Err(error),
-            }));
-        }
+        message.measure_stream()?;
 
         let message = &*message;
         self.write_block(stream_id, FrameType::Headers, out, |fields| common::Fields::write(message, fields))?;
@@ -658,14 +862,20 @@ impl H3Session {
             })?;
         }
 
-        let state = self.streams.entry(stream_id).or_default();
+        let state = self.stream_entry(stream_id);
         if message.is_request() {
             state.method = message.method;
         }
 
         let open = message.opens_tunnel(state.method) || message.is_informational() || streaming;
-        state.streaming = streaming;
-        state.finished |= !open;
+
+        if !state.sending.done() {
+            state.sending = match (streaming, open) {
+                (true, _) => Sending::Streaming,
+                (false, true) => Sending::Open,
+                (false, false) => Sending::Finished,
+            };
+        }
 
         Ok(!open)
     }
@@ -731,36 +941,41 @@ impl H3Session {
     ///
     /// GOAWAY is recorded on [`H3Session::goaway`], so the worker can close
     /// the connection once the remaining streams drain. A server ignores
-    /// MAX_PUSH_ID, since it never pushes.
+    /// MAX_PUSH_ID, since it never pushes. A frame of unknown type is
+    /// skipped as it arrives, however long it is (RFC 9114 §9), unless it
+    /// leads the stream.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Limit`] when a frame grows past
-    /// [`Limits::max_headers_size`], and a violation (RFC 9114 §6.2.1 and
-    /// §7.2) when the stream does not open with SETTINGS
+    /// Returns [`Error::Limit`] for a known frame longer than
+    /// [`Limits::max_headers_size`], refused from its header, and a violation
+    /// (RFC 9114 §6.2.1 and §7.2) when the stream does not open with SETTINGS
     /// (`MISSING_SETTINGS`), when a second SETTINGS arrives or a frame
     /// appears that does not belong on the control stream
     /// (`FRAME_UNEXPECTED`), when CANCEL_PUSH names a push that cannot exist
-    /// (`ID_ERROR`), and otherwise as [`Frame::parse`], [`Settings::apply`]
-    /// and [`H3Session::on_goaway`].
+    /// (`ID_ERROR`), and otherwise as [`FrameReader::next_piece`],
+    /// [`Settings::set`] and [`H3Session::on_goaway`].
     pub fn on_control_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.control_recv.extend_from_slice(bytes);
+        self.control.feed(bytes);
 
         loop {
-            // Checked on the type alone, before the frame has all arrived:
-            // Frame::parse skips frames of unknown type, and one of those
+            let piece = match self.control.next_piece() {
+                Ok(Some(piece)) => piece,
+                Ok(None) => return Ok(()),
+                Err(error) if error.code == Code::EXCESSIVE_LOAD => return Err(Error::Limit(error.reason)),
+                Err(error) => return Err(self.refused(error)),
+            };
+
+            // Judged from the frame's header, so a frame of unknown type
             // leading the stream is as much a missing SETTINGS as any other.
-            if self.settings_remote.is_none() {
-                let (taken, kind) = Varint::decode(&self.control_recv);
-                if taken > 0 && kind != FrameType::Settings.code() {
-                    return Err(self.violation(Code::MISSING_SETTINGS, "the control stream did not open with SETTINGS"));
-                }
+            if self.settings_remote.is_none() && !matches!(piece, FramePiece::Frame(Frame::Settings(_))) {
+                return Err(self.violation(Code::MISSING_SETTINGS, "the control stream did not open with SETTINGS"));
             }
 
-            let frame = match Frame::take(&mut self.control_recv) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => break,
-                Err(error) => return Err(self.refused(error)),
+            let frame = match piece {
+                FramePiece::Frame(frame) => frame,
+                FramePiece::Unknown(_) => continue,
+                FramePiece::Data(_) => return Err(self.violation(Code::FRAME_UNEXPECTED, "DATA arrived on the control stream")),
             };
 
             match frame {
@@ -790,16 +1005,6 @@ impl H3Session {
                 _ => return Err(self.violation(Code::FRAME_UNEXPECTED, "an unexpected frame arrived on the control stream")),
             }
         }
-
-        // Whole frames are taken off before the size is judged, so the
-        // ceiling bounds one frame still arriving rather than a burst of
-        // small ones that came in a single read.
-        let limit = self.limits.max_headers_size;
-        if self.control_recv.len() as u64 > limit {
-            return Err(Error::Limit(format!("a control frame exceeds {limit} octets")));
-        }
-
-        Ok(())
     }
 
     /// Marks `streams` as holding octets that arrived in early data, so a
@@ -882,14 +1087,14 @@ impl H3Session {
             self.highest_peer_stream_id = self.highest_peer_stream_id.max(stream_id.0);
         }
 
-        let early = self.early_data || self.early_streams.contains(&stream_id);
-        let state = self.streams.entry(stream_id).or_default();
-        state.buffer.extend_from_slice(bytes);
+        let early = self.early_streams.contains(&stream_id);
+        let state = self.stream_entry(stream_id);
+        state.frames.feed(bytes);
         state.early |= early && !bytes.is_empty();
         if fin {
             state.eof = true;
         }
-        let unparsed = state.buffer.len() as u64;
+        let unparsed = state.unparsed();
 
         self.buffered_bound = self.buffered_bound.saturating_add(bytes.len() as u64);
 
@@ -914,7 +1119,7 @@ impl H3Session {
     /// a caller that stops receiving must not let the connection go on taking
     /// in octets that are only moved out of a stream, never let go of.
     pub fn buffered(&self) -> u64 {
-        let streams: u64 = self.streams.values().map(|state| state.buffer.len() as u64 + state.unread()).sum();
+        let streams: u64 = self.streams.values().map(|state| state.unparsed() + state.unread()).sum();
         let ready: u64 = self.ready.iter().filter_map(|message| message.body.as_ref().and_then(Body::len)).map(|len| len as u64).sum();
 
         streams + ready
@@ -925,7 +1130,7 @@ impl H3Session {
     ///
     /// [`H3Session::buffered`] walks every stream, and this is asked on every
     /// read, which would make one pass over the connection's streams cost a
-    /// walk per stream. So [`H3Session::buffered_bound`] is kept instead: it
+    /// walk per stream. So `buffered_bound` is kept instead: it
     /// grows with every octet taken in and is never reduced as octets are
     /// parsed away, so it can read high but never low. The exact sum is taken
     /// only once the bound reaches the ceiling, which is at most once per
@@ -960,10 +1165,12 @@ impl H3Session {
     /// completes.
     ///
     /// Stops without error when the stream is QPACK-blocked, leaving the block
-    /// held in [`StreamState::pending`] to be retried once the encoder stream
-    /// catches up. A tunnel goes on being parsed: its octets arrive in DATA
-    /// frames like any body (RFC 9114 §4.4), and gather in
-    /// [`StreamState::body`] for the worker to relay.
+    /// held in `pending` to be retried once the encoder stream
+    /// catches up. A body is taken in as its octets arrive, without waiting
+    /// for the DATA frame carrying it to end. A tunnel goes on being parsed:
+    /// its octets arrive in DATA frames like any body (RFC 9114 §4.4), and
+    /// gather in `body` for the worker to relay. A frame of
+    /// unknown type is skipped as it arrives (§9).
     ///
     /// # Errors
     ///
@@ -973,27 +1180,18 @@ impl H3Session {
     /// §7.2) — and for PUSH_PROMISE at a server (§7.2.5), an `ID_ERROR`
     /// violation for PUSH_PROMISE at a client that never allowed a push
     /// (§4.6), and a `FRAME_ERROR` violation for a stream that ends inside a
-    /// frame (§7.1). Returns [`Error::Stream`] when the field section or body
-    /// goes past its limit, when the body disagrees with `Content-Length`
-    /// (§4.1.2), or the stream ends with no field section at all, and
-    /// otherwise as [`H3Session::undecodable`], [`H3Session::absorb_headers`]
-    /// and [`Frame::parse`].
+    /// frame (§7.1). Returns [`Error::Stream`] when a field section is longer
+    /// than [`Limits::max_headers_size`] or the body goes past its limit,
+    /// when the body disagrees with `Content-Length` (§4.1.2), or the stream
+    /// ends with no field section at all, and otherwise as
+    /// [`H3Session::undecodable`], [`H3Session::absorb_headers`] and
+    /// [`FrameReader::next_piece`].
     pub fn advance(&mut self, stream_id: StreamID) -> Result<(), Error> {
         loop {
-            if let Some(block) = self.streams.get(&stream_id).and_then(|state| state.pending.clone()) {
-                match self.decoder.decode(stream_id.0, &block) {
-                    Ok((fields, acknowledgment)) => {
-                        if let Some(acknowledgment) = acknowledgment {
-                            self.decoder.queue(&[acknowledgment]);
-                        }
-                        let state = self.streams.get_mut(&stream_id).ok_or(Error::Closed)?;
-                        state.pending = None;
-                        self.blocked_since.remove(&stream_id);
-                        self.absorb_headers(stream_id, fields)?;
-                        continue;
-                    }
-                    Err(qpack::Error::Blocked) => return Ok(()),
-                    Err(err) => return Err(self.undecodable(stream_id, err)),
+            if let Some(block) = self.streams.get_mut(&stream_id).and_then(|state| state.pending.take()) {
+                match self.decode_block(stream_id, block)? {
+                    true => continue,
+                    false => return Ok(()),
                 }
             }
 
@@ -1001,46 +1199,36 @@ impl H3Session {
                 return Ok(());
             };
 
-            let frame = match Frame::take(&mut state.buffer) {
-                Ok(Some(frame)) => frame,
-                Ok(None) if state.eof && !state.buffer.is_empty() => {
+            let piece = match state.frames.next_piece() {
+                Ok(Some(piece)) => piece,
+                Ok(None) if state.eof && !state.frames.at_boundary() => {
                     return Err(self.violation(Code::FRAME_ERROR, "the stream ended inside a frame"));
                 }
                 Ok(None) if state.eof => break,
                 Ok(None) => return Ok(()),
+                Err(error) if error.code == Code::EXCESSIVE_LOAD => {
+                    return Err(Error::stream(stream_id, Code::EXCESSIVE_LOAD, error.reason));
+                }
                 Err(error) => return Err(self.refused(error)),
             };
 
-            match frame {
-                Frame::Headers(block) => {
-                    if state.raw || state.trailed {
+            match piece {
+                FramePiece::Unknown(_) => {}
+
+                FramePiece::Frame(Frame::Headers(block)) => {
+                    if matches!(state.receiving, Receiving::Tunnel) || state.trailed {
                         return Err(self.violation(Code::FRAME_UNEXPECTED, "HEADERS arrived after the stream's last field section"));
                     }
 
-                    if block.len() as u64 > self.limits.max_headers_size {
-                        let reason = format!("field section exceeds {} octets", self.limits.max_headers_size);
-                        return Err(Error::stream(stream_id, Code::EXCESSIVE_LOAD, reason));
-                    }
-
-                    match self.decoder.decode(stream_id.0, &block) {
-                        Ok((fields, acknowledgment)) => {
-                            if let Some(acknowledgment) = acknowledgment {
-                                self.decoder.queue(&[acknowledgment]);
-                            }
-                            self.absorb_headers(stream_id, fields)?;
-                        }
-                        Err(qpack::Error::Blocked) => {
-                            let state = self.streams.get_mut(&stream_id).ok_or(Error::Closed)?;
-                            state.pending = Some(block);
-                            self.blocked_since.entry(stream_id).or_insert_with(std::time::Instant::now);
-                            return Ok(());
-                        }
-                        Err(err) => return Err(self.undecodable(stream_id, err)),
+                    if !self.decode_block(stream_id, block)? {
+                        return Ok(());
                     }
                 }
 
-                Frame::Data(data) => {
-                    if state.trailed || (state.message.is_none() && !state.raw && !state.handed) {
+                // A reader never hands on a whole DATA frame; the pattern is
+                // only here so that every frame is accounted for.
+                FramePiece::Data(data) | FramePiece::Frame(Frame::Data(data)) => {
+                    if state.trailed || matches!(state.receiving, Receiving::Head | Receiving::Delivered) {
                         return Err(self.violation(Code::FRAME_UNEXPECTED, "DATA arrived outside a message body"));
                     }
 
@@ -1048,7 +1236,7 @@ impl H3Session {
 
                     // A body being read goes straight to its reader; one that
                     // has not been handed over yet gathers here.
-                    match &state.feed {
+                    match state.receiving.feed() {
                         Some(feed) => {
                             feed.push(data);
                         }
@@ -1062,7 +1250,10 @@ impl H3Session {
                     // A message's body is held to its ceiling as it arrives;
                     // a tunnel's octets only while nobody has claimed them.
                     let limit = self.limits.max_message_body_size;
-                    let counted = if state.raw { state.held } else { state.received };
+                    let counted = match state.receiving {
+                        Receiving::Tunnel => state.held,
+                        _ => state.received,
+                    };
                     if counted > limit {
                         return Err(Error::stream(stream_id, Code::EXCESSIVE_LOAD, format!("body exceeds {limit} octets")));
                     }
@@ -1073,62 +1264,87 @@ impl H3Session {
                     }
                 }
 
-                Frame::Settings(_) | Frame::GoAway { .. } | Frame::MaxPushID { .. } | Frame::CancelPush { .. } => {
+                FramePiece::Frame(Frame::Settings(_) | Frame::GoAway { .. } | Frame::MaxPushID { .. } | Frame::CancelPush { .. }) => {
                     return Err(self.violation(Code::FRAME_UNEXPECTED, "a control frame arrived on a request stream"));
                 }
 
-                Frame::PushPromise { .. } if self.role.is_server() => {
+                FramePiece::Frame(Frame::PushPromise { .. }) if self.role.is_server() => {
                     return Err(self.violation(Code::FRAME_UNEXPECTED, "a client sent PUSH_PROMISE"));
                 }
 
-                Frame::PushPromise { .. } => {
+                FramePiece::Frame(Frame::PushPromise { .. }) => {
                     return Err(self.violation(Code::ID_ERROR, "PUSH_PROMISE arrived with no push identifier allowed"));
                 }
             }
         }
 
         let state = self.streams.get_mut(&stream_id).ok_or(Error::Closed)?;
-        if state.delivered {
+        if state.receiving.read() {
             self.retire(stream_id);
             return Ok(());
         }
 
-        // A message handed over already: its body ends here, whole only if it
-        // adds up to what Content-Length declared.
-        if state.handed {
-            if let Some(expected) = state.expected.filter(|expected| state.received != *expected) {
-                let reason = format!("the body carried {} octets where Content-Length declared {expected}", state.received);
-                return Err(Error::stream(stream_id, Code::MESSAGE_ERROR, reason));
-            }
-
-            let trailers = state.trailers.take();
-            if let Some(feed) = &state.feed {
-                feed.finish(trailers);
-            }
-
-            state.delivered = true;
-            self.retire(stream_id);
-            return Ok(());
-        }
-
-        let Some(mut message) = state.message.take() else {
-            return Err(Error::stream(stream_id, Code::REQUEST_INCOMPLETE, "the stream carried no complete message"));
-        };
-
+        // The body ends here, whole only if it adds up to what
+        // Content-Length declared (RFC 9114 §4.1.2).
         if let Some(expected) = state.expected.filter(|expected| state.received != *expected) {
             let reason = format!("the body carried {} octets where Content-Length declared {expected}", state.received);
             return Err(Error::stream(stream_id, Code::MESSAGE_ERROR, reason));
         }
 
-        if !state.body.is_empty() {
-            message.body = Some(Body::Data(state.take_body()));
-        }
+        match std::mem::replace(&mut state.receiving, Receiving::Delivered) {
+            // A message handed over already: its reader is told the body ended.
+            Receiving::Handed { feed, trailers } => {
+                if let Some(feed) = feed {
+                    feed.finish(trailers);
+                }
+            }
 
-        state.delivered = true;
-        self.ready.push_back(message);
+            Receiving::Body(mut message) => {
+                if !state.body.is_empty() {
+                    message.body = Some(Body::Data(state.take_body()));
+                }
+                self.ready.push_back(message);
+            }
+
+            receiving @ (Receiving::Head | Receiving::Tunnel | Receiving::Delivered) => {
+                state.receiving = receiving;
+                return Err(Error::stream(stream_id, Code::REQUEST_INCOMPLETE, "the stream carried no complete message"));
+            }
+        }
 
         self.retire(stream_id);
         Ok(())
+    }
+
+    /// Decodes a field section that arrived on `stream_id` and folds it into
+    /// the stream, as [`H3Session::absorb_headers`] does.
+    ///
+    /// Returns `false` when the section waits on encoder instructions that
+    /// have not arrived (RFC 9204 §2.1.2): it is held in
+    /// `pending` to be tried again, and the stream counts as
+    /// blocked from the first time it was.
+    ///
+    /// # Errors
+    ///
+    /// As [`H3Session::undecodable`] and [`H3Session::absorb_headers`].
+    pub fn decode_block(&mut self, stream_id: StreamID, block: Bytes) -> Result<bool, Error> {
+        match self.decoder.decode(stream_id.0, &block) {
+            Ok((fields, acknowledgment)) => {
+                if let Some(acknowledgment) = acknowledgment {
+                    self.decoder.queue(&[acknowledgment]);
+                }
+                self.blocked_since.remove(&stream_id);
+                self.absorb_headers(stream_id, fields)?;
+                Ok(true)
+            }
+            Err(qpack::Error::Blocked) => {
+                let state = self.streams.get_mut(&stream_id).ok_or(Error::Closed)?;
+                state.pending = Some(block);
+                self.blocked_since.entry(stream_id).or_insert_with(std::time::Instant::now);
+                Ok(false)
+            }
+            Err(err) => Err(self.undecodable(stream_id, err)),
+        }
     }
 
     /// Folds a decoded field section into the stream's message.
@@ -1157,11 +1373,12 @@ impl H3Session {
         let role = self.role;
         let state = self.streams.get_mut(&stream_id).ok_or(Error::Closed)?;
 
-        if state.handed || state.message.is_some() {
+        if matches!(state.receiving, Receiving::Body(_) | Receiving::Handed { .. }) {
             let trailers = common::Fields::into_trailers(fields).map_err(|err| err.on_stream(stream_id, Code::MESSAGE_ERROR))?;
-            match state.message.as_mut() {
-                Some(message) => message.trailers = Some(trailers),
-                None => state.trailers = Some(trailers),
+            match &mut state.receiving {
+                Receiving::Body(message) => message.trailers = Some(trailers),
+                Receiving::Handed { trailers: held, .. } => *held = Some(trailers),
+                _ => {}
             }
             state.trailed = true;
             return Ok(());
@@ -1174,9 +1391,7 @@ impl H3Session {
         }
 
         message.stream_id = Some(stream_id);
-        message.connection_id = Some(id);
-        message.client = client;
-        Lock::on(&self.security).apply(&mut message);
+        message.stamp(id, client, *Lock::on(&self.security));
         message.security.early_data |= state.early;
 
         if message.is_request() {
@@ -1190,8 +1405,7 @@ impl H3Session {
         }
 
         if message.opens_tunnel(state.method) {
-            state.delivered = true;
-            state.raw = true;
+            state.receiving = Receiving::Tunnel;
             self.ready.push_back(message);
             return Ok(());
         }
@@ -1204,7 +1418,7 @@ impl H3Session {
             state.expected = declared.map_err(|err| err.on_stream(stream_id, Code::MESSAGE_ERROR))?;
         }
 
-        state.message = Some(message);
+        state.receiving = Receiving::Body(message);
         self.undelivered.push_back(stream_id);
         Ok(())
     }
@@ -1226,7 +1440,12 @@ impl H3Session {
                 continue;
             };
 
-            let Some(mut message) = state.message.take() else {
+            // Handed over whole by [`H3Session::advance`] already, or reset.
+            if !matches!(state.receiving, Receiving::Body(_)) {
+                continue;
+            }
+
+            let Receiving::Body(mut message) = std::mem::take(&mut state.receiving) else {
                 continue;
             };
 
@@ -1236,15 +1455,14 @@ impl H3Session {
             }
 
             message.body = Some(Body::Stream(crate::types::BodyStream::incoming(body)));
-            state.feed = Some(feed);
-            state.handed = true;
+            state.receiving = Receiving::Handed { feed: Some(feed), trailers: None };
             self.ready.push_back(message);
         }
     }
 
     /// Ends a body being read short, with the reason its stream failed.
     pub fn fail_body(&mut self, stream_id: StreamID, error: &Error) {
-        if let Some(feed) = self.streams.get_mut(&stream_id).and_then(|state| state.feed.take()) {
+        if let Some(feed) = self.streams.get_mut(&stream_id).and_then(|state| state.receiving.take_feed()) {
             let code = match error {
                 Error::Stream { code, .. } => *code,
                 _ => Code::INTERNAL_ERROR,
@@ -1258,7 +1476,7 @@ impl H3Session {
     /// peer, rather than the connection holding what nobody reads.
     pub fn backed_up(&self, stream_id: StreamID) -> bool {
         let ceiling = self.limits.stream_chunk_size.max(1).saturating_mul(2);
-        self.streams.get(&stream_id).and_then(|state| state.feed.as_ref()).is_some_and(|feed| !feed.abandoned() && feed.queued() >= ceiling)
+        self.streams.get(&stream_id).and_then(|state| state.receiving.feed()).is_some_and(|feed| !feed.abandoned() && feed.queued() >= ceiling)
     }
 
     /// Takes the next completed message, if there is one.
@@ -1321,7 +1539,7 @@ impl H3Command {
     /// Whether carrying this command out adds to what is waiting to be sent.
     ///
     /// QUIC takes octets only as the peer grants credit, so what the worker
-    /// frames has to wait in [`H3Worker::outbound`] until the peer grants
+    /// frames has to wait in `outbound` until the peer grants
     /// some — where HTTP/2 frames DATA only as credit allows
     /// ([`H2Session::send_queued`]) and keeps the rest unframed on its stream. That is
     /// what [`H3Worker::accepting_writes`] bounds — and it can only bound it by
@@ -1345,52 +1563,6 @@ pub struct H3Body {
     pub stream_id: StreamID,
     /// Where the octets come from, coded on the way if the stream says so.
     pub stream: crate::types::BodyStream,
-}
-
-/// Resets a request stream when it is dropped, unless it was disarmed.
-///
-/// A body sent a piece at a time ([`H3Connection::send_stream`]) leaves its
-/// stream open between pieces. If the send ends any way other than finishing
-/// the body — an error, or the future being dropped at the send deadline —
-/// the stream must still be reset, or the peer waits on it and the worker
-/// keeps its state for the life of the connection. Dropping cannot await, so
-/// the reset is queued if there is room and handed to a task otherwise.
-pub struct H3Abandon {
-    commands: tokio::sync::mpsc::Sender<H3Command>,
-    stream_id: StreamID,
-    /// The code the stream is reset with.
-    pub code: u64,
-    armed: bool,
-}
-
-impl H3Abandon {
-    /// Arms a reset of `stream_id` with `H3_REQUEST_CANCELLED`.
-    pub fn new(commands: tokio::sync::mpsc::Sender<H3Command>, stream_id: StreamID) -> Self {
-        Self { commands, stream_id, code: Code::REQUEST_CANCELLED, armed: true }
-    }
-
-    /// Leaves the stream alone when this is dropped.
-    pub fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for H3Abandon {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-
-        let command = H3Command::Reset(self.stream_id, self.code);
-        if let Err(tokio::sync::mpsc::error::TrySendError::Full(command)) = self.commands.try_send(command)
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let commands = self.commands.clone();
-            runtime.spawn(async move {
-                let _ = commands.send(command).await;
-            });
-        }
-    }
 }
 
 /// What an [`H3Worker`] reports back to its [`H3Connection`].
@@ -1418,26 +1590,26 @@ pub enum H3Event {
 #[derive(Clone)]
 pub struct H3Connection {
     /// Commands to the worker.
-    pub commands: tokio::sync::mpsc::Sender<H3Command>,
+    commands: tokio::sync::mpsc::Sender<H3Command>,
     /// Events from the worker, shared by every clone of the handle.
-    pub events: std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<H3Event>>>,
+    events: std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<H3Event>>>,
     /// Raw stream writes, which bypass framing; used by tunnels.
-    pub raw: tokio::sync::mpsc::Sender<(StreamID, Bytes, bool)>,
+    raw: tokio::sync::mpsc::Sender<(StreamID, Bytes, bool)>,
     /// The connection's identifier.
-    pub id: ConnectionID,
+    id: ConnectionID,
     /// Which end of the connection this is.
-    pub role: Role,
+    role: Role,
     /// The address the peer connected from, as the paired [`H3Session`] holds it.
     ///
     /// A copy rather than a shared cell, for the reason
     /// [`H3Connection::settings_local`] gives: QUIC settles it before the
     /// worker starts.
-    pub client: Option<std::net::SocketAddr>,
+    client: Option<std::net::SocketAddr>,
     /// The limits this connection holds itself to.
-    pub limits: H3Limits,
+    limits: H3Limits,
     /// The first request stream after every one a handle has taken; see
     /// [`H3Worker::taken`].
-    pub taken: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    taken: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The settings this end advertised, as the paired [`H3Session`] holds them.
     ///
     /// A copy rather than a borrow: the session itself lives in the worker,
@@ -1445,22 +1617,22 @@ pub struct H3Connection {
     /// it that is settled before the worker starts. What the peer advertised
     /// is not settled then, and stays on [`H3Session::settings_remote`]; see
     /// [`H3Connection::settings_announced`].
-    pub settings_local: Settings,
+    settings_local: Settings,
     /// The settings the peer advertised, once its SETTINGS has arrived, as
     /// the paired [`H3Session::settings_announced`] publishes them; see
     /// [`H3Connection::settings_remote`].
-    pub settings_announced: tokio::sync::watch::Receiver<Option<Settings>>,
+    settings_announced: tokio::sync::watch::Receiver<Option<Settings>>,
     /// The finalisation applied to requests on the way out.
-    pub request_finalizer: crate::finalizer::RequestFinalizer,
+    request_finalizer: crate::finalizer::RequestFinalizer,
     /// The finalisation applied to responses on the way out.
-    pub response_finalizer: crate::finalizer::ResponseFinalizer,
+    response_finalizer: crate::finalizer::ResponseFinalizer,
     /// What the transport underneath turned out to be, as the session sees it.
     ///
     /// The same cell the paired [`H3Session`] holds, so what the handshake
     /// settled shows here as soon as the worker has read it.
-    pub security: std::sync::Arc<std::sync::Mutex<Security>>,
+    security: std::sync::Arc<std::sync::Mutex<Security>>,
     /// The paired [`H3Session::going_away`].
-    pub going_away: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    going_away: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl H3Connection {
@@ -1581,6 +1753,21 @@ impl H3Connection {
         self.commands.send(H3Command::Send(message)).await.map_err(|_| Error::Closed)
     }
 
+    /// A guard that resets `stream_id` with `H3_REQUEST_CANCELLED` when it is
+    /// dropped, unless it was disarmed.
+    ///
+    /// A body sent a piece at a time ([`H3Connection::send_stream`]) leaves
+    /// its stream open between pieces. If the send ends any way other than
+    /// finishing the body — an error, or the future being dropped at the send
+    /// deadline — the stream must still be reset, or the peer waits on it and
+    /// the worker keeps its state for the life of the connection.
+    ///
+    /// What it holds is the stream and the code it is reset with; a failure
+    /// that knows better replaces the code ([`SendOnDrop::replace`]).
+    pub fn abandon(&self, stream_id: StreamID) -> SendOnDrop<H3Command, (StreamID, u64)> {
+        SendOnDrop::new(self.commands.clone(), (stream_id, Code::REQUEST_CANCELLED), |(stream_id, code)| H3Command::Reset(stream_id, code))
+    }
+
     /// Sends a message whose body is a [`Body::Stream`], a piece at a time.
     ///
     /// The field section goes out first, through the worker, which settles
@@ -1609,7 +1796,7 @@ impl H3Connection {
         // refused section leaves nothing half sent.
         let trailers = message.trailers.take().filter(|trailers| !trailers.is_empty());
         if let Some(trailers) = &trailers {
-            trailers.fields().iter().try_for_each(common::Fields::check_trailer)?;
+            common::Fields::check_trailers(trailers)?;
         }
 
         let (reply, replied) = tokio::sync::oneshot::channel();
@@ -1626,7 +1813,7 @@ impl H3Connection {
         // peer stopping the stream, or this future being dropped by the send
         // deadline — resets the stream, so it is neither left open nor left
         // looking complete, and the worker lets go of its state.
-        let mut abandon = H3Abandon::new(self.commands.clone(), stream_id);
+        let mut abandon = self.abandon(stream_id);
 
         let chunk_size = usize::try_from(self.limits.stream_chunk_size).unwrap_or(usize::MAX);
         let mut reader = crate::types::BodyReader::new(body.stream, chunk_size)?;
@@ -1645,7 +1832,7 @@ impl H3Connection {
             let piece = match piece {
                 Ok(piece) => piece,
                 Err(error) => {
-                    abandon.code = Code::INTERNAL_ERROR;
+                    abandon.replace((stream_id, Code::INTERNAL_ERROR));
                     return Err(Error::stream(stream_id, Code::INTERNAL_ERROR, format!("the body could not be read: {error}")));
                 }
             };
@@ -1738,31 +1925,9 @@ impl H3Connection {
         Ok(response)
     }
 
-    /// Undoes a response's content coding on a client.
-    ///
-    /// A server leaves request bodies as they arrived: decoding them would
-    /// let any client make the server inflate a small body into a large one
-    /// on every request, and whether to decode is the application's call.
-    /// A coded body still arriving is decoded as it is read.
+    /// [`Message::decode_received`] under this connection's limits.
     fn decode(&self, message: &mut Message) -> Result<(), Error> {
-        if self.role.is_client() && message.is_compressed() {
-            message.decompress_in_pieces(self.limits.max_decompressed_body_size, self.limits.stream_chunk_size)?;
-        }
-
-        Ok(())
-    }
-
-    /// Does nothing.
-    ///
-    /// HTTP/3 has no preface to exchange — the QUIC handshake has already
-    /// happened and the control streams are opened by the worker. Kept so the
-    /// three versions can be started the same way.
-    ///
-    /// # Errors
-    ///
-    /// Never.
-    pub async fn start(&self) -> Result<(), Error> {
-        Ok(())
+        message.decode_received(self.role, self.limits.max_decompressed_body_size, self.limits.stream_chunk_size)
     }
 
     /// Whether this end may send `message` on the stream it names.
@@ -1875,22 +2040,22 @@ pub type Reserving = std::pin::Pin<Box<dyn std::future::Future<Output = Result<R
 /// than growing a buffer without bound.
 pub struct H3Stream {
     /// The stream this carries.
-    pub id: StreamID,
+    id: StreamID,
     /// Where writes are queued for the worker.
-    pub writes: tokio::sync::mpsc::Sender<RawWrite>,
+    writes: tokio::sync::mpsc::Sender<RawWrite>,
     /// Where reads arrive from the worker.
-    pub reads: tokio::sync::mpsc::Receiver<(Bytes, bool)>,
+    reads: tokio::sync::mpsc::Receiver<(Bytes, bool)>,
     /// A queue reservation in progress, kept so a pending write can resume.
-    pub reserving: Option<Reserving>,
+    reserving: Option<Reserving>,
     /// Octets received but not yet handed to the reader.
     ///
     /// What the worker sent, kept as it came rather than copied into a buffer
     /// of the stream's own.
-    pub buffer: Bytes,
+    buffer: Bytes,
     /// Whether the peer has finished sending.
-    pub eof: bool,
+    eof: bool,
     /// Where a reset is sent, when the worker is still reachable.
-    pub commands: Option<tokio::sync::mpsc::Sender<H3Command>>,
+    commands: Option<tokio::sync::mpsc::Sender<H3Command>>,
 }
 
 impl H3Stream {
@@ -2058,9 +2223,21 @@ impl Connection for H3Connection {
 #[derive(Default)]
 pub struct PeerUni {
     /// The stream's kind, once the prefix has been read.
-    pub kind: Option<StreamKind>,
+    kind: Option<StreamKind>,
     /// Octets gathered while the kind is still unknown.
-    pub prefix: Vec<u8>,
+    prefix: Vec<u8>,
+}
+
+impl PeerUni {
+    /// The stream's kind, once the prefix has been read.
+    pub fn kind(&self) -> Option<StreamKind> {
+        self.kind
+    }
+
+    /// How many octets are held while the kind is still unknown.
+    pub fn held(&self) -> usize {
+        self.prefix.len()
+    }
 }
 
 /// Which QPACK side channel a drain concerns.
@@ -2085,93 +2262,93 @@ pub enum Side {
 /// [`Limits::max_connection_buffer_size`].
 pub struct H3Worker {
     /// The protocol state.
-    pub session: H3Session,
+    session: H3Session,
     /// Commands from the connection handle.
-    pub commands: tokio::sync::mpsc::Receiver<H3Command>,
+    commands: tokio::sync::mpsc::Receiver<H3Command>,
     /// Events back to the connection handle.
-    pub events: tokio::sync::mpsc::UnboundedSender<H3Event>,
+    events: tokio::sync::mpsc::UnboundedSender<H3Event>,
     /// Where a client wants the final response on a stream it opened.
-    pub responders: common::StreamMap<StreamID, tokio::sync::oneshot::Sender<Result<Message, Error>>>,
+    responders: common::StreamMap<StreamID, tokio::sync::oneshot::Sender<Result<Message, Error>>>,
     /// Whether a close was asked for: the connection closes once every stream is done.
-    pub closing: bool,
+    closing: bool,
     /// Reusable storage for the streams whose readers took octets.
-    pub marked: Vec<StreamID>,
+    marked: Vec<StreamID>,
     /// Raw stream writes from tunnels.
-    pub raw_writes: tokio::sync::mpsc::Receiver<(StreamID, Bytes, bool)>,
+    raw_writes: tokio::sync::mpsc::Receiver<(StreamID, Bytes, bool)>,
     /// A command taken while waiting, to be run on the next write pass.
-    pub pending: Option<H3Command>,
+    pending: Option<H3Command>,
     /// A raw write taken while waiting, to be run on the next write pass.
-    pub pending_raw: Option<(StreamID, Bytes, bool)>,
+    pending_raw: Option<(StreamID, Bytes, bool)>,
     /// Whether the connection handle has been dropped.
-    pub orphaned: bool,
+    orphaned: bool,
     /// Whether every sender of raw writes has been dropped.
-    pub raw_closed: bool,
+    raw_closed: bool,
     /// Whether a stream was left unread because its reader had fallen behind.
-    pub held_back: bool,
+    held_back: bool,
     /// Whether the next write pass reads again, a reader having caught up.
-    pub resume_reads: bool,
+    resume_reads: bool,
     /// The first request stream no handle has taken, for the GOAWAY a close
     /// sends; shared with the handles.
-    pub taken: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    taken: std::sync::Arc<std::sync::atomic::AtomicU64>,
 
     /// Whether the QUIC handshake has completed.
-    pub established: bool,
+    established: bool,
     /// The next unidirectional stream this end will open.
-    pub next_uni: u64,
+    next_uni: u64,
     /// This end's control stream.
-    pub local_control: u64,
+    local_control: u64,
     /// This end's QPACK encoder stream.
-    pub local_encoder: u64,
+    local_encoder: u64,
     /// This end's QPACK decoder stream.
-    pub local_decoder: u64,
+    local_decoder: u64,
 
     /// The peer's unidirectional streams, by identifier.
-    pub peer_uni: common::StreamMap<u64, PeerUni>,
+    peer_uni: common::StreamMap<u64, PeerUni>,
     /// Where to deliver octets for each stream that has become a tunnel.
-    pub tunnels: common::StreamMap<u64, tokio::sync::mpsc::Sender<(Bytes, bool)>>,
+    tunnels: common::StreamMap<u64, tokio::sync::mpsc::Sender<(Bytes, bool)>>,
     /// Octets waiting to be sent on each stream, and whether the stream ends
     /// with them.
-    pub outbound: common::StreamMap<u64, (BytesMut, bool)>,
+    outbound: common::StreamMap<u64, (BytesMut, bool)>,
     /// How much is waiting to be sent across every stream.
-    pub outbound_bytes: u64,
+    outbound_bytes: u64,
 
     /// How many streams the peer reset before a response was sent.
-    pub premature_resets: u32,
+    premature_resets: u32,
     /// How many streams arrived at or above the GOAWAY this end sent.
     ///
     /// Each is refused with `REQUEST_REJECTED`; a peer that keeps opening
     /// them regardless is cut off once a whole generation's worth has been
     /// turned away.
-    pub rejected: u32,
+    rejected: u32,
     /// The first stream a rejection has not been counted for yet.
     ///
     /// A refused stream can surface several reads before the peer acts on
     /// `STOP_SENDING`, and each would otherwise count again; this keeps
     /// [`H3Worker::rejected`] a count of streams rather than of reads.
-    pub rejected_floor: u64,
+    rejected_floor: u64,
     /// Whether the connection has been closed after its GOAWAY drained.
-    pub drained: bool,
+    drained: bool,
 
     /// The buffer stream octets are read into.
-    pub read: Vec<u8>,
+    read: Vec<u8>,
 
     /// Reusable storage for the readable stream list.
-    pub readable: Vec<u64>,
+    readable: Vec<u64>,
     /// Reusable storage for the flushing stream list.
-    pub flushing: Vec<u64>,
+    flushing: Vec<u64>,
 
     /// When QPACK decoder feedback started waiting to be sent, if any is.
     ///
     /// See [`H3Worker::feedback_due`].
-    pub feedback_since: Option<std::time::Instant>,
+    feedback_since: Option<std::time::Instant>,
     /// Whether the current pass read stream data from the peer.
     ///
     /// Stream data is ack-eliciting, so the QUIC driver is about to send an
     /// acknowledgement whatever this end writes; held feedback rides on it.
-    pub received_data: bool,
+    received_data: bool,
     /// A request has gone to the handle since the driver last asked, so an
     /// answer is on its way ([`QUICApplication::awaiting_answer`]).
-    pub answer_due: bool,
+    answer_due: bool,
 }
 
 impl H3Worker {
@@ -2221,6 +2398,55 @@ impl H3Worker {
         }
     }
 
+    /// The protocol state.
+    pub fn session(&self) -> &H3Session {
+        &self.session
+    }
+
+    /// The protocol state, to drive it directly.
+    pub fn session_mut(&mut self) -> &mut H3Session {
+        &mut self.session
+    }
+
+    /// A unidirectional stream the peer opened, while it is held.
+    pub fn peer_uni(&self, stream_id: u64) -> Option<&PeerUni> {
+        self.peer_uni.get(&stream_id)
+    }
+
+    /// How many unidirectional streams the peer has open.
+    pub fn peer_uni_count(&self) -> usize {
+        self.peer_uni.len()
+    }
+
+    /// How many octets wait to be sent across every stream.
+    pub fn outbound_bytes(&self) -> u64 {
+        self.outbound_bytes
+    }
+
+    /// Whether any stream has octets, or its end, waiting to be sent.
+    pub fn has_outbound(&self) -> bool {
+        !self.outbound.is_empty()
+    }
+
+    /// Opens this end's control and QPACK streams and sends the opening
+    /// SETTINGS, which is the first thing HTTP/3 does once QUIC lets it.
+    ///
+    /// # Errors
+    ///
+    /// As [`H3Worker::open_uni`] and [`H3Worker::write`].
+    pub fn open_streams(&mut self, transport: &mut impl QUICTransport) -> Result<(), Error> {
+        self.local_control = self.alloc_uni();
+        self.local_encoder = self.alloc_uni();
+        self.local_decoder = self.alloc_uni();
+
+        self.open_uni(transport, self.local_control, StreamKind::Control)?;
+        let settings = self.session.control_frame();
+        self.write(transport, self.local_control, &settings, false)?;
+
+        self.open_uni(transport, self.local_encoder, StreamKind::QPACKEncoder)?;
+        self.open_uni(transport, self.local_decoder, StreamKind::QPACKDecoder)
+    }
+
     /// Drops every trace of a stream: session state, tunnel, pending writes.
     pub fn forget_stream(&mut self, stream_id: u64) {
         self.session.forget(StreamID(stream_id));
@@ -2259,30 +2485,31 @@ impl H3Worker {
         self.outbound_bytes < self.outbound_limit()
     }
 
-    /// Reports a failure to the connection handle and converts it for the QUIC driver.
+    /// Closes the connection over a failure, reports the failure, and
+    /// converts it for the QUIC driver.
     ///
-    /// The error is described before it is sent, so the description survives
-    /// even if the handle is gone and the event is dropped.
-    pub fn fail(&mut self, error: Error) -> QUICError {
+    /// This is the one way a connection error ends the connection: whatever
+    /// detected it only returns it, and the error travels up to the one
+    /// place that calls this, so the connection is closed once, with one
+    /// code, and the failure is reported once.
+    ///
+    /// The code is the one the session recorded for the error where there is
+    /// one (see [`H3Session::closing`]), and [`Code::of`] the error
+    /// otherwise, so the peer learns why rather than seeing the connection
+    /// simply go quiet. Every client waiting on a response is told the
+    /// connection closed, and the handle is given the error itself, which is
+    /// described first so the description survives even if the handle is
+    /// gone and the event is dropped.
+    pub fn abort(&mut self, transport: &mut impl QUICTransport, error: Error) -> QUICError {
+        let code = self.session.closing.unwrap_or_else(|| Code::of(&error));
+        let _ = transport.close(code, b"");
+
         let description = error.to_string();
         for (_, responder) in self.responders.drain() {
             let _ = responder.send(Err(Error::Closed));
         }
         self.report(error);
         Box::new(std::io::Error::other(description))
-    }
-
-    /// Closes the connection over a failure, then reports it as
-    /// [`H3Worker::fail`] does.
-    ///
-    /// The code is the one the session recorded for the violation where there
-    /// is one (see [`H3Session::closing`]), and [`Code::of`] the error
-    /// otherwise, so the peer learns why rather than seeing the connection
-    /// simply go quiet.
-    pub fn abort(&mut self, transport: &mut impl QUICTransport, error: Error) -> QUICError {
-        let code = self.session.closing.unwrap_or_else(|| Code::of(&error));
-        let _ = transport.close(code, b"");
-        self.fail(error)
     }
 
     /// When the longest-blocked stream runs out of patience.
@@ -2390,11 +2617,37 @@ impl H3Worker {
     ///
     /// As [`H3Worker::flush_stream`].
     pub fn write(&mut self, transport: &mut impl QUICTransport, stream_id: u64, data: &[u8], fin: bool) -> Result<(), Error> {
-        let entry = self.outbound.entry(stream_id).or_default();
-        entry.0.extend_from_slice(data);
-        entry.1 |= fin;
-        self.outbound_bytes = self.outbound_bytes.saturating_add(data.len() as u64);
+        self.append(stream_id, |_, out| {
+            out.extend_from_slice(data);
+            Ok(fin)
+        })?;
         self.flush_stream(transport, stream_id)
+    }
+
+    /// Lets `frame` append to a stream's outbound buffer, and counts what it
+    /// wrote against [`H3Worker::outbound_limit`].
+    ///
+    /// `frame` is given the session, for a field section to be encoded, and
+    /// returns whether the stream ends with what it wrote. Every way of
+    /// putting octets on a stream goes through here, so the count cannot
+    /// drift from what the buffers hold. Nothing is flushed: the caller does
+    /// that once it knows the octets are wanted.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `frame` returns; what it wrote is counted all the same, and
+    /// the stream's end is left as it was.
+    pub fn append(&mut self, stream_id: u64, frame: impl FnOnce(&mut H3Session, &mut BytesMut) -> Result<bool, Error>) -> Result<(), Error> {
+        let (buffer, fin) = self.outbound.entry(stream_id).or_default();
+        let before = buffer.len();
+
+        let framed = frame(&mut self.session, buffer);
+
+        let written = buffer.len().saturating_sub(before) as u64;
+        self.outbound_bytes = self.outbound_bytes.saturating_add(written);
+
+        *fin |= framed?;
+        Ok(())
     }
 
     /// Buffers octets for a request stream as one DATA frame, and tries to
@@ -2410,16 +2663,12 @@ impl H3Worker {
     ///
     /// As [`H3Worker::flush_stream`].
     pub fn write_data(&mut self, transport: &mut impl QUICTransport, stream_id: u64, payload: &[u8], fin: bool) -> Result<(), Error> {
-        let entry = self.outbound.entry(stream_id).or_default();
-        let before = entry.0.len();
-
-        if !payload.is_empty() {
-            Frame::write(FrameType::Data, payload, &mut entry.0);
-        }
-        entry.1 |= fin;
-
-        let framed = entry.0.len().saturating_sub(before) as u64;
-        self.outbound_bytes = self.outbound_bytes.saturating_add(framed);
+        self.append(stream_id, |_, out| {
+            if !payload.is_empty() {
+                Frame::write(FrameType::Data, payload, out);
+            }
+            Ok(fin)
+        })?;
         self.flush_stream(transport, stream_id)
     }
 
@@ -2460,7 +2709,7 @@ impl H3Worker {
                 }
 
                 if let Some(state) = self.session.streams.get_mut(&StreamID(stream_id)) {
-                    state.stopped = true;
+                    state.sending = Sending::Stopped;
                 }
 
                 let error = Error::stream(StreamID(stream_id), code, "the peer stopped the stream");
@@ -2470,6 +2719,42 @@ impl H3Worker {
         }
     }
 
+    /// The stream `message` goes out on: the one it names, or a new one
+    /// when it names none.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stream error when it names a stream that is no longer known,
+    /// which was reset or finished with; framing onto it would only rebuild
+    /// state for a stream nothing will ever read or retire again.
+    pub fn stream_for(&mut self, message: &Message) -> Result<StreamID, Error> {
+        match message.stream_id {
+            Some(stream_id) if self.session.streams.contains_key(&stream_id) => Ok(stream_id),
+            Some(stream_id) => Err(Error::stream(stream_id, Code::REQUEST_CANCELLED, "the stream is no longer open")),
+            None => Ok(self.session.open()),
+        }
+    }
+
+    /// Frames `message` onto `stream_id` and flushes what it can.
+    ///
+    /// A message that will not frame concerns its own stream alone: nothing
+    /// of it was written and the QPACK state is untouched, so that stream is
+    /// reset and the inner `Err` says why, while the connection carries on.
+    ///
+    /// # Errors
+    ///
+    /// The outer `Err` is a connection error, as [`H3Worker::flush_stream`].
+    pub fn send_head(&mut self, transport: &mut impl QUICTransport, stream_id: StreamID, message: &mut Message) -> Result<Result<(), Error>, Error> {
+        if let Err(error) = self.append(stream_id.0, |session, out| session.encode_message_into(stream_id, message, out)) {
+            let error = Error::stream(stream_id, Code::INTERNAL_ERROR, error.to_string());
+            self.reset_stream(transport, stream_id.0, &error);
+            return Ok(Err(error));
+        }
+
+        self.flush_stream(transport, stream_id.0)?;
+        Ok(Ok(()))
+    }
+
     /// Carries out one command from the connection handle.
     ///
     /// # Errors
@@ -2477,72 +2762,36 @@ impl H3Worker {
     /// As [`H3Session::encode_message_into`] and [`H3Worker::write`].
     pub fn execute(&mut self, transport: &mut impl QUICTransport, command: H3Command) -> Result<(), Error> {
         match command {
-            H3Command::Send(message) => {
-                let mut message = message;
-
-                // A stream that is no longer known was reset or finished
-                // with; framing onto it would only rebuild state for a stream
-                // nothing will ever read or retire again.
-                let stream_id = match message.stream_id {
-                    Some(stream_id) if !self.session.streams.contains_key(&stream_id) => {
-                        let error = Error::stream(stream_id, Code::REQUEST_CANCELLED, "the stream is no longer open");
+            H3Command::Send(mut message) => {
+                let stream_id = match self.stream_for(&message) {
+                    Ok(stream_id) => stream_id,
+                    Err(error) => {
                         self.report(error);
                         return Ok(());
                     }
-                    Some(stream_id) => stream_id,
-                    None => self.session.open(),
                 };
-                self.session.streams.entry(stream_id).or_default().responded = true;
 
-                let entry = self.outbound.entry(stream_id.0).or_default();
-                let before = entry.0.len();
-                let fin = self.session.encode_message_into(stream_id, &mut message, &mut entry.0)?;
-                entry.1 |= fin;
-
-                let framed = entry.0.len().saturating_sub(before) as u64;
-                self.outbound_bytes = self.outbound_bytes.saturating_add(framed);
-
-                self.flush_stream(transport, stream_id.0)?;
-                self.session.retire(stream_id);
+                match self.send_head(transport, stream_id, &mut message)? {
+                    Ok(()) => self.session.retire(stream_id),
+                    Err(error) => self.report(error),
+                }
                 Ok(())
             }
-            H3Command::SendHead(message, reply) => {
-                let mut message = message;
-
-                let stream_id = match message.stream_id {
-                    Some(stream_id) if !self.session.streams.contains_key(&stream_id) => {
-                        let _ = reply.send(Err(Error::stream(stream_id, Code::REQUEST_CANCELLED, "the stream is no longer open")));
-                        return Ok(());
-                    }
-                    Some(stream_id) => stream_id,
-                    None => self.session.open(),
-                };
-                self.session.streams.entry(stream_id).or_default().responded = true;
-
-                let entry = self.outbound.entry(stream_id.0).or_default();
-                let before = entry.0.len();
-
-                // A section that will not frame concerns this message alone:
-                // nothing of it was written, so the stream is reset rather
-                // than the connection failed.
-                let fin = match self.session.encode_message_into(stream_id, &mut message, &mut entry.0) {
-                    Ok(fin) => fin,
+            H3Command::SendHead(mut message, reply) => {
+                let stream_id = match self.stream_for(&message) {
+                    Ok(stream_id) => stream_id,
                     Err(error) => {
-                        let _ = reply.send(Err(Error::stream(stream_id, Code::INTERNAL_ERROR, error.to_string())));
-                        self.abandon_stream(stream_id.0);
-                        let _ = transport.shutdown_write(stream_id.0, Code::INTERNAL_ERROR);
-                        let _ = transport.shutdown_read(stream_id.0, Code::INTERNAL_ERROR);
+                        let _ = reply.send(Err(error));
                         return Ok(());
                     }
                 };
-                entry.1 |= fin;
 
-                let framed = entry.0.len().saturating_sub(before) as u64;
-                self.outbound_bytes = self.outbound_bytes.saturating_add(framed);
+                if let Err(error) = self.send_head(transport, stream_id, &mut message)? {
+                    let _ = reply.send(Err(error));
+                    return Ok(());
+                }
 
-                self.flush_stream(transport, stream_id.0)?;
-
-                let streaming = self.session.streams.get(&stream_id).is_some_and(|state| state.streaming);
+                let streaming = self.session.streams.get(&stream_id).is_some_and(|state| state.sending == Sending::Streaming);
                 let body = match message.body.take() {
                     Some(Body::Stream(stream)) if streaming => Some(H3Body { stream_id, stream }),
                     _ => None,
@@ -2556,7 +2805,7 @@ impl H3Worker {
                 Ok(())
             }
             H3Command::Data(stream_id, data, reply) => {
-                let sending = self.session.streams.get(&stream_id).is_some_and(|state| state.streaming && !state.stopped);
+                let sending = self.session.streams.get(&stream_id).is_some_and(|state| state.sending == Sending::Streaming);
 
                 if sending {
                     self.write_data(transport, stream_id.0, &data, false)?;
@@ -2566,29 +2815,22 @@ impl H3Worker {
                 Ok(())
             }
             H3Command::Finish(stream_id, trailers, reply) => {
-                let sending = self.session.streams.get(&stream_id).is_some_and(|state| state.streaming && !state.stopped);
+                let sending = self.session.streams.get(&stream_id).is_some_and(|state| state.sending == Sending::Streaming);
 
                 if sending {
-                    match trailers {
-                        Some(trailers) => {
-                            let entry = self.outbound.entry(stream_id.0).or_default();
-                            let before = entry.0.len();
-                            self.session.write_block(stream_id, FrameType::Headers, &mut entry.0, |fields| {
+                    self.append(stream_id.0, |session, out| {
+                        if let Some(trailers) = &trailers {
+                            session.write_block(stream_id, FrameType::Headers, out, |fields| {
                                 fields.extend_from_slice(trailers.fields());
                                 Ok(())
                             })?;
-                            entry.1 = true;
-
-                            let framed = entry.0.len().saturating_sub(before) as u64;
-                            self.outbound_bytes = self.outbound_bytes.saturating_add(framed);
-                            self.flush_stream(transport, stream_id.0)?;
                         }
-                        None => self.write_data(transport, stream_id.0, &[], true)?,
-                    }
+                        Ok(true)
+                    })?;
+                    self.flush_stream(transport, stream_id.0)?;
 
                     if let Some(state) = self.session.streams.get_mut(&stream_id) {
-                        state.streaming = false;
-                        state.finished = true;
+                        state.sending = Sending::Finished;
                     }
                     self.session.retire(stream_id);
                 }
@@ -2689,7 +2931,7 @@ impl H3Worker {
     ///
     /// Does nothing for a stream that is not a tunnel, or whose tunnel has
     /// not been claimed yet: what arrives meanwhile waits in
-    /// [`StreamState::body`], bounded as a body is. At the end of the stream
+    /// `body`, bounded as a body is. At the end of the stream
     /// the tunnel is told so and the stream is forgotten.
     ///
     /// # Errors
@@ -2700,7 +2942,7 @@ impl H3Worker {
             return Ok(());
         };
 
-        let Some(state) = self.session.streams.get_mut(&StreamID(stream_id)).filter(|state| state.raw) else {
+        let Some(state) = self.session.streams.get_mut(&StreamID(stream_id)).filter(|state| matches!(state.receiving, Receiving::Tunnel)) else {
             return Ok(());
         };
 
@@ -2798,7 +3040,7 @@ impl H3Worker {
     /// # Errors
     ///
     /// Returns [`Error::Limit`] when the peer keeps opening streams past the
-    /// GOAWAY instead of winding down, having first closed the connection.
+    /// GOAWAY instead of winding down.
     pub fn reject(&mut self, transport: &mut impl QUICTransport, stream_id: u64) -> Result<(), Error> {
         if stream_id >= self.rejected_floor {
             self.rejected_floor = stream_id + QUICStreamID::STEP;
@@ -2808,7 +3050,7 @@ impl H3Worker {
 
         if self.rejected as usize > self.session.stream_ceiling() {
             let reason = format!("more than {} streams arrived after GOAWAY", self.session.stream_ceiling());
-            return Err(self.overloaded(transport, reason));
+            return Err(Error::Limit(reason));
         }
 
         let _ = transport.shutdown_write(stream_id, Code::REQUEST_REJECTED);
@@ -2956,12 +3198,6 @@ impl H3Worker {
         }
     }
 
-    /// Closes the connection with `Code::EXCESSIVE_LOAD` and builds the matching error.
-    pub fn overloaded(&mut self, transport: &mut impl QUICTransport, reason: impl Into<String>) -> Error {
-        let _ = transport.close(Code::EXCESSIVE_LOAD, b"");
-        Error::Limit(reason.into())
-    }
-
     /// Abandons one stream in both directions, leaving the connection running.
     ///
     /// The code comes from the error where it carries one, and falls back to
@@ -3024,14 +3260,13 @@ impl H3Worker {
     /// peer waiting on them would wait forever; but a peer that never reads
     /// them while making this end write to them — every section it sends is
     /// acknowledged here — would grow them without bound. So once one holds
-    /// more than [`H3Worker::outbound_limit`] unsent, the connection is
-    /// closed with `EXCESSIVE_LOAD`.
+    /// more than [`H3Worker::outbound_limit`] unsent, that is reported as
+    /// excessive load, which closes the connection.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Limit`] when the side channel's backlog passes
-    /// [`H3Worker::outbound_limit`], having closed the connection, and
-    /// otherwise as [`H3Worker::write`].
+    /// [`H3Worker::outbound_limit`], and otherwise as [`H3Worker::write`].
     pub fn drain_side_channel(&mut self, transport: &mut impl QUICTransport, side: Side) -> Result<(), Error> {
         let (pending, stream_id) = match side {
             Side::Encoder => (!self.session.encoder.encoder_stream().is_empty(), self.local_encoder),
@@ -3059,7 +3294,7 @@ impl H3Worker {
         let backlog = self.outbound.get(&stream_id).map_or(0, |(buffer, _)| buffer.len() as u64);
         if backlog > self.outbound_limit() {
             let reason = format!("the peer left more than {} octets unread on a QPACK stream", self.outbound_limit());
-            return Err(self.overloaded(transport, reason));
+            return Err(Error::Limit(reason));
         }
 
         Ok(())
@@ -3072,7 +3307,7 @@ impl QUICApplication for H3Worker {
     /// Called once the QUIC handshake completes — or, with early data, once
     /// it can be read — which is the first moment a stream can be opened, and
     /// the first moment the transport facts exist to be read, which is when
-    /// [`H3Session::security`] is stamped.
+    /// `security` is stamped.
     fn on_conn_established(&mut self, qconn: &mut QUICConnection, _handshake: &QUICHandshake) -> QUICOutcome<()> {
         self.established = true;
 
@@ -3081,20 +3316,7 @@ impl QUICApplication for H3Worker {
         // whole connection.
         *Lock::on(&self.session.security) = QUICNegotiated::of(qconn).security();
 
-        self.local_control = self.alloc_uni();
-        self.local_encoder = self.alloc_uni();
-        self.local_decoder = self.alloc_uni();
-
-        let opened = (|| {
-            self.open_uni(qconn, self.local_control, StreamKind::Control)?;
-            let settings = self.session.control_frame();
-            self.write(qconn, self.local_control, &settings, false)?;
-
-            self.open_uni(qconn, self.local_encoder, StreamKind::QPACKEncoder)?;
-            self.open_uni(qconn, self.local_decoder, StreamKind::QPACKDecoder)
-        })();
-
-        opened.map_err(|error| self.abort(qconn, error))
+        self.open_streams(qconn).map_err(|error| self.abort(qconn, error))
     }
 
     /// Always true: the worker has streams to run from the moment it exists.
@@ -3149,7 +3371,7 @@ impl QUICApplication for H3Worker {
                 let mut marked = std::mem::take(&mut self.marked);
                 self.session.signal.take(&mut marked);
                 for stream_id in marked.drain(..) {
-                    if let Some(feed) = self.session.streams.get(&stream_id).and_then(|state| state.feed.as_ref()) {
+                    if let Some(feed) = self.session.streams.get(&stream_id).and_then(|state| state.receiving.feed()) {
                         feed.take_consumed();
                     }
                 }
@@ -3227,8 +3449,8 @@ impl H3Worker {
     /// the peer has left the decoder unable to make progress.
     fn write_all(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()> {
         if let Some(error) = self.expired_block() {
-            let _ = QUICTransport::close(qconn, Code::QPACK_DECOMPRESSION_FAILED, b"");
-            return Err(self.fail(error));
+            let error = self.session.closing_with(Code::QPACK_DECOMPRESSION_FAILED, error);
+            return Err(self.abort(qconn, error));
         }
 
         // A command that frames octets is held until there is room for them,
@@ -3413,7 +3635,7 @@ impl H3Worker {
                         let reset = Error::stream(StreamID(stream_id), code, "the peer reset the stream");
                         self.session.fail_body(StreamID(stream_id), &reset);
 
-                        let premature = self.abandon_stream(stream_id).is_some_and(|state| !state.responded);
+                        let premature = self.abandon_stream(stream_id).is_some_and(|state| state.sending == Sending::Idle);
 
                         if premature {
                             self.premature_resets = self.premature_resets.saturating_add(1);
@@ -3423,8 +3645,7 @@ impl H3Worker {
                                     "more than {} streams were reset before a response was sent",
                                     self.session.limits.max_premature_resets
                                 );
-                                let error = self.overloaded(transport, reason);
-                                return Err(self.fail(error));
+                                return Err(self.abort(transport, Error::Limit(reason)));
                             }
                         }
 

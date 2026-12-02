@@ -16,9 +16,13 @@ import os
 import pathlib
 import sys
 
-from typing import Any, List, Optional, Union
+from typing import Any, List, Optional, Tuple, Union
 
 from ctypes import CFUNCTYPE, POINTER, Structure, c_bool, c_char_p, c_double, c_float, c_int32, c_int64, c_size_t, c_ssize_t, c_uint8, c_uint16, c_uint32, c_uint64, c_void_p
+
+# Any, in every ``_fields_`` below: a field's type is a ctypes type — a
+# simple type, a pointer type, an array type or a ``Structure`` subclass —
+# and ctypes exposes no public base class that names them all as one type.
 
 class Slice(Structure):
     """A borrowed view of octets: ``soyokaze_slice_t``.
@@ -27,7 +31,7 @@ class Slice(Structure):
     found nothing is told apart from one that found an empty value.
     """
 
-    _fields_ = [("data", POINTER(c_uint8)), ("len", c_size_t)]
+    _fields_: List[Tuple[str, Any]] = [("data", POINTER(c_uint8)), ("len", c_size_t)]
 
     keepalive: "Optional[ctypes.Array[c_uint8]]"
     """The copy the slice points into, kept alive as long as the slice is."""
@@ -63,7 +67,7 @@ class Slice(Structure):
 class Buffer(Structure):
     """Octets owned by the caller: ``soyokaze_buffer_t``."""
 
-    _fields_ = [("data", POINTER(c_uint8)), ("len", c_size_t), ("capacity", c_size_t)]
+    _fields_: List[Tuple[str, Any]] = [("data", POINTER(c_uint8)), ("len", c_size_t), ("capacity", c_size_t)]
 
     def take(self) -> bytes:
         """The octets held here, releasing the buffer as they are read."""
@@ -83,12 +87,12 @@ class Buffer(Structure):
 class Port(Structure):
     """A port to dial or bind: ``soyokaze_port_t``."""
 
-    _fields_ = [("kind", c_int32), ("number", c_uint16), ("path", c_char_p), ("path_len", c_size_t)]
+    _fields_: List[Tuple[str, Any]] = [("kind", c_int32), ("number", c_uint16), ("path", c_char_p), ("path_len", c_size_t)]
 
 class Limits(Structure):
     """What one connection may spend on the peer's behalf: ``soyokaze_limits_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("max_message_size", c_uint64),
         ("max_message_body_size", c_uint64),
         ("max_decompressed_body_size", c_uint64),
@@ -134,17 +138,17 @@ class Limits(Structure):
 class ClientLimits(Structure):
     """The limits a client adds on top: ``soyokaze_client_limits_t``."""
 
-    _fields_ = [("message", Limits), ("connection_timeout", c_double)]
+    _fields_: List[Tuple[str, Any]] = [("message", Limits), ("connection_timeout", c_double)]
 
 class Rate(Structure):
     """One sliding-window rate limit: ``soyokaze_rate_t``."""
 
-    _fields_ = [("period", c_double), ("count", c_uint32)]
+    _fields_: List[Tuple[str, Any]] = [("period", c_double), ("count", c_uint32)]
 
 class ServerLimits(Structure):
     """The limits a server adds on top: ``soyokaze_server_limits_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("message", Limits),
         ("backlog", c_uint32),
         ("max_connections", c_uint32),
@@ -158,7 +162,7 @@ class ServerLimits(Structure):
 class TLSConfig(Structure):
     """The TLS details a context is built with: ``soyokaze_tls_config_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("ciphers", Slice),
         ("groups", Slice),
         ("signature_algorithms", Slice),
@@ -172,12 +176,12 @@ class TLSConfig(Structure):
 class ECHEntry(Structure):
     """One host's ECH configuration list: ``soyokaze_ech_entry_t``."""
 
-    _fields_ = [("host", Slice), ("config_list", Slice)]
+    _fields_: List[Tuple[str, Any]] = [("host", Slice), ("config_list", Slice)]
 
 class ClientConfig(Structure):
     """How a client is configured: ``soyokaze_client_config_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("versions", POINTER(c_int32)),
         ("version_count", c_size_t),
         ("limits", POINTER(ClientLimits)),
@@ -202,7 +206,7 @@ class ClientConfig(Structure):
 class StoredCookie(Structure):
     """A cookie as a jar holds it: ``soyokaze_stored_cookie_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("name", Slice),
         ("value", Slice),
         ("domain", Slice),
@@ -215,7 +219,7 @@ class StoredCookie(Structure):
 class Security(Structure):
     """What a connection turned out to be underneath: ``soyokaze_security_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("secure", c_bool),
         ("early_data", c_bool),
         ("tls", c_bool),
@@ -229,7 +233,7 @@ class Security(Structure):
 class WebSocketFrameHead(Structure):
     """The head of a frame: ``soyokaze_websocket_frame_head_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("fin", c_bool),
         ("opcode", c_uint8),
         ("masked", c_bool),
@@ -241,7 +245,7 @@ class WebSocketFrameHead(Structure):
 class WebSocketLimits(Structure):
     """What one WebSocket connection may spend: ``soyokaze_websocket_limits_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("max_message_size", c_uint64),
         ("websocket_max_fragments", c_uint32),
         ("websocket_linger_timeout", c_double),
@@ -254,12 +258,12 @@ class WebSocketLimits(Structure):
 class HSTSPolicy(Structure):
     """One Strict-Transport-Security policy: ``soyokaze_hsts_policy_t``."""
 
-    _fields_ = [("max_age", c_int64), ("include_subdomains", c_bool), ("preload", c_bool)]
+    _fields_: List[Tuple[str, Any]] = [("max_age", c_int64), ("include_subdomains", c_bool), ("preload", c_bool)]
 
 class ServerConfig(Structure):
     """How a server is configured: ``soyokaze_server_config_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("versions", POINTER(c_int32)),
         ("version_count", c_size_t),
         ("limits", POINTER(ServerLimits)),
@@ -282,22 +286,17 @@ class ServerConfig(Structure):
 class Field(Structure):
     """One field going into an encoder: ``soyokaze_field_t``."""
 
-    _fields_ = [("name", Slice), ("value", Slice)]
+    _fields_: List[Tuple[str, Any]] = [("name", Slice), ("value", Slice)]
 
 class HuffmanSymbol(Structure):
     """One Huffman code word: ``soyokaze_huffman_symbol_t``."""
 
-    _fields_ = [("code", c_uint32), ("length", c_uint8)]
-
-class HuffmanTransition(Structure):
-    """One step of the Huffman decoding automaton: ``soyokaze_huffman_transition_t``."""
-
-    _fields_ = [("next", c_uint16), ("symbol", c_uint8), ("flags", c_uint8)]
+    _fields_: List[Tuple[str, Any]] = [("code", c_uint32), ("length", c_uint8)]
 
 class H1Limits(Structure):
     """What one HTTP/1.x connection may spend: ``soyokaze_h1_limits_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("max_message_size", c_uint64),
         ("max_message_body_size", c_uint64),
         ("max_decompressed_body_size", c_uint64),
@@ -319,7 +318,7 @@ class H1Limits(Structure):
 class H2Limits(Structure):
     """What one HTTP/2 connection may spend: ``soyokaze_h2_limits_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("max_message_size", c_uint64),
         ("max_message_body_size", c_uint64),
         ("max_decompressed_body_size", c_uint64),
@@ -345,7 +344,7 @@ class H2Limits(Structure):
 class H3Limits(Structure):
     """What one HTTP/3 connection may spend: ``soyokaze_h3_limits_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("max_message_size", c_uint64),
         ("max_message_body_size", c_uint64),
         ("max_decompressed_body_size", c_uint64),
@@ -373,17 +372,17 @@ class H3Limits(Structure):
 class H2FrameHeader(Structure):
     """The head of an HTTP/2 frame: ``soyokaze_h2_frame_header_t``."""
 
-    _fields_ = [("length", c_uint32), ("kind", c_int32), ("flags", c_uint8), ("stream_id", c_uint64)]
+    _fields_: List[Tuple[str, Any]] = [("length", c_uint32), ("kind", c_int32), ("flags", c_uint8), ("stream_id", c_uint64)]
 
 class H2Parameter(Structure):
     """One HTTP/2 settings parameter: ``soyokaze_h2_parameter_t``."""
 
-    _fields_ = [("id", c_uint16), ("value", c_uint32)]
+    _fields_: List[Tuple[str, Any]] = [("id", c_uint16), ("value", c_uint32)]
 
 class H2Settings(Structure):
     """The HTTP/2 connection parameters: ``soyokaze_h2_settings_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("header_table_size", c_uint32),
         ("enable_push", c_bool),
         ("max_concurrent_streams", c_int64),
@@ -396,26 +395,28 @@ class H2Settings(Structure):
 class H3Parameter(Structure):
     """One HTTP/3 settings parameter: ``soyokaze_h3_parameter_t``."""
 
-    _fields_ = [("id", c_uint64), ("value", c_uint64)]
+    _fields_: List[Tuple[str, Any]] = [("id", c_uint64), ("value", c_uint64)]
 
 class H3Settings(Structure):
     """The HTTP/3 connection parameters: ``soyokaze_h3_settings_t``."""
 
-    _fields_ = [
+    _fields_: List[Tuple[str, Any]] = [
         ("qpack_max_table_capacity", c_uint64),
         ("qpack_blocked_streams", c_uint64),
         ("max_field_section_size", c_int64),
         ("enable_connect_protocol", c_bool),
     ]
 
-ON_REQUEST = CFUNCTYPE(c_void_p, c_void_p, c_void_p)
-ACCEPT_WEBSOCKET = CFUNCTYPE(c_bool, c_void_p, c_void_p)
-ON_WEBSOCKET = CFUNCTYPE(None, c_void_p, c_void_p, c_void_p)
+# Any: CFUNCTYPE builds a function-pointer type at run time, which ctypes
+# does not expose as a type to annotate with.
+ON_REQUEST: Any = CFUNCTYPE(c_void_p, c_void_p, c_void_p)
+ACCEPT_WEBSOCKET: Any = CFUNCTYPE(c_bool, c_void_p, c_void_p)
+ON_WEBSOCKET: Any = CFUNCTYPE(None, c_void_p, c_void_p, c_void_p)
 
 class HandlerCallbacks(Structure):
     """A server's handler as C sees it: ``soyokaze_handler_t``."""
 
-    _fields_ = [("context", c_void_p), ("on_request", ON_REQUEST), ("accept_websocket", ACCEPT_WEBSOCKET), ("on_websocket", ON_WEBSOCKET), ("websocket_any_origin", c_bool)]
+    _fields_: List[Tuple[str, Any]] = [("context", c_void_p), ("on_request", ON_REQUEST), ("accept_websocket", ACCEPT_WEBSOCKET), ("on_websocket", ON_WEBSOCKET), ("websocket_any_origin", c_bool)]
 
 class Library:
     """The shared library the bindings call through, and how it is reached."""
@@ -497,7 +498,7 @@ class Library:
         """The crate's version, as ``MAJOR.MINOR.PATCH``."""
         return library.soyokaze_version().text()
 
-library = Library.load()
+library: ctypes.CDLL = Library.load()
 
 
 # ------------------------------------------------------------------- common
@@ -1104,11 +1105,7 @@ Library.declare("soyokaze_text_inline", c_size_t)
 Library.declare("soyokaze_text_new", c_void_p)
 Library.declare("soyokaze_text_from_utf8", c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_text_from_utf8_lossy", c_void_p, c_char_p, c_size_t)
-Library.declare("soyokaze_text_from_ascii", c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_text_from_ascii_lowercase", c_void_p, c_char_p, c_size_t)
-Library.declare("soyokaze_text_copy_inline", c_bool, c_char_p, c_size_t, POINTER(c_uint8))
-Library.declare("soyokaze_text_from_verified_ascii", c_void_p, c_char_p, c_size_t)
-Library.declare("soyokaze_text_from_verified_ascii_lowercase", c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_text_free", None, c_void_p)
 Library.declare("soyokaze_text_bytes", Slice, c_void_p)
 Library.declare("soyokaze_text_len", c_size_t, c_void_p)
@@ -1167,20 +1164,9 @@ Library.declare("soyokaze_huffman_error_message", Slice, c_int32)
 Library.declare("soyokaze_huffman_eos", c_uint16)
 Library.declare("soyokaze_huffman_table_len", c_size_t)
 Library.declare("soyokaze_huffman_symbol", HuffmanSymbol, c_size_t)
-Library.declare("soyokaze_huffman_length", c_uint8, c_size_t)
-Library.declare("soyokaze_huffman_nibble", c_size_t)
-Library.declare("soyokaze_huffman_emit", c_uint8)
-Library.declare("soyokaze_huffman_fail", c_uint8)
-Library.declare("soyokaze_huffman_ended", c_uint8)
-Library.declare("soyokaze_huffman_states", c_size_t)
-Library.declare("soyokaze_huffman_nodes", c_size_t)
-Library.declare("soyokaze_huffman_transition", HuffmanTransition, c_size_t, c_uint8)
-Library.declare("soyokaze_huffman_accepting", c_bool, c_size_t)
-Library.declare("soyokaze_huffman_step", c_int32, c_size_t, c_bool, POINTER(c_uint32))
 Library.declare("soyokaze_huffman_encoded_len", c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_huffman_encode", Buffer, c_char_p, c_size_t)
 Library.declare("soyokaze_huffman_decode", c_bool, c_char_p, c_size_t, POINTER(Buffer), POINTER(c_int32))
-Library.declare("soyokaze_huffman_decode_ascii", c_bool, c_char_p, c_size_t, POINTER(Buffer), POINTER(c_bool), POINTER(c_int32))
 
 Library.declare("soyokaze_fields_error_message", Slice, c_int32)
 Library.declare("soyokaze_field_overhead", c_size_t)

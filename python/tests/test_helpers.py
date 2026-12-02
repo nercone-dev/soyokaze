@@ -5,6 +5,7 @@ import pytest
 import soyokaze
 from soyokaze import hsts
 from soyokaze.codecs import base64, hpack, huffman, qpack
+from soyokaze.codecs.fields import HeaderField
 from soyokaze.helpers import sha1
 
 def test_base64_round_trips_and_matches_rfc_4648():
@@ -32,7 +33,7 @@ def test_hpack_round_trips_a_section_through_its_dynamic_tables():
     encoder = hpack.Encoder()
     decoder = hpack.Decoder()
 
-    fields = [(":method", "GET"), (":path", "/"), ("x-custom", "value")]
+    fields = [HeaderField(":method", "GET"), HeaderField(":path", "/"), HeaderField("x-custom", "value")]
 
     for _ in range(2):
         block = encoder.encode(fields)
@@ -47,7 +48,7 @@ def test_qpack_round_trips_without_a_dynamic_table():
     encoder = qpack.Encoder()
     decoder = qpack.Decoder()
 
-    fields = [(":method", "GET"), ("x-custom", "value")]
+    fields = [HeaderField(":method", "GET"), HeaderField("x-custom", "value")]
     block, instructions = encoder.encode(0, fields)
     assert instructions == b"", "with no capacity, nothing rides the encoder stream"
 
@@ -64,7 +65,7 @@ def test_qpack_round_trips_through_the_dynamic_table():
     assert setup != b"", "announcing capacity rides the encoder stream"
     assert decoder.on_encoder_instructions(setup) == b""
 
-    fields = [("x-custom", "value"), ("x-other", "thing")]
+    fields = [HeaderField("x-custom", "value"), HeaderField("x-other", "thing")]
 
     block, instructions = encoder.encode(0, fields)
     assert instructions != b"", "fresh fields are inserted into the dynamic table"
@@ -92,11 +93,11 @@ def test_hsts_policy_parses_and_builds():
 
     assert hsts.HSTSPolicy(60, preload=True).build() == "max-age=60; preload"
 
-    with pytest.raises(soyokaze.ProtocolError):
-        hsts.HSTSPolicy.parse("includeSubDomains"), "max-age is mandatory"
-
-    with pytest.raises(soyokaze.ProtocolError):
-        hsts.HSTSPolicy.parse("max-age=1; max-age=2"), "a repeated directive cannot be trusted"
+    # RFC 6797 §6.1: a field that cannot be trusted is not acted on at all,
+    # which the crate's ``HSTSPolicy::parse`` says by returning ``None``.
+    assert hsts.HSTSPolicy.parse("includeSubDomains") is None, "max-age is mandatory (§6.1.1)"
+    assert hsts.HSTSPolicy.parse("max-age=1; max-age=2") is None, "a repeated directive cannot be trusted (§6.1)"
+    assert hsts.HSTSPolicy.parse("max-age=abc") is None, "max-age is delta-seconds (§6.1.1)"
 
 def test_hsts_store_remembers_and_withdraws():
     store = hsts.HSTSStore()

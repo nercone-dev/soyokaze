@@ -6,6 +6,8 @@
 //! conversions either way, the encoded length, the four-symbol group, and the
 //! whole-string encode and decode.
 
+use std::mem::MaybeUninit;
+
 use crate::ffi::{Buffer, Slice};
 
 /// Why a base64 string would not decode.
@@ -58,17 +60,13 @@ impl DecodeError {
     /// Writes an error and the value it carries through out parameters.
     ///
     /// Either out parameter may be null, which drops that half.
-    ///
-    /// # Safety
-    ///
-    /// `out` and `detail` must either be null or be writable.
-    pub unsafe fn report(out: *mut DecodeError, detail: *mut u64, error: Self, value: u64) {
-        if !out.is_null() {
-            unsafe { *out = error };
+    pub fn report(out: Option<&mut MaybeUninit<DecodeError>>, detail: Option<&mut MaybeUninit<u64>>, error: Self, value: u64) {
+        if let Some(out) = out {
+            out.write(error);
         }
 
-        if !detail.is_null() {
-            unsafe { *detail = value };
+        if let Some(detail) = detail {
+            detail.write(value);
         }
     }
 
@@ -145,6 +143,8 @@ pub extern "C" fn soyokaze_base64_value(symbol: u8) -> i32 {
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_base64_encoded_len(data: *const u8, data_len: usize) -> usize {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     crate::codecs::base64::encoded_len(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default())
 }
 
@@ -159,24 +159,26 @@ pub unsafe extern "C" fn soyokaze_base64_encoded_len(data: *const u8, data_len: 
 /// `group` must either be null or point to `group_len` readable octets, and
 /// `out`, `error` and `detail` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_base64_sextets(group: *const u8, group_len: usize, out: *mut u32, error: *mut DecodeError, detail: *mut u64) -> bool {
+pub unsafe extern "C" fn soyokaze_base64_sextets(group: *const u8, group_len: usize, out: Option<&mut MaybeUninit<u32>>, error: Option<&mut MaybeUninit<DecodeError>>, detail: Option<&mut MaybeUninit<u64>>) -> bool {
+    // SAFETY: the caller promises `group` is null or points to `group_len`
+    // readable octets, which outlive this call.
     let Some(group) = (unsafe { Slice::borrow(group, group_len) }) else {
-        unsafe { DecodeError::report(error, detail, DecodeError::Invalid, 0) };
+        DecodeError::report(error, detail, DecodeError::Invalid, 0);
         return false;
     };
 
     match crate::codecs::base64::sextets(group) {
         Ok(bits) => {
-            if !out.is_null() {
-                unsafe { *out = bits };
+            if let Some(out) = out {
+                out.write(bits);
             }
 
-            unsafe { DecodeError::report(error, detail, DecodeError::Ok, 0) };
+            DecodeError::report(error, detail, DecodeError::Ok, 0);
             true
         }
         Err(failure) => {
             let (failure, value) = DecodeError::of(&failure);
-            unsafe { DecodeError::report(error, detail, failure, value) };
+            DecodeError::report(error, detail, failure, value);
             false
         }
     }
@@ -191,6 +193,8 @@ pub unsafe extern "C" fn soyokaze_base64_sextets(group: *const u8, group_len: us
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_base64_encode(data: *const u8, data_len: usize) -> Buffer {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     match unsafe { Slice::borrow(data, data_len) } {
         Some(data) => Buffer::new(crate::codecs::base64::encode(data).into_bytes()),
         None => Buffer::EMPTY,
@@ -208,24 +212,26 @@ pub unsafe extern "C" fn soyokaze_base64_encode(data: *const u8, data_len: usize
 /// `text` must either be null or point to `text_len` readable octets, and
 /// `out`, `error` and `detail` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_base64_decode(text: *const u8, text_len: usize, out: *mut Buffer, error: *mut DecodeError, detail: *mut u64) -> bool {
+pub unsafe extern "C" fn soyokaze_base64_decode(text: *const u8, text_len: usize, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<DecodeError>>, detail: Option<&mut MaybeUninit<u64>>) -> bool {
+    // SAFETY: the caller promises `text` is null or points to `text_len`
+    // readable octets, which outlive this call.
     let Some(text) = (unsafe { Slice::borrow_text(text, text_len) }) else {
-        unsafe { DecodeError::report(error, detail, DecodeError::Invalid, 0) };
+        DecodeError::report(error, detail, DecodeError::Invalid, 0);
         return false;
     };
 
     match crate::codecs::base64::decode(text) {
         Ok(octets) => {
-            if !out.is_null() {
-                unsafe { *out = Buffer::new(octets) };
+            if let Some(out) = out {
+                out.write(Buffer::new(octets));
             }
 
-            unsafe { DecodeError::report(error, detail, DecodeError::Ok, 0) };
+            DecodeError::report(error, detail, DecodeError::Ok, 0);
             true
         }
         Err(failure) => {
             let (failure, value) = DecodeError::of(&failure);
-            unsafe { DecodeError::report(error, detail, failure, value) };
+            DecodeError::report(error, detail, failure, value);
             false
         }
     }

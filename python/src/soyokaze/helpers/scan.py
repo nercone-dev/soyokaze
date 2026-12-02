@@ -7,70 +7,76 @@ is scanning for.
 
 import ctypes
 
+from typing import Optional, Union
+
 from .. import ffi
 from ..ffi import library
 
-LANES = library.soyokaze_scan_lanes()
+LANES: int = library.soyokaze_scan_lanes()
 """How many octets one word holds."""
 
-LOW = library.soyokaze_scan_low()
+LOW: int = library.soyokaze_scan_low()
 """The word with the low bit of every octet set."""
 
-HIGH = library.soyokaze_scan_high()
+HIGH: int = library.soyokaze_scan_high()
 """The word with the high bit of every octet set."""
 
-VALUE_CONTROL = library.soyokaze_scan_value_control()
+VALUE_CONTROL: int = library.soyokaze_scan_value_control()
 """:func:`classify_field_value`: an octet below space, or delete."""
 
-VALUE_OBS_TEXT = library.soyokaze_scan_value_obs_text()
+VALUE_OBS_TEXT: int = library.soyokaze_scan_value_obs_text()
 """:func:`classify_field_value`: an octet at or above ``0x80``."""
 
-def holds_zero(word):
+def holds_zero(word: int) -> int:
     """A word marking which octets of ``word`` are zero."""
-    return library.soyokaze_scan_holds_zero(word)
+    return int(library.soyokaze_scan_holds_zero(word))
 
-def holds_less(word, bound):
+def holds_less(word: int, bound: int) -> int:
     """A word marking which octets of ``word`` are below ``bound``."""
-    return library.soyokaze_scan_holds_less(word, bound)
+    return int(library.soyokaze_scan_holds_less(word, bound))
 
-def marks_zero(word):
+def marks_zero(word: int) -> int:
     """A word marking which octets of ``word`` are exactly zero."""
-    return library.soyokaze_scan_marks_zero(word)
+    return int(library.soyokaze_scan_marks_zero(word))
 
-def word_at(haystack, offset):
+def word_at(haystack: Union[str, bytes], offset: int) -> int:
     """The word at ``offset``, read in native order."""
-    haystack = ffi.Library.encoded(haystack)
-    return library.soyokaze_scan_word_at(haystack, len(haystack), offset)
+    encoded = ffi.Library.encoded(haystack)
+    return int(library.soyokaze_scan_word_at(encoded, len(encoded), offset))
 
-def find(haystack, needle):
+def find(haystack: Union[str, bytes], needle: int) -> Optional[int]:
     """Where ``needle`` first appears, or ``None`` when it does not."""
-    haystack = ffi.Library.encoded(haystack)
-    found = library.soyokaze_scan_find(haystack, len(haystack), needle)
+    encoded = ffi.Library.encoded(haystack)
+    found: int = library.soyokaze_scan_find(encoded, len(encoded), needle)
     return None if found < 0 else found
 
-def copy(source):
-    """A copy of ``source``, made the way the crate copies a run of octets."""
-    source = ffi.Library.encoded(source)
-    destination = (ctypes.c_uint8 * len(source))()
-    library.soyokaze_scan_copy(destination, len(source), source, len(source))
+def copy(source: Union[str, bytes]) -> bytes:
+    """A copy of ``source``, made the way the crate copies a run of octets.
+
+    The crate's ``copy(destination, source)`` writes into a slice the caller
+    owns; Python has no such slice to hand over, so the copy is returned.
+    """
+    encoded = ffi.Library.encoded(source)
+    destination = (ctypes.c_uint8 * len(encoded))()
+    library.soyokaze_scan_copy(destination, len(encoded), encoded, len(encoded))
     return bytes(destination)
 
-def same(left, right):
+def same(left: Union[str, bytes], right: Union[str, bytes]) -> bool:
     """Whether the two runs hold the same octets."""
-    left, right = ffi.Library.encoded(left), ffi.Library.encoded(right)
-    return library.soyokaze_scan_same(left, len(left), right, len(right))
+    encoded_left, encoded_right = ffi.Library.encoded(left), ffi.Library.encoded(right)
+    return bool(library.soyokaze_scan_same(encoded_left, len(encoded_left), encoded_right, len(encoded_right)))
 
-def classify_field_value(text):
+def classify_field_value(text: Union[str, bytes]) -> int:
     """The or of :data:`VALUE_CONTROL` and :data:`VALUE_OBS_TEXT` over every octet."""
-    text = ffi.Library.encoded(text)
-    return library.soyokaze_scan_classify_field_value(text, len(text))
+    encoded = ffi.Library.encoded(text)
+    return int(library.soyokaze_scan_classify_field_value(encoded, len(encoded)))
 
-def is_field_value(text):
+def is_field_value(text: Union[str, bytes]) -> bool:
     """Whether every octet may appear in a field value."""
-    text = ffi.Library.encoded(text)
-    return library.soyokaze_scan_is_field_value(text, len(text))
+    encoded = ffi.Library.encoded(text)
+    return bool(library.soyokaze_scan_is_field_value(encoded, len(encoded)))
 
-def all_in_class(text, table, mask):
+def all_in_class(text: Union[str, bytes], table: Union[str, bytes], mask: int) -> bool:
     """Whether every octet has ``mask`` set in a 256-entry classification table."""
-    text, table = ffi.Library.encoded(text), ffi.Library.encoded(table)
-    return library.soyokaze_scan_all_in_class(text, len(text), table, mask)
+    encoded_text, encoded_table = ffi.Library.encoded(text), ffi.Library.encoded(table)
+    return bool(library.soyokaze_scan_all_in_class(encoded_text, len(encoded_text), encoded_table, mask))

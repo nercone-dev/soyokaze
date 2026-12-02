@@ -155,7 +155,7 @@ class Cluster:
         return self
 
     async def __aexit__(self, kind: Optional[Type[BaseException]], value: Optional[BaseException], traceback: Optional[TracebackType]) -> bool:
-        await self.close()
+        await self.close(None)
         return False
 
     @classmethod
@@ -187,8 +187,13 @@ class Cluster:
         """How many worker threads are running."""
         return library.soyokaze_cluster_workers(self.handle)
 
-    async def close(self, timeout: Optional[float] = None) -> None:
+    async def close(self, timeout: Optional[float]) -> None:
         """Stops every worker and waits for the threads to finish.
+
+        ``timeout`` is passed to each worker's :meth:`ServerHandle.close
+        <soyokaze.api.server.ServerHandle.close>`, bounding how long it waits
+        for its connections; ``None`` waits as long as it takes. Leaving an
+        ``async with`` block closes with ``None``.
 
         The wait is made on a worker thread, so the event loop keeps running
         and a coroutine handler still in flight can finish.

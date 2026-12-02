@@ -5,6 +5,8 @@
 //! each keeps a dynamic table — so one handle serves one connection's
 //! lifetime, blocks fed in the order they travel.
 
+use std::mem::MaybeUninit;
+
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::codecs::fields::{Field, Fields};
 use crate::ffi::{Buffer, Slice};
@@ -77,7 +79,10 @@ pub extern "C" fn soyokaze_hpack_static_index() -> *const crate::ffi::codecs::fi
 /// `name` and `value` must point to their stated number of readable octets,
 /// and `out` and `exact` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_static_find(name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: *mut usize, exact: *mut bool) -> bool {
+pub unsafe extern "C" fn soyokaze_hpack_static_find(name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<usize>>, exact: Option<&mut MaybeUninit<bool>>) -> bool {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets; `value` is null or points to `value_len` readable
+    // octets; all of which outlive this call.
     let (Some(name), Some(value)) = (unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
@@ -86,79 +91,54 @@ pub unsafe extern "C" fn soyokaze_hpack_static_find(name: *const u8, name_len: u
         return false;
     };
 
-    if !out.is_null() {
-        unsafe { *out = index };
+    if let Some(out) = out {
+        out.write(index);
     }
 
-    if !exact.is_null() {
-        unsafe { *exact = matched };
+    if let Some(exact) = exact {
+        exact.write(matched);
     }
 
     true
 }
 
 /// How many octets the entries in a dynamic table add up to.
-///
-/// # Safety
-///
-/// `table` must either be null or be a table one of the accessors here handed
-/// back, borrowed from a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_table_size(table: *const DynamicTable) -> usize {
-    unsafe { table.as_ref() }.map_or(0, |table| table.size())
+pub extern "C" fn soyokaze_hpack_table_size(table: Option<&DynamicTable>) -> usize {
+    table.map_or(0, |table| table.size())
 }
 
 /// What the dynamic table is currently sized to.
-///
-/// # Safety
-///
-/// As [`soyokaze_hpack_table_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_table_capacity(table: *const DynamicTable) -> usize {
-    unsafe { table.as_ref() }.map_or(0, |table| table.capacity())
+pub extern "C" fn soyokaze_hpack_table_capacity(table: Option<&DynamicTable>) -> usize {
+    table.map_or(0, |table| table.capacity())
 }
 
 /// How many entries the dynamic table holds.
-///
-/// # Safety
-///
-/// As [`soyokaze_hpack_table_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_table_len(table: *const DynamicTable) -> usize {
-    unsafe { table.as_ref() }.map_or(0, |table| table.len())
+pub extern "C" fn soyokaze_hpack_table_len(table: Option<&DynamicTable>) -> usize {
+    table.map_or(0, |table| table.len())
 }
 
 /// Whether the dynamic table holds nothing.
-///
-/// # Safety
-///
-/// As [`soyokaze_hpack_table_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_table_is_empty(table: *const DynamicTable) -> bool {
-    unsafe { table.as_ref() }.is_none_or(|table| table.is_empty())
+pub extern "C" fn soyokaze_hpack_table_is_empty(table: Option<&DynamicTable>) -> bool {
+    table.is_none_or(|table| table.is_empty())
 }
 
 /// The name of the dynamic table entry at `index`, borrowed from the table.
 ///
 /// `index` counts from the most recent insertion, as the wire numbers it once
 /// the static table is passed.
-///
-/// # Safety
-///
-/// As [`soyokaze_hpack_table_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_table_name(table: *const DynamicTable, index: usize) -> Slice {
-    Slice::maybe(unsafe { table.as_ref() }.and_then(|table| table.get(index)).map(|field| field.name.as_str()))
+pub extern "C" fn soyokaze_hpack_table_name(table: Option<&DynamicTable>, index: usize) -> Slice {
+    Slice::maybe(table.and_then(|table| table.get(index)).map(|field| field.name.as_str()))
 }
 
 /// The value of the dynamic table entry at `index`, borrowed from the table.
-///
-/// # Safety
-///
-/// As [`soyokaze_hpack_table_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_table_value(table: *const DynamicTable, index: usize) -> Slice {
-    Slice::maybe(unsafe { table.as_ref() }.and_then(|table| table.get(index)).map(|field| field.value.as_str()))
+pub extern "C" fn soyokaze_hpack_table_value(table: Option<&DynamicTable>, index: usize) -> Slice {
+    Slice::maybe(table.and_then(|table| table.get(index)).map(|field| field.value.as_str()))
 }
 
 /// Looks a field up in a dynamic table.
@@ -167,11 +147,13 @@ pub unsafe extern "C" fn soyokaze_hpack_table_value(table: *const DynamicTable, 
 ///
 /// # Safety
 ///
-/// As [`soyokaze_hpack_table_size`], and `name` and `value` must point to
-/// their stated number of readable octets.
+/// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_table_find(table: *const DynamicTable, name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: *mut usize, exact: *mut bool) -> bool {
-    let (Some(table), Some(name), Some(value)) = (unsafe { table.as_ref() }, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
+pub unsafe extern "C" fn soyokaze_hpack_table_find(table: Option<&DynamicTable>, name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<usize>>, exact: Option<&mut MaybeUninit<bool>>) -> bool {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets; `value` is null or points to `value_len` readable
+    // octets; all of which outlive this call.
+    let (Some(table), Some(name), Some(value)) = (table, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
 
@@ -179,12 +161,12 @@ pub unsafe extern "C" fn soyokaze_hpack_table_find(table: *const DynamicTable, n
         return false;
     };
 
-    if !out.is_null() {
-        unsafe { *out = index };
+    if let Some(out) = out {
+        out.write(index);
     }
 
-    if !exact.is_null() {
-        unsafe { *exact = matched };
+    if let Some(exact) = exact {
+        exact.write(matched);
     }
 
     true
@@ -204,21 +186,17 @@ pub extern "C" fn soyokaze_hpack_encoder_new() -> *mut Encoder {
 /// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_hpack_encoder_free(encoder: *mut Encoder) {
-    if !encoder.is_null() {
-        drop(unsafe { Box::from_raw(encoder) });
-    }
+    // SAFETY: the caller promises `encoder` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
+    unsafe { crate::ffi::Owned::free(encoder) }
 }
 
 /// Records the peer's `SETTINGS_HEADER_TABLE_SIZE`.
 ///
 /// The encoder may never size its table above this.
-///
-/// # Safety
-///
-/// `encoder` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encoder_set_max_capacity(encoder: *mut Encoder, max_capacity: usize) -> bool {
-    let Some(encoder) = (unsafe { encoder.as_mut() }) else {
+pub extern "C" fn soyokaze_hpack_encoder_set_max_capacity(encoder: Option<&mut Encoder>, max_capacity: usize) -> bool {
+    let Some(encoder) = encoder else {
         return false;
     };
 
@@ -227,13 +205,9 @@ pub unsafe extern "C" fn soyokaze_hpack_encoder_set_max_capacity(encoder: *mut E
 }
 
 /// Bounds the capacity the encoder keeps, whatever the peer permits.
-///
-/// # Safety
-///
-/// As [`soyokaze_hpack_encoder_set_max_capacity`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encoder_set_capacity_limit(encoder: *mut Encoder, capacity_limit: usize) -> bool {
-    let Some(encoder) = (unsafe { encoder.as_mut() }) else {
+pub extern "C" fn soyokaze_hpack_encoder_set_capacity_limit(encoder: Option<&mut Encoder>, capacity_limit: usize) -> bool {
+    let Some(encoder) = encoder else {
         return false;
     };
 
@@ -253,8 +227,11 @@ pub unsafe extern "C" fn soyokaze_hpack_encoder_set_capacity_limit(encoder: *mut
 /// point to `field_count` readable [`Field`] values whose own pointers are
 /// valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encode(encoder: *mut Encoder, fields: *const Field, field_count: usize) -> Buffer {
-    let (Some(encoder), Some(fields)) = (unsafe { encoder.as_mut() }, unsafe { Field::parse_all(fields, field_count) }) else {
+pub unsafe extern "C" fn soyokaze_hpack_encode(encoder: Option<&mut Encoder>, fields: *const Field, field_count: usize) -> Buffer {
+    // SAFETY: the caller promises `fields` is null or points to `field_count`
+    // readable fields whose slices are null or point to their stated number of
+    // readable octets.
+    let (Some(encoder), Some(fields)) = (encoder, unsafe { Field::parse_all(fields, field_count) }) else {
         return Buffer::EMPTY;
     };
 
@@ -268,14 +245,9 @@ pub unsafe extern "C" fn soyokaze_hpack_encode(encoder: *mut Encoder, fields: *c
 /// that arrived never-indexed goes out never-indexed (RFC 7541 §6.2.3). The
 /// handle is only read. An empty buffer with a null pointer means an argument
 /// was unusable.
-///
-/// # Safety
-///
-/// `encoder` must be a handle that has not been freed, and `fields` must
-/// either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encode_fields(encoder: *mut Encoder, fields: *const Fields) -> Buffer {
-    let (Some(encoder), Some(fields)) = (unsafe { encoder.as_mut() }, unsafe { fields.as_ref() }) else {
+pub extern "C" fn soyokaze_hpack_encode_fields(encoder: Option<&mut Encoder>, fields: Option<&Fields>) -> Buffer {
+    let (Some(encoder), Some(fields)) = (encoder, fields) else {
         return Buffer::EMPTY;
     };
 
@@ -283,34 +255,22 @@ pub unsafe extern "C" fn soyokaze_hpack_encode_fields(encoder: *mut Encoder, fie
 }
 
 /// What the encoder bounds its own table to, whatever the peer permits.
-///
-/// # Safety
-///
-/// `encoder` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encoder_capacity_limit(encoder: *const Encoder) -> usize {
-    unsafe { encoder.as_ref() }.map_or(0, |encoder| encoder.capacity_limit())
+pub extern "C" fn soyokaze_hpack_encoder_capacity_limit(encoder: Option<&Encoder>) -> usize {
+    encoder.map_or(0, |encoder| encoder.capacity_limit())
 }
 
 /// The peer's `SETTINGS_HEADER_TABLE_SIZE`, as last recorded.
-///
-/// # Safety
-///
-/// As [`soyokaze_hpack_encoder_capacity_limit`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encoder_max_capacity(encoder: *const Encoder) -> usize {
-    unsafe { encoder.as_ref() }.map_or(0, |encoder| encoder.max_capacity())
+pub extern "C" fn soyokaze_hpack_encoder_max_capacity(encoder: Option<&Encoder>) -> usize {
+    encoder.map_or(0, |encoder| encoder.max_capacity())
 }
 
 /// The encoder's dynamic table, borrowed until the encoder is freed or
 /// encodes again.
-///
-/// # Safety
-///
-/// As [`soyokaze_hpack_encoder_capacity_limit`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encoder_table(encoder: *const Encoder) -> *const DynamicTable {
-    match unsafe { encoder.as_ref() } {
+pub extern "C" fn soyokaze_hpack_encoder_table(encoder: Option<&Encoder>) -> *const DynamicTable {
+    match encoder {
         Some(encoder) => encoder.dynamic_table(),
         None => std::ptr::null(),
     }
@@ -323,11 +283,13 @@ pub unsafe extern "C" fn soyokaze_hpack_encoder_table(encoder: *const Encoder) -
 ///
 /// # Safety
 ///
-/// As [`soyokaze_hpack_encoder_capacity_limit`], and `name` and `value` must
-/// point to their stated number of readable octets.
+/// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encoder_reference(encoder: *const Encoder, name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: *mut usize, exact: *mut bool) -> bool {
-    let (Some(encoder), Some(name), Some(value)) = (unsafe { encoder.as_ref() }, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
+pub unsafe extern "C" fn soyokaze_hpack_encoder_reference(encoder: Option<&Encoder>, name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<usize>>, exact: Option<&mut MaybeUninit<bool>>) -> bool {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets; `value` is null or points to `value_len` readable
+    // octets; all of which outlive this call.
+    let (Some(encoder), Some(name), Some(value)) = (encoder, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
         return false;
     };
 
@@ -335,12 +297,12 @@ pub unsafe extern "C" fn soyokaze_hpack_encoder_reference(encoder: *const Encode
         return false;
     };
 
-    if !out.is_null() {
-        unsafe { *out = index };
+    if let Some(out) = out {
+        out.write(index);
     }
 
-    if !exact.is_null() {
-        unsafe { *exact = matched };
+    if let Some(exact) = exact {
+        exact.write(matched);
     }
 
     true
@@ -357,8 +319,11 @@ pub unsafe extern "C" fn soyokaze_hpack_encoder_reference(encoder: *const Encode
 /// `encoder` must either be null or be a handle that has not been freed, and
 /// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encode_field(encoder: *mut Encoder, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> Buffer {
-    let (Some(encoder), Some(name), Some(value)) = (unsafe { encoder.as_mut() }, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
+pub unsafe extern "C" fn soyokaze_hpack_encode_field(encoder: Option<&mut Encoder>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> Buffer {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets; `value` is null or points to `value_len` readable
+    // octets; all of which outlive this call.
+    let (Some(encoder), Some(name), Some(value)) = (encoder, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
         return Buffer::EMPTY;
     };
 
@@ -381,19 +346,15 @@ pub extern "C" fn soyokaze_hpack_decoder_new() -> *mut Decoder {
 /// freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_hpack_decoder_free(decoder: *mut Decoder) {
-    if !decoder.is_null() {
-        drop(unsafe { Box::from_raw(decoder) });
-    }
+    // SAFETY: the caller promises `decoder` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
+    unsafe { crate::ffi::Owned::free(decoder) }
 }
 
 /// Caps how large one decoded section may grow.
-///
-/// # Safety
-///
-/// `decoder` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_decoder_set_max_decoded_size(decoder: *mut Decoder, max_size: usize) -> bool {
-    let Some(decoder) = (unsafe { decoder.as_mut() }) else {
+pub extern "C" fn soyokaze_hpack_decoder_set_max_decoded_size(decoder: Option<&mut Decoder>, max_size: usize) -> bool {
+    let Some(decoder) = decoder else {
         return false;
     };
 
@@ -407,13 +368,9 @@ pub unsafe extern "C" fn soyokaze_hpack_decoder_set_max_decoded_size(decoder: *m
 /// The table is not resized: only the peer's encoder does that, and when it
 /// is larger than the new ceiling the next block has to open with a size
 /// update; see [`Decoder::set_max_capacity`].
-///
-/// # Safety
-///
-/// As [`soyokaze_hpack_decoder_set_max_decoded_size`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_decoder_set_max_capacity(decoder: *mut Decoder, max_capacity: usize) -> bool {
-    let Some(decoder) = (unsafe { decoder.as_mut() }) else {
+pub extern "C" fn soyokaze_hpack_decoder_set_max_capacity(decoder: Option<&mut Decoder>, max_capacity: usize) -> bool {
+    let Some(decoder) = decoder else {
         return false;
     };
 
@@ -431,37 +388,35 @@ pub unsafe extern "C" fn soyokaze_hpack_decoder_set_max_capacity(decoder: *mut D
 /// `decoder` must be a handle that has not been freed, `block` must point to
 /// `block_len` readable octets, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_decode(decoder: *mut Decoder, block: *const u8, block_len: usize, out: *mut *mut Fields, error: *mut *mut ErrorHandle) -> Status {
-    let Some(decoder) = (unsafe { decoder.as_mut() }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+pub unsafe extern "C" fn soyokaze_hpack_decode(decoder: Option<&mut Decoder>, block: *const u8, block_len: usize, out: Option<&mut MaybeUninit<*mut Fields>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    let Some(decoder) = decoder else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
-    if out.is_null() {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
-    }
+    let Some(out) = out else {
+        return ErrorHandle::refuse(error, Status::Invalid);
+    };
 
+    // SAFETY: the caller promises `block` is null or points to `block_len`
+    // readable octets, which outlive this call.
     let Some(block) = (unsafe { Slice::borrow(block, block_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match decoder.decode(block) {
         Ok(fields) => {
-            unsafe { *out = Box::into_raw(Box::new(Fields(fields))) };
+            out.write(Box::into_raw(Box::new(Fields(fields))));
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &crate::errors::Error::from(failure)) },
+        Err(failure) => ErrorHandle::fail(error, &crate::errors::Error::from(failure)),
     }
 }
 
 /// The decoder's dynamic table, borrowed until the decoder is freed or decodes
 /// again.
-///
-/// # Safety
-///
-/// `decoder` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_decoder_table(decoder: *const Decoder) -> *const DynamicTable {
-    match unsafe { decoder.as_ref() } {
+pub extern "C" fn soyokaze_hpack_decoder_table(decoder: Option<&Decoder>) -> *const DynamicTable {
+    match decoder {
         Some(decoder) => decoder.dynamic_table(),
         None => std::ptr::null(),
     }
@@ -474,11 +429,10 @@ pub unsafe extern "C" fn soyokaze_hpack_decoder_table(decoder: *const Decoder) -
 ///
 /// # Safety
 ///
-/// As [`soyokaze_hpack_decoder_table`], and `name` and `value` must either be
-/// null or be writable.
+/// `name` and `value` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_decoder_resolve(decoder: *const Decoder, index: u64, name: *mut Slice, value: *mut Slice) -> bool {
-    let Some(decoder) = (unsafe { decoder.as_ref() }) else {
+pub unsafe extern "C" fn soyokaze_hpack_decoder_resolve(decoder: Option<&Decoder>, index: u64, name: *mut Slice, value: *mut Slice) -> bool {
+    let Some(decoder) = decoder else {
         return false;
     };
 
@@ -487,10 +441,14 @@ pub unsafe extern "C" fn soyokaze_hpack_decoder_resolve(decoder: *const Decoder,
     };
 
     if !name.is_null() {
+        // SAFETY: `name` is writable when it is not null, as the caller
+        // promises.
         unsafe { *name = Slice::text(field.name.as_str()) };
     }
 
     if !value.is_null() {
+        // SAFETY: `value` is writable when it is not null, as the caller
+        // promises.
         unsafe { *value = Slice::text(field.value.as_str()) };
     }
 

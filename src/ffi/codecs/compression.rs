@@ -9,6 +9,8 @@
 //! A coding crosses as its own code, and `-1` stands for "no coding" wherever
 //! one may be absent.
 
+use std::mem::MaybeUninit;
+
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::{Buffer, Slice};
 use crate::codecs::compression::{Coding, Compression};
@@ -46,6 +48,8 @@ pub extern "C" fn soyokaze_compression_name(compression: i32) -> Slice {
 /// `token` must either be null or point to `token_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_compression_parse(token: *const u8, token_len: usize) -> i32 {
+    // SAFETY: the caller promises `token` is null or points to `token_len`
+    // readable octets, which outlive this call.
     match unsafe { Slice::borrow_text(token, token_len) }.and_then(Compression::parse) {
         Some(compression) => compression as i32,
         None => -1,
@@ -77,13 +81,9 @@ pub extern "C" fn soyokaze_compression_accepted_field() -> Slice {
 }
 
 /// The best coding a field section's `Accept-Encoding` permits, or `-1`.
-///
-/// # Safety
-///
-/// `headers` must be a section that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_compression_accepted(headers: *const Headers) -> i32 {
-    let Some(headers) = (unsafe { headers.as_ref() }) else {
+pub extern "C" fn soyokaze_compression_accepted(headers: Option<&Headers>) -> i32 {
+    let Some(headers) = headers else {
         return -1;
     };
 
@@ -94,13 +94,9 @@ pub unsafe extern "C" fn soyokaze_compression_accepted(headers: *const Headers) 
 }
 
 /// The coding a field section's `Content-Encoding` applied, or `-1`.
-///
-/// # Safety
-///
-/// As [`soyokaze_compression_accepted`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_compression_applied(headers: *const Headers) -> i32 {
-    let Some(headers) = (unsafe { headers.as_ref() }) else {
+pub extern "C" fn soyokaze_compression_applied(headers: Option<&Headers>) -> i32 {
+    let Some(headers) = headers else {
         return -1;
     };
 
@@ -113,13 +109,9 @@ pub unsafe extern "C" fn soyokaze_compression_applied(headers: *const Headers) -
 /// Whether a field section's `Content-Encoding` says the body is coded at all.
 ///
 /// Answers true for a coding this library does not implement.
-///
-/// # Safety
-///
-/// As [`soyokaze_compression_accepted`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_compression_encoded(headers: *const Headers) -> bool {
-    match unsafe { headers.as_ref() } {
+pub extern "C" fn soyokaze_compression_encoded(headers: Option<&Headers>) -> bool {
+    match headers {
         Some(headers) => Compression::encoded(headers.get_all("content-encoding")),
         None => false,
     }
@@ -134,6 +126,8 @@ pub unsafe extern "C" fn soyokaze_compression_encoded(headers: *const Headers) -
 /// `entry` must either be null or point to `entry_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_compression_quality(entry: *const u8, entry_len: usize) -> f32 {
+    // SAFETY: the caller promises `entry` is null or points to `entry_len`
+    // readable octets, which outlive this call.
     match unsafe { Slice::borrow_text(entry, entry_len) } {
         Some(entry) => Coding::parse(entry).quality,
         None => -1.0,
@@ -151,6 +145,8 @@ pub unsafe extern "C" fn soyokaze_compression_quality(entry: *const u8, entry_le
 /// `text` must either be null or point to `text_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_compression_qvalue(text: *const u8, text_len: usize) -> f32 {
+    // SAFETY: the caller promises `text` is null or points to `text_len`
+    // readable octets, which outlive this call.
     unsafe { Slice::borrow_text(text, text_len) }.and_then(Coding::qvalue).unwrap_or(-1.0)
 }
 
@@ -166,20 +162,22 @@ pub unsafe extern "C" fn soyokaze_compression_qvalue(text: *const u8, text_len: 
 /// `data` must either be null or point to `data_len` readable octets, and
 /// `out` and `error` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_compression_encode(compression: i32, data: *const u8, data_len: usize, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_compression_encode(compression: i32, data: *const u8, data_len: usize, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let (Some(compression), Some(data)) = (coding(compression), unsafe { Slice::borrow(data, data_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match compression.encode(data) {
         Ok(encoded) => {
-            if !out.is_null() {
-                unsafe { *out = Buffer::new(encoded.to_vec()) };
+            if let Some(out) = out {
+                out.write(Buffer::new(encoded.to_vec()));
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure.into()) },
+        Err(failure) => ErrorHandle::fail(error, &failure.into()),
     }
 }
 
@@ -191,19 +189,21 @@ pub unsafe extern "C" fn soyokaze_compression_encode(compression: i32, data: *co
 ///
 /// As [`soyokaze_compression_encode`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_compression_decode(compression: i32, data: *const u8, data_len: usize, max: u64, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_compression_decode(compression: i32, data: *const u8, data_len: usize, max: u64, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let (Some(compression), Some(data)) = (coding(compression), unsafe { Slice::borrow(data, data_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match compression.decode(data, max) {
         Ok(decoded) => {
-            if !out.is_null() {
-                unsafe { *out = Buffer::new(decoded.to_vec()) };
+            if let Some(out) = out {
+                out.write(Buffer::new(decoded.to_vec()));
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure.into()) },
+        Err(failure) => ErrorHandle::fail(error, &failure.into()),
     }
 }

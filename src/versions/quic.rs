@@ -39,10 +39,10 @@ pub mod token;
 pub mod udp;
 
 pub use endpoint::{QUICDatagram, QUICDialer, QUICDriver, QUICInbound, QUICIncoming, QUICIncomingStream, QUICListener, QUICRoute, QUICRoutes, QUICWake};
-pub use initial::{InitialHeader, InitialKeys};
+pub use initial::{InitialHeader, InitialKeys, LongHeader};
 pub use reset::StatelessResets;
 pub use token::AddressTokens;
-pub use udp::UDPBatching;
+pub use udp::{UDPBatching, UDPRun};
 
 /// A live QUIC connection, as the driver hands it to an application.
 pub type QUICConnection = quiche::Connection;
@@ -694,7 +694,14 @@ impl QUICClientTLS {
             use foreign_types::ForeignTypeRef;
 
             // Every connection made from this context inherits its verify
-            // parameters, the expected address among them.
+            // parameters, the expected address among them. `boring` has no
+            // safe way to reach a context's parameters, and the certificate
+            // store's own are no substitute: the store is shared with other
+            // contexts, which would then all expect this address.
+            //
+            // SAFETY: `SSL_CTX_get0_param` returns the context's own
+            // parameters, never null, owned by `builder` and borrowed here
+            // only while `builder` is.
             let param = unsafe { boring::x509::verify::X509VerifyParamRef::from_ptr_mut(boring_sys::SSL_CTX_get0_param(builder.as_ptr())) };
             param.set_ip(ip).map_err(Error::tls)?;
         }

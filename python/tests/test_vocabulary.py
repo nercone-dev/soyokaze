@@ -127,7 +127,7 @@ def test_a_field_name_is_stored_lowercase_whatever_case_it_was_written_in():
     assert headers.get("CONTENT-TYPE") == "text/plain"
 
 def test_a_messages_section_is_copied_out_and_written_back_by_assignment():
-    message = soyokaze.Message.response(200)
+    message = soyokaze.Message.response(200, soyokaze.Version.V1_1)
     headers = message.headers
     headers.append("x-a", "1")
     assert message.header("x-a") is None, "the section a message hands out is a copy"
@@ -137,7 +137,7 @@ def test_a_messages_section_is_copied_out_and_written_back_by_assignment():
     assert message.trailers is None
 
 def test_a_body_reports_which_of_the_three_kinds_it_is():
-    message = soyokaze.Message.response(200)
+    message = soyokaze.Message.response(200, soyokaze.Version.V1_1)
     assert message.body_kind() == BodyKind.NONE and message.body_is_empty()
 
     message.set_body(b"abc")
@@ -151,7 +151,7 @@ def test_a_body_reports_which_of_the_three_kinds_it_is():
     assert message.body_kind() == BodyKind.NONE and message.body_len() is None
 
 def test_a_message_is_rewritten_through_its_own_setters():
-    message = soyokaze.Message.request(Method.GET, "/a")
+    message = soyokaze.Message.request(Method.GET, "/a", soyokaze.Version.V1_1)
     message.method = Method.POST
     message.target = "/b"
     message.version = Version.V2_0
@@ -164,9 +164,9 @@ def test_a_message_is_rewritten_through_its_own_setters():
     assert message.connection_id is None
 
 def test_a_prefixed_integer_matches_rfc_7541_appendix_c():
-    assert fields.Integer.encode(10, 5) == bytes([0b000_01010])
-    assert fields.Integer.encode(1337, 5) == bytes([0b000_11111, 0b1001_1010, 0b0000_1010])
-    assert fields.Integer.decode(fields.Integer.encode(1337, 5), 5) == (3, 1337)
+    assert fields.Integer.encode(10, 5, 0) == bytes([0b000_01010])
+    assert fields.Integer.encode(1337, 5, 0) == bytes([0b000_11111, 0b1001_1010, 0b0000_1010])
+    assert fields.Integer.decode(fields.Integer.encode(1337, 5, 0), 5) == (3, 1337)
     assert fields.Integer.limit(5) == 31
 
     with pytest.raises(soyokaze.ProtocolError):
@@ -174,7 +174,7 @@ def test_a_prefixed_integer_matches_rfc_7541_appendix_c():
 
 def test_a_string_literal_round_trips_under_either_coding():
     for huffman in (False, True):
-        encoded = fields.StringLiteral.encode(b"custom-key", 7, huffman=huffman)
+        encoded = fields.StringLiteral.encode(b"custom-key", 7, 0, huffman)
         assert fields.StringLiteral.decode(encoded, 7)[1] == b"custom-key"
 
     assert fields.StringLiteral.prefers_huffman(b"www.example.com")

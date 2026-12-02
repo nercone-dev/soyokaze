@@ -17,7 +17,8 @@ use crate::codecs::fields::HeaderField;
 use crate::helpers::sync::Timeout;
 use crate::helpers::text::Text;
 use crate::codecs::{hpack, qpack};
-use crate::types::{Headers, Message, Method, URL, Version};
+use crate::tls::Security;
+use crate::types::{Body, ConnectionID, Headers, Message, Method, Role, URL, Version};
 
 pub use crate::errors::Error;
 
@@ -430,79 +431,6 @@ impl Fields {
             && octets.all(|octet| octet.is_ascii_alphanumeric() || matches!(octet, b'+' | b'-' | b'.'))
     }
 
-    /// Whether an `:authority` value is a host and an optional port.
-    ///
-    /// RFC 9113 §8.3.1 and RFC 9114 §4.3.1: the authority of an `http` or
-    /// `https` URI, which "MUST NOT include the deprecated userinfo
-    /// subcomponent". So this is RFC 3986 §3.2's `host [ ":" port ]` with no
-    /// `userinfo "@"` in front: an IP literal in brackets, or a non-empty
-    /// registered name or IPv4 address, then digits after a colon. Anything
-    /// carrying `@`, `/`, `?` or `#` is refused, since each of those makes the
-    /// authority read differently to a recipient that rebuilds a URI from it.
-    pub fn is_authority(authority: &str) -> bool {
-        let octets = authority.as_bytes();
-
-        let (host_ok, rest) = match octets.split_first() {
-            Some((b'[', inner)) => match inner.iter().position(|octet| *octet == b']') {
-                Some(close) => (Self::is_ip_literal(&inner[..close]), &inner[close + 1..]),
-                None => return false,
-            },
-            _ => {
-                let end = octets.iter().position(|octet| *octet == b':').unwrap_or(octets.len());
-                (end > 0 && Self::is_reg_name(&octets[..end]), &octets[end..])
-            }
-        };
-
-        let port_ok = match rest.split_first() {
-            None => true,
-            Some((b':', port)) => port.iter().all(u8::is_ascii_digit),
-            Some(_) => false,
-        };
-
-        host_ok && port_ok
-    }
-
-    /// Whether octets are a `reg-name` of RFC 3986 §3.2.2, which takes in an
-    /// IPv4 address as well: unreserved octets, sub-delimiters, and
-    /// percent-encodings.
-    pub fn is_reg_name(octets: &[u8]) -> bool {
-        let mut index = 0;
-
-        while let Some(octet) = octets.get(index) {
-            if *octet == b'%' {
-                let encoded = octets.get(index + 1..index + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
-                if !encoded {
-                    return false;
-                }
-                index += 3;
-                continue;
-            }
-
-            if !Self::unreserved_or_sub_delim(*octet) {
-                return false;
-            }
-            index += 1;
-        }
-
-        true
-    }
-
-    /// Whether octets are what RFC 3986 §3.2.2 and RFC 6874 put inside the
-    /// brackets of an `IP-literal`: an IPv6 address, possibly with a zone, or
-    /// an `IPvFuture`.
-    ///
-    /// The exact address grammar is not walked; what matters here is that no
-    /// delimiter that would end or redirect the authority can hide inside.
-    pub fn is_ip_literal(octets: &[u8]) -> bool {
-        !octets.is_empty() && octets.iter().all(|octet| *octet == b':' || *octet == b'%' || Self::unreserved_or_sub_delim(*octet))
-    }
-
-    /// `unreserved / sub-delims` of RFC 3986 §2.
-    pub fn unreserved_or_sub_delim(octet: u8) -> bool {
-        octet.is_ascii_alphanumeric()
-            || matches!(octet, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=')
-    }
-
     /// Whether a `:path` value is one `method` may carry.
     ///
     /// RFC 9113 §8.3.1 and RFC 9114 §4.3.1: an `http` or `https` target's
@@ -617,6 +545,22 @@ impl Fields {
         Ok(Headers::adopt(fields, present))
     }
 
+    /// Checks a trailer section about to be sent over HTTP/2 or HTTP/3, as
+    /// [`Fields::check_trailer`] checks each of its fields.
+    ///
+    /// The sending counterpart of [`Fields::into_trailers`]. It is asked
+    /// before anything of the message is written, so a refused section
+    /// leaves no stream, no compression state and nothing half sent behind.
+    /// HTTP/1.x holds a section to [`Fields::forbidden_trailer`] alone and
+    /// writes the fields by its own octet rules (`h1::Field::write`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Fields::check_trailer`].
+    pub fn check_trailers(trailers: &Headers) -> Result<(), Error> {
+        trailers.fields().iter().try_for_each(Self::check_trailer)
+    }
+
     /// Checks one field of a trailer section, received or about to be sent.
     ///
     /// No pseudo-header (RFC 9113 §8.1, RFC 9114 §4.1), the octet rules of
@@ -656,8 +600,7 @@ impl Fields {
             b'0' + (status_code % 10) as u8,
         ];
 
-        // SAFETY: three ASCII digits, since the status is in 100..1000.
-        unsafe { Text::from_verified_ascii(&digits) }
+        Text::from_utf8_lossy(&digits)
     }
 
     /// Turns a [`Message`] into the field list HTTP/2 and HTTP/3 frame.
@@ -778,7 +721,7 @@ impl Fields {
     /// belonging to the other kind of message; a `:method` that is not
     /// recognised; a `:status` that is not three digits; a `:scheme`,
     /// `:path` or `:authority` that is malformed (see [`Fields::is_scheme`],
-    /// [`Fields::is_path`] and [`Fields::is_authority`]); neither `:method`
+    /// [`Fields::is_path`] and [`Authority::split`]); neither `:method`
     /// nor `:status`; a request without both a scheme and a non-empty path; a
     /// `CONNECT` carrying more than an authority; or a `:protocol` on anything
     /// but a `CONNECT`.
@@ -873,7 +816,7 @@ impl Fields {
                     scheme = Some(field.value.clone());
                 }
                 PSEUDO_AUTHORITY => {
-                    if !Self::is_authority(&field.value) {
+                    if !Authority::split(&field.value).is_some() {
                         return Err(Error::Protocol(format!("authority {:?} is malformed", field.value)));
                     }
                     authority = Some(field.value.clone());
@@ -978,7 +921,7 @@ impl Fields {
         }
 
         if let Some(host) = host
-            && !Self::is_authority(host)
+            && Authority::split(host).is_none()
         {
             return Err(Error::Protocol(format!("Host {host:?} is not an authority")));
         }
@@ -1004,20 +947,164 @@ impl Fields {
             _ => None,
         };
 
-        let normalise = |authority: &str| -> (String, Option<String>) {
-            // The port follows the last colon outside an IPv6 literal's brackets.
-            let split = match authority.rfind(':') {
-                Some(colon) if !authority[colon..].contains(']') => Some(colon),
-                _ => None,
-            };
-            let (host, port) = match split {
-                Some(colon) => (&authority[..colon], Some(&authority[colon + 1..])),
-                None => (authority, None),
-            };
+        let normalise = |authority: &str| -> Option<(String, Option<String>)> {
+            let (host, port) = Authority::split(authority)?;
             let port = port.filter(|port| !port.is_empty() && Some(*port) != default);
-            (host.to_ascii_lowercase(), port.map(str::to_owned))
+            Some((host.to_ascii_lowercase(), port.map(str::to_owned)))
         };
 
-        normalise(left) == normalise(right)
+        match (normalise(left), normalise(right)) {
+            (Some(left), Some(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+/// The steps every version takes on a message it receives or sends, which
+/// depend on the connection rather than on how the version frames it.
+///
+/// Each is one rule written once, so the versions cannot drift apart on it;
+/// when it is taken is each version's business. What differs by version —
+/// how a body is framed, which octets a field may carry on the wire — stays
+/// with the version.
+impl Message {
+    /// Stamps a received message with the connection it arrived on: its
+    /// identifier, the peer's address, and what the connection's TLS settled.
+    pub fn stamp(&mut self, connection_id: ConnectionID, client: Option<std::net::SocketAddr>, security: Security) {
+        self.connection_id = Some(connection_id);
+        self.client = client;
+        security.apply(self);
+    }
+
+    /// Undoes the content coding of a message received by `role`, holding
+    /// the decoded body to `max` octets and handing it over in pieces of at
+    /// most `piece` (see [`Message::decompress_in_pieces`]).
+    ///
+    /// Only a client decodes on its own. A server leaves a request body
+    /// coded, so that a peer cannot make it inflate a small body into a large
+    /// one by asking, and whether to decode is the application's call (see
+    /// `.docs/security/messages.md`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Message::decompress_in_pieces`].
+    pub fn decode_received(&mut self, role: Role, max: u64, piece: u64) -> Result<(), Error> {
+        if role.is_client() && self.is_compressed() {
+            self.decompress_in_pieces(max, piece)?;
+        }
+
+        Ok(())
+    }
+
+    /// Brings a streamed body and the message's `Content-Length` into
+    /// agreement before a binary version sends the field section, as
+    /// [`Fields::measure`] does, and holds the stream to the length settled.
+    ///
+    /// Asked whether or not the body follows, so that a response to `HEAD`
+    /// and a `304` carry the length a `GET` would have been sent; never on a
+    /// 1xx or a 204, which RFC 9110 §8.6 forbids it on. A message whose body
+    /// is not a [`Body::Stream`] is left alone: an inline body's length is
+    /// what is framed. HTTP/1.x decides its framing in `h1::OutboundFraming`
+    /// instead, where `Transfer-Encoding` is an alternative to a length.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fields::measure`].
+    pub fn measure_stream(&mut self) -> Result<(), Error> {
+        if matches!(self.status_code, Some(100..=199 | 204)) || !matches!(self.body, Some(Body::Stream(_))) {
+            return Ok(());
+        }
+
+        let Some(Body::Stream(stream)) = self.body.take() else {
+            return Ok(());
+        };
+
+        let measured = Fields::measure(&mut self.headers, stream.length());
+        self.body = Some(Body::Stream(match measured {
+            Ok(Some(length)) => stream.with_length(length),
+            Ok(None) => stream,
+            Err(error) => return Err(error),
+        }));
+
+        Ok(())
+    }
+}
+
+/// The authority of a URI: a host and, where there is one, a port.
+///
+/// RFC 3986 §3.2 is the grammar. It is what a `Host` field and an
+/// `:authority` pseudo-header carry, and what an authority-form or
+/// absolute-form request target names. Every HTTP version reads all of them
+/// through here, so that none can be taken for another host by a laxer reader
+/// further along, and so that this crate never sends an authority it would
+/// refuse to receive.
+pub struct Authority;
+
+impl Authority {
+    /// Splits `uri-host [ ":" port ]` into the host and the port, or `None`
+    /// when `text` is not one.
+    ///
+    /// The host is a bracketed IPv6 literal, brackets kept, or a non-empty
+    /// `reg-name` — which an IPv4 address is too. The port is `*DIGIT`, so it
+    /// may be present and empty. `IPvFuture` is refused, since nothing here
+    /// could reach one.
+    pub fn split(text: &str) -> Option<(&str, Option<&str>)> {
+        let (host, port) = match text.strip_prefix('[') {
+            Some(rest) => {
+                let close = rest.find(']')?;
+                let literal = &rest[..close];
+
+                if literal.is_empty() || !literal.bytes().all(|octet| octet.is_ascii_hexdigit() || octet == b':' || octet == b'.') {
+                    return None;
+                }
+
+                let after = &rest[close + 1..];
+                let port = match after.is_empty() {
+                    true => None,
+                    false => Some(after.strip_prefix(':')?),
+                };
+
+                (&text[..close + 2], port)
+            }
+
+            None => {
+                let (host, port) = match text.rsplit_once(':') {
+                    Some((host, port)) => (host, Some(port)),
+                    None => (text, None),
+                };
+
+                if !Self::is_reg_name(host) {
+                    return None;
+                }
+
+                (host, port)
+            }
+        };
+
+        if port.is_some_and(|port| !port.bytes().all(|octet| octet.is_ascii_digit())) {
+            return None;
+        }
+
+        Some((host, port))
+    }
+
+    /// Whether `text` is a non-empty `reg-name`: unreserved characters,
+    /// sub-delimiters and percent-encoded octets, RFC 3986 §3.2.2.
+    ///
+    /// Everything that delimits an authority — `/`, `?`, `#`, `@`, `[`, `]`
+    /// and `:` — is outside it, and so is every space and control octet.
+    pub fn is_reg_name(text: &str) -> bool {
+        let octets = text.as_bytes();
+        let mut index = 0;
+
+        while let Some(&octet) = octets.get(index) {
+            match octet {
+                b'%' if octets.get(index + 1).is_some_and(u8::is_ascii_hexdigit) && octets.get(index + 2).is_some_and(u8::is_ascii_hexdigit) => index += 3,
+                _ if octet.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&octet) => index += 1,
+                _ => return false,
+            }
+        }
+
+        !octets.is_empty()
     }
 }

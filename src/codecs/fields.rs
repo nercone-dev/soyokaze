@@ -661,7 +661,7 @@ impl StringLiteral {
     ///
     /// # Errors
     ///
-    /// As [`StringLiteral::decode_into_ascii`].
+    /// As [`StringLiteral::decode_into`].
     pub fn decode(input: &[u8], prefix_bits: u8) -> Result<(usize, Vec<u8>), Error> {
         let mut value = Vec::new();
         let consumed = Self::decode_into(input, prefix_bits, &mut value)?;
@@ -670,16 +670,6 @@ impl StringLiteral {
 
     /// [`StringLiteral::decode`], decoding into a buffer the caller reuses.
     ///
-    /// # Errors
-    ///
-    /// As [`StringLiteral::decode_into_ascii`].
-    pub fn decode_into(input: &[u8], prefix_bits: u8, scratch: &mut Vec<u8>) -> Result<usize, Error> {
-        Self::decode_into_ascii(input, prefix_bits, scratch).map(|(consumed, _)| consumed)
-    }
-
-    /// [`StringLiteral::decode_into`], also reporting whether the result is
-    /// ASCII.
-    ///
     /// `scratch` is cleared first and holds the decoded octets on success.
     ///
     /// # Errors
@@ -687,7 +677,7 @@ impl StringLiteral {
     /// Returns [`Error::Incomplete`] when the string runs past the end of the
     /// input, [`Error::Huffman`] when a Huffman coded string will not decode,
     /// and otherwise as [`Integer::decode`].
-    pub fn decode_into_ascii(input: &[u8], prefix_bits: u8, scratch: &mut Vec<u8>) -> Result<(usize, bool), Error> {
+    pub fn decode_into(input: &[u8], prefix_bits: u8, scratch: &mut Vec<u8>) -> Result<usize, Error> {
         let prefix_bits = prefix_bits.min(Self::MAX_PREFIX_BITS);
         let huffman = input.first().ok_or(Error::Incomplete)? & Self::huffman_mark(prefix_bits) != 0;
         let (prefix, length) = Integer::decode(input, prefix_bits)?;
@@ -699,21 +689,19 @@ impl StringLiteral {
         let octets = input.get(prefix..end).ok_or(Error::Incomplete)?;
 
         scratch.clear();
-        let ascii = if huffman {
-            huffman::decode_into_ascii(octets, scratch)?
-        } else {
-            scratch.extend_from_slice(octets);
-            octets.is_ascii()
-        };
+        match huffman {
+            true => huffman::decode_into(octets, scratch)?,
+            false => scratch.extend_from_slice(octets),
+        }
 
-        Ok((end, ascii))
+        Ok(end)
     }
 
     /// Reads a string straight into a [`Text`].
     ///
     /// # Errors
     ///
-    /// As [`StringLiteral::decode_into_ascii`].
+    /// As [`StringLiteral::decode_into`].
     pub fn decode_text(input: &[u8], prefix_bits: u8) -> Result<(usize, Text), Error> {
         let mut scratch = Vec::new();
         Self::decode_text_into(input, prefix_bits, &mut scratch)
@@ -724,21 +712,9 @@ impl StringLiteral {
     ///
     /// # Errors
     ///
-    /// As [`StringLiteral::decode_into_ascii`].
+    /// As [`StringLiteral::decode_into`].
     pub fn decode_text_into(input: &[u8], prefix_bits: u8, scratch: &mut Vec<u8>) -> Result<(usize, Text), Error> {
-        let (consumed, ascii) = Self::decode_into_ascii(input, prefix_bits, scratch)?;
-
-        // The flag is the one `decode_into_ascii` just worked out from these
-        // very octets, which is what lets the check be skipped; a flag taken
-        // from anywhere else could not be trusted this way, so no public
-        // function takes one.
-        let text = match ascii {
-            // SAFETY: `decode_into_ascii` saw no octet at or above 0x80 in
-            // what it left in `scratch`, which nothing has touched since.
-            true => unsafe { Text::from_verified_ascii(scratch) },
-            false => Text::from_utf8_lossy(scratch),
-        };
-
-        Ok((consumed, text))
+        let consumed = Self::decode_into(input, prefix_bits, scratch)?;
+        Ok((consumed, Text::from_utf8_lossy(scratch)))
     }
 }

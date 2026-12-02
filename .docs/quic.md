@@ -221,6 +221,18 @@ datagram per system call. `UDPBatching::enable` turns on, on Linux:
   other failed run — a connected socket reporting an ICMP error for an
   earlier datagram, which the kernel reports once — is sent again a datagram
   at a time, so it costs one datagram, not the run.
+
+  The rule for what may join a run lives in one place, `udp::UDPRun`
+  (`try_push`, `full`); `flush` only writes each packet after the run and
+  sends a run that refuses a packet or is full. The run counts its packets.
+  Before `UDPRun`, `flush` held the run in three hand-kept variables and
+  bounded it only by buffer room (`MAX_SEGMENTS` × `MAX_UDP_PAYLOAD`), so a
+  run of small equal packets — ACK-only packets, say — could hold far more
+  than `MAX_SEGMENTS`, past the kernel's `UDP_MAX_SEGMENTS` (64); `EINVAL`
+  for that is one of the "refused" errors above, so it would have turned
+  segmentation off for the socket for good. A full run is now one that holds
+  `MAX_SEGMENTS` packets or ends in a shorter one, which also keeps the
+  invariant that the next packet always fits behind it.
 - **GRO** (`UDP_GRO`): the listener and a client's connected socket receive
   with `recvmsg`, read the segment size from the control message, and hand
   each datagram on alone — `QUICListener::route` still sees one datagram at
@@ -284,6 +296,26 @@ close as `INVALID_TOKEN`.
 Rejected: answering the invalid token with a fresh Retry. A client "MUST
 discard" a second Retry (§17.2.5.2), so it would wait out its deadline just
 the same.
+
+### The hard-coded Initial salt
+
+`InitialKeys::SALT` is `initial_salt` from RFC 9001 §5.2, written into the
+source. Code scanning (CodeQL `rust/hard-coded-cryptographic-value`) reports
+it as a hard-coded salt. That report is a false positive and was dismissed as
+one: Initial protection is not meant to keep anything secret. Every QUIC v1
+implementation uses this same salt, so that a server can read a client's
+first Initial before any handshake state exists. A random or configured salt
+would only make the packets unreadable to every peer.
+
+The scanner matched on the name of a parameter (`salt`), not on how the value
+is used. When it reported the salt, the derivation went through a general
+`InitialKeys::extract(salt, ikm)`. That wrapper was replaced by
+`InitialKeys::secret(dcid)`, which is the RFC's `initial_secret` itself and
+can only be computed with the RFC's salt; no caller can pass a different
+salt in by mistake. `expand_label` now returns `[u8; N]` with `N` checked at
+compile time, where it used to check a length at run time and return a
+`Vec`. If the alert comes back, dismiss it again with the same reason rather
+than making the value configurable.
 
 ## Stateless resets
 

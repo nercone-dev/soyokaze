@@ -52,7 +52,9 @@ pub struct Rate {
 /// values. A null `rates` carries none whatever `rate_count` says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_gate_new(max_connections: u32, max_connections_per_ip: u32, rates: *const Rate, rate_count: usize, max_connection_history: usize) -> *mut GateHandle {
-    let rates: &[Rate] = if rates.is_null() || rate_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(rates, rate_count) } };
+    // SAFETY: `rates` is null or points to `rate_count` rates, as the caller
+    // promises.
+    let rates = unsafe { Slice::array(rates, rate_count) };
     let limits = rates.iter().map(|rate| (rate.period, rate.count)).collect();
 
     Box::into_raw(Box::new(GateHandle(Gate::new(max_connections, max_connections_per_ip, limits, max_connection_history))))
@@ -67,69 +69,47 @@ pub unsafe extern "C" fn soyokaze_gate_new(max_connections: u32, max_connections
 /// `gate` must come from [`soyokaze_gate_new`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_gate_free(gate: *mut GateHandle) {
+    // SAFETY: the caller promises `gate` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
     unsafe { crate::ffi::Owned::free(gate) }
 }
 
 /// How many connections are open through this gate.
-///
-/// # Safety
-///
-/// `gate` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_count(gate: *const GateHandle) -> u32 {
-    unsafe { gate.as_ref() }.map_or(0, |gate| gate.0.count())
+pub extern "C" fn soyokaze_gate_count(gate: Option<&GateHandle>) -> u32 {
+    gate.map_or(0, |gate| gate.0.count())
 }
 
 /// How many connections may be open at once, or zero for no ceiling.
-///
-/// # Safety
-///
-/// As [`soyokaze_gate_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_max_connections(gate: *const GateHandle) -> u32 {
-    unsafe { gate.as_ref() }.map_or(0, |gate| gate.0.max_connections)
+pub extern "C" fn soyokaze_gate_max_connections(gate: Option<&GateHandle>) -> u32 {
+    gate.map_or(0, |gate| gate.0.max_connections)
 }
 
 /// How many connections one address may hold, or zero for no ceiling.
-///
-/// # Safety
-///
-/// As [`soyokaze_gate_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_max_connections_per_ip(gate: *const GateHandle) -> u32 {
-    unsafe { gate.as_ref() }.map_or(0, |gate| gate.0.max_connections_per_ip)
+pub extern "C" fn soyokaze_gate_max_connections_per_ip(gate: Option<&GateHandle>) -> u32 {
+    gate.map_or(0, |gate| gate.0.max_connections_per_ip)
 }
 
 /// How many addresses the gate remembers for rate limiting.
-///
-/// # Safety
-///
-/// As [`soyokaze_gate_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_max_connection_history(gate: *const GateHandle) -> usize {
-    unsafe { gate.as_ref() }.map_or(0, |gate| gate.0.max_connection_history)
+pub extern "C" fn soyokaze_gate_max_connection_history(gate: Option<&GateHandle>) -> usize {
+    gate.map_or(0, |gate| gate.0.max_connection_history)
 }
 
 /// How many rate limits the gate applies.
-///
-/// # Safety
-///
-/// As [`soyokaze_gate_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_rate_count(gate: *const GateHandle) -> usize {
-    unsafe { gate.as_ref() }.map_or(0, |gate| gate.0.max_connection_rate.len())
+pub extern "C" fn soyokaze_gate_rate_count(gate: Option<&GateHandle>) -> usize {
+    gate.map_or(0, |gate| gate.0.max_connection_rate.len())
 }
 
 /// The rate limit at `index`.
 ///
 /// An index past the end reads as a period and count of zero.
-///
-/// # Safety
-///
-/// As [`soyokaze_gate_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_rate(gate: *const GateHandle, index: usize) -> Rate {
-    match unsafe { gate.as_ref() }.and_then(|gate| gate.0.max_connection_rate.get(index)) {
+pub extern "C" fn soyokaze_gate_rate(gate: Option<&GateHandle>, index: usize) -> Rate {
+    match gate.and_then(|gate| gate.0.max_connection_rate.get(index)) {
         Some(&(period, count)) => Rate { period, count },
         None => Rate { period: 0.0, count: 0 },
     }
@@ -138,13 +118,9 @@ pub unsafe extern "C" fn soyokaze_gate_rate(gate: *const GateHandle, index: usiz
 /// The longest window any rate limit spans, in seconds.
 ///
 /// Nothing older than this matters, which is what bounds the history.
-///
-/// # Safety
-///
-/// As [`soyokaze_gate_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_window(gate: *const GateHandle) -> f64 {
-    unsafe { gate.as_ref() }.map_or(0.0, |gate| gate.0.window())
+pub extern "C" fn soyokaze_gate_window(gate: Option<&GateHandle>) -> f64 {
+    gate.map_or(0.0, |gate| gate.0.window())
 }
 
 /// How many connections `ip` currently holds.
@@ -153,11 +129,12 @@ pub unsafe extern "C" fn soyokaze_gate_window(gate: *const GateHandle) -> f64 {
 ///
 /// # Safety
 ///
-/// As [`soyokaze_gate_count`], and `ip` must either be null or point to
-/// `ip_len` readable octets.
+/// `ip` must either be null or point to `ip_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_count_for(gate: *const GateHandle, ip: *const u8, ip_len: usize) -> u32 {
-    let (Some(gate), Some(ip)) = (unsafe { gate.as_ref() }, unsafe { address(ip, ip_len) }) else {
+pub unsafe extern "C" fn soyokaze_gate_count_for(gate: Option<&GateHandle>, ip: *const u8, ip_len: usize) -> u32 {
+    // SAFETY: the caller promises `ip` is null or points to `ip_len` readable
+    // octets.
+    let (Some(gate), Some(ip)) = (gate, unsafe { address(ip, ip_len) }) else {
         return 0;
     };
 
@@ -170,6 +147,8 @@ pub unsafe extern "C" fn soyokaze_gate_count_for(gate: *const GateHandle, ip: *c
 ///
 /// `ip` must either be null or point to `ip_len` readable octets.
 unsafe fn address(ip: *const u8, ip_len: usize) -> Option<IpAddr> {
+    // SAFETY: the caller promises `ip` is null or points to `ip_len` readable
+    // octets, which outlive this call.
     unsafe { Slice::borrow_text(ip, ip_len) }?.parse().ok()
 }
 
@@ -184,11 +163,13 @@ unsafe fn address(ip: *const u8, ip_len: usize) -> Option<IpAddr> {
 ///
 /// As [`soyokaze_gate_count_for`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_admit(gate: *const GateHandle, ip: *const u8, ip_len: usize) -> *mut PermitHandle {
-    let Some(gate) = (unsafe { gate.as_ref() }) else {
+pub unsafe extern "C" fn soyokaze_gate_admit(gate: Option<&GateHandle>, ip: *const u8, ip_len: usize) -> *mut PermitHandle {
+    let Some(gate) = gate else {
         return std::ptr::null_mut();
     };
 
+    // SAFETY: the caller promises `ip` is null or points to `ip_len` readable
+    // octets.
     match gate.0.admit(unsafe { address(ip, ip_len) }, std::time::Instant::now()) {
         Some(permit) => Box::into_raw(Box::new(PermitHandle(permit))),
         None => std::ptr::null_mut(),
@@ -196,13 +177,9 @@ pub unsafe extern "C" fn soyokaze_gate_admit(gate: *const GateHandle, ip: *const
 }
 
 /// Drops every address whose history has fallen outside the window.
-///
-/// # Safety
-///
-/// As [`soyokaze_gate_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_sweep(gate: *const GateHandle) {
-    if let Some(gate) = unsafe { gate.as_ref() } {
+pub extern "C" fn soyokaze_gate_sweep(gate: Option<&GateHandle>) {
+    if let Some(gate) = gate {
         gate.0.sweep(std::time::Instant::now());
     }
 }
@@ -214,19 +191,17 @@ pub unsafe extern "C" fn soyokaze_gate_sweep(gate: *const GateHandle) {
 /// `permit` must come from [`soyokaze_gate_admit`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_permit_free(permit: *mut PermitHandle) {
+    // SAFETY: the caller promises `permit` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
     unsafe { crate::ffi::Owned::free(permit) }
 }
 
 /// The address the permit was admitted for, owned by the caller.
 ///
 /// An empty buffer with a null pointer means it was admitted without one.
-///
-/// # Safety
-///
-/// `permit` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_permit_address(permit: *const PermitHandle) -> crate::ffi::Buffer {
-    match unsafe { permit.as_ref() }.and_then(|permit| permit.0.ip()) {
+pub extern "C" fn soyokaze_permit_address(permit: Option<&PermitHandle>) -> crate::ffi::Buffer {
+    match permit.and_then(|permit| permit.0.ip()) {
         Some(ip) => crate::ffi::Buffer::new(ip.to_string().into_bytes()),
         None => crate::ffi::Buffer::EMPTY,
     }
@@ -236,13 +211,9 @@ pub unsafe extern "C" fn soyokaze_permit_address(permit: *const PermitHandle) ->
 ///
 /// Freed with [`soyokaze_gate_free`]; the gate itself lives on while the
 /// permit does.
-///
-/// # Safety
-///
-/// As [`soyokaze_permit_address`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_permit_gate(permit: *const PermitHandle) -> *mut GateHandle {
-    match unsafe { permit.as_ref() } {
+pub extern "C" fn soyokaze_permit_gate(permit: Option<&PermitHandle>) -> *mut GateHandle {
+    match permit {
         Some(permit) => Box::into_raw(Box::new(GateHandle(Arc::clone(permit.0.gate())))),
         None => std::ptr::null_mut(),
     }

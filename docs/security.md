@@ -160,8 +160,10 @@ Cookie lifetimes are capped at 400 days, and `Expires` is honoured.
   `HeaderField::with_never_indexed` to keep it out of every compression table;
   `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` are always
   sent that way. In C, use the `*_encode_fields` calls and
-  `soyokaze_fields_never_indexed`; in Python, `encode_fields` and
-  `decode_fields`.
+  `soyokaze_fields_never_indexed`. In Python, `encode` and `decode` take and
+  return `HeaderField` values, as in Rust; `hpack.Encoder.encode_field`
+  refuses a field marked never-indexed, since its C call cannot carry the
+  mark.
 - **An HTTP/2 server** keeps answering after the client's GOAWAY (PINGs, streams
   still open) until the client closes. When it closes after an error, it reads
   and discards the peer's remaining input for up to `h2_linger_timeout`

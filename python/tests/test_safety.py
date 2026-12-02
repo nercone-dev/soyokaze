@@ -79,7 +79,7 @@ async def test_dropping_a_connection_with_a_receive_in_flight_waits_for_the_rece
     try:
         client, connection = await connected(peer)
         # RFC 9112 §9.3: a response answers a request, so one goes out first.
-        await connection.send(Message.request(Method.GET, "/"))
+        await connection.send(Message.request(Method.GET, "/", soyokaze.Version.V1_1))
         receiving = asyncio.ensure_future(connection.receive())
         await asyncio.sleep(0.1)
 
@@ -120,7 +120,7 @@ async def test_calls_on_one_connection_awaited_together_go_one_after_another():
         client = Client(ClientConfig(versions=[Version.V1_1], secure=False))
         connection = await client.connect("127.0.0.1", Port.TCP(handle.port))
 
-        first, second = Message.request(Method.GET, "/one"), Message.request(Method.GET, "/two")
+        first, second = Message.request(Method.GET, "/one", soyokaze.Version.V1_1), Message.request(Method.GET, "/two", soyokaze.Version.V1_1)
         first.set_header("host", "127.0.0.1")
         second.set_header("host", "127.0.0.1")
 
@@ -195,7 +195,7 @@ async def test_a_websocket_over_a_connection_takes_limits_without_losing_the_con
         await handle.close(5)
 
 def test_a_header_copy_survives_its_message_being_consumed():
-    message = Message.request(Method.GET, "/")
+    message = Message.request(Method.GET, "/", soyokaze.Version.V1_1)
     message.append_header("x-one", "1")
     headers = message.headers
 
@@ -240,9 +240,9 @@ def test_a_queue_with_a_consumed_instruction_consumes_nothing():
 def test_an_http2_frame_too_long_for_its_length_field_is_refused():
     # RFC 9113 §4.1: the length is a 24-bit unsigned integer.
     maximum = (1 << 24) - 1
-    assert h2.Frame.Data(1, bytes(maximum)).encode()[:3] == b"\xff\xff\xff"
+    assert h2.Frame.Data(1, False, bytes(maximum)).encode()[:3] == b"\xff\xff\xff"
     with pytest.raises(InvalidError):
-        h2.Frame.Data(1, bytes(maximum + 1))
+        h2.Frame.Data(1, False, bytes(maximum + 1))
     with pytest.raises(InvalidError):
         h2.FrameHeader(maximum + 1, h2.FrameType.DATA, 0, 1).encode()
 
@@ -254,11 +254,9 @@ def test_a_number_past_a_variable_length_integer_is_refused():
     with pytest.raises(InvalidError):
         h3.Frame.GoAway(quic.Varint.MAXIMUM + 1)
 
-def test_text_that_is_not_ascii_is_refused_before_the_library_trusts_it():
-    with pytest.raises(InvalidError):
-        Text.from_verified_ascii("café")
-    with pytest.raises(InvalidError):
-        Text.from_verified_ascii_lowercase(b"\xff")
+def test_text_that_is_not_utf8_is_replaced_rather_than_trusted():
+    assert Text.from_ascii_lowercase(b"\xff").as_str() == "\ufffd"
+    assert Text.from_ascii_lowercase("CAFÉ").as_str() == "cafÉ"
 
 async def test_a_runtime_closed_on_the_event_loop_does_not_wait_there():
     runtime = soyokaze.Runtime(1)
@@ -422,7 +420,7 @@ async def test_a_response_that_arrives_after_its_send_was_cancelled_is_freed(mon
         assert delayed.produced[0] in freed.pointers, "the response nobody received was never freed"
     finally:
         monkeypatch.undo()
-        await handle.close()
+        await handle.close(None)
 
 async def test_a_connection_opened_after_its_connect_was_cancelled_is_freed(monkeypatch):
     server = Server()
@@ -443,7 +441,7 @@ async def test_a_connection_opened_after_its_connect_was_cancelled_is_freed(monk
         assert delayed.produced[0] in freed.pointers, "the connection nobody received was never freed"
     finally:
         monkeypatch.undo()
-        await handle.close()
+        await handle.close(None)
 
 async def test_a_server_started_after_its_serve_was_cancelled_is_closed(monkeypatch):
     library = soyokaze.ffi.library

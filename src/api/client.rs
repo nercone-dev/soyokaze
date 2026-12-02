@@ -540,58 +540,51 @@ impl Client {
     {
         use std::task::Poll;
 
-        if addresses.is_empty() {
-            return Err(empty());
-        }
-
         let delay = sync::Timeout::duration(delay);
+        let mut addresses = addresses.iter();
         let mut pending: Vec<std::pin::Pin<Box<F>>> = Vec::with_capacity(addresses.len());
-        let mut next = 0;
-        let mut timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
-        let mut failed = false;
-        let mut failure: Option<Error> = None;
+        let mut failure = None;
 
-        std::future::poll_fn(|context| {
-            loop {
-                if next < addresses.len() {
-                    let due = failed || pending.is_empty() || timer.as_mut().is_none_or(|timer| timer.as_mut().poll(context).is_ready());
+        loop {
+            // Each turn starts the next attempt, if there is one: the first
+            // at once, the rest when the last turn's wait ended.
+            let more = match addresses.next() {
+                Some(address) => {
+                    pending.push(Box::pin(attempt(*address)));
+                    addresses.len() > 0
+                }
+                None if pending.is_empty() => return Err(failure.unwrap_or_else(empty)),
+                None => false,
+            };
 
-                    if due {
-                        pending.push(Box::pin(attempt(addresses[next])));
-                        next += 1;
-                        failed = false;
-                        timer = delay.map(|delay| Box::pin(tokio::time::sleep(delay)));
-                        continue;
+            // The first attempt to finish, taken out of the race.
+            let finished = std::future::poll_fn(|context| {
+                for index in 0..pending.len() {
+                    if let Poll::Ready(result) = pending[index].as_mut().poll(context) {
+                        drop(pending.swap_remove(index));
+                        return Poll::Ready(result);
                     }
                 }
+                Poll::Pending
+            });
 
-                let mut index = 0;
-                while index < pending.len() {
-                    match pending[index].as_mut().poll(context) {
-                        Poll::Ready(Ok(value)) => return Poll::Ready(Ok(value)),
-                        Poll::Ready(Err(error)) => {
-                            drop(pending.swap_remove(index));
-                            failure = Some(error);
-                            failed = true;
-                        }
-                        Poll::Pending => index += 1,
+            // Waits for an attempt to finish, or — while addresses remain —
+            // for the delay to pass. A finished attempt is looked at first,
+            // so a success is never passed over to start another.
+            tokio::select! {
+                biased;
+                result = finished => match result {
+                    Ok(value) => return Ok(value),
+                    Err(error) => failure = Some(error),
+                },
+                // No delay at all starts every attempt at once.
+                () = async {
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
                     }
-                }
-
-                if failed && next < addresses.len() {
-                    continue;
-                }
-
-                if pending.is_empty() && next >= addresses.len() {
-                    // Every address was tried and every attempt failed, so
-                    // a failure is always recorded by now.
-                    return Poll::Ready(Err(failure.take().unwrap_or(Error::Closed)));
-                }
-
-                return Poll::Pending;
+                }, if more => {}
             }
-        })
-        .await
+        }
     }
 
     /// Opens a QUIC connection to one address of `host`, speaking `version`.

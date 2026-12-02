@@ -78,6 +78,34 @@ its server counterparts `Negotiation::assemble` and
 `Negotiation::assemble_plain`. The connection type implements
 `versions::connection::Connection`, and its limits type converts from `Limits`.
 
+### Why each version has its own limits type
+
+`Limits` is the one struct a caller configures; `H1Limits`, `H2Limits`,
+`H3Limits` and `WebSocketLimits` are each module's share of it, taken in one
+place, the module's `From<Limits>`. A new limit is added to `Limits` and to
+the `From` of each module that uses it, and no other. A limit every module
+uses (`read_timeout`, say) is copied into each, and that is deliberate: each
+module decides for itself which ceilings apply to it, and a module read on its
+own (`h1` as an HTTP/1.1 library) shows only the numbers it acts on.
+
+Considered and not adopted:
+
+- **Nesting the version limits inside `Limits`** (`limits.h2.max_idle_frames`).
+  The shares overlap — `max_message_size` is in four of them — so either the
+  shared ceilings move to a common sub-struct and every version takes two
+  structs, or a caller sets the same ceiling four times. Both are more to get
+  wrong than one `From` per module, and both change the Python `Limits`,
+  which mirrors the flat C `soyokaze_limits_t`.
+- **Connections taking `Limits` itself.** No mapping at all, but each
+  connection would hold the whole crate's ceilings (about twice the size of
+  the largest share), the modules would stop reading as libraries of their
+  own, and `soyokaze_h1_limits_t` and its siblings would still be needed for
+  the C ABI. `WebSocketLimits` also carries what `Limits` does not
+  (`origins`, `subprotocols`).
+- **Generating the `From` impls with a macro.** Each mapping is a list of
+  field names; a macro would save little and hide which ceilings a version
+  takes (`H2Limits::linger_timeout` comes from `Limits::h2_linger_timeout`).
+
 ## The C ABI and the Python bindings
 
 `src/ffi/` wraps the crate in `extern "C"` functions prefixed `soyokaze_`,

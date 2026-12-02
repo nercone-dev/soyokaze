@@ -177,6 +177,126 @@ async fn a_failed_attempt_starts_the_next_at_once() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "a failure must not wait out the delay");
 }
 
+/// Notes when it is dropped, which is how an attempt that lost the race is
+/// seen to have been abandoned.
+struct Abandoned(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// RFC 8305 §5: attempts start one Connection Attempt Delay apart while none
+/// has finished; the first to succeed wins, and the attempts still running
+/// are cancelled (§5: "all other connection attempts are canceled").
+#[tokio::test(start_paused = true)]
+async fn attempts_are_staggered_by_the_delay_and_the_losers_cancelled() {
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let addresses = [v4(1), v4(2), v4(3), v4(4)];
+    let begun = tokio::time::Instant::now();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    let winner = Client::race(
+        &addresses,
+        0.25,
+        |address: std::net::SocketAddr| {
+            let starts = starts.clone();
+            let guard = Abandoned(dropped.clone());
+            async move {
+                let _guard = guard;
+                starts.lock().unwrap().push((address.port(), begun.elapsed()));
+                match address.port() {
+                    // The third answers a second after it starts; the others
+                    // never do.
+                    3 => {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        Ok(3)
+                    }
+                    _ => std::future::pending().await,
+                }
+            }
+        },
+        || soyokaze::Error::Closed,
+    )
+    .await;
+
+    assert_eq!(winner.expect("the third address must win"), 3);
+
+    let starts = starts.lock().unwrap().clone();
+    let millis: Vec<(u16, u128)> = starts.iter().map(|(port, at)| (*port, at.as_millis())).collect();
+    assert_eq!(millis, [(1, 0), (2, 250), (3, 500), (4, 750)], "one attempt per delay, in order");
+    assert_eq!(dropped.load(Ordering::SeqCst), 4, "every attempt is dropped once the race is won");
+    assert_eq!(begun.elapsed().as_millis(), 1500, "the race ends when the winner answers");
+}
+
+/// RFC 8305 §5: a delay of zero leaves nothing to wait for, so every attempt
+/// starts at once.
+#[tokio::test(start_paused = true)]
+async fn a_zero_delay_starts_every_attempt_at_once() {
+    use std::sync::{Arc, Mutex};
+
+    let addresses = [v4(1), v4(2), v4(3)];
+    let begun = tokio::time::Instant::now();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+
+    let winner = Client::race(
+        &addresses,
+        0.0,
+        |address: std::net::SocketAddr| {
+            let starts = starts.clone();
+            async move {
+                starts.lock().unwrap().push(begun.elapsed());
+                tokio::time::sleep(std::time::Duration::from_secs(u64::from(address.port()))).await;
+                Ok(address.port())
+            }
+        },
+        || soyokaze::Error::Closed,
+    )
+    .await;
+
+    assert_eq!(winner.expect("the quickest address must win"), 1);
+    assert!(starts.lock().unwrap().iter().all(|at| at.is_zero()), "every attempt starts at once");
+}
+
+/// RFC 8305 §5: a failure starts the next attempt at once, and that one gets
+/// a full delay of its own before the one after it starts.
+#[tokio::test(start_paused = true)]
+async fn a_failure_restarts_the_delay_for_the_next_attempt() {
+    use std::sync::{Arc, Mutex};
+
+    let addresses = [v4(1), v4(2), v4(3)];
+    let begun = tokio::time::Instant::now();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+
+    let winner = Client::race(
+        &addresses,
+        0.25,
+        |address: std::net::SocketAddr| {
+            let starts = starts.clone();
+            async move {
+                starts.lock().unwrap().push((address.port(), begun.elapsed().as_millis()));
+                match address.port() {
+                    1 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        Err(soyokaze::Error::IO(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)))
+                    }
+                    3 => Ok(3),
+                    _ => std::future::pending().await,
+                }
+            }
+        },
+        || soyokaze::Error::Closed,
+    )
+    .await;
+
+    assert_eq!(winner.expect("the third address must win"), 3);
+    assert_eq!(*starts.lock().unwrap(), [(1, 0), (2, 100), (3, 350)]);
+}
+
 /// When every attempt fails the last failure is what the caller sees, and an
 /// empty list gives what the caller asked for.
 #[tokio::test]

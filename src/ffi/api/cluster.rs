@@ -22,13 +22,9 @@ pub struct CountedCluster {
 /// A reference to the count of `cluster`'s callbacks, which stays valid after
 /// the cluster is closed. Freed with `soyokaze_callback_count_free`; null
 /// when `cluster` is.
-///
-/// # Safety
-///
-/// `cluster` must either be null or be a handle that has not been closed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_callbacks(cluster: *const CountedCluster) -> *const CallbackCount {
-    unsafe { cluster.as_ref() }.map_or(std::ptr::null(), |cluster| CallbackCount::into_raw(&cluster.callbacks))
+pub extern "C" fn soyokaze_cluster_callbacks(cluster: Option<&CountedCluster>) -> *const CallbackCount {
+    cluster.map_or(std::ptr::null(), |cluster| CallbackCount::into_raw(&cluster.callbacks))
 }
 
 /// How many cores the machine reports, which is how many workers a cluster
@@ -41,58 +37,38 @@ pub extern "C" fn soyokaze_cores() -> u32 {
 }
 
 /// How many worker threads the cluster is running.
-///
-/// # Safety
-///
-/// `cluster` must either be null or be a handle that has not been closed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_workers(cluster: *const CountedCluster) -> u32 {
-    unsafe { cluster.as_ref() }.map_or(0, |cluster| cluster.cluster.workers() as u32)
+pub extern "C" fn soyokaze_cluster_workers(cluster: Option<&CountedCluster>) -> u32 {
+    cluster.map_or(0, |cluster| cluster.cluster.workers() as u32)
 }
 
 /// How many addresses the cluster is listening on.
-///
-/// # Safety
-///
-/// As [`soyokaze_cluster_workers`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_address_count(cluster: *const CountedCluster) -> usize {
-    unsafe { cluster.as_ref() }.map_or(0, |cluster| cluster.cluster.addresses().len())
+pub extern "C" fn soyokaze_cluster_address_count(cluster: Option<&CountedCluster>) -> usize {
+    cluster.map_or(0, |cluster| cluster.cluster.addresses().len())
 }
 
 /// The port of the first address, or zero when there is none.
 ///
 /// What a caller that bound port zero reads back to learn which port the
 /// operating system picked.
-///
-/// # Safety
-///
-/// As [`soyokaze_cluster_workers`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_port(cluster: *const CountedCluster) -> u16 {
-    unsafe { cluster.as_ref() }.and_then(|cluster| cluster.cluster.address()).map_or(0, |address| address.port())
+pub extern "C" fn soyokaze_cluster_port(cluster: Option<&CountedCluster>) -> u16 {
+    cluster.and_then(|cluster| cluster.cluster.address()).map_or(0, |address| address.port())
 }
 
 /// The port of the address at `index`, or zero past the end.
-///
-/// # Safety
-///
-/// As [`soyokaze_cluster_workers`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_port_at(cluster: *const CountedCluster, index: usize) -> u16 {
-    unsafe { cluster.as_ref() }.and_then(|cluster| cluster.cluster.addresses().get(index)).map_or(0, |address| address.port())
+pub extern "C" fn soyokaze_cluster_port_at(cluster: Option<&CountedCluster>, index: usize) -> u16 {
+    cluster.and_then(|cluster| cluster.cluster.addresses().get(index)).map_or(0, |address| address.port())
 }
 
 /// The address at `index` as text, owned by the caller.
 ///
 /// An empty buffer with a null pointer means there is no address there.
-///
-/// # Safety
-///
-/// As [`soyokaze_cluster_workers`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_cluster_address_at(cluster: *const CountedCluster, index: usize) -> crate::ffi::Buffer {
-    match unsafe { cluster.as_ref() }.and_then(|cluster| cluster.cluster.addresses().get(index)) {
+pub extern "C" fn soyokaze_cluster_address_at(cluster: Option<&CountedCluster>, index: usize) -> crate::ffi::Buffer {
+    match cluster.and_then(|cluster| cluster.cluster.addresses().get(index)) {
         Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
         None => crate::ffi::Buffer::EMPTY,
     }
@@ -113,5 +89,7 @@ pub unsafe extern "C" fn soyokaze_cluster_close(cluster: *mut CountedCluster, ti
         return;
     }
 
+    // SAFETY: `cluster` is not null, and the caller promises it is a live
+    // handle from `Box::into_raw`, which it hands over here.
     unsafe { Box::from_raw(cluster) }.cluster.close((timeout >= 0.0).then_some(timeout));
 }

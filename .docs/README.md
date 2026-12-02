@@ -12,6 +12,7 @@ way it is. Documentation for people using the library is in
 | [CI](ci.md) | What the GitHub Actions workflows run, and why |
 | [Open issues](open-issues.md) | Known gaps left for later |
 | [Connection reuse and redirects](client.md) | How `Client::send` pools connections, when it retries, and how it follows redirects |
+| [Dates](dates.md) | `Civil`, `HTTPDate`, the cookie-date and `DateCache`: one calendar, and why |
 | [Streamed bodies](streaming.md) | How files and produced bodies are sent a piece at a time, `FileResponse::serve`, and what was rejected |
 | [Security decisions](security/README.md) | Why each hardening measure was made the way it was, and what was rejected |
 | [The QUIC endpoint](quic.md) | How `quiche` is driven — listener, routing, driver, Retry — why `tokio-quiche` was dropped, and what was rejected |

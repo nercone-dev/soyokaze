@@ -19,6 +19,14 @@ fn id() -> ConnectionID {
     ConnectionID(bytes::Bytes::from_static(b"test"))
 }
 
+/// Reads one frame from `data` with [`Frame::take`], returning how many
+/// octets it took.
+fn decode(data: &[u8]) -> Result<Option<(usize, Frame)>, Error> {
+    let mut buffer = bytes::BytesMut::from(data);
+    let frame = Frame::take(&mut buffer)?;
+    Ok(frame.map(|frame| (data.len() - buffer.len(), frame)))
+}
+
 fn masked(opcode: Opcode, payload: &[u8]) -> Vec<u8> {
     let mut frame = Frame::new(opcode, payload.to_vec());
     frame.mask = Some([0xa1, 0xb2, 0xc3, 0xd4]);
@@ -68,7 +76,7 @@ fn frames_round_trip_at_every_length_form() {
             let frame = Frame { fin: true, opcode: Opcode::Binary, mask, payload: payload.clone().into() };
             let encoded = frame.encode();
 
-            let decoded = Frame::decode(&encoded).ok().flatten().expect("a frame did not decode");
+            let decoded = decode(&encoded).ok().flatten().expect("a frame did not decode");
             assert_eq!(decoded, (encoded.len(), frame), "length {length} did not survive");
         }
     }
@@ -93,7 +101,7 @@ fn a_frame_that_has_not_fully_arrived_yields_nothing() {
     let encoded = masked(Opcode::Text, b"hello there");
 
     for partial in 0..encoded.len() {
-        assert_eq!(Frame::decode(&encoded[..partial]).ok().flatten(), None, "{partial} octets should not decode");
+        assert_eq!(decode(&encoded[..partial]).ok().flatten(), None, "{partial} octets should not decode");
     }
 }
 
@@ -101,43 +109,43 @@ fn a_frame_that_has_not_fully_arrived_yields_nothing() {
 fn refuses_a_reserved_bit_with_no_extension() {
     for reserved in [0x40u8, 0x20, 0x10] {
         let frame = [0x81 | reserved, 0x00];
-        assert!(Frame::decode(&frame).is_err(), "reserved bit {reserved:#x} should be refused");
+        assert!(decode(&frame).is_err(), "reserved bit {reserved:#x} should be refused");
     }
 }
 
 #[test]
 fn refuses_a_reserved_opcode() {
-    assert!(Frame::decode(&[0x83, 0x00]).is_err());
-    assert!(Frame::decode(&[0x8f, 0x00]).is_err());
+    assert!(decode(&[0x83, 0x00]).is_err());
+    assert!(decode(&[0x8f, 0x00]).is_err());
 }
 
 #[test]
 fn refuses_a_control_frame_that_is_too_large_or_fragmented() {
     let oversized = [0x89, 0x7e, 0x00, 0xff];
-    assert!(Frame::decode(&oversized).is_err());
+    assert!(decode(&oversized).is_err());
 
     let fragmented = [0x08, 0x00];
-    assert!(Frame::decode(&fragmented).is_err());
+    assert!(decode(&fragmented).is_err());
 }
 
 #[test]
 fn refuses_a_payload_length_with_its_high_bit_set() {
     let frame = [0x82, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
-    assert!(Frame::decode(&frame).is_err());
+    assert!(decode(&frame).is_err());
 }
 
 #[test]
 fn a_length_that_cannot_be_addressed_waits_rather_than_decoding() {
     let frame = [0x82, 0x7f, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
-    assert_eq!(Frame::decode(&frame).ok().flatten(), None);
+    assert_eq!(decode(&frame).ok().flatten(), None);
 }
 
 #[test]
 fn decoding_arbitrary_octets_never_panics() {
     for first in 0..=255u8 {
         for second in 0..=255u8 {
-            let _ = Frame::decode(&[first, second]);
-            let _ = Frame::decode(&[first, second, 0xff, 0xff, 0xff, 0xff]);
+            let _ = decode(&[first, second]);
+            let _ = decode(&[first, second, 0xff, 0xff, 0xff, 0xff]);
         }
     }
 }
@@ -293,7 +301,7 @@ async fn a_ping_is_answered_between_fragments() {
     let mut scratch = [0u8; 64];
     let read = peer.read(&mut scratch).await.expect("nothing came back");
 
-    let pong = Frame::decode(&scratch[..read]).ok().flatten().expect("the answer did not decode");
+    let pong = decode(&scratch[..read]).ok().flatten().expect("the answer did not decode");
     assert_eq!(pong.1.opcode, Opcode::Pong);
     assert_eq!(pong.1.payload, b"are you there".as_slice());
 }
@@ -393,16 +401,51 @@ async fn refuses_a_message_spread_over_too_many_frames() {
 }
 
 #[tokio::test]
+async fn the_frame_limit_counts_each_message_afresh() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, transport) = tokio::io::duplex(256 * 1024);
+    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { websocket_max_fragments: 3, ..limits() });
+
+    // Two messages of exactly three frames each, a ping between fragments
+    // (RFC 6455 §5.4: control frames may be interjected) that is not one of
+    // them, then a single-frame message.
+    let message = [
+        masked_frame(false, Opcode::Binary, b"a"),
+        masked_frame(false, Opcode::Continuation, b"b"),
+        masked_frame(true, Opcode::Ping, b""),
+        masked_frame(true, Opcode::Continuation, b"c"),
+    ]
+    .concat();
+    peer.write_all(&message).await.expect("the fixture did not write");
+    peer.write_all(&message).await.expect("the fixture did not write");
+    peer.write_all(&masked_frame(true, Opcode::Text, b"d")).await.expect("the fixture did not write");
+
+    for _ in 0..2 {
+        let (opcode, payload) = connection.receive_message().await.expect("a message within the limit was refused");
+        assert_eq!((opcode, &payload[..]), (Opcode::Binary, &b"abc"[..]));
+    }
+
+    let (opcode, payload) = connection.receive_message().await.expect("a single frame was refused");
+    assert_eq!((opcode, &payload[..]), (Opcode::Text, &b"d"[..]));
+}
+
+#[tokio::test]
 async fn refuses_a_close_payload_that_breaks_the_rules() {
     let (_, connection) = connection();
 
-    assert!(connection.verify_close(&[0x03]).is_err());
+    let code = |payload: &[u8]| connection.verify_close(payload).err().map(|(code, _)| code);
 
-    assert!(connection.verify_close(&1006u16.to_be_bytes()).is_err());
+    // RFC 6455 §5.5.1 and §7.4.1: broken framing of the close is a protocol
+    // error (1002); a reason that is not UTF-8 is inconsistent data (1007,
+    // §8.1).
+    assert_eq!(code(&[0x03]), Some(CloseCode::ProtocolError));
+    assert_eq!(code(&1006u16.to_be_bytes()), Some(CloseCode::ProtocolError));
+    assert_eq!(code(&close_payload(1005, &[0xff])), Some(CloseCode::ProtocolError), "a code that may not be sent is the fault, whatever follows it");
 
     let mut invalid = 1000u16.to_be_bytes().to_vec();
     invalid.extend_from_slice(&[0xff, 0xfe]);
-    assert!(connection.verify_close(&invalid).is_err());
+    assert_eq!(code(&invalid), Some(CloseCode::InvalidPayload));
+    assert!(matches!(connection.verify_close(&invalid), Err((_, Error::Protocol(_)))));
 
     assert!(connection.verify_close(&[]).is_ok());
 
@@ -517,7 +560,7 @@ fn taking_a_frame_matches_decoding_it_and_consumes_the_buffer() {
     let mut buffer = bytes::BytesMut::from(&stream[..]);
 
     let taken = Frame::take(&mut buffer).expect("a whole frame must take").expect("a whole frame was buffered");
-    let (consumed, decoded) = Frame::decode(&first).expect("a whole frame must decode").expect("a whole frame was given");
+    let (consumed, decoded) = decode(&first).expect("a whole frame must decode").expect("a whole frame was given");
 
     assert_eq!(consumed, first.len());
     assert_eq!(taken, decoded, "taking and decoding must read one frame the same way");

@@ -71,25 +71,20 @@ pub fn encoded_len(input: &[u8]) -> usize {
 
 /// Encodes octets, padding the result to a multiple of four.
 pub fn encode(input: &[u8]) -> String {
-    let mut out = Vec::with_capacity(encoded_len(input));
+    let mut out = String::with_capacity(encoded_len(input));
 
-    let (groups, rest) = input.as_chunks::<3>();
-    for group in groups {
-        let packed = (group[0] as u32) << 16 | (group[1] as u32) << 8 | group[2] as u32;
+    for group in input.chunks(3) {
+        let octet = |index: usize| u32::from(group.get(index).copied().unwrap_or(0));
+        let packed = octet(0) << 16 | octet(1) << 8 | octet(2);
+        let symbols = [symbol((packed >> 18) as u8), symbol((packed >> 12) as u8), symbol((packed >> 6) as u8), symbol(packed as u8)];
 
-        out.extend_from_slice(&[symbol((packed >> 18) as u8), symbol((packed >> 12) as u8), symbol((packed >> 6) as u8), symbol(packed as u8)]);
+        // A group of `n` octets is spelled by `n + 1` symbols and padded to four.
+        for (index, symbol) in symbols.into_iter().enumerate() {
+            out.push(char::from(if index <= group.len() { symbol } else { PAD }));
+        }
     }
 
-    if !rest.is_empty() {
-        let packed = (rest[0] as u32) << 16 | (*rest.get(1).unwrap_or(&0) as u32) << 8;
-
-        out.extend_from_slice(&[symbol((packed >> 18) as u8), symbol((packed >> 12) as u8), if rest.len() > 1 { symbol((packed >> 6) as u8) } else { PAD }, PAD]);
-    }
-
-    // SAFETY: every octet written above comes from `ALPHABET` or is `PAD`, all
-    // of which are ASCII. Validating them again would be one more pass over
-    // the whole result for an answer already known.
-    unsafe { String::from_utf8_unchecked(out) }
+    out
 }
 
 /// Packs a group of symbols into one integer, six bits per symbol.

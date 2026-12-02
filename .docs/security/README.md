@@ -15,6 +15,7 @@ user-facing summary of the resulting behaviour is
 | [websocket.md](websocket.md) | Full duplex, failing the connection, the `Origin` check, handshake and framing checks |
 | [api.md](api.md) | Accepting, shutting down, session tickets, ALPN, TLS versions and default lists, 0-RTT, QUIC timeouts, the QUIC client, admission, Unix sockets |
 | [ffi.md](ffi.md) | Memory safety at the C ABI and in the Python bindings |
+| [unsafe.md](unsafe.md) | Every `unsafe` left in the crate, why it has no safe form, and what was removed |
 
 Most notes describe a change against what the code did before ("before, ...;
 now, ..."). That history is kept on purpose: it is the reason the code looks

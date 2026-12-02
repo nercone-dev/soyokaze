@@ -7,9 +7,9 @@ published — the same parts as the crate's ``tls`` module.
 """
 
 import ctypes
-
-from typing import Iterable, List, Optional, Sequence, Tuple, Union
 import enum
+
+from typing import ClassVar, Iterable, List, Optional, Sequence, Tuple, Union
 
 from . import ffi
 from .errors import Error, InvalidError, TLSError
@@ -17,21 +17,57 @@ from .ffi import library
 from .types import Message
 
 TLS_VERSION_1_3: int = library.soyokaze_tls_version_1_3()
-"""The one TLS version this library speaks, as its wire code."""
+"""TLS 1.3's wire code, as the library reports it: the version QUIC carries."""
 
 class TLSVersion(int):
-    """A TLS version, as its wire code."""
+    """A TLS protocol version, as the two-octet code that appears on the wire."""
 
-    V1_3: "TLSVersion"
-    """The one version this library offers or accepts."""
+    V1_2: ClassVar["TLSVersion"]
+    """TLS 1.2, the oldest version RFC 8996 still permits."""
+
+    V1_3: ClassVar["TLSVersion"]
+    """TLS 1.3, which is the version QUIC carries.
+
+    RFC 9001 admits nothing older underneath QUIC version 1.
+    """
+
+TLSVersion.V1_2 = TLSVersion(0x0303)
+TLSVersion.V1_3 = TLSVersion(TLS_VERSION_1_3)
 
 class TLSCipher(int):
-    """A TLS cipher suite, as its wire code."""
+    """A TLS cipher suite, as the two-octet code that appears on the wire."""
+
+    AES_128_GCM_SHA256: ClassVar["TLSCipher"]
+    """``TLS_AES_128_GCM_SHA256``, a TLS 1.3 suite (RFC 8446 §B.4)."""
+
+    AES_256_GCM_SHA384: ClassVar["TLSCipher"]
+    """``TLS_AES_256_GCM_SHA384``, a TLS 1.3 suite (RFC 8446 §B.4)."""
+
+    CHACHA20_POLY1305_SHA256: ClassVar["TLSCipher"]
+    """``TLS_CHACHA20_POLY1305_SHA256``, a TLS 1.3 suite (RFC 8446 §B.4)."""
+
+    TLS13: ClassVar[List[Tuple[str, "TLSCipher"]]]
+    """The TLS 1.3 suites BoringSSL implements, by their RFC 8446 names."""
+
+    @classmethod
+    def tls13(cls, name: str) -> Optional["TLSCipher"]:
+        """The TLS 1.3 suite ``name`` stands for, when it names one."""
+        for known, cipher in cls.TLS13:
+            if known == name:
+                return cipher
+        return None
+
+TLSCipher.AES_128_GCM_SHA256 = TLSCipher(0x1301)
+TLSCipher.AES_256_GCM_SHA384 = TLSCipher(0x1302)
+TLSCipher.CHACHA20_POLY1305_SHA256 = TLSCipher(0x1303)
+TLSCipher.TLS13 = [
+    ("TLS_AES_128_GCM_SHA256", TLSCipher.AES_128_GCM_SHA256),
+    ("TLS_AES_256_GCM_SHA384", TLSCipher.AES_256_GCM_SHA384),
+    ("TLS_CHACHA20_POLY1305_SHA256", TLSCipher.CHACHA20_POLY1305_SHA256),
+]
 
 class TLSGroup(int):
-    """A TLS named group, as its wire code."""
-
-TLSVersion.V1_3 = TLSVersion(TLS_VERSION_1_3)
+    """A TLS named group, as the two-octet code that appears on the wire."""
 
 class Format(enum.IntEnum):
     """Which encoding a certificate or key blob is in.
@@ -44,7 +80,8 @@ class Format(enum.IntEnum):
     DER = 0
     PEM = 1
 
-    SEQUENCE: int
+    SEQUENCE: ClassVar[int]
+    """The octet a DER blob starts with: an ASN.1 ``SEQUENCE``."""
 
     @classmethod
     def of(cls, raw: Union[str, bytes]) -> "Format":
@@ -173,7 +210,12 @@ class TLSConfig:
     context with it fails.
     """
 
-    def __init__(self, ciphers: Optional[str] = None, groups: Optional[str] = None, signature_algorithms: Optional[str] = None, prefer_server_ciphers: bool = True, session_tickets: bool = True, early_data: bool = False, certificate_compression: bool = False, minimum_version: Optional[int] = None) -> None:
+    MINIMUM_VERSION: ClassVar[TLSVersion] = TLSVersion.V1_2
+    """The oldest TLS version any context will ever negotiate, and the
+    default for ``minimum_version``: RFC 8996 says TLS 1.0 and 1.1 MUST NOT be
+    negotiated."""
+
+    def __init__(self, ciphers: Optional[str] = None, groups: Optional[str] = None, signature_algorithms: Optional[str] = None, prefer_server_ciphers: bool = True, session_tickets: bool = True, early_data: bool = False, certificate_compression: bool = False, minimum_version: int = TLSVersion.V1_2) -> None:
         self.ciphers: Optional[str] = ciphers
         self.groups: Optional[str] = groups
         self.signature_algorithms: Optional[str] = signature_algorithms
@@ -181,7 +223,7 @@ class TLSConfig:
         self.session_tickets: bool = session_tickets
         self.early_data: bool = early_data
         self.certificate_compression: bool = certificate_compression
-        self.minimum_version: Optional[int] = minimum_version
+        self.minimum_version: int = minimum_version
 
     def build(self) -> ffi.TLSConfig:
         """The ``soyokaze_tls_config_t`` this stands for.
@@ -202,8 +244,7 @@ class TLSConfig:
         struct.session_tickets = self.session_tickets
         struct.early_data = self.early_data
         struct.certificate_compression = self.certificate_compression
-        if self.minimum_version is not None:
-            struct.minimum_version = int(self.minimum_version)
+        struct.minimum_version = int(self.minimum_version)
 
         struct.keepalive = keepalive
         return struct
@@ -217,16 +258,22 @@ class Identity:
     is built from it.
     """
 
-    def __init__(self, certificates: Optional[Sequence[Union[str, bytes]]] = None, key: Optional[Union[str, bytes]] = None, handle: Optional[Union[int, ctypes.c_void_p]] = None) -> None:
-        if handle is None:
-            blobs = [ffi.Library.encoded(certificate) for certificate in certificates]
-            slices = [ffi.Slice.of(blob) for blob in blobs]
-            array = (ffi.Slice * len(slices))(*slices)
-            encoded = ffi.Library.encoded(key)
-            handle = library.soyokaze_identity_new(array, len(slices), encoded, len(encoded))
-            if not handle:
-                raise InvalidError("the chain or key was refused")
+    def __init__(self, certificates: Sequence[Union[str, bytes]], key: Union[str, bytes]) -> None:
+        blobs = [ffi.Library.encoded(certificate) for certificate in certificates]
+        slices = [ffi.Slice.of(blob) for blob in blobs]
+        array = (ffi.Slice * len(slices))(*slices)
+        encoded = ffi.Library.encoded(key)
+        handle: Optional[int] = library.soyokaze_identity_new(array, len(slices), encoded, len(encoded))
+        if not handle:
+            raise InvalidError("the chain or key was refused")
         self.handle: Optional[Union[int, ctypes.c_void_p]] = handle
+
+    @classmethod
+    def adopt(cls, handle: Union[int, ctypes.c_void_p]) -> "Identity":
+        """A wrapper taking ownership of a ``soyokaze_identity_t`` handle."""
+        identity = cls.__new__(cls)
+        identity.handle = handle
+        return identity
 
     def __del__(self) -> None:
         if getattr(self, "handle", None):
@@ -248,14 +295,18 @@ class Identity:
         return key
 
     @classmethod
-    def from_pkcs12(cls, data: Union[str, bytes], passphrase: Union[str, bytes] = "") -> "Identity":
-        """An identity from a PKCS#12 archive, as ``.p12`` and ``.pfx`` files carry."""
+    def from_pkcs12(cls, raw: Union[str, bytes], passphrase: Union[str, bytes]) -> "Identity":
+        """An identity from a PKCS#12 archive, as ``.p12`` and ``.pfx`` files carry.
+
+        ``passphrase`` has no default, as in the crate: an archive without one
+        is opened with ``""``, said explicitly.
+        """
         handle = ctypes.c_void_p()
         error = Error.out()
-        data = ffi.Library.encoded(data)
-        passphrase = ffi.Library.encoded(passphrase)
-        Error.raise_for(library.soyokaze_identity_from_pkcs12(data, len(data), passphrase, len(passphrase), ctypes.byref(handle), ctypes.byref(error)), error)
-        return cls(handle=handle)
+        encoded_raw = ffi.Library.encoded(raw)
+        encoded_passphrase = ffi.Library.encoded(passphrase)
+        Error.raise_for(library.soyokaze_identity_from_pkcs12(encoded_raw, len(encoded_raw), encoded_passphrase, len(encoded_passphrase), ctypes.byref(handle), ctypes.byref(error)), error)
+        return cls.adopt(handle)
 
 class ECHKeys:
     """A server's ECH key pair, and the config that publishes its public half."""
@@ -278,14 +329,20 @@ class ECHKeys:
         public_name, public_key = ffi.Library.encoded(public_name), ffi.Library.encoded(public_key)
         return library.soyokaze_ech_keys_encode(public_name, len(public_name), config_id, public_key, len(public_key)).take()
 
-    def __init__(self, config: Optional[bytes] = None, private_key: Optional[bytes] = None, handle: Optional[Union[int, ctypes.c_void_p]] = None) -> None:
-        """Keys rebuilt from a stored config and private key, or a wrapper."""
-        if handle is None:
-            config, private_key = ffi.Library.encoded(config), ffi.Library.encoded(private_key)
-            handle = library.soyokaze_ech_keys_new(config, len(config), private_key, len(private_key))
-            if not handle:
-                raise InvalidError("the config or key was refused")
+    def __init__(self, config: bytes, private_key: bytes) -> None:
+        """Keys rebuilt from a stored config and private key."""
+        encoded_config, encoded_key = ffi.Library.encoded(config), ffi.Library.encoded(private_key)
+        handle: Optional[int] = library.soyokaze_ech_keys_new(encoded_config, len(encoded_config), encoded_key, len(encoded_key))
+        if not handle:
+            raise InvalidError("the config or key was refused")
         self.handle: Optional[Union[int, ctypes.c_void_p]] = handle
+
+    @classmethod
+    def adopt(cls, handle: Union[int, ctypes.c_void_p]) -> "ECHKeys":
+        """A wrapper taking ownership of a ``soyokaze_ech_keys_t`` handle."""
+        keys = cls.__new__(cls)
+        keys.handle = handle
+        return keys
 
     def __del__(self) -> None:
         if getattr(self, "handle", None):
@@ -293,17 +350,20 @@ class ECHKeys:
             self.handle = None
 
     @classmethod
-    def generate(cls, public_name: Union[str, bytes], config_id: int = 0) -> "ECHKeys":
+    def generate(cls, public_name: Union[str, bytes], config_id: int) -> "ECHKeys":
         """Generates a fresh X25519 key pair and the config that publishes it.
 
         ``public_name`` is what a watcher sees instead of the real server
         name, and must be a name the server can present a certificate for.
+        ``config_id`` is the one-octet identifier the configuration is
+        published under; it has no default, as in the crate, since a server
+        rotating keys has to give each configuration its own.
         """
         handle = ctypes.c_void_p()
         error = Error.out()
         encoded = ffi.Library.encoded(public_name)
         Error.raise_for(library.soyokaze_ech_keys_generate(encoded, len(encoded), config_id, ctypes.byref(handle), ctypes.byref(error)), error)
-        return cls(handle=handle)
+        return cls.adopt(handle)
 
     @property
     def config(self) -> Optional[bytes]:
@@ -351,15 +411,15 @@ class ECHConfigList:
         return version, public_name, maximum_name_length
 
     @classmethod
-    def parse(cls, data: Union[str, bytes]) -> "ECHConfigList":
+    def parse(cls, raw: Union[str, bytes]) -> "ECHConfigList":
         """Parses a published ``ECHConfigList``.
 
         Configurations of other versions are skipped rather than rejected.
         """
         handle = ctypes.c_void_p()
         error = Error.out()
-        data = ffi.Library.encoded(data)
-        Error.raise_for(library.soyokaze_ech_config_list_parse(data, len(data), ctypes.byref(handle), ctypes.byref(error)), error)
+        encoded = ffi.Library.encoded(raw)
+        Error.raise_for(library.soyokaze_ech_config_list_parse(encoded, len(encoded), ctypes.byref(handle), ctypes.byref(error)), error)
 
         count = library.soyokaze_ech_config_list_count(handle)
         configs = [ECHConfig(*cls.entry(handle, index)) for index in range(count)]

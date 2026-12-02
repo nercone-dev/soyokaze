@@ -5,6 +5,8 @@
 //! numbered, and what a completed handshake settled on. The transport itself
 //! is driven by the crate, so nothing here opens a connection.
 
+use std::mem::MaybeUninit;
+
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::{Buffer, Slice};
 use crate::types::{Role, Version};
@@ -52,9 +54,14 @@ pub extern "C" fn soyokaze_varint_encode(value: u64) -> Buffer {
 /// # Safety
 ///
 /// `data` must either be null or point to `data_len` readable octets, and
-/// `out` and `read` must either be null or be writable.
+/// `out` and `read` must either be null or be
+/// writable. `out` and `read` stay raw pointers: `uint64_t` and `size_t` are
+/// one C type on LP64 platforms such as Linux, so C may pass the same pointer
+/// for both, which two `&mut` references may not be. Should it, `read` wins.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_varint_decode(data: *const u8, data_len: usize, out: *mut u64, read: *mut usize) -> bool {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
     let (consumed, value) = Varint::decode(data);
 
@@ -63,11 +70,13 @@ pub unsafe extern "C" fn soyokaze_varint_decode(data: *const u8, data_len: usize
     }
 
     if !out.is_null() {
-        unsafe { *out = value };
+        // SAFETY: not null, and the caller promises it is writable.
+        unsafe { out.write(value) };
     }
 
     if !read.is_null() {
-        unsafe { *read = consumed };
+        // SAFETY: not null, and the caller promises it is writable.
+        unsafe { read.write(consumed) };
     }
 
     true
@@ -83,22 +92,26 @@ pub unsafe extern "C" fn soyokaze_varint_decode(data: *const u8, data_len: usize
 /// `payload` and `name` must either be null or point to their stated number of
 /// readable octets, and `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_varint_only(payload: *const u8, payload_len: usize, name: *const u8, name_len: usize, out: *mut u64, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_varint_only(payload: *const u8, payload_len: usize, name: *const u8, name_len: usize, out: Option<&mut MaybeUninit<u64>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets, which outlive this call.
     let Some(name) = (unsafe { Slice::borrow_text(name, name_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
+    // SAFETY: the caller promises `payload` is null or points to `payload_len`
+    // readable octets, which outlive this call.
     let payload = unsafe { Slice::borrow(payload, payload_len) }.unwrap_or_default();
 
     match Varint::only(payload, name) {
         Ok(value) => {
-            if !out.is_null() {
-                unsafe { *out = value };
+            if let Some(out) = out {
+                out.write(value);
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 
@@ -148,32 +161,38 @@ pub extern "C" fn soyokaze_quic_stream_first_uni(role: i32) -> u64 {
 
 /// The version a QUIC handshake's ALPN identifier settles on.
 ///
-/// A null `alpn` stands for a handshake that agreed on nothing, which over
-/// QUIC is always a failure: there is no version to fall back to.
+/// A null or empty `alpn` stands for a handshake that agreed on nothing. As
+/// with `soyokaze_alpn_negotiated`, that settles on the first HTTP/1.x in
+/// `versions` when one is there, and fails with [`Status::Version`] when none
+/// is — the same rule over QUIC as over TLS, though HTTP/1.x never runs over
+/// QUIC itself. A null `versions` is the empty list.
 ///
 /// # Safety
 ///
-/// `alpn` must either be null or point to `alpn_len` readable octets,
-/// `versions` must either be null or point to `count` readable versions, and
-/// `out` must either be null or be writable.
+/// `alpn` must either be null or point to `alpn_len` readable octets, and
+/// `versions` must either be null or point to `count` readable versions.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_quic_handshake_negotiated(alpn: *const u8, alpn_len: usize, versions: *const i32, count: usize, out: *mut Version, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_quic_handshake_negotiated(alpn: *const u8, alpn_len: usize, versions: *const i32, count: usize, out: Option<&mut MaybeUninit<Version>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `versions` is null or points to `count`
+    // readable `i32`s that outlive this call.
     let Some(versions) = (unsafe { Version::read_all(versions, count) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
+    // SAFETY: the caller promises `alpn` is null or points to `alpn_len`
+    // readable octets, which outlive this call.
     let alpn = unsafe { Slice::borrow(alpn, alpn_len) }.unwrap_or_default().to_vec();
     let handshake = crate::versions::quic::QUICNegotiated { alpn, version: 0 };
 
     match handshake.negotiated(&versions) {
         Ok(version) => {
-            if !out.is_null() {
-                unsafe { *out = version };
+            if let Some(out) = out {
+                out.write(version);
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 

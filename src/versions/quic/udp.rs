@@ -146,6 +146,67 @@ impl UDPBatching {
     }
 }
 
+/// Packets gathered, back to back in one buffer, to go out in one
+/// [`UDPBatching::send`].
+///
+/// A run is what segmentation offload can send in one call: packets to one
+/// address, all `segment` octets long but the last, which may be shorter,
+/// and no more of them than `limit`. Only a run's lengths are kept here; the
+/// octets are wherever the caller gathers them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UDPRun {
+    /// How many octets the run holds.
+    pub len: usize,
+    /// How long each of its packets is, but the last.
+    pub segment: usize,
+    /// Where it goes, once a packet is in it.
+    pub to: Option<SocketAddr>,
+    /// How many packets it holds.
+    pub count: usize,
+    /// The most packets it may hold.
+    pub limit: usize,
+}
+
+impl UDPRun {
+    /// An empty run that holds at most `limit` packets — one, where the
+    /// socket does not segment.
+    pub fn new(limit: usize) -> Self {
+        Self { len: 0, segment: 0, to: None, count: 0, limit: limit.max(1) }
+    }
+
+    /// Whether it holds no packet.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Whether no packet can join it any more: it holds `limit` of them, or
+    /// its last is shorter than the rest.
+    pub fn full(&self) -> bool {
+        self.count >= self.limit || self.len < self.count * self.segment
+    }
+
+    /// Adds a packet of `len` octets going to `to`, if it can join: the run
+    /// is empty, or it is not [`full`](UDPRun::full), goes to `to`, and its
+    /// packets are at least `len` long. Says whether it joined.
+    pub fn try_push(&mut self, len: usize, to: SocketAddr) -> bool {
+        if self.is_empty() {
+            self.segment = len;
+            self.to = Some(to);
+        } else if self.full() || self.to != Some(to) || len > self.segment {
+            return false;
+        }
+
+        self.len += len;
+        self.count += 1;
+        true
+    }
+
+    /// Empties it, keeping its limit.
+    pub fn clear(&mut self) {
+        *self = Self::new(self.limit);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     //! The `libc` calls behind [`UDPBatching`] on Linux.

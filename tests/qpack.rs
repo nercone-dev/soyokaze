@@ -868,6 +868,23 @@ fn a_section_may_not_name_an_entry_at_or_above_its_required_insert_count() {
     assert!(holding_two().decode(0, &[required, 0x00, 0x00, 0x01, b'v']).is_err(), "a post-base name at the count was accepted");
 }
 
+/// RFC 9204 §3.2.5 and §2.2.3: with Base 2, relative index 0 is absolute 1
+/// and relative 1 is absolute 0; a Required Insert Count of 1 admits only
+/// absolute 0, and static references are not bounded by it.
+#[test]
+fn a_reference_resolves_relative_to_the_base_and_below_the_required_insert_count() {
+    let decoder = holding_two();
+
+    assert_eq!(decoder.resolve(false, 2, 0, u64::MAX), Ok(&field("x-b", "2")));
+    assert_eq!(decoder.resolve(false, 2, 1, u64::MAX), Ok(&field("x-a", "1")));
+    assert_eq!(decoder.resolve(false, 2, 1, 1), Ok(&field("x-a", "1")));
+    assert!(matches!(decoder.resolve(false, 2, 0, 1), Err(Error::IndexOutOfRange(_))));
+    assert!(matches!(decoder.resolve(false, 2, 2, u64::MAX), Err(Error::IndexOutOfRange(_))));
+
+    // RFC 9204 Appendix A: static index 17 is `:method: GET`.
+    assert_eq!(decoder.resolve(true, 0, 17, 0), Ok(&field(":method", "GET")));
+}
+
 /// RFC 9204 §2.2.2.3: the insertions in one batch of the encoder stream are
 /// acknowledged together, with one Insert Count Increment.
 #[test]
@@ -1033,8 +1050,7 @@ fn an_index_at_the_top_of_the_integer_range_addresses_nothing() {
 
     assert!(matches!(decoder.apply(EncoderInstruction::Duplicate { index: u64::MAX }), Err(Error::IndexOutOfRange(_))));
     assert!(matches!(decoder.apply(EncoderInstruction::InsertWithNameReference { from_static: false, name_index: u64::MAX, value: Vec::new() }), Err(Error::IndexOutOfRange(_))));
-    assert!(decoder.resolve(false, 2, u64::MAX).is_err());
-    assert!(decoder.resolve_name(false, 2, u64::MAX).is_err());
+    assert!(decoder.resolve(false, 2, u64::MAX, u64::MAX).is_err());
 
     // Required Insert Count 4 (encoded 5 against 4096 / 32 = 128 entries),
     // Base 4 - 1 - 1 = 2, then an indexed field line with the largest index.
@@ -1049,8 +1065,7 @@ fn a_static_index_past_the_address_space_addresses_nothing() {
 
     for index in [99, u32::MAX as u64 + 1, u32::MAX as u64 + 18, u64::MAX] {
         assert_eq!(qpack::StaticTable::get(index), None, "{index}");
-        assert_eq!(decoder.resolve(true, 0, index), Err(Error::IndexOutOfRange(index)));
-        assert_eq!(decoder.resolve_name(true, 0, index), Err(Error::IndexOutOfRange(index)));
+        assert_eq!(decoder.resolve(true, 0, index, u64::MAX), Err(Error::IndexOutOfRange(index)));
     }
 }
 

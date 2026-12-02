@@ -5,6 +5,8 @@
 //! can frame and parse HTTP/1.x messages without opening one — which is what
 //! [`crate::versions::h1`] separates the same way.
 
+use std::mem::MaybeUninit;
+
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::types::HeaderCase;
 use crate::ffi::{Buffer, Slice};
@@ -88,14 +90,10 @@ pub extern "C" fn soyokaze_h1_limits_default() -> H1Limits {
 
 /// The limits a [`Limits`] narrows an HTTP/1.x connection to.
 ///
-/// # Safety
-///
-/// `limits` must either be null or point to a readable [`Limits`].
-///
 /// [`Limits`]: crate::ffi::types::Limits
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_limits_of(limits: *const crate::ffi::types::Limits) -> H1Limits {
-    H1Limits::build(&crate::versions::h1::H1Limits::from(unsafe { crate::ffi::types::Limits::or_default(limits) }))
+pub extern "C" fn soyokaze_h1_limits_of(limits: Option<&crate::ffi::types::Limits>) -> H1Limits {
+    H1Limits::build(&crate::versions::h1::H1Limits::from(crate::ffi::types::Limits::parse_or_default(limits)))
 }
 
 /// The classification bit for an octet that may appear in a token.
@@ -130,6 +128,8 @@ pub extern "C" fn soyokaze_h1_is_control(octet: u8) -> bool {
 /// `text` must either be null or point to `text_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h1_is_token(text: *const u8, text_len: usize) -> bool {
+    // SAFETY: the caller promises `text` is null or points to `text_len`
+    // readable octets, which outlive this call.
     Octets::is_token_bytes(unsafe { Slice::borrow(text, text_len) }.unwrap_or_default())
 }
 
@@ -137,33 +137,25 @@ pub unsafe extern "C" fn soyokaze_h1_is_token(text: *const u8, text_len: usize) 
 ///
 /// A null `headers` reads as a message carrying no fields at all, which for
 /// HTTP/1.1 keeps the connection and for HTTP/1.0 does not.
-///
-/// # Safety
-///
-/// `headers` must either be null or be a section that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_keep_alive(headers: *const Headers, version: i32) -> bool {
+pub extern "C" fn soyokaze_h1_keep_alive(headers: Option<&Headers>, version: i32) -> bool {
     let version = Version::of(version);
 
-    Persistence::keep_alive(unsafe { headers.as_ref() }, version)
+    Persistence::keep_alive(headers, version)
 }
 
 /// Writes a message's start line, owned by the caller.
 ///
 /// An empty buffer with a null pointer means the message could not be written
 /// — a request with no method or target, or a response with no status code.
-///
-/// # Safety
-///
-/// `message` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_start_line_encode(message: *const Message) -> Buffer {
-    let Some(message) = (unsafe { message.as_ref() }) else {
+pub extern "C" fn soyokaze_h1_start_line_encode(message: Option<&Message>) -> Buffer {
+    let Some(message) = message else {
         return Buffer::EMPTY;
     };
 
     match StartLine::encode(message) {
-        Ok(line) => Buffer::new(line.into_bytes()),
+        Ok(line) => Buffer::new(line),
         Err(_) => Buffer::EMPTY,
     }
 }
@@ -175,20 +167,22 @@ pub unsafe extern "C" fn soyokaze_h1_start_line_encode(message: *const Message) 
 /// `line` must either be null or point to `line_len` readable octets, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_start_line_parse(line: *const u8, line_len: usize, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_start_line_parse(line: *const u8, line_len: usize, out: Option<&mut MaybeUninit<*mut Message>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `line` is null or points to `line_len`
+    // readable octets, which outlive this call.
     let Some(line) = (unsafe { Slice::borrow(line, line_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match StartLine::parse_bytes(line) {
         Ok(message) => {
-            if !out.is_null() {
-                unsafe { *out = Box::into_raw(Box::new(message)) };
+            if let Some(out) = out {
+                out.write(Box::into_raw(Box::new(message)));
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 
@@ -202,6 +196,8 @@ pub unsafe extern "C" fn soyokaze_h1_start_line_parse(line: *const u8, line_len:
 /// `line` must either be null or point to `line_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h1_start_line_error_status(line: *const u8, line_len: usize) -> u16 {
+    // SAFETY: the caller promises `line` is null or points to `line_len`
+    // readable octets, which outlive this call.
     StartLine::error_status_bytes(unsafe { Slice::borrow(line, line_len) }.unwrap_or_default())
 }
 
@@ -212,20 +208,22 @@ pub unsafe extern "C" fn soyokaze_h1_start_line_error_status(line: *const u8, li
 /// `text` must either be null or point to `text_len` readable octets, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_version_parse(text: *const u8, text_len: usize, out: *mut Version, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_version_parse(text: *const u8, text_len: usize, out: Option<&mut MaybeUninit<Version>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `text` is null or points to `text_len`
+    // readable octets, which outlive this call.
     let Some(text) = (unsafe { Slice::borrow_text(text, text_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match StartLine::version(text) {
         Ok(version) => {
-            if !out.is_null() {
-                unsafe { *out = version };
+            if let Some(out) = out {
+                out.write(version);
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 
@@ -242,43 +240,38 @@ pub unsafe extern "C" fn soyokaze_h1_version_parse(text: *const u8, text_len: us
 pub unsafe extern "C" fn soyokaze_h1_field_encode(name: *const u8, name_len: usize, value: *const u8, value_len: usize, header_case: i32) -> Buffer {
     let header_case = HeaderCase::of(header_case);
 
+    // SAFETY: the caller promises `name` is null or points to `name_len`
+    // readable octets; `value` is null or points to `value_len` readable
+    // octets; all of which outlive this call.
     let (Some(name), Some(value)) = (unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
         return Buffer::EMPTY;
     };
 
     match Field::encode(name, value, header_case.parse()) {
-        Ok(line) => Buffer::new(line.into_bytes()),
+        Ok(line) => Buffer::new(line),
         Err(_) => Buffer::EMPTY,
     }
 }
 
 /// Writes a whole field section, owned by the caller.
-///
-/// # Safety
-///
-/// `headers` must either be null or be a section that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_field_encode_all(headers: *const Headers, header_case: i32) -> Buffer {
+pub extern "C" fn soyokaze_h1_field_encode_all(headers: Option<&Headers>, header_case: i32) -> Buffer {
     let header_case = HeaderCase::of(header_case);
 
-    let Some(headers) = (unsafe { headers.as_ref() }) else {
+    let Some(headers) = headers else {
         return Buffer::EMPTY;
     };
 
     match Field::encode_all(headers, header_case.parse()) {
-        Ok(block) => Buffer::new(block.into_bytes()),
+        Ok(block) => Buffer::new(block),
         Err(_) => Buffer::EMPTY,
     }
 }
 
 /// How many octets a field section costs against the headers ceiling.
-///
-/// # Safety
-///
-/// As [`soyokaze_h1_field_encode_all`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_field_size(headers: *const Headers) -> u64 {
-    match unsafe { headers.as_ref() } {
+pub extern "C" fn soyokaze_h1_field_size(headers: Option<&Headers>) -> u64 {
+    match headers {
         Some(headers) => Field::size(headers),
         None => 0,
     }
@@ -292,24 +285,30 @@ pub unsafe extern "C" fn soyokaze_h1_field_size(headers: *const Headers) -> u64 
 /// `line` must either be null or point to `line_len` readable octets, and
 /// `name` and `value` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_field_parse(line: *const u8, line_len: usize, name: *mut Buffer, value: *mut Buffer, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_field_parse(line: *const u8, line_len: usize, name: *mut Buffer, value: *mut Buffer, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `line` is null or points to `line_len`
+    // readable octets, which outlive this call.
     let Some(line) = (unsafe { Slice::borrow(line, line_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match Field::parse_bytes(line) {
         Ok((parsed_name, parsed_value)) => {
             if !name.is_null() {
+                // SAFETY: `name` is writable when it is not null, as the caller
+                // promises.
                 unsafe { *name = Buffer::new(parsed_name.into_bytes()) };
             }
 
             if !value.is_null() {
+                // SAFETY: `value` is writable when it is not null, as the
+                // caller promises.
                 unsafe { *value = Buffer::new(parsed_value.into_bytes()) };
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 
@@ -323,20 +322,22 @@ pub unsafe extern "C" fn soyokaze_h1_field_parse(line: *const u8, line_len: usiz
 /// `block` must either be null or point to `block_len` readable octets, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_field_parse_block(block: *const u8, block_len: usize, max_count: usize, out: *mut *mut Headers, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_field_parse_block(block: *const u8, block_len: usize, max_count: usize, out: Option<&mut MaybeUninit<*mut Headers>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `block` is null or points to `block_len`
+    // readable octets, which outlive this call.
     let Some(block) = (unsafe { Slice::borrow(block, block_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match Field::parse_block(block, max_count) {
         Ok(headers) => {
-            if !out.is_null() {
-                unsafe { *out = Box::into_raw(Box::new(headers)) };
+            if let Some(out) = out {
+                out.write(Box::into_raw(Box::new(headers)));
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 
@@ -351,13 +352,19 @@ pub unsafe extern "C" fn soyokaze_h1_field_parse_block(block: *const u8, block_l
 ///
 /// # Safety
 ///
-/// `data` must either be null or point to `data_len` readable octets, and
-/// `searched`, `fields_end` and `section_end` must either be null or be
-/// writable.
+/// `data` must either be null or point to `data_len` readable octets,
+/// `searched` must either be null or point to an initialised, writable
+/// `size_t`, and `fields_end` and `section_end` must either be null or be
+/// writable. The three stay raw pointers because they share a type, and C
+/// may pass the same one twice, which two `&mut` references may not be.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h1_field_block_end(data: *const u8, data_len: usize, searched: *mut usize, fields_end: *mut usize, section_end: *mut usize) -> bool {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
-    let mut looked = if searched.is_null() { 0 } else { unsafe { *searched } };
+    // SAFETY: `searched` is not null where it is read, and the caller
+    // promises it then points to an initialised `usize`.
+    let mut looked = if searched.is_null() { 0 } else { unsafe { searched.read() } };
 
     if looked > data.len() {
         looked = 0;
@@ -366,7 +373,8 @@ pub unsafe extern "C" fn soyokaze_h1_field_block_end(data: *const u8, data_len: 
     let found = Field::block_end(data, &mut looked);
 
     if !searched.is_null() {
-        unsafe { *searched = looked };
+        // SAFETY: not null, and the caller promises it is writable.
+        unsafe { searched.write(looked) };
     }
 
     let Some((fields, section)) = found else {
@@ -374,10 +382,14 @@ pub unsafe extern "C" fn soyokaze_h1_field_block_end(data: *const u8, data_len: 
     };
 
     if !fields_end.is_null() {
+        // SAFETY: `fields_end` is writable when it is not null, as the caller
+        // promises.
         unsafe { *fields_end = fields };
     }
 
     if !section_end.is_null() {
+        // SAFETY: `section_end` is writable when it is not null, as the caller
+        // promises.
         unsafe { *section_end = section };
     }
 
@@ -391,6 +403,8 @@ pub unsafe extern "C" fn soyokaze_h1_field_block_end(data: *const u8, data_len: 
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_h1_chunk_encode(data: *const u8, data_len: usize) -> Buffer {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     Buffer::new(Chunk::encode(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default()))
 }
 
@@ -405,25 +419,31 @@ pub unsafe extern "C" fn soyokaze_h1_chunk_encode(data: *const u8, data_len: usi
 /// `data` must either be null or point to `data_len` readable octets, and
 /// `size` and `read` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_chunk_parse_size(data: *const u8, data_len: usize, size: *mut usize, read: *mut usize, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_chunk_parse_size(data: *const u8, data_len: usize, size: *mut usize, read: *mut usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let Some(data) = (unsafe { Slice::borrow(data, data_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match Chunk::parse_size(data) {
         Ok(Some((chunk_size, consumed))) => {
             if !size.is_null() {
+                // SAFETY: `size` is writable when it is not null, as the caller
+                // promises.
                 unsafe { *size = chunk_size };
             }
 
             if !read.is_null() {
+                // SAFETY: `read` is writable when it is not null, as the caller
+                // promises.
                 unsafe { *read = consumed };
             }
 
             Status::Ok
         }
         Ok(None) => Status::Closed,
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 
@@ -435,28 +455,36 @@ pub unsafe extern "C" fn soyokaze_h1_chunk_parse_size(data: *const u8, data_len:
 /// As [`soyokaze_h1_chunk_parse_size`], and `start` and `end` must either be
 /// null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_chunk_decode(data: *const u8, data_len: usize, start: *mut usize, end: *mut usize, read: *mut usize, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_chunk_decode(data: *const u8, data_len: usize, start: *mut usize, end: *mut usize, read: *mut usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `data` is null or points to `data_len`
+    // readable octets, which outlive this call.
     let Some(data) = (unsafe { Slice::borrow(data, data_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match Chunk::decode(data) {
         Ok((consumed, span)) => {
             if !start.is_null() {
+                // SAFETY: `start` is writable when it is not null, as the
+                // caller promises.
                 unsafe { *start = span.start };
             }
 
             if !end.is_null() {
+                // SAFETY: `end` is writable when it is not null, as the caller
+                // promises.
                 unsafe { *end = span.end };
             }
 
             if !read.is_null() {
+                // SAFETY: `read` is writable when it is not null, as the caller
+                // promises.
                 unsafe { *read = consumed };
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 
@@ -485,15 +513,10 @@ pub enum BodyKind {
 /// responses need in order to be framed at all: a response to `HEAD` has no
 /// body however it is labelled, and a successful response to `CONNECT` is
 /// followed by tunnelled octets rather than a body. Pass `-1` for a request.
-///
-/// # Safety
-///
-/// `message` must either be null or be a handle that has not been freed, and
-/// `kind` and `length` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_body_length(message: *const Message, method: i32, kind: *mut BodyKind, length: *mut u64, error: *mut *mut ErrorHandle) -> Status {
-    let Some(message) = (unsafe { message.as_ref() }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+pub extern "C" fn soyokaze_h1_body_length(message: Option<&Message>, method: i32, kind: Option<&mut MaybeUninit<BodyKind>>, length: Option<&mut MaybeUninit<u64>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    let Some(message) = message else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     match BodyLength::of(message, Method::from_code(method)) {
@@ -505,17 +528,17 @@ pub unsafe extern "C" fn soyokaze_h1_body_length(message: *const Message, method
                 BodyLength::Close => (BodyKind::Close, 0),
             };
 
-            if !kind.is_null() {
-                unsafe { *kind = framed };
+            if let Some(kind) = kind {
+                kind.write(framed);
             }
 
-            if !length.is_null() {
-                unsafe { *length = fixed };
+            if let Some(length) = length {
+                length.write(fixed);
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 
@@ -526,20 +549,22 @@ pub unsafe extern "C" fn soyokaze_h1_body_length(message: *const Message, method
 /// `value` must either be null or point to `value_len` readable octets, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_content_length(value: *const u8, value_len: usize, out: *mut u64, error: *mut *mut ErrorHandle) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_content_length(value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<u64>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises `value` is null or points to `value_len`
+    // readable octets, which outlive this call.
     let Some(value) = (unsafe { Slice::borrow_text(value, value_len) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
-    match BodyLength::content_length(value) {
+    match crate::versions::common::Fields::content_length_value(value) {
         Ok(length) => {
-            if !out.is_null() {
-                unsafe { *out = length };
+            if let Some(out) = out {
+                out.write(length);
             }
 
             Status::Ok
         }
-        Err(failure) => unsafe { ErrorHandle::report(error, &failure) },
+        Err(failure) => ErrorHandle::fail(error, &failure),
     }
 }
 

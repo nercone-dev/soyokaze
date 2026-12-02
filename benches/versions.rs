@@ -22,12 +22,13 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use soyokaze::codecs::fields::HeaderField;
+use soyokaze::codecs::qpack::Encoder;
 use soyokaze::types::{Body, ConnectionID, HeaderCase, Limits, Message, Method, Role, StreamID, Version};
 use soyokaze::versions::connection::Connection;
 use soyokaze::versions::common::{self, Buffer};
 use soyokaze::versions::h1::{self, H1Connection};
 use soyokaze::versions::h2::{Frame as H2Frame, FrameHeader, FrameType, H2Connection};
-use soyokaze::versions::h3::{Frame as H3Frame, H3Connection, H3Session, Settings, StreamState};
+use soyokaze::versions::h3::{Frame as H3Frame, H3Connection, H3Session, Settings};
 use soyokaze::versions::quic::Varint;
 
 use support::{Figure, Fixtures, Group, Payload, Section, Wire};
@@ -53,7 +54,6 @@ fn http1_wire() {
     let section = Section::request();
     let block = Wire::block(&section);
     let framed = Wire::framed(&section);
-    let lines = Wire::lines(&section);
     let headers = section.headers();
 
     let mut group = Group::new("http/1 start lines");
@@ -88,7 +88,6 @@ fn http1_wire() {
     group.time("Field::parse_bytes (one line)", || h1::Field::parse_bytes(black_box(b"Content-Type: text/html; charset=utf-8")));
     group.time("Field::spans (one line)", || h1::Field::spans(black_box(b"Content-Type: text/html; charset=utf-8")));
     group.time("Field::name_end (one line)", || h1::Field::name_end(black_box(b"Content-Type: text/html; charset=utf-8")));
-    group.throughput("Field::parse_lines (8 fields)", size, || h1::Field::parse_lines(black_box(lines.clone())));
     group.throughput("Field::parse_block (8 fields)", size, || h1::Field::parse_block(black_box(&block), 100));
     group.time("Field::block_end (8 fields)", || h1::Field::block_end(black_box(&framed), &mut 0));
     group.time("Field::size (8 fields)", || h1::Field::size(black_box(&headers)));
@@ -166,7 +165,7 @@ fn http1_wire() {
         out
     });
     group.time("Number::write_hexadecimal", || {
-        let mut out = Vec::with_capacity(16);
+        let mut out = BytesMut::with_capacity(16);
         h1::Number::write_hexadecimal(black_box(1_048_576), &mut out);
         out
     });
@@ -256,13 +255,13 @@ fn http2_frames() {
 
         let encoded = data.encode();
         let header = FrameHeader { length: *octets as u32, kind: FrameType::Data, flags: 0, stream_id: StreamID(1) };
-        group.throughput(&format!("decode DATA ({name})"), *octets, || H2Frame::decode(header, black_box(&encoded[FrameHeader::SIZE..])));
+        group.throughput(&format!("decode DATA ({name})"), *octets, || H2Frame::decode(header, Bytes::copy_from_slice(black_box(&encoded[FrameHeader::SIZE..]))));
 
         // Timed rather than measured as a throughput: this path hands the
         // payload on as a shared slice without copying it, so a rate per octet
         // would only say how large the octets it did not touch were.
         let payload = Bytes::copy_from_slice(&encoded[FrameHeader::SIZE..]);
-        group.time(&format!("decode DATA, shared ({name})"), || H2Frame::decode_shared(header, black_box(&payload)));
+        group.time(&format!("decode DATA, shared ({name})"), || H2Frame::decode(header, black_box(payload.clone())));
     }
 
     // Every frame type a connection meets, so that a change to the frame
@@ -270,7 +269,7 @@ fn http2_frames() {
     // request happens to use.
     let block = Bytes::from(Payload::of(256).to_vec());
     let frames: Vec<(&str, H2Frame)> = vec![
-        ("HEADERS (256 B block)", H2Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, block: block.clone() }),
+        ("HEADERS (256 B block)", H2Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block: block.clone() }),
         ("CONTINUATION (256 B block)", H2Frame::Continuation { stream_id: StreamID(1), end_headers: true, block: block.clone() }),
         ("PUSH_PROMISE (256 B block)", H2Frame::PushPromise { stream_id: StreamID(1), promised_stream_id: StreamID(2), block }),
         ("SETTINGS (4 pairs)", H2Frame::Settings { ack: false, params: vec![(1, 4096), (3, 100), (4, 65_535), (5, 16_384)] }),
@@ -289,7 +288,8 @@ fn http2_frames() {
         let (_, header) = FrameHeader::decode(&encoded[..FrameHeader::SIZE].try_into().expect("a frame shorter than its own header"));
         let header = header.expect("the fixture frame has no header");
 
-        group.time(&format!("decode {name}"), || H2Frame::decode(black_box(header), &encoded[FrameHeader::SIZE..]));
+        let payload = Bytes::copy_from_slice(&encoded[FrameHeader::SIZE..]);
+        group.time(&format!("decode {name}"), || H2Frame::decode(black_box(header), payload.clone()));
     }
 
     let mut group = Group::new("http/2 frame headers");
@@ -539,8 +539,8 @@ fn session(role: Role) -> H3Session {
 }
 
 /// A request as it arrives on an HTTP/3 stream.
-fn wire_request(peer: &mut H3Session, stream_id: u64) -> Bytes {
-    let block = peer.encoder.encode(stream_id, &Section::request().fields);
+fn wire_request(peer: &mut Encoder, stream_id: u64) -> Bytes {
+    let block = peer.encode(stream_id, &Section::request().fields);
 
     let mut out = BytesMut::with_capacity(block.len() + 8);
     H3Frame::Headers(block.into()).encode_into(&mut out);
@@ -563,7 +563,7 @@ fn http3_session() {
     response.body = Some(Body::Data(Payload::of(13)));
 
     let mut group = Group::new("http/3 session halves");
-    let mut peer = session(Role::UserAgent);
+    let mut peer = Encoder::new();
     let wire = wire_request(&mut peer, 0);
 
     let mut server = session(Role::Origin);
@@ -632,40 +632,33 @@ fn connection_age() {
     // holds, so a connection carrying many streams pays them many times over.
     let mut group = Group::new("http/3 per-I/O-cycle scans");
     for held in Fixtures::STREAMS {
-        let mut server = session(Role::Origin);
-        hold(&mut server, *held);
+        let server = holding(*held);
 
         let (_connection, worker) = H3Connection::pair(server);
         group.time(&format!("block_deadline ({} held)", Figure::many(*held, "stream")), || black_box(&worker).block_deadline());
     }
 
     for held in Fixtures::STREAMS {
-        let mut server = session(Role::Origin);
-        hold(&mut server, *held);
+        let mut server = holding(*held);
 
         group.time(&format!("overbuffered ({} held)", Figure::many(*held, "stream")), || black_box(server.overbuffered()));
     }
 
     group.growth("block_deadline, over the streams held", Fixtures::STREAMS, |held| {
-        let mut server = session(Role::Origin);
-        hold(&mut server, held);
+        let server = holding(held);
         H3Connection::pair(server)
     }, |(_connection, worker)| black_box(&*worker).block_deadline());
 
-    group.growth("overbuffered, over the streams held", Fixtures::STREAMS, |held| {
-        let mut server = session(Role::Origin);
-        hold(&mut server, held);
-        server
-    }, |server| black_box(server.overbuffered()));
+    group.growth("overbuffered, over the streams held", Fixtures::STREAMS, holding, |server| black_box(server.overbuffered()));
 }
 
 /// A server session that has already served this many requests, the peer that
 /// sent them, the response it answers with, and the next stream to use.
-fn aged(served: usize) -> (H3Session, H3Session, Message, u64) {
+fn aged(served: usize) -> (H3Session, Encoder, Message, u64) {
     let mut response = Section::response().message(Version::V3_0);
     response.body = Some(Body::Data(Payload::of(13)));
 
-    let mut peer = session(Role::UserAgent);
+    let mut peer = Encoder::new();
     let mut server = session(Role::Origin);
 
     let mut next = 0u64;
@@ -678,15 +671,23 @@ fn aged(served: usize) -> (H3Session, H3Session, Message, u64) {
     (server, peer, response, next)
 }
 
-/// Leaves this many streams part way through, each holding a little buffered.
-fn hold(session: &mut H3Session, streams: usize) {
-    for index in 0..streams {
-        let mut state = StreamState::default();
-        state.buffer.extend_from_slice(&[0u8; 64]);
+/// A server session holding this many streams part way through, each with a
+/// little of an unfinished field section buffered.
+fn holding(streams: usize) -> H3Session {
+    let limits = Limits { max_concurrent_streams: u32::try_from(streams).unwrap_or(u32::MAX), ..Limits::default() };
+    let mut session = H3Session::new(Role::Origin, id(), limits);
+    let settings = H3Frame::Settings(Settings::default().parameters()).encode();
+    session.on_control_bytes(&settings).expect("the peer settings were refused");
 
-        session.streams.insert(StreamID(index as u64 * 4), state);
-        session.buffered_bound += 64;
+    // A HEADERS frame of 128 octets, of which 64 have arrived.
+    let mut partial = vec![0x01, 0x40, 0x80];
+    partial.extend_from_slice(&[0u8; 64]);
+
+    for index in 0..streams {
+        session.on_stream_bytes(StreamID(index as u64 * 4), &partial, false).expect("a partial field section was refused");
     }
+
+    session
 }
 
 fn main() {

@@ -8,20 +8,22 @@ exactly what these produce. Encoding always pads; decoding is strict, so a
 import ctypes
 import enum
 
+from typing import Optional, Union
+
 from .. import ffi
 from ..errors import InvalidError
 from ..ffi import library
 
-ALPHABET = library.soyokaze_base64_alphabet().bytes()
+ALPHABET: Optional[bytes] = library.soyokaze_base64_alphabet().bytes()
 """The standard alphabet, indexed by sextet value."""
 
-PAD = library.soyokaze_base64_pad()
+PAD: int = library.soyokaze_base64_pad()
 """The padding symbol."""
 
-INVALID = library.soyokaze_base64_invalid()
+INVALID: int = library.soyokaze_base64_invalid()
 """The :data:`VALUES` entry for an octet that is not in the alphabet."""
 
-VALUES = library.soyokaze_base64_values().bytes()
+VALUES: Optional[bytes] = library.soyokaze_base64_values().bytes()
 """The sextet value of each octet, or :data:`INVALID`."""
 
 class DecodeError(enum.IntEnum):
@@ -33,43 +35,43 @@ class DecodeError(enum.IntEnum):
     INVALID_PADDING = 3
     INVALID = 4
 
-    def message(self):
+    def message(self) -> str:
         """A fixed description of the error."""
-        return library.soyokaze_base64_error_message(int(self)).text()
+        return library.soyokaze_base64_error_message(int(self)).text() or ""
 
-def symbol(value):
+def symbol(value: int) -> int:
     """The symbol for a sextet; only the low six bits of ``value`` are read."""
-    return library.soyokaze_base64_symbol(value)
+    return int(library.soyokaze_base64_symbol(value))
 
-def value(symbol):
+def value(symbol: int) -> Optional[int]:
     """The sextet a symbol stands for, or ``None`` when it is outside the alphabet."""
-    sextet = library.soyokaze_base64_value(symbol)
+    sextet: int = library.soyokaze_base64_value(symbol)
     return None if sextet < 0 else sextet
 
-def encoded_len(data):
+def encoded_len(input: Union[str, bytes]) -> int:
     """How many octets :func:`encode` will produce, padding included."""
-    data = ffi.Library.encoded(data)
-    return library.soyokaze_base64_encoded_len(data, len(data))
+    data = ffi.Library.encoded(input)
+    return int(library.soyokaze_base64_encoded_len(data, len(data)))
 
-def sextets(group):
+def sextets(group: Union[str, bytes]) -> int:
     """The 24 bits one four-symbol group stands for.
 
     Raises :class:`InvalidError` when the group is not four valid symbols.
     """
-    group = ffi.Library.encoded(group)
+    encoded = ffi.Library.encoded(group)
     out, error, detail = ctypes.c_uint32(), ctypes.c_int32(), ctypes.c_uint64()
-    if not library.soyokaze_base64_sextets(group, len(group), ctypes.byref(out), ctypes.byref(error), ctypes.byref(detail)):
+    if not library.soyokaze_base64_sextets(encoded, len(encoded), ctypes.byref(out), ctypes.byref(error), ctypes.byref(detail)):
         raise InvalidError(f"{DecodeError(error.value).message()} ({detail.value})")
     return out.value
 
-def encode(data):
+def encode(input: Union[str, bytes]) -> str:
     """Encodes octets as base64 text."""
-    data = ffi.Library.encoded(data)
+    data = ffi.Library.encoded(input)
     return library.soyokaze_base64_encode(data, len(data)).take().decode()
 
-def decode(text):
+def decode(input: Union[str, bytes]) -> bytes:
     """Decodes base64 text, raising :class:`InvalidError` when it is not valid."""
-    encoded = ffi.Library.encoded(text)
+    encoded = ffi.Library.encoded(input)
     out, error, detail = ffi.Buffer(), ctypes.c_int32(), ctypes.c_uint64()
     if not library.soyokaze_base64_decode(encoded, len(encoded), ctypes.byref(out), ctypes.byref(error), ctypes.byref(detail)):
         raise InvalidError(f"{DecodeError(error.value).message()} ({detail.value})")

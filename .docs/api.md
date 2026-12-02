@@ -74,9 +74,13 @@ language forces a difference it is the smallest one that language allows:
   JSON, so that the crate does not pull in a serializer.
 - A WebSocket message is `WebSocketMessage::Text`/`Binary` in Rust and
   `str`/`bytes` in Python.
-- Python fills in defaults Rust cannot express: `Response()` is a `200`,
-  `Handshake.origin_allowed(..., absent=True)`, and a ready-made response's
-  `headers=` argument may carry its own `Content-Type`, which then wins.
+- Python takes the same required arguments as Rust: `Response(status_code)`,
+  `WebSocketConnection.close(code, reason)` and
+  `Handshake.origin_allowed(request, allowed, absent)` have no defaults. A
+  ready-made response's `headers=` argument, which Rust spells as
+  `response.headers.set` after construction, may carry its own
+  `Content-Type` (or `Location` on a redirect), which then replaces the
+  label.
 
 ## Decisions
 

@@ -13,7 +13,7 @@ from typing import Dict, List, Tuple
 import pytest
 
 import soyokaze
-from soyokaze import FileResponse, HTMLResponse, Headers, JSONResponse, MarkdownResponse, Message, Method, PlainTextResponse, RedirectResponse, Request, Response, SetCookie, Status, Version
+from soyokaze import FileResponse, HTMLResponse, Headers, JSONResponse, MarkdownResponse, Message, Method, PlainTextResponse, RedirectResponse, Request, Response, SetCookie, Status, TextResponse, Version
 
 def media_type(value: str) -> Tuple[str, Dict[str, str]]:
     """A ``Content-Type`` value taken apart as RFC 9110 §8.3.1 writes it.
@@ -288,19 +288,19 @@ def test_a_request_round_trips_through_a_message():
 
 def test_a_response_message_is_not_a_request():
     with pytest.raises(soyokaze.InvalidError):
-        Request.from_message(Message.response(200))
+        Request.from_message(Message.response(200, soyokaze.Version.V1_1))
 
 # ---------------------------------------------------------------- Response
 
 def test_a_response_is_a_200_with_nothing_in_it_by_default():
-    response = Response()
+    response = Response(200)
 
     assert response.status_code == 200
     assert response.headers.is_empty()
     assert response.body is None and response.trailers is None and response.compression is None
 
 def test_the_with_methods_change_the_response_and_hand_it_back():
-    response = Response()
+    response = Response(200)
     same = response.with_status_code(404).with_header("X-A", "1").with_header("x-a", "2").with_body("gone").with_compression(soyokaze.Compression.GZIP)
 
     assert same is response
@@ -352,7 +352,7 @@ def test_soyokaze_status_is_the_response_vocabulary_and_the_error_status_stays_a
     assert soyokaze.errors.Status is not soyokaze.Status
 
 def test_a_cookie_set_on_a_response_is_one_set_cookie_field_each():
-    response = Response()
+    response = Response(200)
     first = SetCookie("a", "1")
     first.path = "/"
     response.set_cookie(first)
@@ -368,7 +368,7 @@ def test_a_deleted_cookie_is_sent_expired_under_the_same_name_domain_and_path():
     cookie.domain = "example.test"
     cookie.path = "/app"
 
-    response = Response()
+    response = Response(200)
     response.delete_cookie(cookie)
     sent = SetCookie.parse(response.headers.get("set-cookie"))
 
@@ -380,13 +380,13 @@ def test_a_deleted_cookie_is_sent_expired_under_the_same_name_domain_and_path():
 
 async def test_a_response_body_reads_back_whichever_form_it_was_given_in(tmp_path: pathlib.Path):
     assert await Response(204).bytes() == b""
-    assert await Response(body=b"\xff").bytes() == b"\xff"
-    assert await Response(body="あ").bytes() == "あ".encode("utf-8")
-    assert await Response(body='{"a": [1]}').json() == {"a": [1]}
+    assert await Response(200, body=b"\xff").bytes() == b"\xff"
+    assert await Response(200, body="あ").bytes() == "あ".encode("utf-8")
+    assert await Response(200, body='{"a": [1]}').json() == {"a": [1]}
 
     path = tmp_path / "body"
     path.write_bytes(b"file")
-    assert await Response(body=path).text() == "file"
+    assert await Response(200, body=path).text() == "file"
 
 def test_a_response_is_read_out_of_the_message_that_carries_it():
     message = Message.response(404, Version.V2_0)
@@ -400,7 +400,7 @@ def test_a_response_is_read_out_of_the_message_that_carries_it():
     assert response.trailers is None
 
     with pytest.raises(soyokaze.InvalidError):
-        Response.from_message(Message.request(Method.GET, "/"))
+        Response.from_message(Message.request(Method.GET, "/", soyokaze.Version.V1_1))
 
 def test_a_response_round_trips_through_a_message():
     response = Response(201, headers=[("Location", "/new")], body=b"made", trailers=Headers([("x-t", "1")]))
@@ -447,16 +447,45 @@ async def test_a_json_response_is_json_in_utf_8_with_no_charset():
     assert media_type(response.headers["content-type"]) == ("application/json", {})
     assert json.loads((await response.bytes()).decode("utf-8")) == content
 
-def test_the_ready_made_responses_take_a_status_code_and_extra_fields():
+def test_the_ready_made_responses_take_extra_fields_and_another_status_code_afterwards():
+    # The crate's X::new(content) takes no status code; with_status_code sets one.
     for kind, content in ((PlainTextResponse, "x"), (HTMLResponse, "x"), (MarkdownResponse, "x"), (JSONResponse, [])):
-        response = kind(content, 404, headers={"x-extra": "1"})
+        response = kind(content, headers={"x-extra": "1"})
 
-        assert response.status_code == 404, kind.__name__
+        assert response.status_code == 200, kind.__name__
         assert response.headers.get("x-extra") == "1", kind.__name__
         assert response.headers.contains("content-type"), kind.__name__
+        assert response.with_status_code(404).status_code == 404, kind.__name__
+        with pytest.raises(TypeError):
+            kind(content, 404)  # type: ignore[call-arg]
 
-    assert PlainTextResponse("x", status_code=503).status_code == 503
-    assert PlainTextResponse("x").with_status_code(201).status_code == 201
+    with pytest.raises(TypeError):
+        RedirectResponse("/elsewhere", 308)  # type: ignore[call-arg]
+
+def test_a_text_response_carries_text_labelled_with_the_media_type_it_is_given():
+    # TextResponse::new(content_type, content): a 200 OK whose single
+    # Content-Type (RFC 9110 §8.3) is the one given, carrying the text.
+    response = TextResponse("text/csv; charset=utf-8", "a,b\n1,2\n")
+
+    assert response.status_code == 200
+    assert response.headers.get_all("content-type") == ["text/csv; charset=utf-8"]
+    assert response.body == "a,b\n1,2\n"
+    assert isinstance(response, Response)
+
+def test_the_named_text_responses_are_text_responses():
+    for kind, content, body in ((PlainTextResponse, "x", "x"), (HTMLResponse, "x", "x"), (MarkdownResponse, "x", "x"), (JSONResponse, {"a": 1}, '{"a": 1}')):
+        response = kind(content)
+
+        assert isinstance(response, TextResponse), kind.__name__
+        assert response.headers.get_all("content-type") == [kind.CONTENT_TYPE], kind.__name__
+        assert response.body == body, kind.__name__
+
+def test_a_content_type_given_to_a_text_response_replaces_its_label():
+    # Content-Type carries a single value (RFC 9110 §8.3).
+    response = TextResponse("text/plain; charset=utf-8", "x", headers={"Content-Type": "text/csv; charset=utf-8", "x-extra": "1"})
+
+    assert response.headers.get_all("content-type") == ["text/csv; charset=utf-8"]
+    assert response.headers.get("x-extra") == "1"
 
 async def test_a_file_response_serves_the_file_typed_by_its_extension(tmp_path: pathlib.Path):
     path = tmp_path / "style.css"
@@ -509,6 +538,6 @@ def test_a_redirect_names_its_target_in_location():
     assert response.body is None
 
     for code in (301, 302, 303, 308):
-        redirect = RedirectResponse("https://example.test/", status_code=code)
+        redirect = RedirectResponse("https://example.test/").with_status_code(code)
         assert redirect.status_code == code
         assert redirect.headers["location"] == "https://example.test/"

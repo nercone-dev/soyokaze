@@ -1,4 +1,4 @@
-use soyokaze::codecs::huffman::{self, Branch, DecodeError, DecodeTable, EOS};
+use soyokaze::codecs::huffman::{self, DecodeError, EOS};
 
 const VECTORS: &[(&str, &[u8])] = &[
     ("www.example.com", &[0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]),
@@ -84,37 +84,6 @@ fn never_panics_on_arbitrary_octets() {
 }
 
 #[test]
-fn the_decode_table_covers_every_symbol() {
-    let table = DecodeTable::new(huffman::table());
-
-    for (value, symbol) in huffman::table().iter().enumerate() {
-        let mut node = 0;
-        let mut reached = None;
-
-        for depth in (0..symbol.length).rev() {
-            let bit = symbol.code >> depth & 1 == 1;
-            match table.step(node, bit) {
-                Some(Branch::Node(next)) => node = next,
-                Some(Branch::Symbol(symbol)) => {
-                    reached = Some(symbol);
-                    break;
-                }
-                None => break,
-            }
-        }
-
-        assert_eq!(reached, Some(value as u16), "symbol {value} is not reachable in the decode table");
-    }
-}
-
-#[test]
-fn stepping_off_the_decode_table_yields_nothing() {
-    let table = huffman::decode_table();
-    assert_eq!(table.step(usize::MAX, true), None);
-    assert_eq!(table.step(table.branches.len(), false), None);
-}
-
-#[test]
 fn the_end_of_string_symbol_is_the_last_entry() {
     assert_eq!(huffman::table().len(), EOS as usize + 1);
     assert_eq!(huffman::table()[EOS as usize].length, 30);
@@ -161,69 +130,35 @@ fn the_code_is_complete_and_canonical() {
 }
 
 #[test]
-fn the_canonical_tables_spell_out_every_code_word() {
-    // Every code word, left-aligned in a window and padded with one-bits,
+fn the_codebook_spells_out_every_code_word() {
+    // Every code word, left-aligned in 30 bits and padded with one-bits,
     // reads back as the symbol it stands for and the length it was written at.
     for (value, symbol) in huffman::table().iter().copied().enumerate() {
-        let window = (symbol.code as u64) << (64 - symbol.length) | u64::MAX >> symbol.length;
+        let bits = symbol.code << (30 - symbol.length) | ((1u32 << (30 - symbol.length)) - 1);
 
         assert_eq!(
-            huffman::CANONICAL.symbol(window),
-            (value as u16, symbol.length as u32),
+            huffman::CODEBOOK.symbol(bits),
+            Some((value as u16, symbol.length as u32)),
             "symbol {value} does not read back out of its own code word"
         );
     }
 }
 
 #[test]
-fn the_fast_table_answers_exactly_the_short_code_words() {
-    for index in 0..huffman::Canonical::FAST_SIZE {
-        let window = (index as u64) << (64 - huffman::Canonical::FAST_BITS);
-        let entry = huffman::CANONICAL.fast[index];
+fn every_run_of_bits_begins_with_a_code_word() {
+    // The code is complete, so whatever 30 bits come next begin with exactly
+    // one code word; it is the one whose bits they start with.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..100_000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bits = (state >> 34) as u32;
 
-        let short = huffman::table()
-            .iter()
-            .enumerate()
-            .find(|(_, symbol)| {
-                symbol.length as usize <= huffman::Canonical::FAST_BITS
-                    && (window >> (64 - symbol.length)) as u32 == symbol.code
-            });
-
-        match short {
-            Some((value, symbol)) => assert_eq!(entry, (value as u16) << 8 | symbol.length as u16, "prefix {index:#04x} names the wrong symbol"),
-            None => assert_eq!(entry, 0, "prefix {index:#04x} names a symbol no short code word covers"),
-        }
-    }
-}
-
-#[test]
-fn the_pair_table_answers_what_the_symbols_do() {
-    // One entry stands for as many whole code words as its bits spell, so it
-    // must say exactly what reading those code words one at a time would.
-    for index in 0..huffman::Canonical::PAIR_SIZE {
-        let mut window = (index as u64) << (64 - huffman::Canonical::PAIR_BITS);
-        let mut used = 0usize;
-        let mut symbols = Vec::new();
-
-        while symbols.len() < huffman::Canonical::PAIR_MOST {
-            let (symbol, length) = huffman::CANONICAL.symbol(window | u64::MAX >> (huffman::Canonical::PAIR_BITS - used));
-
-            if used + length as usize > huffman::Canonical::PAIR_BITS {
-                break;
-            }
-
-            symbols.push(symbol as u8);
-            used += length as usize;
-            window <<= length;
-        }
-
-        let entry = huffman::CANONICAL.pairs[index];
-        assert_eq!(entry as u8 as usize, if symbols.is_empty() { 0 } else { used }, "prefix {index:#05x} takes the wrong number of bits");
-        assert_eq!((entry >> 8) as u8 as usize, symbols.len(), "prefix {index:#05x} answers the wrong number of symbols");
-
-        for (offset, symbol) in symbols.iter().enumerate() {
-            assert_eq!((entry >> (16 + 8 * offset)) as u8, *symbol, "prefix {index:#05x} answers the wrong symbol {offset}");
-        }
+        let (value, length) = huffman::CODEBOOK.symbol(bits).expect("a complete code always answers");
+        let symbol = huffman::table()[value as usize];
+        assert_eq!(symbol.length as u32, length);
+        assert_eq!(bits >> (30 - length), symbol.code, "{bits:#010x} read as symbol {value}");
     }
 }
 

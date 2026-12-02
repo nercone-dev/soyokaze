@@ -25,6 +25,7 @@ use bytes::BytesMut;
 
 use soyokaze::cookies::{Cookie, CookieJar, SetCookie};
 use soyokaze::codecs::compression::Compression;
+use soyokaze::codecs::date::Civil;
 use soyokaze::hsts::{HSTSPolicy, HSTSStore};
 use soyokaze::types::{ALPN, Body, HeaderCase, Headers, Message, Method, Port, URL, Version};
 use soyokaze::responses::Status;
@@ -387,7 +388,7 @@ fn finalizing() {
 
     group.time("now (the same second)", || black_box(&cache).now());
     group.time("format", || DateCache::format(black_box(1_382_386_401)));
-    group.time("civil_from_days", || DateCache::civil_from_days(black_box(15_998)));
+    group.time("Civil::from_days", || Civil::from_days(black_box(15_998)));
 
     let mut group = Group::new("message finalizing");
     let policy = HSTSPolicy::new(31_536_000);

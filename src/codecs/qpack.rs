@@ -1608,12 +1608,12 @@ impl Decoder {
             let (consumed, field) = match first {
                 _ if first & 0x80 != 0 => {
                     let (consumed, index) = Integer::decode(rest, 6)?;
-                    (consumed, self.resolve_within(first & 0x40 != 0, base, index, required)?)
+                    (consumed, self.resolve(first & 0x40 != 0, base, index, required)?.clone())
                 }
 
                 _ if first & 0x40 != 0 => {
                     let (mut consumed, index) = Integer::decode(rest, 4)?;
-                    let name = self.resolve_name_within(first & 0x10 != 0, base, index, required)?;
+                    let name = self.resolve(first & 0x10 != 0, base, index, required)?.name.clone();
 
                     let (taken, value) = StringLiteral::decode_text_into(&rest[consumed..], 7, scratch)?;
                     consumed += taken;
@@ -1675,58 +1675,29 @@ impl Decoder {
         Ok((headers, acknowledgment))
     }
 
-    /// Resolves a field reference from a field block.
+    /// The entry a field line in a block declaring `required` as its Required
+    /// Insert Count references, from the static table when `from_static` is
+    /// set and otherwise from the dynamic table, `index` taken relative to
+    /// `base` (RFC 9204 §3.2.5).
     ///
-    /// # Errors
-    ///
-    /// Returns [`Error::IndexOutOfRange`] when the index addresses no entry.
-    pub fn resolve(&self, from_static: bool, base: u64, index: u64) -> Result<HeaderField, Error> {
-        self.resolve_within(from_static, base, index, u64::MAX)
-    }
-
-    /// [`Decoder::resolve`] for a block declaring `required` as its Required
-    /// Insert Count.
+    /// A reference made outside any block, which no Required Insert Count
+    /// bounds, passes `u64::MAX`. A line that names only the field name takes
+    /// `name` from the entry: the entry is lent rather than copied so that it
+    /// need not copy the value as well.
     ///
     /// # Errors
     ///
     /// Returns [`Error::IndexOutOfRange`] when the index addresses no entry,
     /// or one at or above `required`, which RFC 9204 §2.2.3 forbids a block
     /// to name.
-    pub fn resolve_within(&self, from_static: bool, base: u64, index: u64, required: u64) -> Result<HeaderField, Error> {
+    pub fn resolve(&self, from_static: bool, base: u64, index: u64, required: u64) -> Result<&HeaderField, Error> {
         if from_static {
-            return StaticTable::get(index).cloned().ok_or(Error::IndexOutOfRange(index));
+            return StaticTable::get(index).ok_or(Error::IndexOutOfRange(index));
         }
 
         let absolute = self.dynamic_table.indexed(base, index).ok_or(Error::IndexOutOfRange(index))?;
         Self::within(absolute, required)?;
-        self.dynamic_table.get(absolute).cloned().ok_or(Error::IndexOutOfRange(absolute))
-    }
-
-    /// [`Decoder::resolve`] for a reference that names only the field name.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::IndexOutOfRange`] when the index addresses no entry.
-    pub fn resolve_name(&self, from_static: bool, base: u64, index: u64) -> Result<Text, Error> {
-        self.resolve_name_within(from_static, base, index, u64::MAX)
-    }
-
-    /// [`Decoder::resolve_name`] for a block declaring `required` as its
-    /// Required Insert Count.
-    ///
-    /// # Errors
-    ///
-    /// As [`Decoder::resolve_within`].
-    pub fn resolve_name_within(&self, from_static: bool, base: u64, index: u64, required: u64) -> Result<Text, Error> {
-        if from_static {
-            let field = StaticTable::get(index).ok_or(Error::IndexOutOfRange(index))?;
-            return Ok(field.name.clone());
-        }
-
-        let absolute = self.dynamic_table.indexed(base, index).ok_or(Error::IndexOutOfRange(index))?;
-        Self::within(absolute, required)?;
-        let field = self.dynamic_table.get(absolute).ok_or(Error::IndexOutOfRange(absolute))?;
-        Ok(field.name.clone())
+        self.dynamic_table.get(absolute).ok_or(Error::IndexOutOfRange(absolute))
     }
 
     /// Checks that a block declaring `required` as its Required Insert Count

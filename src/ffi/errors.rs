@@ -4,6 +4,8 @@
 //! and nothing more. Passing an `error` out parameter as well hands back an
 //! [`Error`] handle, which carries the message that goes with it.
 
+use std::mem::MaybeUninit;
+
 use crate::errors::Error;
 use crate::ffi::Slice;
 
@@ -166,36 +168,28 @@ impl ErrorHandle {
         }
     }
 
-    /// Writes `error` through an out parameter, and returns its status.
+    /// Fails a call with `failure`: writes it through the `error` out
+    /// parameter, and returns its status.
     ///
-    /// A null `out` drops the handle rather than leaking it, so a caller that
-    /// does not want the message may pass null and read only the status.
-    ///
-    /// # Safety
-    ///
-    /// `out` must either be null or point to a writable handle pointer.
-    pub unsafe fn report(out: *mut *mut ErrorHandle, error: &Error) -> Status {
-        let status = Status::of(error);
-
-        if !out.is_null() {
-            unsafe { *out = Box::into_raw(Box::new(Self::new(error))) };
+    /// A null `error` (`None`) gets no handle at all, so a caller that does
+    /// not want the message may pass null and read only the status.
+    pub fn fail(error: Option<&mut MaybeUninit<*mut ErrorHandle>>, failure: &Error) -> Status {
+        if let Some(error) = error {
+            error.write(Box::into_raw(Box::new(Self::new(failure))));
         }
 
-        status
+        Status::of(failure)
     }
 
-    /// Writes a boundary failure through an out parameter, and returns it.
+    /// Refuses a call with `status`: writes it through the `error` out
+    /// parameter, and returns it.
     ///
     /// For the statuses that have no [`Error`] behind them — a null argument,
     /// text that is not UTF-8, a missing runtime.
-    ///
-    /// # Safety
-    ///
-    /// As [`ErrorHandle::report`].
-    pub unsafe fn raise(out: *mut *mut ErrorHandle, status: Status) -> Status {
-        if !out.is_null() {
+    pub fn refuse(error: Option<&mut MaybeUninit<*mut ErrorHandle>>, status: Status) -> Status {
+        if let Some(error) = error {
             let handle = Self { status, message: status.message().to_owned(), reason: status.message().to_owned(), stream_id: None, code: None };
-            unsafe { *out = Box::into_raw(Box::new(handle)) };
+            error.write(Box::into_raw(Box::new(handle)));
         }
 
         status
@@ -206,31 +200,22 @@ impl ErrorHandle {
     ///
     /// This is the tail every fallible call that hands something back shares,
     /// once its arguments have been checked and the work has run.
-    ///
-    /// # Safety
-    ///
-    /// `out` must point to a writable `T`, and `error` must be as
-    /// [`ErrorHandle::report`] asks.
-    pub unsafe fn complete<T>(out: *mut T, error: *mut *mut ErrorHandle, result: Result<T, Error>) -> Status {
+    pub fn complete<T>(out: &mut MaybeUninit<T>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>, result: Result<T, Error>) -> Status {
         match result {
             Ok(value) => {
-                unsafe { out.write(value) };
+                out.write(value);
                 Status::Ok
             }
-            Err(failure) => unsafe { Self::report(error, &failure) },
+            Err(failure) => Self::fail(error, &failure),
         }
     }
 
     /// Finishes a call that produces nothing: returns [`Status::Ok`], or
     /// reports the failure through `error`.
-    ///
-    /// # Safety
-    ///
-    /// As [`ErrorHandle::report`].
-    pub unsafe fn conclude(error: *mut *mut ErrorHandle, result: Result<(), Error>) -> Status {
+    pub fn conclude(error: Option<&mut MaybeUninit<*mut ErrorHandle>>, result: Result<(), Error>) -> Status {
         match result {
             Ok(()) => Status::Ok,
-            Err(failure) => unsafe { Self::report(error, &failure) },
+            Err(failure) => Self::fail(error, &failure),
         }
     }
 }
@@ -242,32 +227,26 @@ impl ErrorHandle {
 /// `error` must come from an `error` out parameter and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_error_free(error: *mut ErrorHandle) {
+    // SAFETY: the caller promises `error` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
     unsafe { crate::ffi::Owned::free(error) }
 }
 
 /// What kind of failure `error` was.
 ///
 /// A null `error` reads as [`Status::Invalid`].
-///
-/// # Safety
-///
-/// `error` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_error_status(error: *const ErrorHandle) -> Status {
-    match unsafe { error.as_ref() } {
+pub extern "C" fn soyokaze_error_status(error: Option<&ErrorHandle>) -> Status {
+    match error {
         Some(error) => error.status,
         None => Status::Invalid,
     }
 }
 
 /// What went wrong, borrowed from `error` and valid until it is freed.
-///
-/// # Safety
-///
-/// As [`soyokaze_error_status`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_error_message(error: *const ErrorHandle) -> Slice {
-    match unsafe { error.as_ref() } {
+pub extern "C" fn soyokaze_error_message(error: Option<&ErrorHandle>) -> Slice {
+    match error {
         Some(error) => Slice::text(&error.message),
         None => Slice::ABSENT,
     }
@@ -278,13 +257,9 @@ pub unsafe extern "C" fn soyokaze_error_message(error: *const ErrorHandle) -> Sl
 /// Only a [`Status::Stream`] failure names one; everything else took the whole
 /// connection with it. This is the stream identifier a message carries, so it
 /// matches what `soyokaze_message_stream_id` reports.
-///
-/// # Safety
-///
-/// As [`soyokaze_error_status`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_error_stream_id(error: *const ErrorHandle) -> i64 {
-    match unsafe { error.as_ref() }.and_then(|error| error.stream_id) {
+pub extern "C" fn soyokaze_error_stream_id(error: Option<&ErrorHandle>) -> i64 {
+    match error.and_then(|error| error.stream_id) {
         Some(stream_id) => stream_id.0 as i64,
         None => -1,
     }
@@ -294,13 +269,9 @@ pub unsafe extern "C" fn soyokaze_error_stream_id(error: *const ErrorHandle) -> 
 /// none.
 ///
 /// Reads as the HTTP/2 or HTTP/3 error code, whichever version raised it.
-///
-/// # Safety
-///
-/// As [`soyokaze_error_status`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_error_code(error: *const ErrorHandle) -> i64 {
-    match unsafe { error.as_ref() }.and_then(|error| error.code) {
+pub extern "C" fn soyokaze_error_code(error: Option<&ErrorHandle>) -> i64 {
+    match error.and_then(|error| error.code) {
         Some(code) => code as i64,
         None => -1,
     }
@@ -330,6 +301,8 @@ pub unsafe extern "C" fn soyokaze_error_new(status: i32, reason: *const u8, reas
         return std::ptr::null_mut();
     };
 
+    // SAFETY: the caller promises `reason` is null or points to `reason_len`
+    // readable octets, which outlive this call.
     let reason = unsafe { Slice::borrow_text(reason, reason_len) }.unwrap_or_default().to_owned();
     Box::into_raw(Box::new(ErrorHandle::new(&ErrorHandle::build(status, reason))))
 }
@@ -344,6 +317,8 @@ pub unsafe extern "C" fn soyokaze_error_new(status: i32, reason: *const u8, reas
 /// As [`soyokaze_error_new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_error_stream(stream_id: u64, code: u64, reason: *const u8, reason_len: usize) -> *mut ErrorHandle {
+    // SAFETY: the caller promises `reason` is null or points to `reason_len`
+    // readable octets, which outlive this call.
     let reason = unsafe { Slice::borrow_text(reason, reason_len) }.unwrap_or_default();
     Box::into_raw(Box::new(ErrorHandle::new(&Error::stream(crate::types::StreamID(stream_id), code, reason))))
 }
@@ -365,6 +340,8 @@ pub unsafe extern "C" fn soyokaze_error_on_stream(error: *mut ErrorHandle, strea
         return std::ptr::null_mut();
     }
 
+    // SAFETY: `error` is not null, and the caller promises it is a live handle
+    // from `Box::into_raw`, which it hands over here.
     let handle = *unsafe { Box::from_raw(error) };
     let narrowed = ErrorHandle::build(handle.status, handle.reason).on_stream(crate::types::StreamID(stream_id), code);
 
@@ -373,13 +350,9 @@ pub unsafe extern "C" fn soyokaze_error_on_stream(error: *mut ErrorHandle, strea
 
 /// What went wrong without the prefix the message carries, borrowed from
 /// `error`.
-///
-/// # Safety
-///
-/// As [`soyokaze_error_status`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_error_reason(error: *const ErrorHandle) -> Slice {
-    match unsafe { error.as_ref() } {
+pub extern "C" fn soyokaze_error_reason(error: Option<&ErrorHandle>) -> Slice {
+    match error {
         Some(error) => Slice::text(&error.reason),
         None => Slice::ABSENT,
     }
@@ -392,6 +365,8 @@ pub unsafe extern "C" fn soyokaze_error_reason(error: *const ErrorHandle) -> Sli
 /// As [`soyokaze_error_new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_error_tls(reason: *const u8, reason_len: usize) -> *mut ErrorHandle {
+    // SAFETY: the caller promises `reason` is null or points to `reason_len`
+    // readable octets, which outlive this call.
     let reason = unsafe { Slice::borrow_text(reason, reason_len) }.unwrap_or_default();
     Box::into_raw(Box::new(ErrorHandle::new(&Error::tls(reason))))
 }
@@ -406,6 +381,8 @@ pub unsafe extern "C" fn soyokaze_error_tls(reason: *const u8, reason_len: usize
 /// As [`soyokaze_error_new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_error_quic(reason: *const u8, reason_len: usize) -> *mut ErrorHandle {
+    // SAFETY: the caller promises `reason` is null or points to `reason_len`
+    // readable octets, which outlive this call.
     let reason = unsafe { Slice::borrow_text(reason, reason_len) }.unwrap_or_default();
     Box::into_raw(Box::new(ErrorHandle::new(&Error::quic(reason))))
 }

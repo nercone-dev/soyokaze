@@ -8,6 +8,8 @@
 //! handed to its [`OnRequest`] callback, each WebSocket upgrade to
 //! [`AcceptWebSocket`], and each accepted WebSocket to [`OnWebSocket`].
 
+use std::mem::MaybeUninit;
+
 use crate::api::cluster::Cluster;
 use crate::api::server::{Handler, Server, ServerHandle};
 use crate::ffi::{Owned, SendPtr};
@@ -112,6 +114,8 @@ impl CallbackHandler {
     /// `callbacks` must either be null or point to a readable
     /// [`HandlerCallbacks`].
     pub unsafe fn of(callbacks: *const HandlerCallbacks, limits: crate::websocket::WebSocketLimits, count: &std::sync::Arc<CallbackCount>) -> Option<Self> {
+        // SAFETY: the caller promises `callbacks` is null or points to a
+        // readable `HandlerCallbacks`.
         let callbacks = unsafe { callbacks.as_ref() }?;
         let mut limits = limits;
 
@@ -129,7 +133,12 @@ impl CallbackHandler {
     }
 }
 
+// SAFETY: the only field that is not `Send` is `context`, which the C caller
+// handed to a server knowing it is reached from many threads (see
+// `HandlerCallbacks`); the library never dereferences it, only passes it back.
 unsafe impl Send for CallbackHandler {}
+// SAFETY: as for `Send`: the handler is only read, and `context` is only passed
+// back to the C caller's callbacks, which accept it from any thread.
 unsafe impl Sync for CallbackHandler {}
 
 /// How many callbacks of one server are queued or running.
@@ -212,15 +221,9 @@ pub extern "C" fn soyokaze_server_callbacks_in_flight() -> usize {
 }
 
 /// How many callbacks the server `count` belongs to has queued or running.
-///
-/// # Safety
-///
-/// `count` must either be null (which reads zero) or come from
-/// [`soyokaze_server_handle_callbacks`] or `soyokaze_cluster_callbacks` and
-/// not have been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_callback_count_in_flight(count: *const CallbackCount) -> usize {
-    unsafe { count.as_ref() }.map_or(0, CallbackCount::get)
+pub extern "C" fn soyokaze_callback_count_in_flight(count: Option<&CallbackCount>) -> usize {
+    count.map_or(0, CallbackCount::get)
 }
 
 /// Releases a reference to a [`CallbackCount`].
@@ -233,6 +236,9 @@ pub unsafe extern "C" fn soyokaze_callback_count_in_flight(count: *const Callbac
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_callback_count_free(count: *mut CallbackCount) {
     if !count.is_null() {
+        // SAFETY: `count` is not null, and the caller promises it came from
+        // `Arc::into_raw` in `soyokaze_server_handle_callbacks` or
+        // `soyokaze_cluster_callbacks` and is released once, here.
         drop(unsafe { std::sync::Arc::from_raw(count.cast_const()) });
     }
 }
@@ -249,13 +255,9 @@ pub struct CountedServerHandle {
 /// A reference to the count of `handle`'s callbacks, which stays valid after
 /// the handle is closed. Freed with [`soyokaze_callback_count_free`]; null
 /// when `handle` is.
-///
-/// # Safety
-///
-/// `handle` must either be null or be a handle that has not been closed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_callbacks(handle: *const CountedServerHandle) -> *mut CallbackCount {
-    unsafe { handle.as_ref() }.map_or(std::ptr::null_mut(), |handle| CallbackCount::into_raw(&handle.callbacks))
+pub extern "C" fn soyokaze_server_handle_callbacks(handle: Option<&CountedServerHandle>) -> *mut CallbackCount {
+    handle.map_or(std::ptr::null_mut(), |handle| CallbackCount::into_raw(&handle.callbacks))
 }
 
 impl Handler for CallbackHandler {
@@ -275,6 +277,9 @@ impl Handler for CallbackHandler {
 
         let answered = tokio::task::spawn_blocking(move || {
             let (context, request, _counted) = (context, request, counted);
+            // SAFETY: `OnRequest` returns null or a message handle the library
+            // made, which the callback hands over, so it is owned by no one
+            // else.
             unsafe { Owned::from_raw(callback(context.0, request.into_raw())) }
         })
         .await;
@@ -317,6 +322,8 @@ impl Handler for CallbackHandler {
 
         // As in `on_request`: a closure that never runs frees both handles.
         let handle = tokio::runtime::Handle::current();
+        // SAFETY: `WebSocket::into_raw` has just boxed the socket, and nothing
+        // else holds the pointer.
         let socket = unsafe { Owned::from_raw(WebSocket::into_raw(socket, handle)) };
         let request = Owned::new(Message::from(request));
         let context = SendPtr(self.context);
@@ -388,14 +395,9 @@ impl ServerLimits {
     /// `max_connection_rate` must either be null or point to `rate_count`
     /// readable [`Rate`] values.
     pub unsafe fn parse(&self) -> crate::api::server::ServerLimits {
-        let mut rate = Vec::new();
-
-        if !self.max_connection_rate.is_null() {
-            for index in 0..self.rate_count {
-                let entry = unsafe { *self.max_connection_rate.add(index) };
-                rate.push((entry.period, entry.count));
-            }
-        }
+        // SAFETY: `max_connection_rate` is null or points to `rate_count`
+        // rates, as the caller promises.
+        let rate = unsafe { Slice::array(self.max_connection_rate, self.rate_count) }.iter().map(|entry| (entry.period, entry.count)).collect();
 
         crate::api::server::ServerLimits {
             message: self.message.parse(),
@@ -544,36 +546,61 @@ impl ServerConfig {
     pub unsafe fn build(&self) -> Option<Server> {
         let mut config = crate::api::server::ServerConfig { reuseport: self.reuseport, uds_mode: self.uds_mode, quic_retry: !self.disable_quic_retry, ..Default::default() };
 
-        let versions = unsafe { Version::parse_all(self.versions, self.version_count) }?;
+        // SAFETY: the caller promises `self.versions` is null or points to
+        // `self.version_count` readable `i32`s that outlive this call.
+        let versions = unsafe { Version::read_all(self.versions, self.version_count) }?;
         if !versions.is_empty() {
             config.versions = versions;
         }
 
+        // SAFETY: the caller of this method promises `self.limits` is null or
+        // points to a readable `ServerLimits`.
         if let Some(limits) = unsafe { self.limits.as_ref() } {
+            // SAFETY: the caller of this method promises the rates `limits`
+            // points to are null or `rate_count` readable `Rate`s.
             config.limits = unsafe { limits.parse() };
         }
 
+        // SAFETY: the caller of this method promises `self.identity` is null or
+        // a live `Identity` handle.
         if let Some(identity) = unsafe { self.identity.as_ref() } {
             config.identity = Some(identity.clone());
         } else if let (Some(certificate), Some(key)) = (
+            // SAFETY: the caller of this method promises
+            // `self.certificate.data` is null or points to
+            // `self.certificate.len` readable octets, which outlive this call.
             unsafe { Slice::borrow(self.certificate.data, self.certificate.len) },
+            // SAFETY: the caller of this method promises `self.key.data` is
+            // null or points to `self.key.len` readable octets, which outlive
+            // this call.
             unsafe { Slice::borrow(self.key.data, self.key.len) },
         ) {
             config.identity = Some(Identity::new(vec![certificate.to_vec()], key.to_vec()));
         }
 
+        // SAFETY: the caller of this method promises `self.tls` is null or
+        // points to a readable `TLSConfig`.
         if let Some(tls) = unsafe { self.tls.as_ref() } {
+            // SAFETY: the caller of this method promises the slices `tls` holds
+            // are null or point to their stated number of readable octets.
             config.tls = unsafe { tls.parse() }?;
         }
 
+        // SAFETY: the caller of this method promises `self.ech` is null or a
+        // live `ECHKeys` handle.
         if let Some(ech) = unsafe { self.ech.as_ref() } {
             config.ech = Some(ech.clone());
         }
 
+        // SAFETY: the caller of this method promises `self.hsts` is null or
+        // points to a readable `HSTSPolicy`.
         if let Some(hsts) = unsafe { self.hsts.as_ref() } {
             config.hsts = Some(hsts.parse());
         }
 
+        // SAFETY: the caller of this method promises `self.address.data` is
+        // null or points to `self.address.len` readable octets, which outlive
+        // this call.
         if let Some(address) = unsafe { Slice::borrow_text(self.address.data, self.address.len) }.filter(|address| !address.is_empty()) {
             config.address = address.parse().ok()?;
         } else if !self.address.data.is_null() && self.address.len != 0 {
@@ -621,9 +648,11 @@ pub extern "C" fn soyokaze_server_config_default() -> ServerConfig {
 /// `config` must either be null or point to a readable [`ServerConfig`] whose
 /// own pointers are valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_new(config: *const ServerConfig) -> *mut Server {
-    let config = unsafe { config.as_ref() }.copied().unwrap_or(ServerConfig::DEFAULT);
+pub unsafe extern "C" fn soyokaze_server_new(config: Option<&ServerConfig>) -> *mut Server {
+    let config = config.copied().unwrap_or(ServerConfig::DEFAULT);
 
+    // SAFETY: the caller promises every pointer `config` holds is null or valid
+    // for what it is read as, which is what `ServerConfig::build` asks.
     match unsafe { config.build() } {
         Some(server) => Box::into_raw(Box::new(server)),
         None => std::ptr::null_mut(),
@@ -640,6 +669,8 @@ pub unsafe extern "C" fn soyokaze_server_new(config: *const ServerConfig) -> *mu
 /// `server` must come from [`soyokaze_server_new`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_server_free(server: *mut Server) {
+    // SAFETY: the caller promises `server` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
     unsafe { Owned::free(server) }
 }
 
@@ -658,26 +689,30 @@ pub unsafe extern "C" fn soyokaze_server_free(server: *mut Server) {
 /// `ports` must point to `port_count` readable [`Port`] values whose own
 /// pointers are valid, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_serve(runtime: *const Runtime, server: *const Server, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, out: *mut *mut CountedServerHandle, error: *mut *mut ErrorHandle,) -> Status {
-    let (Some(runtime), Some(server)) = (unsafe { runtime.as_ref() }, unsafe { server.as_ref() }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+pub unsafe extern "C" fn soyokaze_server_serve(runtime: Option<&Runtime>, server: Option<&Server>, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, out: Option<&mut MaybeUninit<*mut CountedServerHandle>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    let (Some(runtime), Some(server)) = (runtime, server) else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
-    if out.is_null() {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
-    }
+    let Some(out) = out else {
+        return ErrorHandle::refuse(error, Status::Invalid);
+    };
 
+    // SAFETY: the caller promises `ports` is null or points to `port_count`
+    // readable ports whose paths are null or valid.
     let Some(bound) = (unsafe { Port::parse_all(ports, port_count) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     let callbacks = CallbackCount::new();
+    // SAFETY: the caller promises `handler` is null or points to a readable
+    // `HandlerCallbacks`.
     let Some(handler) = (unsafe { CallbackHandler::of(handler, server.config.limits.message.into(), &callbacks) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     let result = runtime.0.block_on(server.serve(handler, &bound));
-    unsafe { ErrorHandle::complete(out, error, result.map(|handle| Box::into_raw(Box::new(CountedServerHandle { handle, callbacks })))) }
+    ErrorHandle::complete(out, error, result.map(|handle| Box::into_raw(Box::new(CountedServerHandle { handle, callbacks }))))
 }
 
 /// The port the first listener actually bound.
@@ -685,35 +720,23 @@ pub unsafe extern "C" fn soyokaze_server_serve(runtime: *const Runtime, server: 
 /// This is how to find a port the kernel chose, when zero was asked for.
 /// Returns zero when nothing is bound, or when the first listener is a Unix
 /// socket.
-///
-/// # Safety
-///
-/// `handle` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_port(handle: *const CountedServerHandle) -> u16 {
-    unsafe { handle.as_ref() }.and_then(|handle| handle.handle.address()).map_or(0, |address| address.port())
+pub extern "C" fn soyokaze_server_handle_port(handle: Option<&CountedServerHandle>) -> u16 {
+    handle.and_then(|handle| handle.handle.address()).map_or(0, |address| address.port())
 }
 
 /// How many addresses the handle bound.
 ///
 /// A Unix socket has no address, so this may be fewer than the ports served.
-///
-/// # Safety
-///
-/// As [`soyokaze_server_handle_port`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_address_count(handle: *const CountedServerHandle) -> usize {
-    unsafe { handle.as_ref() }.map_or(0, |handle| handle.handle.addresses.len())
+pub extern "C" fn soyokaze_server_handle_address_count(handle: Option<&CountedServerHandle>) -> usize {
+    handle.map_or(0, |handle| handle.handle.addresses.len())
 }
 
 /// The port of the address at `index`, or zero when there is no such address.
-///
-/// # Safety
-///
-/// As [`soyokaze_server_handle_port`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_port_at(handle: *const CountedServerHandle, index: usize) -> u16 {
-    unsafe { handle.as_ref() }
+pub extern "C" fn soyokaze_server_handle_port_at(handle: Option<&CountedServerHandle>, index: usize) -> u16 {
+    handle
         .and_then(|handle| handle.handle.addresses.get(index))
         .map_or(0, |address| address.port())
 }
@@ -739,12 +762,14 @@ pub unsafe extern "C" fn soyokaze_server_handle_port_at(handle: *const CountedSe
 /// `runtime` must either be null or be a handle that has not been freed, and
 /// `handle` must either be null or be one the caller owns and has not freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: *const Runtime, handle: *mut CountedServerHandle, timeout: f64) -> Status {
+pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: Option<&Runtime>, handle: *mut CountedServerHandle, timeout: f64) -> Status {
     // Checked before the handle is taken: taking it is what frees it.
-    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+    let Some(runtime) = runtime else {
         return Status::Invalid;
     };
 
+    // SAFETY: the caller promises `handle` is null or a live handle from
+    // `Box::into_raw`, which it hands over here.
     let Some(handle) = unsafe { Owned::from_raw(handle) }.take() else {
         return Status::Invalid;
     };
@@ -768,17 +793,19 @@ pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: *const Runtime, h
 /// `port_count` readable [`Port`] values whose own pointers are valid, and
 /// `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_run(server: *const Server, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, workers: u32, out: *mut *mut crate::ffi::api::cluster::CountedCluster, error: *mut *mut ErrorHandle,) -> Status {
-    let Some(server) = (unsafe { server.as_ref() }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+pub unsafe extern "C" fn soyokaze_server_run(server: Option<&Server>, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, workers: u32, out: Option<&mut MaybeUninit<*mut crate::ffi::api::cluster::CountedCluster>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    let Some(server) = server else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
-    if out.is_null() {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
-    }
+    let Some(out) = out else {
+        return ErrorHandle::refuse(error, Status::Invalid);
+    };
 
+    // SAFETY: the caller promises `ports` is null or points to `port_count`
+    // readable ports whose paths are null or valid.
     let Some(bound) = (unsafe { Port::parse_all(ports, port_count) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     let workers = match workers {
@@ -787,12 +814,14 @@ pub unsafe extern "C" fn soyokaze_server_run(server: *const Server, handler: *co
     };
 
     let callbacks = CallbackCount::new();
+    // SAFETY: the caller promises `handler` is null or points to a readable
+    // `HandlerCallbacks`.
     let Some(handler) = (unsafe { CallbackHandler::of(handler, server.config.limits.message.into(), &callbacks) }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
     let result = server.run(handler, &bound, workers);
-    unsafe { ErrorHandle::complete(out, error, result.map(|cluster| Box::into_raw(Box::new(crate::ffi::api::cluster::CountedCluster { cluster, callbacks })))) }
+    ErrorHandle::complete(out, error, result.map(|cluster| Box::into_raw(Box::new(crate::ffi::api::cluster::CountedCluster { cluster, callbacks }))))
 }
 
 /// A bound socket that no runtime has adopted yet.
@@ -817,17 +846,19 @@ pub use crate::api::server::RawSocket;
 /// `target` must point to a readable [`Port`], and `out` must either be null
 /// or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_open(server: *const Server, target: *const Port, out: *mut *mut RawSocket, error: *mut *mut ErrorHandle) -> Status {
-    let (Some(server), Some(target)) = (unsafe { server.as_ref() }, unsafe { target.as_ref() }.and_then(|target| unsafe { target.parse() })) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+pub unsafe extern "C" fn soyokaze_server_open(server: Option<&Server>, target: Option<&Port>, out: Option<&mut MaybeUninit<*mut RawSocket>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    // SAFETY: the caller promises the path `target` holds is null or points to
+    // `path_len` readable octets.
+    let (Some(server), Some(target)) = (server, target.and_then(|target| unsafe { target.parse() })) else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
-    if out.is_null() {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
-    }
+    let Some(out) = out else {
+        return ErrorHandle::refuse(error, Status::Invalid);
+    };
 
     let result = server.open(&target);
-    unsafe { ErrorHandle::complete(out, error, result.map(|socket| Box::into_raw(Box::new(socket)))) }
+    ErrorHandle::complete(out, error, result.map(|socket| Box::into_raw(Box::new(socket))))
 }
 
 /// Releases a [`RawSocket`], closing it.
@@ -838,6 +869,8 @@ pub unsafe extern "C" fn soyokaze_server_open(server: *const Server, target: *co
 /// [`soyokaze_raw_socket_share`], and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_raw_socket_free(socket: *mut RawSocket) {
+    // SAFETY: the caller promises `socket` is null or a live handle from
+    // `Box::into_raw` that nobody else owns.
     unsafe { Owned::free(socket) }
 }
 
@@ -845,26 +878,18 @@ pub unsafe extern "C" fn soyokaze_raw_socket_free(socket: *mut RawSocket) {
 ///
 /// An empty buffer with a null pointer means the address cannot be read, which
 /// is what a Unix socket always reports.
-///
-/// # Safety
-///
-/// `socket` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_raw_socket_address(socket: *const RawSocket) -> crate::ffi::Buffer {
-    match unsafe { socket.as_ref() }.and_then(|socket| socket.address().ok()) {
+pub extern "C" fn soyokaze_raw_socket_address(socket: Option<&RawSocket>) -> crate::ffi::Buffer {
+    match socket.and_then(|socket| socket.address().ok()) {
         Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
         None => crate::ffi::Buffer::EMPTY,
     }
 }
 
 /// The port the socket is bound to, or zero when it has none.
-///
-/// # Safety
-///
-/// As [`soyokaze_raw_socket_address`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_raw_socket_port(socket: *const RawSocket) -> u16 {
-    unsafe { socket.as_ref() }.and_then(|socket| socket.address().ok()).map_or(0, |address| address.port())
+pub extern "C" fn soyokaze_raw_socket_port(socket: Option<&RawSocket>) -> u16 {
+    socket.and_then(|socket| socket.address().ok()).map_or(0, |address| address.port())
 }
 
 /// Duplicates the descriptor, so several workers may accept from one socket.
@@ -872,23 +897,18 @@ pub unsafe extern "C" fn soyokaze_raw_socket_port(socket: *const RawSocket) -> u
 /// This is the fallback when `SO_REUSEPORT` is off, and the only way for a
 /// Unix socket, which cannot be bound twice. A null `out` is refused with
 /// [`Status::Invalid`] before anything is duplicated.
-///
-/// # Safety
-///
-/// As [`soyokaze_raw_socket_address`], and `out` must either be null or be
-/// writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_raw_socket_share(socket: *const RawSocket, out: *mut *mut RawSocket, error: *mut *mut ErrorHandle) -> Status {
-    let Some(socket) = (unsafe { socket.as_ref() }) else {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
+pub extern "C" fn soyokaze_raw_socket_share(socket: Option<&RawSocket>, out: Option<&mut MaybeUninit<*mut RawSocket>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    let Some(socket) = socket else {
+        return ErrorHandle::refuse(error, Status::Invalid);
     };
 
-    if out.is_null() {
-        return unsafe { ErrorHandle::raise(error, Status::Invalid) };
-    }
+    let Some(out) = out else {
+        return ErrorHandle::refuse(error, Status::Invalid);
+    };
 
     let result = socket.share();
-    unsafe { ErrorHandle::complete(out, error, result.map(|shared| Box::into_raw(Box::new(shared)))) }
+    ErrorHandle::complete(out, error, result.map(|shared| Box::into_raw(Box::new(shared))))
 }
 
 /// The descriptor underneath, for a caller handing the socket elsewhere.
@@ -900,17 +920,13 @@ pub unsafe extern "C" fn soyokaze_raw_socket_share(socket: *const RawSocket, out
 /// `-1` for a null handle, and on a platform whose sockets are not file
 /// descriptors (Windows, where a socket is a 64-bit handle an `int` cannot
 /// carry).
-///
-/// # Safety
-///
-/// As [`soyokaze_raw_socket_address`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_raw_socket_descriptor(socket: *const RawSocket) -> i32 {
+pub extern "C" fn soyokaze_raw_socket_descriptor(socket: Option<&RawSocket>) -> i32 {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
 
-        match unsafe { socket.as_ref() } {
+        match socket {
             Some(RawSocket::UDS(listener)) => listener.as_raw_fd(),
             Some(RawSocket::TCP(listener)) => listener.as_raw_fd(),
             Some(RawSocket::QUIC(socket)) => socket.as_raw_fd(),
@@ -926,48 +942,32 @@ pub unsafe extern "C" fn soyokaze_raw_socket_descriptor(socket: *const RawSocket
 }
 
 /// How many versions the server accepts.
-///
-/// # Safety
-///
-/// `server` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_version_count(server: *const Server) -> usize {
-    unsafe { server.as_ref() }.map_or(0, |server| server.config.versions.len())
+pub extern "C" fn soyokaze_server_version_count(server: Option<&Server>) -> usize {
+    server.map_or(0, |server| server.config.versions.len())
 }
 
 /// The version at `index` among those the server accepts, or `-1` past the
 /// end.
-///
-/// # Safety
-///
-/// As [`soyokaze_server_version_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_version_at(server: *const Server, index: usize) -> i32 {
-    match unsafe { server.as_ref() }.and_then(|server| server.config.versions.get(index)) {
+pub extern "C" fn soyokaze_server_version_at(server: Option<&Server>, index: usize) -> i32 {
+    match server.and_then(|server| server.config.versions.get(index)) {
         Some(&version) => version as i32,
         None => -1,
     }
 }
 
 /// Whether the server binds each worker's socket with `SO_REUSEPORT`.
-///
-/// # Safety
-///
-/// As [`soyokaze_server_version_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_reuseport(server: *const Server) -> bool {
-    unsafe { server.as_ref() }.is_some_and(|server| server.config.reuseport)
+pub extern "C" fn soyokaze_server_reuseport(server: Option<&Server>) -> bool {
+    server.is_some_and(|server| server.config.reuseport)
 }
 
 /// The filesystem mode the server binds a Unix socket at, or zero for the one
 /// the process umask gives it.
-///
-/// # Safety
-///
-/// As [`soyokaze_server_version_count`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_uds_mode(server: *const Server) -> u32 {
-    unsafe { server.as_ref() }.map_or(0, |server| server.config.uds_mode)
+pub extern "C" fn soyokaze_server_uds_mode(server: Option<&Server>) -> u32 {
+    server.map_or(0, |server| server.config.uds_mode)
 }
 
 /// Builds the admission gate a [`ServerLimits`] describes.
@@ -980,8 +980,10 @@ pub unsafe extern "C" fn soyokaze_server_uds_mode(server: *const Server) -> u32 
 /// `limits` must either be null or point to a readable [`ServerLimits`] whose
 /// own pointers are valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_limits_gate(limits: *const ServerLimits) -> *mut crate::ffi::api::gate::GateHandle {
-    let limits = match unsafe { limits.as_ref() } {
+pub unsafe extern "C" fn soyokaze_server_limits_gate(limits: Option<&ServerLimits>) -> *mut crate::ffi::api::gate::GateHandle {
+    let limits = match limits {
+        // SAFETY: the caller promises the rates `limits` points to are null or
+        // `rate_count` readable `Rate`s.
         Some(limits) => unsafe { limits.parse() },
         None => crate::api::server::ServerLimits::default(),
     };
@@ -991,13 +993,9 @@ pub unsafe extern "C" fn soyokaze_server_limits_gate(limits: *const ServerLimits
 
 /// The address at `index` a running server bound, as text, owned by the
 /// caller.
-///
-/// # Safety
-///
-/// `handle` must either be null or be a handle that has not been closed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_handle_address_at(handle: *const CountedServerHandle, index: usize) -> crate::ffi::Buffer {
-    match unsafe { handle.as_ref() }.and_then(|handle| handle.handle.addresses().get(index)) {
+pub extern "C" fn soyokaze_server_handle_address_at(handle: Option<&CountedServerHandle>, index: usize) -> crate::ffi::Buffer {
+    match handle.and_then(|handle| handle.handle.addresses().get(index)) {
         Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
         None => crate::ffi::Buffer::EMPTY,
     }

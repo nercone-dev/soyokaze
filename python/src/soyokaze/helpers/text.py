@@ -6,29 +6,31 @@ pointer, as the crate's ``helpers::text`` does. Text goes in as ``str`` or
 crate's own surface is written in terms of it, so it is here whole.
 """
 
-import ctypes
+from typing import Optional, Union
 
 from .. import ffi
 from ..errors import InvalidError
 from ..ffi import library
 
-INLINE = library.soyokaze_text_inline()
+INLINE: int = library.soyokaze_text_inline()
 """How many octets fit inside a :class:`Text` before it allocates."""
 
 class Text:
     """A string held inline when it is short and behind a pointer when it is not."""
 
-    def __init__(self, handle=None):
+    handle: Optional[int]
+
+    def __init__(self, handle: Optional[int] = None) -> None:
         """An empty text, or one wrapping a handle the library handed back."""
         self.handle = handle if handle is not None else library.soyokaze_text_new()
 
-    def __del__(self):
+    def __del__(self) -> None:
         if getattr(self, "handle", None):
             library.soyokaze_text_free(self.handle)
             self.handle = None
 
     @classmethod
-    def from_str(cls, text):
+    def from_str(cls, text: Union[str, bytes]) -> "Text":
         """Copies a string, raising :class:`InvalidError` when it is not UTF-8."""
         encoded = ffi.Library.encoded(text)
         handle = library.soyokaze_text_from_utf8(encoded, len(encoded))
@@ -37,115 +39,73 @@ class Text:
         return cls(handle)
 
     @classmethod
-    def from_string(cls, text):
+    def from_string(cls, text: Union[str, bytes]) -> "Text":
         """Takes ownership of a string. The same as :meth:`from_str` here."""
         return cls.from_str(text)
 
     @classmethod
-    def from_utf8_lossy(cls, octets):
+    def from_utf8_lossy(cls, octets: Union[str, bytes]) -> "Text":
         """Copies octets, replacing whatever is not UTF-8."""
-        octets = ffi.Library.encoded(octets)
-        return cls(library.soyokaze_text_from_utf8_lossy(octets, len(octets)))
+        encoded = ffi.Library.encoded(octets)
+        return cls(library.soyokaze_text_from_utf8_lossy(encoded, len(encoded)))
 
     @classmethod
-    def from_ascii(cls, octets):
-        """Copies octets that are expected to be ASCII, checking that they are."""
-        octets = ffi.Library.encoded(octets)
-        return cls(library.soyokaze_text_from_ascii(octets, len(octets)))
+    def from_ascii_lowercase(cls, octets: Union[str, bytes]) -> "Text":
+        """As :meth:`from_utf8_lossy`, with the ASCII letters lowercased."""
+        encoded = ffi.Library.encoded(octets)
+        return cls(library.soyokaze_text_from_ascii_lowercase(encoded, len(encoded)))
 
-    @classmethod
-    def from_ascii_lowercase(cls, octets):
-        """As :meth:`from_ascii`, lowercasing as it goes."""
-        octets = ffi.Library.encoded(octets)
-        return cls(library.soyokaze_text_from_ascii_lowercase(octets, len(octets)))
-
-    @classmethod
-    def verified(cls, octets):
-        """``octets``, once they are known to be ASCII, or :class:`InvalidError`."""
-        if not octets.isascii():
-            raise InvalidError("the octets are not ASCII")
-        return octets
-
-    @classmethod
-    def from_verified_ascii(cls, octets):
-        """As :meth:`from_ascii`, skipping the check.
-
-        The library does not check, and octets that are not ASCII would make
-        a text that is not valid UTF-8 — undefined behaviour in the library —
-        so these bindings check here instead and raise :class:`InvalidError`.
-        """
-        octets = cls.verified(ffi.Library.encoded(octets))
-        return cls(library.soyokaze_text_from_verified_ascii(octets, len(octets)))
-
-    @classmethod
-    def from_verified_ascii_lowercase(cls, octets):
-        """As :meth:`from_verified_ascii`, lowercasing as it goes."""
-        octets = cls.verified(ffi.Library.encoded(octets))
-        return cls(library.soyokaze_text_from_verified_ascii_lowercase(octets, len(octets)))
-
-    @classmethod
-    def copy_inline(cls, octets):
-        """The inline layout a short text holds, always :data:`INLINE` octets.
-
-        Raises :class:`InvalidError` when the octets are too long to fit.
-        """
-        octets = ffi.Library.encoded(octets)
-        out = (ctypes.c_uint8 * INLINE)()
-        if not library.soyokaze_text_copy_inline(octets, len(octets), out):
-            raise InvalidError(f"the octets are longer than {INLINE}")
-        return bytes(out)
-
-    def as_str(self):
+    def as_str(self) -> str:
         """The octets as text."""
-        return library.soyokaze_text_bytes(self.handle).text()
+        return library.soyokaze_text_bytes(self.handle).text() or ""
 
-    def as_bytes(self):
+    def as_bytes(self) -> bytes:
         """The octets."""
-        return library.soyokaze_text_bytes(self.handle).bytes()
+        return library.soyokaze_text_bytes(self.handle).bytes() or b""
 
-    def len(self):
+    def len(self) -> int:
         """How many octets there are."""
-        return library.soyokaze_text_len(self.handle)
+        return int(library.soyokaze_text_len(self.handle))
 
-    def is_empty(self):
+    def is_empty(self) -> bool:
         """Whether there are no octets at all."""
-        return library.soyokaze_text_is_empty(self.handle)
+        return bool(library.soyokaze_text_is_empty(self.handle))
 
-    def is_inline(self):
+    def is_inline(self) -> bool:
         """Whether the octets sit inside the handle rather than behind a pointer."""
-        return library.soyokaze_text_is_inline(self.handle)
+        return bool(library.soyokaze_text_is_inline(self.handle))
 
-    def make_ascii_lowercase(self):
+    def make_ascii_lowercase(self) -> None:
         """Lowercases the ASCII octets in place."""
         library.soyokaze_text_make_ascii_lowercase(self.handle)
 
-    def into_string(self):
+    def into_string(self) -> str:
         """The octets as text, releasing the handle as they are read."""
         return self.into_bytes().decode()
 
-    def into_bytes(self):
+    def into_bytes(self) -> bytes:
         """The octets, releasing the handle as they are read."""
         handle, self.handle = self.handle, None
         return library.soyokaze_text_into_bytes(handle).take()
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.len()
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self.as_str()
 
-    def __eq__(self, other):
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, Text):
-            return library.soyokaze_text_equals(self.handle, other.handle)
+            return bool(library.soyokaze_text_equals(self.handle, other.handle))
         if isinstance(other, (str, bytes)):
             return self.as_bytes() == ffi.Library.encoded(other)
         return NotImplemented
 
-    def __lt__(self, other):
-        return library.soyokaze_text_compare(self.handle, other.handle) < 0
+    def __lt__(self, other: "Text") -> bool:
+        return bool(library.soyokaze_text_compare(self.handle, other.handle) < 0)
 
-    def __hash__(self):
+    def __hash__(self) -> int:
         return hash(self.as_bytes())
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"Text({self.as_str()!r})"

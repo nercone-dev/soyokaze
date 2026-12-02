@@ -193,10 +193,18 @@ impl FrameHead {
     /// This lets a receiver refuse a frame that is too large on the strength
     /// of its header, rather than buffer it up to the limit first.
     pub fn declared_length(data: &[u8]) -> Option<u64> {
+        Self::length_field(data).map(|(_, length)| length)
+    }
+
+    /// The payload length field (RFC 6455 §5.2): the seven bits of the second
+    /// octet, or the 16 or 64 bits after it that those bits point to. Returns
+    /// where the field ends and the length it gives, or `None` until all of
+    /// it has arrived.
+    pub fn length_field(data: &[u8]) -> Option<(usize, u64)> {
         match data.get(1)? & 0x7f {
-            126 => Frame::octets::<2>(data, 2).map(|octets| u64::from(u16::from_be_bytes(octets))),
-            127 => Frame::octets::<8>(data, 2).map(u64::from_be_bytes),
-            length => Some(u64::from(length)),
+            126 => Frame::octets::<2>(data, 2).map(|octets| (4, u64::from(u16::from_be_bytes(octets)))),
+            127 => Frame::octets::<8>(data, 2).map(|octets| (10, u64::from_be_bytes(octets))),
+            length => Some((2, u64::from(length))),
         }
     }
 
@@ -210,7 +218,8 @@ impl FrameHead {
     /// Returns [`Error::Protocol`] when a reserved bit is set with no
     /// extension negotiated, when the opcode is reserved, when the length has
     /// its high bit set, or when a control frame is longer than
-    /// [`MAXIMUM_CONTROL_PAYLOAD`] or fragmented.
+    /// [`MAXIMUM_CONTROL_PAYLOAD`] or fragmented, and [`Error::Limit`] for a
+    /// length this platform cannot address.
     pub fn decode(data: &[u8]) -> Result<Option<Self>, Error> {
         let Some(head) = Self::peek(data)? else {
             return Ok(None);
@@ -247,27 +256,14 @@ impl FrameHead {
             .ok_or_else(|| Error::Protocol(format!("opcode {:#x} is reserved", data[0] & 0x0f)))?;
 
         let masked = data[1] & 0x80 != 0;
-        let (mut start, length) = match data[1] & 0x7f {
-            126 => match Frame::octets::<2>(data, 2) {
-                Some(octets) => (4, u16::from_be_bytes(octets) as u64),
-                None => return Ok(None),
-            },
-
-            127 => {
-                let Some(octets) = Frame::octets::<8>(data, 2) else {
-                    return Ok(None);
-                };
-
-                let length = u64::from_be_bytes(octets);
-                if length & 0x8000_0000_0000_0000 != 0 {
-                    return Err(Error::Protocol("the payload length has its high bit set".into()));
-                }
-
-                (10, length)
-            }
-
-            length => (2, length as u64),
+        let Some((mut start, length)) = Self::length_field(data) else {
+            return Ok(None);
         };
+
+        // RFC 6455 §5.2: "the most significant bit MUST be 0".
+        if length & 0x8000_0000_0000_0000 != 0 {
+            return Err(Error::Protocol("the payload length has its high bit set".into()));
+        }
 
         if opcode.control() {
             if length > MAXIMUM_CONTROL_PAYLOAD as u64 {
@@ -290,7 +286,7 @@ impl FrameHead {
         };
 
         let Ok(length) = usize::try_from(length) else {
-            return Ok(None);
+            return Err(Error::Limit(format!("a payload of {length} octets cannot be held here")));
         };
 
         Ok(Some(Self { fin, opcode, mask, start, length }))
@@ -370,23 +366,24 @@ impl Frame {
     ///
     /// Returns [`Error::Protocol`] when the payload is a single octet, carries
     /// a code that may not appear on the wire, or has a reason that is not
-    /// valid UTF-8.
-    pub fn verify_close(payload: &[u8]) -> Result<(), Error> {
-        if payload.is_empty() {
-            return Ok(());
-        }
+    /// valid UTF-8, together with the code to fail the connection with
+    /// (RFC 6455 §7.4.1): [`CloseCode::InvalidPayload`] for the reason that is
+    /// not UTF-8 (§8.1), [`CloseCode::ProtocolError`] for the rest.
+    pub fn verify_close(payload: &[u8]) -> Result<(), (CloseCode, Error)> {
+        let fault = |message: String| (CloseCode::ProtocolError, Error::Protocol(message));
 
-        if payload.len() == 1 {
-            return Err(Error::Protocol("a close payload cannot be a single octet".into()));
-        }
+        let (code, reason) = match payload {
+            [] => return Ok(()),
+            [high, low, reason @ ..] => (u16::from_be_bytes([*high, *low]), reason),
+            [_] => return Err(fault("a close payload cannot be a single octet".into())),
+        };
 
-        let code = u16::from_be_bytes([payload[0], payload[1]]);
         if !CloseCode::permitted(code) {
-            return Err(Error::Protocol(format!("close code {code} must not appear on the wire")));
+            return Err(fault(format!("close code {code} must not appear on the wire")));
         }
 
-        if std::str::from_utf8(&payload[2..]).is_err() {
-            return Err(Error::Protocol("the close reason is not valid UTF-8".into()));
+        if std::str::from_utf8(reason).is_err() {
+            return Err((CloseCode::InvalidPayload, Error::Protocol("the close reason is not valid UTF-8".into())));
         }
 
         Ok(())
@@ -417,7 +414,7 @@ impl Frame {
         }
 
         if self.opcode == Opcode::Close {
-            Self::verify_close(&self.payload)?;
+            Self::verify_close(&self.payload).map_err(|(_, error)| error)?;
         }
 
         if self.opcode == Opcode::Text && self.fin && std::str::from_utf8(&self.payload).is_err() {
@@ -491,35 +488,15 @@ impl Frame {
         }
     }
 
-    /// Reads one frame, returning how many octets it took.
-    ///
-    /// `None` when the frame has not fully arrived; the caller should read
-    /// more and try again. The payload comes back unmasked, copied out of
-    /// `data`; a caller holding the octets in a buffer should prefer
-    /// [`Frame::take`], which does not copy.
-    ///
-    /// # Errors
-    ///
-    /// As [`FrameHead::decode`].
-    pub fn decode(data: &[u8]) -> Result<Option<(usize, Self)>, Error> {
-        let Some(head) = FrameHead::decode(data)? else {
-            return Ok(None);
-        };
-
-        let end = head.start + head.length;
-        let mut payload = BytesMut::from(&data[head.start..end]);
-        if let Some(mask) = head.mask {
-            Self::apply_mask(mask, &mut payload);
-        }
-
-        Ok(Some((end, Self { fin: head.fin, opcode: head.opcode, mask: head.mask, payload: payload.freeze() })))
-    }
-
     /// Takes one frame off the front of a buffer, without copying its payload.
     ///
     /// `None` when the frame has not fully arrived; the buffer is left
     /// untouched so the call can be repeated as more octets come in. The
     /// payload is split out of the buffer in place and unmasked there.
+    ///
+    /// This is the one way to read a whole frame. Octets that are not in a
+    /// buffer of their own can be read with [`FrameHead::decode`], which
+    /// leaves the payload where it is, or copied into one first.
     ///
     /// # Errors
     ///
@@ -2111,8 +2088,9 @@ pub struct WebSocketReader<T> {
     id: ConnectionID,
     limits: WebSocketLimits,
     buffer: Buffer,
-    fragments: Option<(Opcode, BytesMut)>,
-    fragment_count: usize,
+    /// The message being reassembled: its opcode, the payload so far, and
+    /// how many frames it has taken.
+    fragments: Option<(Opcode, BytesMut, usize)>,
     /// The text message being received, checked as far as it has come.
     text: Option<UTF8Validator>,
     /// How much of the payload of the frame at the front of the buffer has
@@ -2144,7 +2122,6 @@ where
             limits,
             buffer,
             fragments: None,
-            fragment_count: 0,
             text: None,
             checked: 0,
             scratch: Vec::new(),
@@ -2195,6 +2172,29 @@ where
         opcode == Opcode::Text || (opcode == Opcode::Continuation && self.text.is_some())
     }
 
+    /// Checks the next octets of text in a frame of `opcode`, `from` octets
+    /// into its payload, carrying the check over from one frame of a
+    /// message to the next. `ends` says that these octets end the message,
+    /// so that text may not stop part way through a character.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] for octets that are not UTF-8.
+    pub fn check_text(&mut self, opcode: Opcode, from: usize, octets: &[u8], ends: bool) -> Result<(), Error> {
+        if opcode == Opcode::Text && from == 0 {
+            self.text = Some(UTF8Validator::new());
+        }
+
+        let mut validator = self.text.take().unwrap_or_default();
+        let fed = validator.feed(octets);
+        if !ends {
+            self.text = Some(validator);
+            return fed;
+        }
+
+        fed.and_then(|()| validator.finish())
+    }
+
     /// Receives one frame, without reassembling or answering anything.
     ///
     /// Text is checked as it arrives, octet by octet, across the frames of a
@@ -2230,22 +2230,10 @@ where
                     return Err(self.fail(CloseCode::ProtocolError, error).await);
                 }
 
-                if self.carries_text(frame.opcode) {
-                    if frame.opcode == Opcode::Text && checked == 0 {
-                        self.text = Some(UTF8Validator::new());
-                    }
-
-                    let mut validator = self.text.take().unwrap_or_default();
-                    let mut checked = validator.feed(&frame.payload[checked..]);
-                    if frame.fin {
-                        checked = checked.and_then(|()| validator.finish());
-                    } else {
-                        self.text = Some(validator);
-                    }
-
-                    if let Err(error) = checked {
-                        return Err(self.fail(CloseCode::InvalidPayload, error).await);
-                    }
+                if self.carries_text(frame.opcode)
+                    && let Err(error) = self.check_text(frame.opcode, checked, &frame.payload[checked..], frame.fin)
+                {
+                    return Err(self.fail(CloseCode::InvalidPayload, error).await);
                 }
 
                 if frame.opcode == Opcode::Close {
@@ -2262,17 +2250,15 @@ where
             {
                 let arrived = self.buffer.len().saturating_sub(head.start).min(head.length);
                 if arrived > self.checked {
-                    if head.opcode == Opcode::Text && self.checked == 0 {
-                        self.text = Some(UTF8Validator::new());
-                    }
-
-                    self.scratch.clear();
-                    self.scratch.extend_from_slice(&self.buffer.as_slice()[head.start + self.checked..head.start + arrived]);
+                    let mut octets = std::mem::take(&mut self.scratch);
+                    octets.clear();
+                    octets.extend_from_slice(&self.buffer.as_slice()[head.start + self.checked..head.start + arrived]);
                     if let Some(mask) = head.mask {
-                        Frame::apply_mask_at(mask, self.checked, &mut self.scratch);
+                        Frame::apply_mask_at(mask, self.checked, &mut octets);
                     }
 
-                    let fed = self.text.as_mut().map_or(Ok(()), |validator| validator.feed(&self.scratch));
+                    let fed = self.check_text(head.opcode, self.checked, &octets, false);
+                    self.scratch = octets;
                     self.checked = arrived;
 
                     if let Err(error) = fed {
@@ -2285,7 +2271,7 @@ where
             // control frame between fragments stands on its own.
             let continuing = self.buffer.as_slice().first().is_some_and(|first| first & 0x0f == Opcode::Continuation.code());
             let pending = match (&self.fragments, continuing) {
-                (Some((_, pending)), true) => pending.len() as u64,
+                (Some((_, pending, _)), true) => pending.len() as u64,
                 _ => 0,
             };
             let declared = FrameHead::declared_length(self.buffer.as_slice()).unwrap_or(0);
@@ -2342,11 +2328,7 @@ where
             if frame.opcode.control() {
                 match frame.opcode {
                     Opcode::Close => {
-                        if let Err(error) = Frame::verify_close(&frame.payload) {
-                            let code = match frame.payload.get(..2) {
-                                Some(&[high, low]) if CloseCode::permitted(u16::from_be_bytes([high, low])) && frame.payload.len() > 2 => CloseCode::InvalidPayload,
-                                _ => CloseCode::ProtocolError,
-                            };
+                        if let Err((code, error)) = Frame::verify_close(&frame.payload) {
                             return Err(self.fail(code, error).await);
                         }
 
@@ -2372,23 +2354,20 @@ where
                 continue;
             }
 
-            let reassembled_len = match &self.fragments {
-                Some((_, pending)) => pending.len() + frame.payload.len(),
-                None => frame.payload.len(),
-            };
-
-            if reassembled_len as u64 > self.limits.max_message_size {
+            let pending = self.fragments.as_ref().map_or(0, |(_, pending, _)| pending.len());
+            if pending.saturating_add(frame.payload.len()) as u64 > self.limits.max_message_size {
                 let error = Error::Limit(format!("message exceeds {} octets", self.limits.max_message_size));
                 return Err(self.fail(CloseCode::MessageTooBig, error).await);
             }
 
             // Text was checked to be UTF-8 by `receive`, frame by frame.
-            if frame.fin && self.fragments.is_none() && frame.opcode != Opcode::Continuation {
-                return Ok((frame.opcode, frame.payload));
-            }
+            let (opcode, payload, count) = match (self.fragments.take(), frame.opcode) {
+                (Some((opcode, mut payload, count)), Opcode::Continuation) => {
+                    payload.extend_from_slice(&frame.payload);
+                    (opcode, payload, count + 1)
+                }
 
-            let opcode = match (&mut self.fragments, frame.opcode) {
-                (Some(_), Opcode::Text | Opcode::Binary) => {
+                (Some(_), _) => {
                     let error = Error::Protocol("a new message began before the last one ended".into());
                     return Err(self.fail(CloseCode::ProtocolError, error).await);
                 }
@@ -2398,34 +2377,21 @@ where
                     return Err(self.fail(CloseCode::ProtocolError, error).await);
                 }
 
-                (Some((opcode, pending)), Opcode::Continuation) => {
-                    pending.extend_from_slice(&frame.payload);
-                    self.fragment_count += 1;
-                    *opcode
-                }
+                (None, opcode) if frame.fin => return Ok((opcode, frame.payload)),
 
-                (fragments, opcode) => {
-                    *fragments = Some((opcode, BytesMut::from(&frame.payload[..])));
-                    self.fragment_count = 1;
-                    opcode
-                }
+                (None, opcode) => (opcode, BytesMut::from(&frame.payload[..]), 1),
             };
 
-            if self.fragment_count > self.limits.websocket_max_fragments as usize {
+            if count > self.limits.websocket_max_fragments as usize {
                 let error = Error::Limit(format!("message spans more than {} frames", self.limits.websocket_max_fragments));
                 return Err(self.fail(CloseCode::MessageTooBig, error).await);
             }
 
-            if !frame.fin {
-                continue;
+            if frame.fin {
+                return Ok((opcode, payload.freeze()));
             }
 
-            self.fragment_count = 0;
-            let Some((_, payload)) = self.fragments.take() else {
-                return Err(Error::Protocol("a message ended before it began".into()));
-            };
-
-            return Ok((opcode, payload.freeze()));
+            self.fragments = Some((opcode, payload, count));
         }
     }
 
@@ -2463,7 +2429,7 @@ where
     /// # Errors
     ///
     /// As [`Frame::verify_close`].
-    pub fn verify_close(&self, payload: &[u8]) -> Result<(), Error> {
+    pub fn verify_close(&self, payload: &[u8]) -> Result<(), (CloseCode, Error)> {
         Frame::verify_close(payload)
     }
 
@@ -2664,7 +2630,7 @@ where
     /// # Errors
     ///
     /// As [`Frame::verify_close`].
-    pub fn verify_close(&self, payload: &[u8]) -> Result<(), Error> {
+    pub fn verify_close(&self, payload: &[u8]) -> Result<(), (CloseCode, Error)> {
         Frame::verify_close(payload)
     }
 

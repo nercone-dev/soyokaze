@@ -3,7 +3,7 @@
 Python bindings over the soyokaze shared library, reached through its C ABI
 the way any C caller would reach it. The names and the shape are the crate's:
 :class:`Request`, :class:`Response` and :class:`Headers`; the ready-made
-responses (:class:`PlainTextResponse`, :class:`HTMLResponse`,
+responses (:class:`TextResponse`, :class:`PlainTextResponse`, :class:`HTMLResponse`,
 :class:`MarkdownResponse`, :class:`JSONResponse`, :class:`FileResponse`,
 :class:`RedirectResponse`); a :class:`Handler` with ``on_request``,
 ``accept_websocket`` and ``on_websocket``; a :class:`Server` and a
@@ -29,6 +29,8 @@ Fetch::
         print(response.status_code, await response.text())
 """
 
+from typing import Optional
+
 from . import api, codecs, cookies, errors, ffi, finalizer, helpers, hsts, responses, runtime, tls, types, versions, websocket
 from .api.client import Client, ClientConfig, ClientLimits, Connection
 from .api.cluster import Cluster
@@ -41,9 +43,9 @@ from .codecs.compression import Compression
 from .cookies import Cookie, CookieJar, CookieLimits, SameSite, SetCookie, StoredCookie
 from .hsts import HSTSLimits, HSTSPolicy, HSTSStore
 from .types import ALPN, Body, BodyKind, BodySender, BodyStream, NativeBody, HeaderCase, Headers, Limits, Message, Method, Port, PortKind, Request, Response, Role, TransportKind, URL, Version
-from .responses import FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status
+from .responses import FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status, TextResponse
 from .runtime import Runtime, Threads, offload, resolved
 from .tls import ECHConfig, ECHConfigList, ECHKeys, Format, Identity, Security, TLSCipher, TLSConfig, TLSGroup, TLSVersion
 from .websocket import CloseCode, Connect, Frame, FrameHead, Handshake, Opcode, Upgrade, WebSocketConnection, WebSocketLimits
 
-version = ffi.Library.version()
+version: Optional[str] = ffi.Library.version()

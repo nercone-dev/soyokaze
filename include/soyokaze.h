@@ -17,6 +17,21 @@
  *  - A handle is freed exactly once, with the `_free` call matching the one
  *    that produced it. A call documented as consuming a handle frees it itself.
  *  - A NULL handle is treated as absent and is never dereferenced.
+ *  - Every other pointer argument is NULL or points to a live, aligned object
+ *    of its type. An out parameter may point to uninitialised memory; the
+ *    call writes it without reading it. An out parameter must not overlap
+ *    anything else the same call reads or writes, except that two out
+ *    parameters of the same C type may be the same pointer (the type as the
+ *    platform sees it: uint64_t and size_t are one type on LP64 Linux), in
+ *    which case the later result is what remains.
+ *  - Text, octets and arrays passed in must not point into a handle the same
+ *    call takes through a non-const pointer: a slice read from a header set
+ *    is copied out before it is passed back to change that set, since the
+ *    change may move or free what the slice points into.
+ *  - An array goes in as a pointer and a count. A NULL pointer is the empty
+ *    array whatever the count says, so a caller with nothing to pass may pass
+ *    NULL and any count. A call that needs at least one entry refuses an
+ *    empty array as it would any other unusable argument.
  *  - An enumeration value outside the ones named here is refused rather than
  *    acted on. Every call reads the number it was given before it stands for
  *    anything, and answers as it would for an absent argument: false, zero,
@@ -1740,12 +1755,7 @@ size_t soyokaze_text_inline(void);
 soyokaze_text_t *soyokaze_text_new(void);
 soyokaze_text_t *soyokaze_text_from_utf8(const uint8_t *data, size_t data_len);
 soyokaze_text_t *soyokaze_text_from_utf8_lossy(const uint8_t *data, size_t data_len);
-soyokaze_text_t *soyokaze_text_from_ascii(const uint8_t *data, size_t data_len);
 soyokaze_text_t *soyokaze_text_from_ascii_lowercase(const uint8_t *data, size_t data_len);
-bool soyokaze_text_copy_inline(const uint8_t *data, size_t data_len, uint8_t *out);
-/* The caller promises every octet is ASCII; anything else is undefined. */
-soyokaze_text_t *soyokaze_text_from_verified_ascii(const uint8_t *data, size_t data_len);
-soyokaze_text_t *soyokaze_text_from_verified_ascii_lowercase(const uint8_t *data, size_t data_len);
 void soyokaze_text_free(soyokaze_text_t *text);
 soyokaze_slice_t soyokaze_text_bytes(const soyokaze_text_t *text);
 size_t soyokaze_text_len(const soyokaze_text_t *text);
@@ -1893,42 +1903,14 @@ typedef struct {
     uint8_t length;
 } soyokaze_huffman_symbol_t;
 
-/* One step of the decoding automaton, for one state and one four-bit input.
- * `flags` is the or of soyokaze_huffman_emit(), soyokaze_huffman_fail() and
- * soyokaze_huffman_ended(). */
-typedef struct {
-    uint16_t next;
-    uint8_t symbol;
-    uint8_t flags;
-} soyokaze_huffman_transition_t;
-
-/* What following one bit out of a node reaches. */
-typedef enum {
-    SOYOKAZE_HUFFMAN_BRANCH_NONE = 0,
-    SOYOKAZE_HUFFMAN_BRANCH_NODE = 1,
-    SOYOKAZE_HUFFMAN_BRANCH_SYMBOL = 2
-} soyokaze_huffman_branch_t;
-
 soyokaze_slice_t soyokaze_huffman_error_message(soyokaze_huffman_error_t error);
 uint16_t soyokaze_huffman_eos(void);
 size_t soyokaze_huffman_table_len(void);
 soyokaze_huffman_symbol_t soyokaze_huffman_symbol(size_t index);
-uint8_t soyokaze_huffman_length(size_t index);
-size_t soyokaze_huffman_nibble(void);
-uint8_t soyokaze_huffman_emit(void);
-uint8_t soyokaze_huffman_fail(void);
-uint8_t soyokaze_huffman_ended(void);
-size_t soyokaze_huffman_states(void);
-size_t soyokaze_huffman_nodes(void);
-soyokaze_huffman_transition_t soyokaze_huffman_transition(size_t state, uint8_t nibble);
-bool soyokaze_huffman_accepting(size_t state);
-soyokaze_huffman_branch_t soyokaze_huffman_step(size_t node, bool bit, uint32_t *value);
 size_t soyokaze_huffman_encoded_len(const uint8_t *data, size_t data_len);
 soyokaze_buffer_t soyokaze_huffman_encode(const uint8_t *data, size_t data_len);
 bool soyokaze_huffman_decode(const uint8_t *data, size_t data_len, soyokaze_buffer_t *out,
                              soyokaze_huffman_error_t *error);
-bool soyokaze_huffman_decode_ascii(const uint8_t *data, size_t data_len, soyokaze_buffer_t *out,
-                                   bool *ascii, soyokaze_huffman_error_t *error);
 
 /* --- fields. The vocabulary HPACK and QPACK share. One field goes into an
  * encoder as a soyokaze_field_t; a decoded section comes back out as a
@@ -2170,6 +2152,8 @@ soyokaze_slice_t soyokaze_qpack_encoder_stream(const soyokaze_qpack_encoder_t *e
 soyokaze_buffer_t soyokaze_qpack_encoder_take_stream(soyokaze_qpack_encoder_t *encoder);
 /* Consumes `buffer`. */
 bool soyokaze_qpack_encoder_reclaim_stream(soyokaze_qpack_encoder_t *encoder, soyokaze_buffer_t buffer);
+/* `block` and `instructions` must be two pointers: one pointer for both is
+ * refused (false) before the encoder changes, since the block would be lost. */
 bool soyokaze_qpack_encode(soyokaze_qpack_encoder_t *encoder, uint64_t stream_id,
                            const soyokaze_field_t *fields, size_t field_count,
                            soyokaze_buffer_t *block, soyokaze_buffer_t *instructions);

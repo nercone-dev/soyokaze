@@ -296,6 +296,12 @@ avoidance), `tests/qpack.rs` (each `N` bit position, forwarding),
 
 ## `Text::from_utf8_lossy`
 
+**Superseded.** This was later simplified back: `from_utf8_lossy` validates
+once and, only for invalid input, goes through `String::from_utf8_lossy`, and
+`from_utf8_lossy_after` is gone. Invalid input is rare and usually hostile, and
+the hand-written single pass was more code to get wrong than the second pass
+over a field value costs. The note below is kept for the history.
+
 **Problem.** Invalid input was validated twice from the start (`from_utf8`,
 then `String::from_utf8_lossy`), built into a growing `String`, then copied
 into an `Arc<str>` — and for a result that fits inline, the `String` was

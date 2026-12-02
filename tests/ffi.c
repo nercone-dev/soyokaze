@@ -385,10 +385,6 @@ OFFSET(soyokaze_h3_settings_t, enable_connect_protocol, 24);
 LAYOUT(soyokaze_huffman_symbol_t, 8, 4);
 OFFSET(soyokaze_huffman_symbol_t, code, 0);
 OFFSET(soyokaze_huffman_symbol_t, length, 4);
-LAYOUT(soyokaze_huffman_transition_t, 4, 2);
-OFFSET(soyokaze_huffman_transition_t, next, 0);
-OFFSET(soyokaze_huffman_transition_t, symbol, 2);
-OFFSET(soyokaze_huffman_transition_t, flags, 3);
 LAYOUT(soyokaze_field_t, 32, 8);
 OFFSET(soyokaze_field_t, name, 0);
 OFFSET(soyokaze_field_t, value, 16);
@@ -599,7 +595,7 @@ static void check_refusals(void) {
     soyokaze_server_handle_t *handle = NULL;
     assert(soyokaze_server_serve(runtime, server, NULL, &port, 1, &handle, NULL) == SOYOKAZE_INVALID);
     assert(handle == NULL);
-    soyokaze_handler_t without = {NULL, NULL, NULL, NULL};
+    soyokaze_handler_t without = {NULL, NULL, NULL, NULL, false};
     assert(soyokaze_server_serve(runtime, server, &without, &port, 1, &handle, NULL) == SOYOKAZE_INVALID);
     assert(handle == NULL);
     assert(soyokaze_server_handle_close(runtime, NULL, 0.0) == SOYOKAZE_INVALID);
@@ -654,7 +650,7 @@ int main(void) {
     soyokaze_server_handle_t *handle = NULL;
     soyokaze_error_t *error = NULL;
 
-    soyokaze_handler_t handler = {&seen_header, on_request, NULL, NULL};
+    soyokaze_handler_t handler = {&seen_header, on_request, NULL, NULL, false};
 
     if (soyokaze_server_serve(runtime, server, &handler, &port, 1, &handle, &error) != SOYOKAZE_OK) {
         soyokaze_slice_t why = soyokaze_error_message(error);

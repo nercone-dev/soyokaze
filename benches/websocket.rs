@@ -52,8 +52,6 @@ fn frames() {
             group.throughput(&format!("encode {masking} ({name})"), *octets, || black_box(&frame).encode());
 
             let encoded = frame.encode();
-            group.throughput(&format!("decode {masking} ({name})"), *octets, || Frame::decode(black_box(&encoded)));
-
             group.throughput(&format!("take {masking} ({name})"), *octets, || {
                 let mut buffer = BytesMut::from(&encoded[..]);
                 Frame::take(black_box(&mut buffer))
@@ -67,11 +65,11 @@ fn frames() {
         frame.mask = Some(MASK);
         frame
     }, |frame| black_box(&*frame).encode());
-    group.growth("decode masked, over the payload", Fixtures::LENGTHS, |octets| {
+    group.growth("take masked, over the payload", Fixtures::LENGTHS, |octets| {
         let mut frame = Frame::new(Opcode::Binary, Payload::of(octets));
         frame.mask = Some(MASK);
         frame.encode()
-    }, |encoded| Frame::decode(black_box(encoded)));
+    }, |encoded| Frame::take(&mut BytesMut::from(&black_box(&*encoded)[..])));
 
     let mut group = Group::new("websocket frame heads");
     for (name, octets) in [("a 7-bit length", 125usize), ("a 16-bit length", 65_535), ("a 64-bit length", 1 << 20)] {
@@ -101,7 +99,7 @@ fn frames() {
         group.time(&format!("encode {name}"), || black_box(&frame).encode());
 
         let encoded = frame.encode();
-        group.time(&format!("decode {name}"), || Frame::decode(black_box(&encoded)));
+        group.time(&format!("take {name}"), || Frame::take(&mut BytesMut::from(&black_box(&encoded)[..])));
     }
 
     let mut close = Vec::with_capacity(2);

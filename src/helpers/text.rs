@@ -25,20 +25,14 @@ pub const INLINE: usize = 30;
 
 /// Where a [`Text`] keeps its octets.
 #[derive(Clone)]
-pub enum Repr {
-    /// Held in the value itself, `len` octets of `octets` being live.
+enum Repr {
+    /// Held in the value itself: the first `len` octets of `octets` are the
+    /// string, and every octet after them is zero.
     ///
-    /// Every octet past `len` is zero — [`Text::copy_inline`] is the only way
-    /// one is built and it leaves them so, and nothing mutates them
-    /// afterwards. That is what lets two inline values be compared as one
-    /// fixed-width buffer rather than by length.
-    Inline {
-        /// How many leading octets are live; never above [`INLINE`].
-        len: u8,
-        /// The octets, of which only the first `len` are meaningful and the
-        /// rest are zero.
-        octets: [u8; INLINE],
-    },
+    /// The octets are always valid UTF-8, because they are only ever copied
+    /// from a `&str`; and the trailing zeros let two inline values be
+    /// compared as whole arrays.
+    Inline { len: u8, octets: [u8; INLINE] },
     /// Held on the heap, for anything longer than [`INLINE`].
     ///
     /// Shared rather than owned, so cloning a long field value — which the
@@ -49,9 +43,9 @@ pub enum Repr {
 
 /// A short immutable string that stays off the heap.
 ///
-/// Everything a [`Text`] can be built from is valid UTF-8 by construction —
-/// except the `verified` constructors, which trust the caller. It derefs to
-/// `str`, so the usual string methods are available on it directly.
+/// Every constructor takes a `&str` or decodes octets as UTF-8, so a [`Text`]
+/// is always valid UTF-8. It derefs to `str`, so the usual string methods are
+/// available on it directly.
 #[derive(Clone)]
 pub struct Text(Repr);
 
@@ -61,63 +55,17 @@ impl Text {
         Self(Repr::Inline { len: 0, octets: [0; INLINE] })
     }
 
-    /// Copies up to [`INLINE`] octets of `source` into a fresh inline buffer.
-    ///
-    /// The copy is done as a pair of overlapping fixed-width copies rather
-    /// than a length-driven loop. Octets past `source.len()` are left zero.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `source` is longer than [`INLINE`].
-    #[inline]
-    pub fn copy_inline(source: &[u8]) -> [u8; INLINE] {
-        let mut octets = [0u8; INLINE];
-        let len = source.len();
-
-        if len >= 16 {
-            octets[..16].copy_from_slice(&source[..16]);
-            octets[len - 16..len].copy_from_slice(&source[len - 16..]);
-        } else if len >= 8 {
-            octets[..8].copy_from_slice(&source[..8]);
-            octets[len - 8..len].copy_from_slice(&source[len - 8..]);
-        } else if len >= 4 {
-            octets[..4].copy_from_slice(&source[..4]);
-            octets[len - 4..len].copy_from_slice(&source[len - 4..]);
-        } else if len >= 2 {
-            octets[..2].copy_from_slice(&source[..2]);
-            octets[len - 2..len].copy_from_slice(&source[len - 2..]);
-        } else if len == 1 {
-            octets[0] = source[0];
-        }
-
-        octets
-    }
-
-    /// Whether two inline buffers hold the same octets.
-    ///
-    /// Both are the same known width, so this is a pair of overlapping
-    /// fixed-width comparisons rather than one driven by a length — which is a
-    /// call out to the C library, and costs more than everything around it.
-    #[inline]
-    pub fn same_inline(left: &[u8; INLINE], right: &[u8; INLINE]) -> bool {
-        const _: () = assert!(INLINE >= 16, "an inline buffer is compared as two overlapping words");
-
-        let head = |octets: &[u8; INLINE]| u128::from_ne_bytes(octets[..16].try_into().expect("sixteen octets are sixteen octets"));
-        let tail = |octets: &[u8; INLINE]| u128::from_ne_bytes(octets[INLINE - 16..].try_into().expect("sixteen octets are sixteen octets"));
-
-        (head(left) ^ head(right)) | (tail(left) ^ tail(right)) == 0
-    }
-
     /// Copies a string slice, staying inline when it is short enough.
     #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn from_str(text: &str) -> Self {
-        let octets = text.as_bytes();
-
-        match octets.len() <= INLINE {
-            true => Self(Repr::Inline { len: octets.len() as u8, octets: Self::copy_inline(octets) }),
-            false => Self(Repr::Heap(text.into())),
+        if text.len() > INLINE {
+            return Self(Repr::Heap(text.into()));
         }
+
+        let mut octets = [0u8; INLINE];
+        octets[..text.len()].copy_from_slice(text.as_bytes());
+        Self(Repr::Inline { len: text.len() as u8, octets })
     }
 
     /// Takes ownership of a `String`.
@@ -129,172 +77,37 @@ impl Text {
         }
     }
 
-    /// Lowercases ASCII octets while copying them in.
-    ///
-    /// Input that is not ASCII goes through lossy UTF-8 decoding first, so
-    /// this never fails.
-    #[inline]
-    pub fn from_ascii_lowercase(octets: &[u8]) -> Self {
-        if !octets.is_ascii() {
-            return Self::from_string(String::from_utf8_lossy(octets).to_ascii_lowercase());
-        }
-
-        if octets.len() <= INLINE {
-            let mut inline = Self::copy_inline(octets);
-            inline[..octets.len()].make_ascii_lowercase();
-            return Self(Repr::Inline { len: octets.len() as u8, octets: inline });
-        }
-
-        let mut text: Arc<str> = unsafe { std::str::from_utf8_unchecked(octets) }.into();
-        Arc::get_mut(&mut text).map(str::make_ascii_lowercase);
-        Self(Repr::Heap(text))
-    }
-
-    /// Copies octets that are expected to be ASCII, checking that they are.
-    ///
-    /// Input that is not ASCII goes through lossy UTF-8 decoding, so this
-    /// never fails. Use [`Text::from_verified_ascii`] only where the check has
-    /// already been done.
-    #[inline]
-    pub fn from_ascii(octets: &[u8]) -> Self {
-        match octets.is_ascii() {
-            true => {
-                if octets.len() <= INLINE {
-                    return Self(Repr::Inline { len: octets.len() as u8, octets: Self::copy_inline(octets) });
-                }
-
-                Self::from_utf8_lossy(octets)
-            }
-            false => Self::from_utf8_lossy(octets),
-        }
-    }
-
-    /// Copies octets already known to be ASCII, skipping the check.
-    ///
-    /// This is the constructor the parsers use after
-    /// [`scan::classify_field_value`] has already established that a field
-    /// value carries no octet at or above `0x80`, so paying for a second pass
-    /// would be waste. Use [`Text::from_ascii`] wherever the input has not
-    /// already been classified — it costs one pass and cannot be misused.
-    ///
-    /// # Safety
-    ///
-    /// Every octet of `octets` must be ASCII. Anything else produces a
-    /// [`Text`] that is not valid UTF-8, and reading it back through
-    /// [`Text::as_str`] is undefined behaviour. Debug builds assert; release
-    /// builds do not check.
-    ///
-    /// [`scan::classify_field_value`]: crate::helpers::scan::classify_field_value
-    #[inline]
-    pub unsafe fn from_verified_ascii(octets: &[u8]) -> Self {
-        debug_assert!(octets.is_ascii(), "{:?} is not ASCII", String::from_utf8_lossy(octets));
-
-        if octets.len() <= INLINE {
-            return Self(Repr::Inline { len: octets.len() as u8, octets: Self::copy_inline(octets) });
-        }
-
-        Self(Repr::Heap(unsafe { std::str::from_utf8_unchecked(octets) }.into()))
-    }
-
-    /// [`Text::from_verified_ascii`], lowercasing as it copies.
-    ///
-    /// This is what field names go through, since a name is a token and so is
-    /// ASCII by the time it has been parsed.
-    ///
-    /// # Safety
-    ///
-    /// As [`Text::from_verified_ascii`].
-    #[inline]
-    pub unsafe fn from_verified_ascii_lowercase(octets: &[u8]) -> Self {
-        debug_assert!(octets.is_ascii(), "{:?} is not ASCII", String::from_utf8_lossy(octets));
-
-        if octets.len() <= INLINE {
-            let mut inline = Self::copy_inline(octets);
-            inline[..octets.len()].make_ascii_lowercase();
-            return Self(Repr::Inline { len: octets.len() as u8, octets: inline });
-        }
-
-        let mut text: Arc<str> = unsafe { std::str::from_utf8_unchecked(octets) }.into();
-        Arc::get_mut(&mut text).map(str::make_ascii_lowercase);
-        Self(Repr::Heap(text))
-    }
-
     /// Copies octets, replacing anything that is not valid UTF-8.
     ///
     /// This is the constructor to reach for when nothing is known about the
     /// input; it never fails. Each maximal invalid sequence becomes one
     /// U+FFFD, exactly as [`String::from_utf8_lossy`] does.
-    ///
-    /// Valid input is checked once and copied once. Invalid input is not
-    /// checked again from the start: the prefix the first check found valid
-    /// is taken as it is, and only the rest is walked, once, writing as it
-    /// goes — inline while the result fits, so a short invalid value never
-    /// touches the heap.
     #[inline]
     pub fn from_utf8_lossy(octets: &[u8]) -> Self {
         match std::str::from_utf8(octets) {
             Ok(text) => Self::from_str(text),
-            Err(error) => Self::from_utf8_lossy_after(octets, error.valid_up_to()),
+            Err(_) => Self::from_string(String::from_utf8_lossy(octets).into_owned()),
         }
     }
 
-    /// [`Text::from_utf8_lossy`] for octets known to be valid UTF-8 up to
-    /// `valid` and invalid just after it, as [`std::str::Utf8Error::valid_up_to`]
-    /// reports.
+    /// [`Text::from_utf8_lossy`], with the ASCII letters lowercased.
     ///
-    /// A `valid` that overstates the valid prefix is caught rather than
-    /// trusted: the prefix is checked again in that case, so this cannot
-    /// produce a [`Text`] that is not UTF-8.
-    pub fn from_utf8_lossy_after(octets: &[u8], valid: usize) -> Self {
-        const REPLACEMENT: &str = "\u{FFFD}";
-
-        let valid = valid.min(octets.len());
-        let (head, tail) = octets.split_at(valid);
-        let Ok(head) = std::str::from_utf8(head) else {
-            return Self::from_utf8_lossy_after(octets, 0);
-        };
-
-        let mut inline = [0u8; INLINE];
-        let mut len = 0usize;
-        let mut heap: Option<String> = None;
-
-        let mut put = |piece: &str| {
-            if let Some(text) = heap.as_mut() {
-                text.push_str(piece);
-            } else if len + piece.len() <= INLINE {
-                inline[len..len + piece.len()].copy_from_slice(piece.as_bytes());
-                len += piece.len();
-            } else {
-                // One replacement is certain, so the input's own length plus
-                // one replacement is the least the result can need; more
-                // replacements grow it as a `String` grows.
-                let mut text = String::with_capacity(octets.len() + REPLACEMENT.len());
-                // The inline octets so far are whole pieces of `str`.
-                text.push_str(std::str::from_utf8(&inline[..len]).unwrap_or_default());
-                text.push_str(piece);
-                heap = Some(text);
-            }
-        };
-
-        put(head);
-        for chunk in tail.utf8_chunks() {
-            put(chunk.valid());
-            if !chunk.invalid().is_empty() {
-                put(REPLACEMENT);
-            }
-        }
-
-        match heap {
-            Some(text) => Self(Repr::Heap(text.into())),
-            None => Self(Repr::Inline { len: len as u8, octets: inline }),
-        }
+    /// This is what field names go through: a name is a token, and so ASCII,
+    /// once it has been parsed, and is compared in lowercase.
+    #[inline]
+    pub fn from_ascii_lowercase(octets: &[u8]) -> Self {
+        let mut text = Self::from_utf8_lossy(octets);
+        text.make_ascii_lowercase();
+        text
     }
 
     /// The string held, wherever it lives.
     #[inline]
     pub fn as_str(&self) -> &str {
         match &self.0 {
-            Repr::Inline { len, octets } => unsafe { std::str::from_utf8_unchecked(&octets[..*len as usize]) },
+            // Inline octets are copied from a `&str` and only ever changed by
+            // ASCII lowercasing, so this check always passes.
+            Repr::Inline { len, octets } => std::str::from_utf8(&octets[..usize::from(*len)]).unwrap_or_default(),
             Repr::Heap(text) => text,
         }
     }
@@ -303,7 +116,7 @@ impl Text {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         match &self.0 {
-            Repr::Inline { len, octets } => &octets[..*len as usize],
+            Repr::Inline { len, octets } => &octets[..usize::from(*len)],
             Repr::Heap(text) => text.as_bytes(),
         }
     }
@@ -311,10 +124,7 @@ impl Text {
     /// The length in octets, not characters.
     #[inline]
     pub fn len(&self) -> usize {
-        match &self.0 {
-            Repr::Inline { len, .. } => *len as usize,
-            Repr::Heap(text) => text.len(),
-        }
+        self.as_bytes().len()
     }
 
     /// Whether the string is empty.
@@ -334,14 +144,10 @@ impl Text {
     /// of it must not change under their holders.
     pub fn make_ascii_lowercase(&mut self) {
         match &mut self.0 {
-            Repr::Inline { len, octets } => octets[..*len as usize].make_ascii_lowercase(),
+            Repr::Inline { len, octets } => octets[..usize::from(*len)].make_ascii_lowercase(),
             Repr::Heap(text) => match Arc::get_mut(text) {
                 Some(text) => text.make_ascii_lowercase(),
-                None => {
-                    let mut fresh: Arc<str> = text.as_ref().into();
-                    Arc::get_mut(&mut fresh).map(str::make_ascii_lowercase);
-                    *text = fresh;
-                }
+                None => *text = text.to_ascii_lowercase().into(),
             },
         }
     }
@@ -423,13 +229,11 @@ impl PartialEq for Text {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            // Both buffers are the same width and everything past the length
-            // is zero, so this settles in a handful of word comparisons rather
-            // than a call out to one driven by a length only known at run
-            // time. Field names are compared once per table entry per field,
-            // which is where most of the comparing in a connection happens.
-            (Repr::Inline { len, octets }, Repr::Inline { len: other_len, octets: other_octets }) => len == other_len && Text::same_inline(octets, other_octets),
-            _ => self.len() == other.len() && self.as_bytes() == other.as_bytes(),
+            // Everything past the length is zero, so two inline values are
+            // equal exactly when their whole arrays are, which compiles to a
+            // few fixed-width comparisons.
+            (Repr::Inline { len, octets }, Repr::Inline { len: other_len, octets: other_octets }) => len == other_len && octets == other_octets,
+            _ => self.as_bytes() == other.as_bytes(),
         }
     }
 }

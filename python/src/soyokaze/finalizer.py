@@ -1,7 +1,8 @@
 """Filling in the fields a message is expected to carry.
 
-:class:`DateCache` renders the ``Date`` field, caching the rendering for a
-whole second because a busy server stamps one on every response.
+:class:`DateCache` keeps the ``Date`` field written for a whole second,
+because a busy server stamps one on every response; writing and reading
+dates is :mod:`soyokaze.codecs.date`'s.
 :class:`ResponseFinalizer` and :class:`RequestFinalizer` are the two halves
 that put the finishing fields on a message before it goes out — the same pair
 as the crate's ``finalizer`` module. A connection runs both itself, so nothing
@@ -11,31 +12,25 @@ one by hand.
 
 import ctypes
 
-from typing import Optional, Tuple
+from typing import Optional
 
 from . import ffi
+from .codecs.date import HTTPDate
 from .ffi import library
 from .hsts import HSTSPolicy
 from .types import Message, Role
 
-DATE_LENGTH: int = library.soyokaze_date_length()
-"""How many octets an HTTP-date is: ``Sun, 06 Nov 1994 08:49:37 GMT``."""
-
-DAY_NAMES: Tuple[str, ...] = tuple(library.soyokaze_day_name(index).text() for index in range(7))
-"""The abbreviated day names, Sunday first."""
-
-MONTH_NAMES: Tuple[str, ...] = tuple(library.soyokaze_month_name(index).text() for index in range(12))
-"""The abbreviated month names, January first."""
-
 class DateCache:
-    """Where an HTTP date is formatted, as the crate's ``DateCache`` is.
+    """A handle on the per-thread HTTP date cache, as the crate's ``DateCache`` is.
 
-    An instance renders at most once a second and hands the same date back in
-    between; :meth:`format` renders every time it is called.
+    The cache itself is kept per thread by the library, so every handle
+    reads the same one: :meth:`now` writes a date at most once per thread per
+    second. Reading and writing dates is :mod:`soyokaze.codecs.date`'s.
     """
 
-    def __init__(self, handle: Optional[int] = None) -> None:
-        self.handle: Optional[int] = handle if handle is not None else library.soyokaze_date_cache_new()
+    def __init__(self) -> None:
+        """A handle on this thread's cache: the crate's ``DateCache::new()``."""
+        self.handle: Optional[int] = library.soyokaze_date_cache_new()
 
     def __del__(self) -> None:
         if getattr(self, "handle", None):
@@ -43,38 +38,19 @@ class DateCache:
             self.handle = None
 
     @classmethod
-    def shared(cls) -> "DateCache":
-        """The cache the library keeps for itself, which is never freed."""
-        cache = cls.__new__(cls)
-        cache.handle = None
-        return cache
-
-    @classmethod
-    def civil_from_days(cls, days: int) -> Tuple[int, int, int]:
-        """The ``(year, month, day)`` a count of days since the epoch falls on."""
-        year, month, day = ctypes.c_int64(), ctypes.c_uint32(), ctypes.c_uint32()
-        library.soyokaze_civil_from_days(days, ctypes.byref(year), ctypes.byref(month), ctypes.byref(day))
-        return year.value, month.value, day.value
-
-    @classmethod
-    def format(cls, unix_seconds: float) -> str:
-        """The IMF-fixdate for a Unix timestamp: ``Sun, 06 Nov 1994 08:49:37 GMT``."""
-        return library.soyokaze_http_date(int(unix_seconds)).take().decode()
-
-    @classmethod
-    def http_date(cls, unix_seconds: float) -> str:
-        """The IMF-fixdate for a Unix timestamp. The same as :meth:`format`."""
-        return cls.format(unix_seconds)
+    def format(cls, unix_seconds: int) -> str:
+        """:meth:`HTTPDate.format <soyokaze.codecs.date.HTTPDate.format>`, for a caller that has a cache to hand."""
+        return HTTPDate.format(unix_seconds)
 
     def now(self) -> str:
-        """The IMF-fixdate for now, rendered at most once a second."""
+        """The current time as an HTTP date, written again only when the second has turned."""
         return library.soyokaze_date_cache_now(self.handle).take().decode()
 
 class ResponseFinalizer:
     """What a server puts on a response before it goes out."""
 
-    def __init__(self, hsts: Optional[HSTSPolicy] = None) -> None:
-        """A finalizer that stamps ``hsts`` on secure responses, or none."""
+    def __init__(self, hsts: Optional[HSTSPolicy]) -> None:
+        """A finalizer that stamps ``hsts`` on secure responses, or none: the crate's ``ResponseFinalizer::new``."""
         self.hsts: Optional[HSTSPolicy] = hsts
         struct = None if hsts is None else ffi.HSTSPolicy(hsts.max_age, hsts.include_subdomains, hsts.preload)
         self.handle: Optional[int] = library.soyokaze_response_finalizer_new(None if struct is None else ctypes.byref(struct))
@@ -95,12 +71,17 @@ class ResponseFinalizer:
 class RequestFinalizer:
     """What a client puts on a request before it goes out."""
 
-    def __init__(self, authority: Optional[str] = None, handle: Optional[int] = None) -> None:
-        """A finalizer that fills in ``authority``, or a wrapper around a handle."""
-        if handle is None:
-            encoded = None if authority is None else ffi.Library.encoded(authority)
-            handle = library.soyokaze_request_finalizer_new(encoded, 0 if encoded is None else len(encoded))
-        self.handle: Optional[int] = handle
+    def __init__(self, authority: Optional[str]) -> None:
+        """A finalizer that fills in ``authority``, or none: the crate's ``RequestFinalizer::new``."""
+        encoded = None if authority is None else ffi.Library.encoded(authority)
+        self.handle: Optional[int] = library.soyokaze_request_finalizer_new(encoded, 0 if encoded is None else len(encoded))
+
+    @classmethod
+    def adopt(cls, handle: int) -> "RequestFinalizer":
+        """A wrapper taking ownership of a ``soyokaze_request_finalizer_t`` handle."""
+        finalizer = cls.__new__(cls)
+        finalizer.handle = handle
+        return finalizer
 
     def __del__(self) -> None:
         if getattr(self, "handle", None):

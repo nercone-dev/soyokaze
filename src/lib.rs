@@ -43,7 +43,7 @@
 //! - [`Request`] and [`Response`], with their [`Headers`] and [`Body`];
 //! - the ready-made responses in [`responses`] — [`PlainTextResponse`],
 //!   [`HTMLResponse`], [`MarkdownResponse`], [`JSONResponse`],
-//!   [`FileResponse`] and [`RedirectResponse`];
+//!   [`TextResponse`], [`FileResponse`] and [`RedirectResponse`];
 //! - [`Handler`], which answers requests and runs WebSockets, and [`Server`],
 //!   which serves one; any `async fn(Request) -> Response` is a handler too;
 //! - [`Client`], which sends a [`Request`] and returns the [`Response`];
@@ -96,6 +96,9 @@
 //! touching the routing.
 //!
 //! [`AnyConnection`]: versions::connection::AnyConnection
+
+// Every `unsafe` block says why it is sound; see `.docs/security/unsafe.md`.
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod ffi;
 pub mod types;
@@ -188,7 +191,7 @@ pub use errors::Error;
 pub use types::{ALPN, Body, BodyReader, BodySender, BodyStream, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Port, Request, Response, Role, StreamID, TransportKind, URL, Version};
 pub use cookies::{Cookie, CookieJar, CookieLimits, PublicSuffixList, PublicSuffixes, SameSite, SetCookie, SingleLabel};
 pub use finalizer::{DateCache, RequestFinalizer, ResponseFinalizer};
-pub use responses::{ByteRange, EntityTag, FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status};
+pub use responses::{ByteRange, EntityTag, FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status, TextResponse};
 pub use api::common::VERSIONS;
 pub use api::client::{Client, ClientConfig, ClientLimits};
 pub use api::server::{Handler, RawSocket, Server, ServerConfig, ServerHandle, ServerLimits};

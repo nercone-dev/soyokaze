@@ -16,6 +16,23 @@
 //!
 //! The names are the same in the Python bindings, where each is a subclass of
 //! `Response`.
+//!
+//! `Content-Type` and `Location` carry a single value (RFC 9110 §8.3,
+//! §10.2.2), so to send another media type or target, replace the field the
+//! response set rather than adding a second one: `with_header` appends.
+//!
+//! ```
+//! use soyokaze::PlainTextResponse;
+//!
+//! let mut csv = PlainTextResponse::new("a,b\n1,2\n");
+//! csv.headers.set("content-type", "text/csv; charset=utf-8");
+//! assert_eq!(csv.headers.get_all("content-type").count(), 1);
+//! ```
+//!
+//! The Python `headers=` argument of a ready-made response does this for
+//! `Content-Type` (and `Location` on `RedirectResponse`) itself. Text whose
+//! type none of the named responses has is better built as a
+//! [`TextResponse`] from the start, which every named text response is.
 
 // Each type here names a kind of `Response`, and its `new` builds that
 // `Response` rather than a value of the type itself, which is what keeps the
@@ -107,6 +124,19 @@ impl Status {
     }
 }
 
+/// A `200 OK` carrying text, labelled with whatever media type it is given.
+///
+/// What the named responses below are built on, for text of a type none of
+/// them names: `text/csv; charset=utf-8`, say.
+pub struct TextResponse;
+
+impl TextResponse {
+    /// A response carrying `content`, labelled `content_type`.
+    pub fn new(content_type: impl Into<Text>, content: impl Into<String>) -> Response {
+        Response::new(200).with_header("content-type", content_type).with_body(Body::Text(content.into()))
+    }
+}
+
 /// A `200 OK` of `text/plain; charset=utf-8`.
 pub struct PlainTextResponse;
 
@@ -116,7 +146,7 @@ impl PlainTextResponse {
 
     /// A response carrying `content`.
     pub fn new(content: impl Into<String>) -> Response {
-        Response::new(200).with_header("content-type", Self::CONTENT_TYPE).with_body(Body::Text(content.into()))
+        TextResponse::new(Self::CONTENT_TYPE, content)
     }
 }
 
@@ -129,7 +159,7 @@ impl HTMLResponse {
 
     /// A response carrying `content`.
     pub fn new(content: impl Into<String>) -> Response {
-        Response::new(200).with_header("content-type", Self::CONTENT_TYPE).with_body(Body::Text(content.into()))
+        TextResponse::new(Self::CONTENT_TYPE, content)
     }
 }
 
@@ -144,7 +174,7 @@ impl MarkdownResponse {
 
     /// A response carrying `content`.
     pub fn new(content: impl Into<String>) -> Response {
-        Response::new(200).with_header("content-type", Self::CONTENT_TYPE).with_body(Body::Text(content.into()))
+        TextResponse::new(Self::CONTENT_TYPE, content)
     }
 }
 
@@ -165,7 +195,7 @@ impl JSONResponse {
     /// one the program already uses. The Python `JSONResponse` takes the
     /// object instead and serializes it with the standard library.
     pub fn new(content: impl Into<String>) -> Response {
-        Response::new(200).with_header("content-type", Self::CONTENT_TYPE).with_body(Body::Text(content.into()))
+        TextResponse::new(Self::CONTENT_TYPE, content)
     }
 }
 
@@ -330,10 +360,10 @@ impl FileResponse {
             Some("txt") => "text/plain",
             // RFC 7763 §2 makes charset required on text/markdown, with no
             // default, so a Markdown file is labelled UTF-8, as almost all are.
-            Some("md" | "markdown") => "text/markdown; charset=utf-8",
+            Some("md" | "markdown") => MarkdownResponse::CONTENT_TYPE,
             Some("csv") => "text/csv",
             Some("xml") => "application/xml",
-            Some("json") => "application/json",
+            Some("json") => JSONResponse::CONTENT_TYPE,
             Some("pdf") => "application/pdf",
             Some("wasm") => "application/wasm",
             Some("zip") => "application/zip",

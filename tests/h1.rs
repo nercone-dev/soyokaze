@@ -6,7 +6,7 @@ use soyokaze::hsts::HSTSPolicy;
 use soyokaze::types::{Body, ConnectionID, HeaderCase, Headers, Message, Method, Role, Version};
 use soyokaze::tls::Security;
 use soyokaze::versions::connection::Connection;
-use soyokaze::versions::common::Buffer;
+use soyokaze::versions::common::{self, Buffer};
 use soyokaze::versions::h1::{self, BodyLength, H1Connection};
 use soyokaze::Error;
 use soyokaze::codecs::compression::Compression;
@@ -60,6 +60,38 @@ fn parses_a_status_line() {
     assert!(h1::StartLine::parse("HTTP/1.0 200 ").is_ok());
 }
 
+/// RFC 9112 §4: a server MUST send the SP before an absent reason phrase, but
+/// a recipient MAY parse on word boundaries ignoring trailing whitespace, and
+/// a client SHOULD ignore the phrase. A line that ends right after the three
+/// digits is read as a status line with no phrase; anything else after them is
+/// still refused.
+#[test]
+fn a_status_line_without_the_space_before_an_empty_reason_parses() {
+    for (line, status_code, version) in [("HTTP/1.1 200", 200, Version::V1_1), ("HTTP/1.0 404", 404, Version::V1_0), ("HTTP/1.1 101", 101, Version::V1_1)] {
+        let message = h1::StartLine::parse(line).unwrap_or_else(|error| panic!("{line:?} did not parse: {error}"));
+        assert_eq!(message.status_code, Some(status_code), "{line:?}");
+        assert_eq!(message.version, version, "{line:?}");
+        assert!(message.is_response(), "{line:?}");
+    }
+
+    // Only the status line: a request line still needs all three parts.
+    assert!(h1::StartLine::parse("GET /").is_err());
+}
+
+#[tokio::test]
+async fn a_status_line_without_the_space_before_an_empty_reason_is_received() {
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits());
+    ask(&mut client, Method::GET).await;
+
+    server_pipe.write_all(b"HTTP/1.1 200\r\ncontent-length: 2\r\n\r\nok").await.expect("the fixture did not write");
+
+    let message = client.receive().await.expect("a status line with no space before the empty phrase did not arrive");
+    assert_eq!(message.status_code, Some(200));
+    assert_eq!(message.body, Some(Body::Data(bytes::Bytes::from_static(b"ok"))));
+    assert!(client.reusable(), "the framing was read exactly, so the connection carries on");
+}
+
 #[test]
 fn refuses_a_malformed_start_line() {
     for line in [
@@ -71,7 +103,11 @@ fn refuses_a_malformed_start_line() {
         "GET  HTTP/1.1",
         "HTTP/1.1 20 OK",
         "HTTP/1.1 2xx OK",
-        "HTTP/1.1 200",
+        "HTTP/1.1 2000",
+        "HTTP/1.1 20",
+        "HTTP/1.1",
+        "HTTP/1.1 ",
+        "HTTP/1.1 200\t",
         "HTTP/1.1 200 O\u{7f}K",
     ] {
         assert!(h1::StartLine::parse(line).is_err(), "{line:?} should not parse");
@@ -206,10 +242,10 @@ fn refuses_a_request_target_that_is_not_text() {
 #[test]
 fn writes_a_start_line_for_each_half() {
     let request = Message::request(Method::POST, "/submit", Version::V1_1);
-    assert_eq!(h1::StartLine::encode(&request).ok().as_deref(), Some("POST /submit HTTP/1.1"));
+    assert_eq!(h1::StartLine::encode(&request).ok().as_deref(), Some(&b"POST /submit HTTP/1.1"[..]));
 
     let response = Message::response(404, Version::V1_1);
-    assert_eq!(h1::StartLine::encode(&response).ok().as_deref(), Some("HTTP/1.1 404 Not Found"));
+    assert_eq!(h1::StartLine::encode(&response).ok().as_deref(), Some(&b"HTTP/1.1 404 Not Found"[..]));
 
     assert!(h1::StartLine::encode(&Message::request(Method::GET, "/", Version::V2_0)).is_err());
     assert!(h1::StartLine::encode(&Message::new(Version::V1_1)).is_err());
@@ -229,6 +265,11 @@ fn writes_numbers_without_allocating_a_string() {
         let mut out = BytesMut::new();
         h1::Number::write_decimal(value, &mut out);
         assert_eq!(out, value.to_string().as_bytes());
+
+        // RFC 9112 §7.1: a chunk size is hexadecimal.
+        let mut out = BytesMut::new();
+        h1::Number::write_hexadecimal(value, &mut out);
+        assert_eq!(out, format!("{value:x}").as_bytes());
     }
 }
 
@@ -255,20 +296,22 @@ fn refuses_a_malformed_field_line() {
 
 #[test]
 fn refuses_an_obs_folded_field_line() {
-    let folded = ["x-a: one".to_owned(), "  continued".to_owned()];
-    assert!(h1::Field::parse_lines(folded).is_err(), "obs-fold must be rejected, not joined");
+    // RFC 9112 §5.2: obs-fold, with a space or a tab.
+    for folded in [&b"x-a: one\r\n  continued\r\n"[..], b"x-a: one\r\n\tcontinued\r\n"] {
+        assert!(matches!(h1::Field::parse_block(folded, 100), Err(Error::Protocol(_))), "obs-fold must be rejected, not joined");
+    }
 }
 
 #[test]
 fn writes_field_lines_in_the_case_the_version_wants() {
-    assert_eq!(h1::Field::encode("content-type", "text/html", HeaderCase::Title).ok(), Some("Content-Type: text/html\r\n".to_owned()));
-    assert_eq!(h1::Field::encode("Content-Type", "text/html", HeaderCase::Lower).ok(), Some("content-type: text/html\r\n".to_owned()));
+    assert_eq!(h1::Field::encode("content-type", "text/html", HeaderCase::Title).ok().as_deref(), Some(&b"Content-Type: text/html\r\n"[..]));
+    assert_eq!(h1::Field::encode("Content-Type", "text/html", HeaderCase::Lower).ok().as_deref(), Some(&b"content-type: text/html\r\n"[..]));
 
     let mut headers = Headers::new();
     headers.append("host", "example.test");
     headers.append("accept", "*/*");
 
-    assert_eq!(h1::Field::encode_all(&headers, HeaderCase::Title).ok(), Some("Host: example.test\r\nAccept: */*\r\n".to_owned()));
+    assert_eq!(h1::Field::encode_all(&headers, HeaderCase::Title).ok().as_deref(), Some(&b"Host: example.test\r\nAccept: */*\r\n"[..]));
     assert_eq!(h1::Field::size(&headers), (4 + 12 + 4) + (6 + 3 + 4));
 }
 
@@ -287,6 +330,12 @@ fn refuses_to_write_a_header_value_that_smuggles_a_crlf() {
 fn encodes_and_decodes_a_chunk() {
     assert_eq!(h1::Chunk::encode(b"hello"), b"5\r\nhello\r\n");
     assert_eq!(h1::Chunk::encode(b""), b"0\r\n\r\n");
+    // RFC 9112 §7.1: the size is hexadecimal, and `encode` is `write` on its own.
+    let data = vec![b'x'; 0x1a2b];
+    let mut out = BytesMut::new();
+    h1::Chunk::write(&data, &mut out);
+    assert_eq!(h1::Chunk::encode(&data), out);
+    assert!(out.starts_with(b"1a2b\r\n") && out.ends_with(b"x\r\n"));
 
     let (consumed, range) = h1::Chunk::decode(b"5\r\nhello\r\n").expect("a chunk did not decode");
     assert_eq!(consumed, 10);
@@ -389,11 +438,12 @@ fn an_unframed_request_has_no_body_and_a_response_runs_to_close() {
 
 #[test]
 fn refuses_a_content_length_that_is_not_a_number() {
-    assert!(h1::BodyLength::content_length("").is_err());
-    assert!(h1::BodyLength::content_length("+5").is_err());
-    assert!(h1::BodyLength::content_length("5.0").is_err());
-    assert!(h1::BodyLength::content_length("99999999999999999999999").is_err());
-    assert_eq!(h1::BodyLength::content_length("0").ok(), Some(0));
+    // RFC 9110 §8.6: Content-Length = 1*DIGIT.
+    assert!(common::Fields::content_length_value("").is_err());
+    assert!(common::Fields::content_length_value("+5").is_err());
+    assert!(common::Fields::content_length_value("5.0").is_err());
+    assert!(common::Fields::content_length_value("99999999999999999999999").is_err());
+    assert_eq!(common::Fields::content_length_value("0").ok(), Some(0));
 }
 
 #[tokio::test]
@@ -2007,15 +2057,15 @@ fn a_target_is_classified_into_the_forms_rfc_9112_defines() {
 
 #[test]
 fn an_authority_is_read_to_rfc_3986() {
-    assert_eq!(h1::Authority::split("a.test"), Some(("a.test", None)));
-    assert_eq!(h1::Authority::split("a.test:80"), Some(("a.test", Some("80"))));
-    assert_eq!(h1::Authority::split("a.test:"), Some(("a.test", Some(""))), "RFC 3986 §3.2.3: port = *DIGIT");
-    assert_eq!(h1::Authority::split("[::1]:80"), Some(("[::1]", Some("80"))));
-    assert_eq!(h1::Authority::split("%41.test"), Some(("%41.test", None)));
-    assert_eq!(h1::Authority::split("sub-delims!$&'()*+,;="), Some(("sub-delims!$&'()*+,;=", None)));
+    assert_eq!(common::Authority::split("a.test"), Some(("a.test", None)));
+    assert_eq!(common::Authority::split("a.test:80"), Some(("a.test", Some("80"))));
+    assert_eq!(common::Authority::split("a.test:"), Some(("a.test", Some(""))), "RFC 3986 §3.2.3: port = *DIGIT");
+    assert_eq!(common::Authority::split("[::1]:80"), Some(("[::1]", Some("80"))));
+    assert_eq!(common::Authority::split("%41.test"), Some(("%41.test", None)));
+    assert_eq!(common::Authority::split("sub-delims!$&'()*+,;="), Some(("sub-delims!$&'()*+,;=", None)));
 
     for text in ["", ":80", "a b", "a/b", "a?b", "a#b", "u@a", "[::1", "[]", "[::1]x", "a:b:c", "a:8x", "%4", "%zz", "a\"b", "a<b", "a\\b", "[v1.x]"] {
-        assert_eq!(h1::Authority::split(text), None, "{text:?} is not an authority");
+        assert_eq!(common::Authority::split(text), None, "{text:?} is not an authority");
     }
 }
 
@@ -2222,6 +2272,41 @@ async fn a_response_that_says_close_closes_the_connection() {
     server.send(response).await.expect("the response did not send");
 
     assert!(!server.reusable(), "a connection whose response said close must not read another request");
+}
+
+/// RFC 9112 §9.3: an HTTP/1.0 connection closes after each message unless it
+/// says keep-alive, so an HTTP/1.0 request that means to reuse the connection
+/// has to say so.
+#[tokio::test]
+async fn an_http_1_0_request_asks_to_persist() {
+    let (client_pipe, mut peer) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits());
+    client.send(Message::request(Method::GET, "/", Version::V1_0)).await.expect("the request did not send");
+
+    let wire = drained(&mut peer).await;
+    assert!(wire.starts_with("GET / HTTP/1.0\r\n"), "{wire:?}");
+    assert!(wire.contains("Connection: keep-alive\r\n"), "an HTTP/1.0 request must ask the server to keep the connection: {wire:?}");
+}
+
+/// A client holds a response with a declared length to the message ceiling
+/// before reading any of it, as it holds every other body.
+#[tokio::test]
+async fn a_client_holds_a_declared_length_to_the_message_size() {
+    let small = Limits { max_message_size: 1024, max_message_body_size: 1024 * 1024, ..limits() };
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, small);
+    ask(&mut client, Method::GET).await;
+
+    let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n".to_vec();
+    response.extend_from_slice(&[b'x'; 4096]);
+    server_pipe.write_all(&response).await.expect("the fixture did not write");
+
+    let received = client.receive().await;
+    let collected = match received {
+        Ok(mut message) => message.collect_body(u64::MAX).await,
+        Err(error) => Err(error),
+    };
+    assert!(matches!(collected, Err(Error::Limit(_))), "a 4 KiB body passed a 1 KiB message ceiling: {collected:?}");
 }
 
 /// RFC 9112 §9.3: an HTTP/1.0 client keeps the connection only when the

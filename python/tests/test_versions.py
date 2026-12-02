@@ -32,14 +32,33 @@ def test_quic_numbers_its_streams_two_bits_at_a_time():
     assert quic.QUICStreamID.first_uni(soyokaze.Role.USER_AGENT) == 2
     assert quic.QUICStreamID.first_uni(soyokaze.Role.ORIGIN) == 3
 
-def test_a_quic_handshake_has_no_version_to_fall_back_to():
-    assert quic.Handshake(b"h3", 1).negotiated([Version.V3_0]) == Version.V3_0
+def test_a_quic_handshake_settles_on_the_version_its_alpn_names():
+    assert quic.QUICNegotiated(b"h3", 1).negotiated([Version.V3_0]) == Version.V3_0
 
     with pytest.raises(soyokaze.VersionError):
-        quic.Handshake(b"", 1).negotiated([Version.V3_0])
+        quic.QUICNegotiated(b"h3", 1).negotiated([Version.V1_1]), "an identifier outside the offered versions is refused"
+
+    with pytest.raises(soyokaze.VersionError):
+        quic.QUICNegotiated(b"h2", 1).negotiated([Version.V3_0]), "an identifier outside the offered versions is refused"
+
+def test_a_quic_handshake_that_agreed_on_nothing_falls_back_only_to_an_offered_http_1():
+    """The crate's ``QUICNegotiated::negotiated`` reads as ``ALPN::negotiated``:
+    a peer that selected nothing settles on HTTP/1.x when that was offered,
+    and is refused otherwise."""
+    with pytest.raises(soyokaze.VersionError):
+        quic.QUICNegotiated(b"", 1).negotiated([Version.V3_0])
+
+    assert quic.QUICNegotiated(b"", 1).negotiated([Version.V3_0, Version.V1_1]) == Version.V1_1
+
+def test_a_quic_negotiation_keeps_its_alpn_and_version():
+    negotiated = quic.QUICNegotiated(b"h3", 0x00000001)
+    assert (negotiated.alpn, negotiated.version) == (b"h3", 1)
+
+    with pytest.raises(TypeError):
+        quic.QUICNegotiated(b"h3")  # type: ignore[call-arg]
 
 def test_a_quic_connection_reports_tls_1_3_without_a_cipher_suite():
-    security = quic.Handshake(b"h3", 1).security()
+    security = quic.QUICNegotiated(b"h3", 1).security()
 
     assert security.quic and security.tls and security.secure
     assert security.tls_version == soyokaze.TLSVersion.V1_3
@@ -85,7 +104,7 @@ def test_a_read_buffer_hands_back_what_was_put_into_it():
     assert buffer.as_slice() == b"world"
 
 def test_an_http_1_start_line_round_trips():
-    request = soyokaze.Message.request(Method.GET, "/a")
+    request = soyokaze.Message.request(Method.GET, "/a", soyokaze.Version.V1_1)
     assert h1.StartLine.encode(request) == "GET /a HTTP/1.1"
 
     parsed = h1.StartLine.parse("GET /a HTTP/1.1")
@@ -102,7 +121,7 @@ def test_a_malformed_start_line_earns_the_status_its_fault_calls_for():
     assert h1.StartLine.error_status("nonsense") == 400
 
 def test_an_http_1_field_is_written_and_read_back():
-    assert h1.Field.encode("content-length", "5") == "Content-Length: 5\r\n"
+    assert h1.Field.encode("content-length", "5", soyokaze.HeaderCase.TITLE) == "Content-Length: 5\r\n"
     assert h1.Field.encode("content-length", "5", soyokaze.HeaderCase.LOWER) == "content-length: 5\r\n"
     assert h1.Field.parse("Host: example.com") == ("host", "example.com")
 
@@ -113,7 +132,7 @@ def test_an_http_1_field_is_written_and_read_back():
         h1.Field.parse_block(b"Host: a\r\nX-B: c\r\n", 1)
 
 def test_a_field_block_ends_at_the_empty_line():
-    searched, fields_end, section_end = h1.Field.block_end(b"Host: a\r\n")
+    searched, fields_end, section_end = h1.Field.block_end(b"Host: a\r\n", 0)
     assert (fields_end, section_end) == (None, None), "an unfinished section must ask for more octets"
 
     block = b"Host: a\r\n\r\nbody"
@@ -122,7 +141,7 @@ def test_a_field_block_ends_at_the_empty_line():
     assert block[:fields_end] == b"Host: a\r\n"
     assert block[section_end:] == b"body", "the section ends past its blank line"
 
-    assert h1.Field.block_end(b"\r\nbody")[1:] == (0, 2), "a section may hold no fields at all"
+    assert h1.Field.block_end(b"\r\nbody", 0)[1:] == (0, 2), "a section may hold no fields at all"
 
 def test_a_chunk_carries_its_size_in_hexadecimal():
     assert h1.Chunk.encode(b"abc") == b"3\r\nabc\r\n"
@@ -135,28 +154,37 @@ def test_a_chunk_carries_its_size_in_hexadecimal():
     assert (read, start, end) == (8, 3, 6)
 
 def test_a_body_is_framed_by_what_the_message_says_about_it():
-    request = soyokaze.Message.request(Method.POST, "/a")
-    assert h1.BodyLength.of(request).kind == h1.BodyKind.NONE
+    request = soyokaze.Message.request(Method.POST, "/a", soyokaze.Version.V1_1)
+    assert h1.BodyLength.of(request, None) == h1.BodyLength(h1.BodyLength.Kind.NONE)
 
     request.set_header("content-length", "5")
-    framing = h1.BodyLength.of(request)
-    assert framing.kind == h1.BodyKind.FIXED and framing.length == 5
+    framing = h1.BodyLength.of(request, None)
+    assert framing.kind == h1.BodyLength.Kind.FIXED and framing.length == 5
+    assert framing == h1.BodyLength(h1.BodyLength.Kind.FIXED, 5)
+    assert framing != h1.BodyLength(h1.BodyLength.Kind.FIXED, 6), "the crate's Fixed(u64) compares its length too"
 
     request.remove_header("content-length")
     request.set_header("transfer-encoding", "chunked")
-    assert h1.BodyLength.of(request).kind == h1.BodyKind.CHUNKED
+    assert h1.BodyLength.of(request, None).kind == h1.BodyLength.Kind.CHUNKED
 
     # RFC 9112 §6.1: both framings at once is a request smuggling vector.
     request.set_header("content-length", "5")
     with pytest.raises(soyokaze.ProtocolError):
-        h1.BodyLength.of(request)
+        h1.BodyLength.of(request, None)
+
+def test_the_one_framing_transfer_coding_is_chunked():
+    """RFC 9112 §7: ``chunked`` is the coding that frames a body, the crate's
+    ``BodyLength::CHUNKED``; the h1 framing is named ``BodyLength`` as in the
+    crate, so nothing in ``h1`` collides with ``soyokaze.BodyKind``."""
+    assert h1.BodyLength.CHUNKED == "chunked"
+    assert not hasattr(h1, "BodyKind")
 
 def test_a_response_to_head_never_has_a_body_however_it_is_labelled():
-    response = soyokaze.Message.response(200)
+    response = soyokaze.Message.response(200, soyokaze.Version.V1_1)
     response.set_header("content-length", "10")
 
-    assert h1.BodyLength.of(response, Method.HEAD).kind == h1.BodyKind.NONE
-    assert h1.BodyLength.of(response, Method.GET).kind == h1.BodyKind.FIXED
+    assert h1.BodyLength.of(response, Method.HEAD).kind == h1.BodyLength.Kind.NONE
+    assert h1.BodyLength.of(response, Method.GET).kind == h1.BodyLength.Kind.FIXED
 
 def test_http_1_persistence_flips_between_1_0_and_1_1():
     assert h1.Persistence.keep_alive(None, Version.V1_1)
@@ -188,19 +216,19 @@ def test_an_http_2_frame_header_is_nine_octets():
 
 def test_every_http_2_frame_round_trips_through_the_wire():
     frames = [
-        h2.Frame.Data(1, b"abc", end_stream=True),
-        h2.Frame.Headers(1, b"\x82", end_stream=False),
-        h2.Frame.Priority(3, dependency=1, exclusive=True, weight=16),
+        h2.Frame.Data(1, True, b"abc"),
+        h2.Frame.Headers(1, False, True, b"\x82"),
+        h2.Frame.Priority(3, 1, True, 16),
         h2.Frame.RstStream(1, h2.Code.CANCEL),
-        h2.Frame.Settings([(h2.Settings.MAX_FRAME_SIZE, 16384)]),
-        h2.Frame.Ping(b"12345678"),
+        h2.Frame.Settings(False, [(h2.Settings.MAX_FRAME_SIZE, 16384)]),
+        h2.Frame.Ping(False, b"12345678"),
         h2.Frame.GoAway(7, h2.Code.NO_ERROR, b"bye"),
         h2.Frame.WindowUpdate(0, 1024),
-        h2.Frame.Continuation(1, b"\x82"),
+        h2.Frame.Continuation(1, True, b"\x82"),
     ]
 
     for frame in frames:
-        read, back = h2.Frame.parse(frame.encode())
+        read, back = h2.Frame.parse(frame.encode(), h2.Settings.DEFAULT_MAX_FRAME_SIZE)
         assert back is not None, f"{frame} must decode from what it encoded"
         assert read == len(frame.encode())
         assert back.kind() == frame.kind()
@@ -208,24 +236,24 @@ def test_every_http_2_frame_round_trips_through_the_wire():
         assert back.flags() == frame.flags()
 
 def test_an_http_2_frame_carries_the_fields_its_kind_defines():
-    _, data = h2.Frame.parse(h2.Frame.Data(1, b"abc", end_stream=True).encode())
+    _, data = h2.Frame.parse(h2.Frame.Data(1, True, b"abc").encode(), h2.Settings.DEFAULT_MAX_FRAME_SIZE)
     assert data.bytes() == b"abc" and data.flags() & h2.Flag.END_STREAM
 
-    _, reset = h2.Frame.parse(h2.Frame.RstStream(1, h2.Code.REFUSED_STREAM).encode())
+    _, reset = h2.Frame.parse(h2.Frame.RstStream(1, h2.Code.REFUSED_STREAM).encode(), h2.Settings.DEFAULT_MAX_FRAME_SIZE)
     assert reset.error_code() == h2.Code.REFUSED_STREAM
 
-    _, credit = h2.Frame.parse(h2.Frame.WindowUpdate(0, 1024).encode())
+    _, credit = h2.Frame.parse(h2.Frame.WindowUpdate(0, 1024).encode(), h2.Settings.DEFAULT_MAX_FRAME_SIZE)
     assert credit.increment() == 1024
 
-    _, away = h2.Frame.parse(h2.Frame.GoAway(7, h2.Code.NO_ERROR, b"bye").encode())
+    _, away = h2.Frame.parse(h2.Frame.GoAway(7, h2.Code.NO_ERROR, b"bye").encode(), h2.Settings.DEFAULT_MAX_FRAME_SIZE)
     assert away.other_stream_id() == 7 and away.bytes() == b"bye"
 
-    _, settings = h2.Frame.parse(h2.Frame.Settings([(h2.Settings.MAX_FRAME_SIZE, 16384)]).encode())
+    _, settings = h2.Frame.parse(h2.Frame.Settings(False, [(h2.Settings.MAX_FRAME_SIZE, 16384)]).encode(), h2.Settings.DEFAULT_MAX_FRAME_SIZE)
     assert settings.parameters() == [(h2.Settings.MAX_FRAME_SIZE, 16384)]
 
 def test_an_incomplete_http_2_frame_asks_for_more_octets():
-    encoded = h2.Frame.Data(1, b"abcdef").encode()
-    read, frame = h2.Frame.parse(encoded[:5])
+    encoded = h2.Frame.Data(1, False, b"abcdef").encode()
+    read, frame = h2.Frame.parse(encoded[:5], h2.Settings.DEFAULT_MAX_FRAME_SIZE)
 
     assert frame is None and read == 0
 
@@ -306,7 +334,7 @@ def test_http_3_reserves_the_codes_that_would_mean_an_http_2_peer():
     assert set(h3.FrameType.RESERVED) == {0x02, 0x06, 0x08, 0x09}
     assert set(h3.Settings.RESERVED) == {0x00, 0x02, 0x03, 0x04, 0x05}
 
-    settings = h3.Settings()
+    settings = h3.Settings.default()
     for reserved in h3.Settings.RESERVED:
         with pytest.raises(soyokaze.ProtocolError):
             settings.apply(reserved, 1)
@@ -317,7 +345,7 @@ def test_http_3_settings_carry_the_rfc_9114_identifiers():
     assert h3.Settings.QPACK_BLOCKED_STREAMS == 0x07
     assert h3.Settings.ENABLE_CONNECT_PROTOCOL == 0x08
 
-    settings = h3.Settings()
+    settings = h3.Settings.default()
     settings.apply(h3.Settings.MAX_FIELD_SECTION_SIZE, 8192)
     assert settings.max_field_section_size == 8192
     settings.apply(0xFF, 1)
@@ -347,7 +375,7 @@ def test_an_http_1_field_section_is_written_one_field_line_each_in_order():
     assert lines == "content-type: a\r\nx-b: c\r\nx-b: d\r\n", "repeats are kept as separate lines, in order"
 
     # RFC 9110 §5.1: names are case-insensitive, so any casing reads back the same.
-    titled = h1.Field.encode_all(headers)
+    titled = h1.Field.encode_all(headers, soyokaze.HeaderCase.TITLE)
     assert [h1.Field.parse(line) for line in titled.split("\r\n") if line] == list(headers)
 
 def test_a_list_field_is_searched_for_a_token_without_regard_to_case():

@@ -109,8 +109,9 @@ listener, i.e. per worker endpoint — therefore cannot resume a client that
 `tls::TicketKeys`: a key set held by `Server::tickets` (an `Arc` that every
 clone of the `Server`, hence every worker, shares) and installed on every
 context the server builds — the TCP acceptor and every QUIC context — through
-`SSL_CTX_set_tlsext_ticket_key_cb`. The callback finds the keys in an
-`SSL_CTX` ex-data slot (`TicketKeys::index`) and seals tickets as BoringSSL
+`SSL_CTX_set_tlsext_ticket_key_cb` (`TicketKeys::install`, by `boring`'s
+`set_ticket_key_callback`). The callback is a closure holding its own `Arc` of
+the keys, which `TicketKeys::answer` uses to seal tickets as BoringSSL
 seals its own (16-octet name, 16-octet IV, AES-CBC, HMAC-SHA256), with 256-bit
 keys. Keys rotate every `ServerConfig::ticket_rotation` (48 h by default,
 BoringSSL's `SSL_DEFAULT_TICKET_KEY_ROTATION_INTERVAL`): a key seals for one
@@ -295,6 +296,10 @@ at every pass). What was missing was the batch: the driver takes in up to
 and the packet completing the handshake taken in together left the
 connection out of early data by the time HTTP/3 looked, and the 0-RTT
 request read as ordinary.
+
+(`H3Session::early_data` has since been removed: the per-stream record of
+streams that held 0-RTT octets, `H3Session::arrived_early`, is what the worker
+uses, and the session-wide flag was only ever set by tests.)
 
 Now:
 
@@ -615,6 +620,25 @@ The default `Handler::on_connection` broke out of its loop on any receive
 error, so one peer `RST_STREAM`/`STOP_SENDING` (`Error::Stream`) tore down the
 whole HTTP/2 or HTTP/3 connection. It now continues on `Error::Stream` and
 stops on everything else.
+
+### A message that is not a request (Exchange::answer)
+
+`Exchange::answer` turns the received `Message` into a `Request`, which fails
+when it has no method or no target. It used to stop the connection without a
+word; the client is owed a status (RFC 9110 §15.5.1), so it is now answered
+with `400 Bad Request` and then the connection stops — what came with such a
+message cannot be trusted to be framed as it seems. The version parsers do
+not produce such a message today; the path exists for a connection that one
+day does, and for callers of `Exchange::answer` with a message of their own.
+
+After a WebSocket handshake the message is turned back into a `Request` for
+`on_websocket`. The handshake takes only the body, so that cannot fail; if it
+ever did, the handler used to be skipped silently and the socket closed with
+1000 as though it had finished. It is now closed with 1011 (RFC 6455 §7.4.1,
+an unexpected condition) so the failure shows. Rejected: an `expect` there
+(a panic in a connection task for an invariant the server can survive);
+handing the handshake a clone of the request (the headers would be copied for
+every WebSocket only to cover a case that does not happen).
 
 ## ECH config length (tls.rs)
 

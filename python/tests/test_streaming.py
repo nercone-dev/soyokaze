@@ -14,9 +14,9 @@ import tempfile
 
 import pytest
 
-from typing import Any, AsyncIterator, Iterator, Optional, Tuple
+from typing import Any, AsyncIterator, Iterator, List, Optional, Tuple
 
-from soyokaze import BodyStream, Client, ClientConfig, Error, FileResponse, Method, NativeBody, Port, Request, Response, Server, ServerConfig, ServerHandle, Version
+from soyokaze import BodyStream, Client, ClientConfig, ClosedError, Error, FileResponse, Method, NativeBody, Port, Request, Response, Server, ServerConfig, ServerHandle, Version
 
 PIECES = [b"first piece|", b"second piece|", b"third piece|", b"last piece"]
 JOINED = b"".join(PIECES)
@@ -47,7 +47,7 @@ async def test_every_kind_of_source_arrives_whole(version: Version) -> None:
             "/iterable": lambda: listed(),
             "/file": lambda: io.BytesIO(JOINED),
         }[request.path()]()
-        return Response(200, body=BodyStream(source))
+        return Response(200, body=BodyStream(source, None, BodyStream.CAPACITY))
 
     server, handle, origin = await serve(handler, version)
     async with handle:
@@ -61,7 +61,7 @@ async def test_every_kind_of_source_arrives_whole(version: Version) -> None:
 @pytest.mark.parametrize("version", VERSIONS)
 async def test_a_stream_with_a_length_is_framed_with_it(version: Version) -> None:
     async def handler(request: Request) -> Response:
-        return Response(200, body=BodyStream(produced(), length=len(JOINED)))
+        return Response(200, body=BodyStream(produced(), len(JOINED), BodyStream.CAPACITY))
 
     server, handle, origin = await serve(handler, version)
     async with handle:
@@ -76,7 +76,7 @@ async def test_a_source_that_fails_never_looks_complete(version: Version) -> Non
         raise ValueError("the source broke")
 
     async def handler(request: Request) -> Response:
-        return Response(200, body=BodyStream(failing()))
+        return Response(200, body=BodyStream(failing(), None, BodyStream.CAPACITY))
 
     async def fetch() -> None:
         response = await client(version).get(f"{origin}/")
@@ -95,7 +95,7 @@ async def test_a_streamed_request_body_reaches_the_server(version: Version) -> N
 
     server, handle, origin = await serve(handler, version)
     async with handle:
-        request = Request(Method.POST, f"{origin}/", body=BodyStream(produced()))
+        request = Request(Method.POST, f"{origin}/", body=BodyStream(produced(), None, BodyStream.CAPACITY))
         response = await client(version).send(request)
         assert await response.bytes() == JOINED
 
@@ -118,19 +118,19 @@ async def test_a_request_body_still_arriving_is_read_a_piece_at_a_time(version: 
 
     server, handle, origin = await serve(handler, version)
     async with handle:
-        request = Request(Method.POST, f"{origin}/", body=BodyStream(upload()))
+        request = Request(Method.POST, f"{origin}/", body=BodyStream(upload(), None, BodyStream.CAPACITY))
         response = await asyncio.wait_for(client(version).send(request), 20)
         assert await response.text() == "True True"
 
 def test_a_stream_is_sent_once() -> None:
-    stream = BodyStream(listed())
+    stream = BodyStream(listed(), None, BodyStream.CAPACITY)
     stream.claim()
     with pytest.raises(Error):
         stream.claim()
 
 async def test_collecting_a_stream_reads_its_source() -> None:
-    assert await Response(200, body=BodyStream(produced())).bytes() == JOINED
-    assert await Response(200, body=BodyStream(io.BytesIO(JOINED))).bytes() == JOINED
+    assert await Response(200, body=BodyStream(produced(), None, BodyStream.CAPACITY)).bytes() == JOINED
+    assert await Response(200, body=BodyStream(io.BytesIO(JOINED), None, BodyStream.CAPACITY)).bytes() == JOINED
 
 @pytest.mark.parametrize("version", VERSIONS)
 async def test_the_file_server_answers_ranges_and_preconditions(version: Version) -> None:
@@ -195,11 +195,11 @@ async def test_a_served_file_is_a_native_body_read_once() -> None:
 def test_a_stream_needs_room_for_a_piece_and_a_length_that_is_not_negative() -> None:
     # A capacity of zero or less would reach the library as a huge size.
     with pytest.raises(Error):
-        BodyStream(listed(), capacity=0)
+        BodyStream(listed(), None, 0)
     with pytest.raises(Error):
-        BodyStream(listed(), capacity=-1)
+        BodyStream(listed(), None, -1)
     with pytest.raises(Error):
-        BodyStream(listed(), length=-1)
+        BodyStream(listed(), -1, BodyStream.CAPACITY)
 
 def test_ending_while_a_send_is_running_waits_for_it() -> None:
     # End and abort may come from another thread while a send blocks; the
@@ -208,16 +208,24 @@ def test_ending_while_a_send_is_running_waits_for_it() -> None:
 
     from soyokaze import BodySender, Message
 
-    message = Message.response(200)
-    stream = BodyStream(listed(), capacity=1)
+    message = Message.response(200, Version.V1_1)
+    stream = BodyStream(listed(), None, 1)
     stream.claim()
     import soyokaze.ffi
 
     pointer = soyokaze.ffi.library.soyokaze_message_set_body_channel(message.handle, 1, -1)
     sender = BodySender(pointer)
 
-    assert sender.send(b"fills the channel")
-    blocked = threading.Thread(target=sender.send, args=(b"waits for room",))
+    sender.blocking_send(b"fills the channel")
+    refused: List[BaseException] = []
+
+    def waits() -> None:
+        try:
+            sender.blocking_send(b"waits for room")
+        except BaseException as error:
+            refused.append(error)
+
+    blocked = threading.Thread(target=waits)
     blocked.start()
     while sender.busy == 0:
         pass
@@ -227,3 +235,5 @@ def test_ending_while_a_send_is_running_waits_for_it() -> None:
     blocked.join(5)
     assert not blocked.is_alive()
     assert sender.pointer is None, "the handle was never freed"
+    # BodySender::send returns Error::Closed once the stream is gone.
+    assert len(refused) == 1 and isinstance(refused[0], ClosedError)

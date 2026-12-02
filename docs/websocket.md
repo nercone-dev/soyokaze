@@ -82,7 +82,7 @@ websocket.close(CloseCode::Normal, "").await;
 websocket = await client.websocket("wss://example.com/chat")
 await websocket.write("hello")
 reply = await websocket.read()
-await websocket.close()
+await websocket.close(CloseCode.NORMAL, "")
 ```
 
 `Client::websocket` applies HSTS to the URL, opens a connection as
@@ -110,9 +110,9 @@ else goes out, so the peer never sees half a frame.
   that crosses the close is not answered.
 - `close` waits up to `websocket_linger_timeout` (10 s) for the peer to answer the
   close.
-- When one task closes (`writer.send_close`, or `close()` in C and Python) while
+- When one task closes (`writer.send_close`, or `close` in C and Python) while
   another is receiving, the receive returns the peer's answer as a close
-  message. In Python, a receive still waiting when `close()` returns is made to
+  message. In Python, a receive still waiting when `close` returns is made to
   give up.
 - A server socket that `Handler::on_websocket` returns without closing is
   closed then with 1000 and shut down. The peer's answering close is not
@@ -121,7 +121,7 @@ else goes out, so the peer never sees half a frame.
   the fault before the receive returns its error: 1002 for broken framing or a
   forbidden close code, 1007 for text or a close reason that is not UTF-8, 1009
   for a message past the limits. The socket is then shut down, and a later
-  `close()` does nothing.
+  `close` does nothing.
 
 ## What is checked
 
@@ -216,7 +216,7 @@ class Chat(Handler):
     websocket_any_origin = True
 
     def accept_websocket(self, request):
-        return Handshake.same_origin(request) or Handshake.origin_allowed(request, ["https://app.example"])
+        return Handshake.same_origin(request.headers, request.security.secure) or Handshake.origin_allowed(request.headers, ["https://app.example"], True)
 ```
 
 ## Subprotocols

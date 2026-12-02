@@ -63,7 +63,7 @@ class ServerLimits:
         through.
         """
         struct = self.build()
-        return Gate(handle=library.soyokaze_server_limits_gate(ctypes.byref(struct)))
+        return Gate.adopt(library.soyokaze_server_limits_gate(ctypes.byref(struct)))
 
     def build(self) -> ffi.ServerLimits:
         """The ``soyokaze_server_limits_t`` this stands for.
@@ -234,7 +234,7 @@ class ServerHandle:
         return self
 
     async def __aexit__(self, kind: Optional[Type[BaseException]], value: Optional[BaseException], traceback: Optional[TracebackType]) -> bool:
-        await self.close()
+        await self.close(None)
         return False
 
     @property
@@ -255,11 +255,15 @@ class ServerHandle:
         count = library.soyokaze_server_handle_address_count(self.handle)
         return [library.soyokaze_server_handle_address_at(self.handle, index).take().decode() for index in range(count)]
 
-    async def close(self, timeout: Optional[float] = None) -> None:
+    async def close(self, timeout: Optional[float]) -> None:
         """Stops accepting and waits for connections to finish.
 
         ``timeout`` bounds the wait in seconds; connections still running
-        when it passes are aborted. ``None`` waits as long as it takes.
+        when it passes are aborted. ``None`` waits as long as it takes —
+        which with a handler that ignores the shutdown signal lasts as long
+        as its peers keep their connections open, so pass a timeout unless
+        every handler is known to finish. Leaving an ``async with`` block
+        closes with ``None``.
 
         The event loop keeps running throughout, which is what lets a
         coroutine handler still in flight finish rather than deadlock against
@@ -487,7 +491,7 @@ class Server:
 
         def answer(context: Optional[int], pointer: int) -> Optional[int]:
             try:
-                request = Request.from_message(Message(handle=pointer))
+                request = Request.from_message(Message.adopt(pointer))
                 response = resolved(handler.on_request(request), loop)
                 if not isinstance(response, Response):
                     raise InvalidError(f"on_request returned {type(response).__name__}, not a Response")
@@ -501,7 +505,7 @@ class Server:
                 # Borrowed for the call: read it, and leave the handle to the
                 # library whatever happens, or collecting the wrapper would
                 # free what the library still owns.
-                borrowed = Message(handle=pointer)
+                borrowed = Message.adopt(pointer)
                 try:
                     request = Request.from_message(borrowed)
                 finally:
@@ -514,7 +518,7 @@ class Server:
         def run(context: Optional[int], socket: int, pointer: int) -> None:
             connection = WebSocketConnection(socket)
             try:
-                request = Request.from_message(Message(handle=pointer))
+                request = Request.from_message(Message.adopt(pointer))
                 resolved(handler.on_websocket(connection, request), loop)
             except BaseException:
                 traceback.print_exc()
@@ -574,6 +578,10 @@ class Server:
         The event loop this is awaited from is the one a coroutine handler is
         run on for as long as the server lives, so serve from the loop the
         program is going to keep running.
+
+        Raises :class:`InvalidError` when ``ports`` is empty, as the crate's
+        ``serve`` returns ``Error::Invalid``: a server that listens nowhere
+        can never be reached.
         """
         runtime = runtime if runtime is not None else Runtime.default()
         loop = asyncio.get_running_loop()
@@ -613,7 +621,8 @@ class Server:
         The multi-worker counterpart of :meth:`serve`; a ``workers`` of zero
         takes one per core. Returns a :class:`Cluster` once every worker is
         ready, so a bind failure surfaces here. Every worker's callbacks reach
-        the one event loop this was awaited from, as in :meth:`serve`.
+        the one event loop this was awaited from, as in :meth:`serve`, and an
+        empty ``ports`` raises :class:`InvalidError` as it does there.
         """
         loop = asyncio.get_running_loop()
         handler = self.handler_of(handler)
