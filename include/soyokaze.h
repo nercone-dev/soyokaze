@@ -196,6 +196,8 @@ typedef struct {
     uint64_t max_encoder_table_size;
 
     uint32_t max_idle_frames;
+    uint64_t h2_progress_octets; /* payload octets that buy back one idle frame */
+    double h2_linger_timeout;    /* seconds an HTTP/2 close lingers after a connection error; zero does not */
     uint64_t output_high_water;
 
     uint64_t max_requests_per_connection; /* served per connection lifetime; zero serves forever */
@@ -1478,6 +1480,8 @@ typedef struct {
     double write_timeout;
     double receive_timeout;
     double send_timeout;
+    uint64_t progress_octets;
+    double linger_timeout;
 } soyokaze_h2_limits_t;
 
 typedef enum {

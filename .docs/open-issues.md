@@ -5,27 +5,6 @@ entry says where the gap is and what fixing it would involve. Remove an entry
 when it is fixed, and record the decision in the matching note under
 `security/` or `performance/`.
 
-## A WebSocket's write buffer is never given back
-
-`FrameSink::pending` (`src/websocket.rs`) keeps whatever capacity the largest
-frame needed. The read side gives memory back above
-`WebSocketLimits::idle_capacity` (`Buffer::reclaim_octets` in
-`src/versions/common.rs`); the write side could do the same once a frame is
-fully written.
-
-## The HTTP/2 flood threshold is fixed
-
-`H2Session::PROGRESS_OCTETS` (`src/versions/h2.rs`, 1024) decides how much
-payload counts as progress when charging `Limits::max_idle_frames`. It is a
-constant; an `H2Limits`/`Limits` field would make it configurable.
-
-## `Limits` has no field for the HTTP/2 linger timeout
-
-`H2Limits::linger_timeout` can only be set by building `H2Limits` directly:
-`From<Limits>` always takes `H2Limits::DEFAULT_LINGER_TIMEOUT` (1 s), so a
-`Server` or `Client` cannot change it. See `security/h2.md`, "HTTP/2 findings
-from h2spec 2.6.0".
-
 ## HTTP/3 0-RTT
 
 0-RTT is refused over QUIC because the HTTP/3 layer cannot mark a request as
@@ -106,14 +85,3 @@ close after it has started the handshake. A client whose NAT rebinds between
 the Retry and its next Initial therefore hears nothing until its handshake
 deadline. Turning `ServerConfig::quic_retry` off avoids it at the cost of
 address validation. See `quic.md`.
-
-## A key the signature algorithms cannot use is accepted
-
-`TLSConfig::server` and `quic_server` build a context from an identity whose
-key no algorithm in `TLSConfig::signature_algorithms` can sign with — an RSA
-key under the ECDSA-only default — and every handshake then fails with "no
-common signature algorithm", seen only by peers. Checking the key type
-against the configured algorithms when the context is built would surface
-it at start-up. BoringSSL offers `SSL_get_signature_algorithm_key_type`, but
-the configured list is only held as names, so the check needs the names
-mapped to codes first.

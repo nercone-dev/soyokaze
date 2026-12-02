@@ -1563,6 +1563,7 @@ pub struct FrameSink<W> {
     sink: W,
     role: Role,
     write_timeout: f64,
+    idle_capacity: usize,
     pending: Vec<u8>,
     written: usize,
     unflushed: bool,
@@ -1577,7 +1578,15 @@ where
     /// Frames for `sink`, masked as `role` requires, each given
     /// `write_timeout` seconds to go out.
     pub fn new(sink: W, role: Role, write_timeout: f64) -> Self {
-        Self { sink, role, write_timeout, pending: Vec::new(), written: 0, unflushed: false, sent_close: false, broken: false }
+        let idle_capacity = crate::types::Limits::default().idle_capacity as usize;
+        Self { sink, role, write_timeout, idle_capacity, pending: Vec::new(), written: 0, unflushed: false, sent_close: false, broken: false }
+    }
+
+    /// Gives back the frame buffer's memory once a frame is fully written and
+    /// the buffer has grown past `idle_capacity` octets.
+    pub fn with_idle_capacity(mut self, idle_capacity: usize) -> Self {
+        self.idle_capacity = idle_capacity;
+        self
     }
 
     /// Which end of the connection this writes for, which decides masking.
@@ -1593,6 +1602,11 @@ where
     /// Whether the transport failed, leaving the stream unusable.
     pub fn broken(&self) -> bool {
         self.broken
+    }
+
+    /// How many octets the frame buffer is holding on to.
+    pub fn buffered_capacity(&self) -> usize {
+        self.pending.capacity()
     }
 
     /// Whether part of a frame is still to go out.
@@ -1675,6 +1689,9 @@ where
         match Timeout::within(timeout, write).await {
             Ok(Ok(())) => {
                 self.unflushed = false;
+                self.pending.clear();
+                self.written = 0;
+                crate::versions::common::Buffer::reclaim_octets(&mut self.pending, self.idle_capacity);
                 Ok(())
             }
             Ok(Err(failure)) => {
@@ -1823,7 +1840,7 @@ where
     /// The sending half over `half`, masking as `role` requires.
     pub fn new(half: WriteHalf<T>, role: Role, limits: impl Into<WebSocketLimits>) -> Self {
         let limits = limits.into();
-        let sink = FrameSink::new(half, role, limits.write_timeout);
+        let sink = FrameSink::new(half, role, limits.write_timeout).with_idle_capacity(limits.idle_capacity as usize);
 
         Self {
             sink: Arc::new(tokio::sync::Mutex::new(sink)),

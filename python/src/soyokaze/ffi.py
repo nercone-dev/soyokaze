@@ -111,6 +111,8 @@ class Limits(Structure):
         ("max_premature_resets", c_uint32),
         ("max_encoder_table_size", c_uint64),
         ("max_idle_frames", c_uint32),
+        ("h2_progress_octets", c_uint64),
+        ("h2_linger_timeout", c_double),
         ("output_high_water", c_uint64),
         ("max_requests_per_connection", c_uint64),
         ("qpack_block_timeout", c_double),
@@ -330,6 +332,8 @@ class H2Limits(Structure):
         ("write_timeout", c_double),
         ("receive_timeout", c_double),
         ("send_timeout", c_double),
+        ("progress_octets", c_uint64),
+        ("linger_timeout", c_double),
     ]
 
 class H3Limits(Structure):

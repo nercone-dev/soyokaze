@@ -1800,3 +1800,24 @@ async fn a_handler_that_accepts_every_upgrade_still_refuses_a_foreign_origin_by_
     drop(peer);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), serving).await;
 }
+
+#[tokio::test]
+async fn a_frame_sink_gives_back_the_memory_a_large_frame_needed() {
+    let (peer, transport) = tokio::io::duplex(1024 * 1024);
+    let mut sink = websocket::FrameSink::new(transport, Role::Origin, 5.0).with_idle_capacity(4096);
+
+    let drain = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut peer = peer;
+        let mut sink_hole = vec![0u8; 64 * 1024];
+        while peer.read(&mut sink_hole).await.map(|count| count > 0).unwrap_or(false) {}
+    });
+
+    sink.send(Frame::new(Opcode::Binary, vec![7u8; 256 * 1024])).await.expect("the frame did not go out");
+    assert!(!sink.pending());
+    assert!(sink.buffered_capacity() <= 4096, "a fully written frame left {} octets of buffer behind", sink.buffered_capacity());
+
+    sink.send(Frame::new(Opcode::Text, "again")).await.expect("the sink did not carry on after giving memory back");
+    drop(sink);
+    let _ = drain.await;
+}

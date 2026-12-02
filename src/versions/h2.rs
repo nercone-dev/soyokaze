@@ -96,13 +96,12 @@ pub struct H2Limits {
     /// A socket closed with unread input is reset, and the reset can overtake
     /// the GOAWAY that explains it.
     pub linger_timeout: f64,
+    /// In bytes, how much payload buys back one frame of the idle budget
+    /// ([`H2Limits::max_idle_frames`]). Zero is read as one octet.
+    pub progress_octets: u64,
 }
 
 impl H2Limits {
-    /// The [`H2Limits::linger_timeout`] a connection takes unless told
-    /// otherwise: long enough for a GOAWAY to cross a slow path, short
-    /// enough that a peer which never closes holds the task only briefly.
-    pub const DEFAULT_LINGER_TIMEOUT: f64 = 1.0;
 }
 
 impl Default for H2Limits {
@@ -133,7 +132,8 @@ impl From<Limits> for H2Limits {
             write_timeout: limits.write_timeout,
             receive_timeout: limits.receive_timeout,
             send_timeout: limits.send_timeout,
-            linger_timeout: Self::DEFAULT_LINGER_TIMEOUT,
+            linger_timeout: limits.h2_linger_timeout,
+            progress_octets: limits.h2_progress_octets,
         }
     }
 }
@@ -535,13 +535,6 @@ pub struct H2Session {
 }
 
 impl H2Session {
-    /// How many octets of payload buy back one frame of the idle budget.
-    ///
-    /// See [`H2Session::progress`]. A frame of control traffic costs this end
-    /// about as much as this many octets of body, so a peer has to move that
-    /// much data for each frame it is let off.
-    pub const PROGRESS_OCTETS: u64 = 1024;
-
     /// How many frames of the idle budget each second of wall time buys back.
     ///
     /// See [`H2Session::idle`]. Keepalive PINGs on a connection that is
@@ -1388,7 +1381,7 @@ impl H2Session {
 
         if final_head {
             // A trailer section ends a stream, so it buys back one unit.
-            self.progress(Self::PROGRESS_OCTETS);
+            self.progress(self.limits.progress_octets);
             return self.finish_trailers(stream_id, decoded, end_stream);
         }
 
@@ -1486,7 +1479,7 @@ impl H2Session {
         };
 
         // A final field section is a stream advanced, so it buys back one unit.
-        self.progress(Self::PROGRESS_OCTETS);
+        self.progress(self.limits.progress_octets);
 
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Ok(());
@@ -2240,7 +2233,7 @@ impl H2Session {
 
     /// Credits payload that moved against the idle budget.
     ///
-    /// Every [`H2Session::PROGRESS_OCTETS`] of payload — received or sent,
+    /// Every [`H2Limits::progress_octets`] of payload — received or sent,
     /// since a peer's WINDOW_UPDATE frames are what this end's sending costs
     /// it — buys back one frame counted by [`H2Session::idle`]. Octets below
     /// that carry over to the next call rather than being lost, so a stream
@@ -2248,8 +2241,9 @@ impl H2Session {
     pub fn progress(&mut self, octets: u64) {
         self.progress = self.progress.saturating_add(octets);
 
-        let refund = self.progress / Self::PROGRESS_OCTETS;
-        self.progress %= Self::PROGRESS_OCTETS;
+        let per_refund = self.limits.progress_octets.max(1);
+        let refund = self.progress / per_refund;
+        self.progress %= per_refund;
         self.idle_frames = self.idle_frames.saturating_sub(refund.min(u32::MAX as u64) as u32);
     }
 

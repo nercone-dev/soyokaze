@@ -254,9 +254,9 @@ Consequences, accepted on purpose:
   TLS 1.3 (the signature algorithms) need an ECDSA key. A server with an RSA
   certificate fails every handshake, and a default client cannot reach an
   RSA-only server. Either side widens `ciphers` and `signature_algorithms`
-  to deal with RSA; `docs/tls.md` shows how. Building a server context with
-  an RSA identity still succeeds, and every handshake then fails with "no
-  common signature algorithm"; see `../open-issues.md`.
+  to deal with RSA; `docs/tls.md` shows how. Building a server context
+  with an RSA identity under the ECDSA-only default fails at start-up
+  (`TLSConfig::check_key`) rather than at every handshake.
 - **No X25519 alone, no ChaCha20.** A peer that offers only X25519 (no hybrid,
   no NIST curve) or only ChaCha20-Poly1305 is refused. Hardware without AES
   instructions pays for AES-GCM in software.

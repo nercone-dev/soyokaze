@@ -612,12 +612,14 @@ fn a_signature_algorithm_matching_the_key_completes_the_handshake() {
 }
 
 #[test]
-fn a_signature_algorithm_the_key_cannot_sign_with_fails_the_handshake() {
-    let server_tls = tls::TLSConfig { signature_algorithms: Some("rsa_pss_rsae_sha256".into()), ..tls::TLSConfig::default() };
+fn a_signature_algorithm_the_key_cannot_sign_with_is_refused_when_the_server_starts() {
+    let issued = issue("localhost");
+    let identity = Identity::new(vec![issued.certificate_pem.into_bytes()], issued.key_pem.into_bytes());
+    let tls = tls::TLSConfig { signature_algorithms: Some("rsa_pss_rsae_sha256".into()), ..tls::TLSConfig::default() };
 
-    let result = tls_exchange(server_tls, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0));
+    let server = Server::new(ServerConfig { versions: vec![Version::V2_0], identity: Some(identity), tls, ..ServerConfig::default() });
 
-    assert!(result.is_err(), "an ECDSA key cannot sign RSA-PSS, so the handshake must fail rather than mislead");
+    assert!(server.run(Echo, &[Port::TCP(0)], 1).is_err(), "an ECDSA key cannot sign RSA-PSS, so the server must not start");
 }
 
 #[test]
@@ -1523,4 +1525,35 @@ fn a_cipher_list_with_one_unknown_entry_is_refused_whole() {
     let tls = tls::TLSConfig { ciphers: Some("ECDHE-ECDSA-AES256-GCM-SHA384:NO-SUCH-CIPHER".into()), ..tls::TLSConfig::default() };
 
     assert!(tls.client(&[], &[Version::V2_0]).is_err(), "a typo must not silently narrow the list");
+}
+
+#[test]
+fn a_server_refuses_an_identity_no_configured_signature_algorithm_can_sign_with() {
+    let rsa = boring::pkey::PKey::from_rsa(boring::rsa::Rsa::generate(2048).expect("no RSA key")).expect("no key");
+    let issued = issue("localhost");
+    let ecdsa = Identity::new(vec![issued.certificate_der.clone()], issued.key_der.clone());
+
+    let default = tls::TLSConfig::default();
+    assert!(default.check_key(&rsa).is_err(), "an RSA key cannot sign under the ECDSA-only default");
+    assert!(default.check_key(&ecdsa.private_key().unwrap()).is_ok());
+
+    let widened = tls::TLSConfig { signature_algorithms: Some("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256".into()), ..tls::TLSConfig::default() };
+    assert!(widened.check_key(&rsa).is_ok());
+
+    let other_curve = tls::TLSConfig { signature_algorithms: Some("ecdsa_secp384r1_sha384".into()), ..tls::TLSConfig::default() };
+    assert!(other_curve.check_key(&ecdsa.private_key().unwrap()).is_err(), "a P-256 key cannot sign with a P-384 algorithm");
+
+    let unknown = tls::TLSConfig { signature_algorithms: Some("a_name_from_the_future".into()), ..tls::TLSConfig::default() };
+    assert!(unknown.check_key(&rsa).is_ok(), "an entry this does not know is left to BoringSSL");
+}
+
+#[test]
+fn building_a_context_for_a_key_nothing_can_sign_with_fails_at_start_up() {
+    let rsa = boring::pkey::PKey::from_rsa(boring::rsa::Rsa::generate(2048).expect("no RSA key")).expect("no key");
+    let issued = issue("localhost");
+    let identity = Identity::new(vec![issued.certificate_der.clone()], rsa.private_key_to_der_pkcs8().unwrap());
+
+    let tls = tls::TLSConfig::default();
+    assert!(tls.server(&identity, &[Version::V2_0], None, None).is_err());
+    assert!(tls.quic_server(&identity, None, None).is_err());
 }

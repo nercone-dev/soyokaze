@@ -2822,6 +2822,17 @@ pub struct Limits {
     // HTTP/2
     /// The number of frames a peer may send without advancing a stream, per connection (mitigates PING and SETTINGS floods).
     pub max_idle_frames:            u32,
+    /// In bytes, how much payload buys back one frame of the [`Limits::max_idle_frames`] budget.
+    ///
+    /// A frame of control traffic costs this end about as much as this many
+    /// octets of body, so a peer has to move that much data for each frame it
+    /// is let off.
+    pub h2_progress_octets:         u64,
+    /// In seconds, how long closing after a connection error keeps reading and discarding what the peer still sends (0 does not linger).
+    ///
+    /// A socket closed with unread input is reset, and the reset can overtake
+    /// the GOAWAY that explains it.
+    pub h2_linger_timeout:          f64,
     /// In bytes, the buffered output size at which a body write flushes rather than growing.
     pub output_high_water:          u64,
 
@@ -2910,6 +2921,8 @@ impl Default for Limits {
             max_premature_resets: 1000,
             max_encoder_table_size: 64 * 1024,
             max_idle_frames: 1000,
+            h2_progress_octets: 1024,
+            h2_linger_timeout: 1.0,
             output_high_water: 64 * 1024,
 
             max_requests_per_connection: 10_000,

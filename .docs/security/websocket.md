@@ -434,3 +434,20 @@ Considered and not done:
   C handler struct is the symmetric place.
 
 Open items are listed in `../open-issues.md`.
+
+## The write buffer is given back (`FrameSink`)
+
+`FrameSink::pending` grew to the largest frame ever sent and kept that
+capacity for the life of the connection, while the read side already gave
+memory back above `WebSocketLimits::idle_capacity`. A connection that sent one
+large message therefore idled at that size for good.
+
+**Change.** Once a frame is fully written and flushed, `finish` clears the
+buffer and calls `Buffer::reclaim_octets` with the same `idle_capacity` the read
+side uses (`FrameSink::with_idle_capacity`; `FrameSink::new` takes
+`Limits::default().idle_capacity`). Nothing is done when `finish` is cancelled
+or times out: the unwritten tail is still needed.
+
+**Rejected.** A separate write-side limit: the read and write buffers are
+sized by the same concern, and a second knob would only invite the two to
+disagree.

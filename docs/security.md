@@ -164,7 +164,7 @@ Cookie lifetimes are capped at 400 days, and `Expires` is honoured.
   `decode_fields`.
 - **An HTTP/2 server** keeps answering after the client's GOAWAY (PINGs, streams
   still open) until the client closes. When it closes after an error, it reads
-  and discards the peer's remaining input for up to `H2Limits::linger_timeout`
+  and discards the peer's remaining input for up to `h2_linger_timeout`
   (1 s; zero turns it off), so the GOAWAY is not lost to a TCP reset.
 
 ## C and Python

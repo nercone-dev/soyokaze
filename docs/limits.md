@@ -43,6 +43,8 @@ off. Every field is listed in the [API reference](https://docs.rs/soyokaze/lates
 | `max_connection_buffer_size` | 64 MiB | Unread data one connection holds across its streams (HTTP/2, HTTP/3) |
 | `max_premature_resets` | 1000 | Streams a peer may reset before they were answered (rapid reset) |
 | `max_idle_frames` | 1000 | Frames a peer may send without advancing a stream (HTTP/2 PING and SETTINGS floods) |
+| `h2_progress_octets` | 1 KiB | Payload that buys back one frame of the `max_idle_frames` budget (HTTP/2) |
+| `h2_linger_timeout` | 1 s | How long an HTTP/2 close after a connection error keeps reading, so the GOAWAY is not overtaken by a reset; 0 does not linger |
 | `max_encoder_table_size` | 64 KiB | This end's HPACK/QPACK encoder table, whatever the peer allows |
 | `max_requests_per_connection` | 10 000 | Requests over one HTTP/3 connection before it is wound down with GOAWAY; 0 is unlimited |
 

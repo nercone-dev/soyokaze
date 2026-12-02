@@ -57,6 +57,10 @@ pub struct H2Limits {
     pub receive_timeout: f64,
     /// How long sending one whole message may take.
     pub send_timeout: f64,
+    /// How many octets of payload buy back one frame of the idle budget.
+    pub progress_octets: u64,
+    /// How long closing after a connection error keeps reading what the peer sends.
+    pub linger_timeout: f64,
 }
 
 impl H2Limits {
@@ -81,6 +85,8 @@ impl H2Limits {
             write_timeout: limits.write_timeout,
             receive_timeout: limits.receive_timeout,
             send_timeout: limits.send_timeout,
+            progress_octets: limits.progress_octets,
+            linger_timeout: limits.linger_timeout,
         }
     }
 }

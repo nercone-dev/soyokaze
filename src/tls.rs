@@ -411,6 +411,54 @@ impl TLSConfig {
     /// for when it is `None`: ECDSA alone, the larger curve first.
     pub const SIGNATURE_ALGORITHMS: &'static str = "ecdsa_secp521r1_sha512:ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256";
 
+    /// Whether `key` can sign with at least one of the configured
+    /// [`TLSConfig::signature_algorithms`].
+    ///
+    /// Entries are read by their family: `ecdsa_*` (and OpenSSL's `ECDSA+...`)
+    /// need an EC key, and a name that spells a curve (`secp256r1`, `P-384`)
+    /// needs that curve; `rsa_*` and `RSA...` need an RSA key; `ed25519` needs
+    /// an Ed25519 key. An entry of any other form is taken as usable, so a name
+    /// this does not know is left to BoringSSL rather than refused here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when every entry needs a different kind of key
+    /// than the one given, which would otherwise fail every handshake.
+    pub fn check_key(&self, key: &PKey<Private>) -> Result<(), Error> {
+        use boring::nid::Nid;
+        use boring::pkey::Id;
+
+        let list = self.signature_algorithms.as_deref().unwrap_or(Self::SIGNATURE_ALGORITHMS);
+        let id = key.id();
+        let curve = key.ec_key().ok().and_then(|ec| ec.group().curve_name());
+
+        let usable = list.split(':').map(str::trim).filter(|entry| !entry.is_empty()).any(|entry| {
+            let entry = entry.to_ascii_lowercase();
+            let rsa = entry.starts_with("rsa");
+
+            if entry.starts_with("ecdsa") {
+                let wanted = [("secp256r1", Nid::X9_62_PRIME256V1), ("p-256", Nid::X9_62_PRIME256V1), ("secp384r1", Nid::SECP384R1), ("p-384", Nid::SECP384R1), ("secp521r1", Nid::SECP521R1), ("p-521", Nid::SECP521R1)]
+                    .iter()
+                    .find(|(name, _)| entry.contains(name))
+                    .map(|(_, nid)| *nid);
+
+                id == Id::EC && wanted.map_or(true, |nid| curve == Some(nid))
+            } else if rsa {
+                matches!(id, Id::RSA | Id::RSA_PSS)
+            } else if entry.starts_with("ed25519") {
+                id == Id::ED25519
+            } else {
+                true
+            }
+        });
+
+        if usable {
+            Ok(())
+        } else {
+            Err(Error::TLS(format!("no signature algorithm in {list:?} can sign with the identity's key")))
+        }
+    }
+
     /// The names BoringSSL gives the groups it implements.
     pub fn implemented_groups() -> Vec<&'static str> {
         let count = unsafe { boring_sys::SSL_get_all_group_names(std::ptr::null_mut(), 0) };
@@ -716,6 +764,7 @@ impl TLSConfig {
     /// context shares. See [`TicketKeys`].
     pub fn server(&self, identity: &Identity, versions: &[Version], ech: Option<&ECHKeys>, tickets: Option<&std::sync::Arc<TicketKeys>>) -> Result<SslAcceptor, Error> {
         let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(Error::tls)?;
+        self.check_key(&identity.private_key()?)?;
         identity.install(&mut builder)?;
         self.install(&mut builder)?;
         Self::read_ahead(&mut builder);
@@ -784,6 +833,7 @@ impl TLSConfig {
     /// As [`TLSConfig::server`].
     pub fn quic_server(&self, identity: &Identity, ech: Option<&ECHKeys>, tickets: Option<&std::sync::Arc<TicketKeys>>) -> Result<SslContextBuilder, Error> {
         let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(Error::tls)?;
+        self.check_key(&identity.private_key()?)?;
         identity.install(&mut builder)?;
         self.install_above(TLSVersion::V1_3, &mut builder)?;
         Self::disable_early_data(&mut builder);

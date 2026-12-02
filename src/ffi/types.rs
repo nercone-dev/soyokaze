@@ -1150,6 +1150,10 @@ pub struct Limits {
 
     /// The number of frames a peer may send without advancing a stream.
     pub max_idle_frames: u32,
+    /// In bytes, how much payload buys back one frame of the idle budget.
+    pub h2_progress_octets: u64,
+    /// In seconds, how long an HTTP/2 close after a connection error lingers (0 does not linger).
+    pub h2_linger_timeout: f64,
     /// In bytes, the buffered output size at which a body write flushes rather than growing.
     pub output_high_water: u64,
 
@@ -1212,6 +1216,8 @@ impl Limits {
             max_premature_resets: self.max_premature_resets,
             max_encoder_table_size: self.max_encoder_table_size,
             max_idle_frames: self.max_idle_frames,
+            h2_progress_octets: self.h2_progress_octets,
+            h2_linger_timeout: self.h2_linger_timeout,
             output_high_water: self.output_high_water,
             max_requests_per_connection: self.max_requests_per_connection,
             qpack_block_timeout: self.qpack_block_timeout,
@@ -1255,6 +1261,8 @@ impl Limits {
             max_premature_resets: limits.max_premature_resets,
             max_encoder_table_size: limits.max_encoder_table_size,
             max_idle_frames: limits.max_idle_frames,
+            h2_progress_octets: limits.h2_progress_octets,
+            h2_linger_timeout: limits.h2_linger_timeout,
             output_high_water: limits.output_high_water,
             max_requests_per_connection: limits.max_requests_per_connection,
             qpack_block_timeout: limits.qpack_block_timeout,

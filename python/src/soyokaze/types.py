@@ -1093,6 +1093,8 @@ class Limits:
     max_premature_resets: int
     max_encoder_table_size: int
     max_idle_frames: int
+    h2_progress_octets: int
+    h2_linger_timeout: float
     output_high_water: int
     max_requests_per_connection: int
     qpack_block_timeout: float
