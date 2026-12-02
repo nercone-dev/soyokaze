@@ -143,6 +143,35 @@ Considered and not used:
   (push, schedule, release), so they would still compete for the runner, and
   the jobs would lose their separate results.
 
+## Dependabot (`dependabot.yml`)
+
+Version updates cover every manifest: the crate (`/`), the fuzz crate
+(`/fuzz`), the Python package (`/python`, uv) and the workflows
+(`github-actions`). Before 2026-12 only `/` was listed, so the Python lock and
+the actions went without notices.
+
+Minor and patch updates are grouped into one pull request per ecosystem, and
+major updates come one per dependency, since those are the ones that need a
+look. The reason is Dependabot's open pull request limit (5 by default): once
+five of its pull requests are open, every later job fails with "Dependabot
+cannot open any more pull requests". That error shows only under Insights →
+Dependency graph → Dependabot → Recent update jobs, not as an Actions run. It
+also means that pull requests already superseded on `main` are neither closed
+nor rebased. From 2026-10 to 2026-12 five stale pull requests (#8–#12) blocked
+every update this way.
+
+`boring`, `boring-sys` and `tokio-boring` have their own group. They are pinned
+to one exact version (`=x.y.z`) and only build together, so a pull request for
+one alone cannot resolve ("Requirements to unlock update_not_possible" in the
+job log). Do not answer their pull requests with `@dependabot ignore this major
+version`: on an `=` requirement it was recorded as ignoring the *current*
+major version (`< 5, > 4.22.0`), not the proposed one. To skip a version, add
+an `ignore` entry to `dependabot.yml` instead, where it can be read and
+reviewed.
+
+Advisories in transitive dependencies are reported by OSV-Scanner (`test.yml`,
+`release.yml`) to Code Scanning, not by Dependabot alerts.
+
 ## Considered and not done
 
 - **One workflow for conformance and benchmarks.** Conformance has a pass or

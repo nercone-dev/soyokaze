@@ -74,3 +74,21 @@ wants the same answers 413 when reading the body fails with `Error::Limit`;
 the server could do it for every handler by watching the request body's
 outcome, which needs the body to report its failure to the server loop as
 well as to its reader.
+
+## `tokio-quiche` brings most of the dependency tree, and four advisories
+
+`tokio-quiche` (used in `src/versions/quic.rs`, and re-exported as
+`QUICApplication`, `QUICConnection` and others) always depends on Cloudflare's
+`foundations` and on `quiche`'s `qlog` feature. Those alone account for about
+190 of the roughly 260 crates in the build (without `tokio-quiche` and `qlog`,
+about 70), and for every advisory OSV-Scanner reports as of 2026-12:
+`chrono` and `humantime` unmaintained (RUSTSEC-2026-0543, -0542), `yaml-rust`
+unmaintained (RUSTSEC-2024-0320), and `opentelemetry_sdk` 0.31 unbounded W3C
+Baggage allocation (GHSA-w9wp-h8wv-79jx, fixed in 0.32.1). The latest
+`foundations` (5.12.0) still requires `opentelemetry_sdk` 0.31, so no update
+on this side fixes them. The crate does not parse W3C Baggage, which is how the
+`opentelemetry_sdk` bug is reached.
+
+Fixing it means driving `quiche` directly: the UDP receive/send loop,
+connection ID routing, timers and the handshake hook that `tokio-quiche` does
+now, and replacing the re-exported `tokio-quiche` types in the public API.

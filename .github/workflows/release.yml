@@ -45,7 +45,7 @@ jobs:
             target: aarch64-apple-darwin
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -99,7 +99,7 @@ jobs:
             target: aarch64-apple-darwin
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -168,7 +168,7 @@ jobs:
             target: aarch64-apple-darwin
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -189,7 +189,7 @@ jobs:
         run: cargo build --release --lib --all-features
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
 
       - name: Run pytest
         working-directory: python
@@ -203,7 +203,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev golang-go perl
@@ -223,7 +223,7 @@ jobs:
 
   osv-scanner:
     name: OSV-Scanner
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@v2.5.0"
+    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@v2.7.1"
     permissions:
       actions: read
       contents: read
@@ -237,14 +237,14 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: main
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
 
       - name: Update version in Cargo.toml and pyproject.toml
         run: |
@@ -309,7 +309,7 @@ jobs:
             target: aarch64-apple-darwin
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: main
 
@@ -351,7 +351,7 @@ jobs:
           find staging -type f | sort
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: library-${{ matrix.target }}
           path: staging
@@ -398,7 +398,7 @@ jobs:
             wheel_tag: macosx_11_0_arm64
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: main
 
@@ -441,7 +441,7 @@ jobs:
         run: echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
 
       - name: Build the wheel
         working-directory: python
@@ -452,7 +452,7 @@ jobs:
         run: uvx --from wheel wheel tags --platform-tag ${{ matrix.wheel_tag }} --remove dist/*.whl
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: python-wheel-${{ matrix.target }}
           path: python/dist/*.whl
@@ -486,7 +486,7 @@ jobs:
             shared: libsoyokaze.dylib
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: main
 
@@ -494,13 +494,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y p7zip-full xz-utils zip
 
       - name: Download the built library
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: library-${{ matrix.target }}
           path: library
 
       - name: Download the built wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: python-wheel-${{ matrix.target }}
           path: wheel
@@ -544,7 +544,7 @@ jobs:
           7z a -bso0 "../$NAME.7z" "$NAME"
 
       - name: Upload the archives
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: package-${{ matrix.target }}
           path: |
@@ -566,7 +566,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: main
 
@@ -594,7 +594,7 @@ jobs:
 
     steps:
       - name: Download the built wheels
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: python-wheel-*
           path: dist
