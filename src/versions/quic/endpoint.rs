@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use super::{AddressTokens, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICError, QUICHandshake, QUICServerTLS};
+use super::{AddressTokens, InitialHeader, InitialKeys, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICError, QUICHandshake, QUICServerTLS, StatelessResets, UDPBatching};
 use crate::versions::common::Error;
 use crate::helpers::sync::{AbortOnDrop, Lock};
 
@@ -51,6 +51,14 @@ pub struct QUICDatagram {
 pub struct QUICRoutes {
     table: Arc<Mutex<HashMap<Vec<u8>, mpsc::Sender<QUICDatagram>>>>,
     emptied: Arc<Notify>,
+    retired: Arc<Mutex<Retired>>,
+}
+
+/// Connection IDs a connection retired, and when, oldest first.
+#[derive(Default)]
+struct Retired {
+    order: std::collections::VecDeque<(Vec<u8>, Instant)>,
+    ids: std::collections::HashSet<Vec<u8>>,
 }
 
 impl QUICRoutes {
@@ -100,6 +108,54 @@ impl QUICRoutes {
         Lock::on(&self.table).get(id).cloned()
     }
 
+    /// How long a retired connection ID is remembered, so that a packet the
+    /// peer sent to it before it heard of the retirement is dropped rather
+    /// than answered with a Stateless Reset.
+    ///
+    /// The peer stops using an ID once it has asked to retire it, so only
+    /// packets already on their way arrive later, within a few round trips.
+    /// A reset for one would close a live connection at a peer that checks
+    /// the token of a retired ID — which `quiche` does, against the first ID.
+    pub const RETIRED_FOR: Duration = Duration::from_secs(30);
+    /// The most retired IDs remembered at once; past it the oldest is
+    /// forgotten first.
+    pub const MAX_RETIRED: usize = 65536;
+
+    /// Stops routing `id`, and remembers it as retired for
+    /// [`QUICRoutes::RETIRED_FOR`].
+    pub fn retire(&self, id: &[u8]) {
+        self.remove(id);
+
+        let now = Instant::now();
+        let mut retired = Lock::on(&self.retired);
+        Self::forget_retired(&mut retired, now);
+        while retired.order.len() >= Self::MAX_RETIRED {
+            if let Some((old, _)) = retired.order.pop_front() {
+                retired.ids.remove(&old);
+            }
+        }
+        if retired.ids.insert(id.to_vec()) {
+            retired.order.push_back((id.to_vec(), now));
+        }
+    }
+
+    /// Whether `id` was retired within [`QUICRoutes::RETIRED_FOR`].
+    pub fn retired(&self, id: &[u8]) -> bool {
+        let mut retired = Lock::on(&self.retired);
+        Self::forget_retired(&mut retired, Instant::now());
+        retired.ids.contains(id)
+    }
+
+    fn forget_retired(retired: &mut Retired, now: Instant) {
+        while let Some((id, at)) = retired.order.front() {
+            if now.saturating_duration_since(*at) < Self::RETIRED_FOR {
+                break;
+            }
+            retired.ids.remove(id);
+            retired.order.pop_front();
+        }
+    }
+
     /// Whether nothing is routed.
     pub fn is_empty(&self) -> bool {
         Lock::on(&self.table).is_empty()
@@ -142,6 +198,15 @@ impl QUICRoute {
             self.routes.remove(id);
         }
     }
+
+    /// Stops routing `id` here because the peer retired it, and remembers it
+    /// as retired ([`QUICRoutes::retire`]).
+    pub fn retire(&mut self, id: &[u8]) {
+        if let Some(position) = self.ids.iter().position(|routed| routed == id) {
+            self.ids.swap_remove(position);
+            self.routes.retire(id);
+        }
+    }
 }
 
 impl Drop for QUICRoute {
@@ -164,6 +229,8 @@ pub struct QUICListener {
     settings: QUICConfig,
     routes: QUICRoutes,
     tokens: AddressTokens,
+    resets: Arc<StatelessResets>,
+    batching: Arc<UDPBatching>,
     accepted: mpsc::Sender<QUICIncoming>,
     reply: Vec<u8>,
 }
@@ -215,10 +282,15 @@ impl QUICListener {
         let local = udp.local_addr()?;
         udp.set_nonblocking(true)?;
         let socket = Arc::new(UdpSocket::from_std(udp)?);
+        let batching = Arc::new(UDPBatching::enable(&socket));
 
         let quiche = config.quiche(tls.context()?)?;
         let lifetime = crate::helpers::sync::Timeout::duration(config.handshake_timeout).map_or(AddressTokens::LIFETIME, |timeout| timeout.min(AddressTokens::LIFETIME));
         let tokens = AddressTokens::new(lifetime)?;
+        let resets = match &config.stateless_resets {
+            Some(resets) => Arc::clone(resets),
+            None => Arc::new(StatelessResets::new()?),
+        };
         let (accepted, incoming) = mpsc::channel(config.backlog.clamp(1, tokio::sync::Semaphore::MAX_PERMITS));
 
         let listener = Self {
@@ -228,6 +300,8 @@ impl QUICListener {
             settings: config.clone(),
             routes: QUICRoutes::default(),
             tokens,
+            resets,
+            batching,
             accepted,
             reply: vec![0; QUICConfig::MAX_UDP_PAYLOAD],
         };
@@ -236,7 +310,8 @@ impl QUICListener {
     }
 
     /// Reads and routes datagrams until the queue is dropped and every
-    /// connection has ended.
+    /// connection has ended. Datagrams the kernel joined on arrival
+    /// ([`UDPBatching`]) are routed one by one.
     ///
     /// A failed read is skipped: on UDP it belongs to one datagram, or is an
     /// ICMP error some platforms report on the next read. A failure that
@@ -251,14 +326,19 @@ impl QUICListener {
                 return;
             }
 
+            let (socket, batching) = (Arc::clone(&self.socket), Arc::clone(&self.batching));
             let received = tokio::select! {
-                received = self.socket.recv_from(&mut buffer) => Some(received),
+                received = batching.receive(&socket, &mut buffer) => Some(received),
                 () = self.accepted.closed(), if !closing => None,
                 () = self.routes.emptied(), if closing => None,
             };
 
             match received {
-                Some(Ok((len, from))) => self.route(&buffer[..len], from),
+                Some(Ok((len, from, segment))) => {
+                    for datagram in buffer[..len].chunks(segment.max(1)) {
+                        self.route(datagram, from);
+                    }
+                }
                 Some(Err(error)) if !Self::transient(&error) => tokio::time::sleep(Self::PAUSE).await,
                 Some(Err(_)) | None => {}
             }
@@ -278,8 +358,8 @@ impl QUICListener {
     ///
     /// A short header carries its destination connection ID at a fixed
     /// place, so it is looked up without parsing anything; one that matches
-    /// nothing is dropped, since this endpoint sends no stateless resets. A
-    /// long header is parsed, and one that matches nothing may start a
+    /// nothing is answered with a Stateless Reset ([`QUICListener::reset`]).
+    /// A long header is parsed, and one that matches nothing may start a
     /// connection. A datagram whose connection is not keeping up is dropped.
     pub fn route(&mut self, data: &[u8], from: SocketAddr) {
         let Some(first) = data.first() else {
@@ -293,10 +373,12 @@ impl QUICListener {
         }
 
         if first & 0x80 == 0 {
-            if let Some(id) = data.get(1..1 + QUICRoutes::ID_LEN)
-                && let Some(sender) = self.routes.get(id)
-            {
-                let _ = sender.try_send(QUICDatagram { data: data.to_vec(), from, to: self.local });
+            if let Some(id) = data.get(1..1 + QUICRoutes::ID_LEN) {
+                match self.routes.get(id) {
+                    Some(sender) => drop(sender.try_send(QUICDatagram { data: data.to_vec(), from, to: self.local })),
+                    None if self.routes.retired(id) => {}
+                    None => self.reset(id, data.len(), from),
+                }
             }
             return;
         }
@@ -327,7 +409,10 @@ impl QUICListener {
     /// Negotiation (§6.1). With [`QUICConfig::address_validation`], an
     /// Initial without a token is answered with a Retry and forgotten, and
     /// one with a token is accepted only if the token is one this listener
-    /// issued to the same address (§8.1.2); anything else is dropped.
+    /// issued to the same address (§8.1.2). A Retry token that does not
+    /// validate is answered with `INVALID_TOKEN` ([`QUICListener::refuse`]),
+    /// and a token that is no Retry token of this crate's is treated as no
+    /// token at all, and answered with a Retry (§8.1.3).
     ///
     /// A connection is accepted only while the queue has room; past
     /// [`QUICConfig::backlog`] the Initial is dropped unanswered.
@@ -353,7 +438,14 @@ impl QUICListener {
 
             match self.tokens.validate(token, &header.dcid, &from, now) {
                 Some(dcid) => original = Some(dcid.to_vec()),
-                None => return,
+                None if AddressTokens::is_retry_token(token) => {
+                    self.refuse(&data, from, Self::INVALID_TOKEN);
+                    return;
+                }
+                None => {
+                    self.retry(header, from, now);
+                    return;
+                }
             }
         }
 
@@ -361,9 +453,15 @@ impl QUICListener {
             return;
         };
 
-        let Ok(scid) = QUICRoutes::fresh_id() else {
+        let Ok(scid) = self.resets.issue() else {
             return;
         };
+        // The token for the first ID goes out in the transport parameters;
+        // the ones for later IDs with each NEW_CONNECTION_ID.
+        let Ok(token) = self.resets.token(&scid) else {
+            return;
+        };
+        self.config.set_stateless_reset_token(Some(token));
         let scid = quiche::ConnectionId::from_ref(&scid);
 
         let accepted: Result<QUICConnection, quiche::Error> = match &original {
@@ -388,7 +486,10 @@ impl QUICListener {
         }
 
         let first = QUICDatagram { data, from, to: self.local };
-        let driver = QUICDriver::server(conn, Arc::clone(&self.socket), inbound, route, header.dcid.to_vec(), first, now, self.settings.handshake_deadline(now));
+        let mut driver = QUICDriver::server(conn, Arc::clone(&self.socket), inbound, route, header.dcid.to_vec(), first, now, self.settings.handshake_deadline(now));
+        driver.resets = Some(Arc::clone(&self.resets));
+        driver.ack_hold = self.settings.ack_hold();
+        driver.batching = Arc::clone(&self.batching);
         permit.send(QUICIncoming { driver });
     }
 
@@ -434,6 +535,61 @@ impl QUICListener {
         }
 
         true
+    }
+
+    /// Answers a short-header packet for connection ID `id`, which no
+    /// connection here is routed by, with a Stateless Reset (RFC 9000 §10.3).
+    ///
+    /// Only an ID this listener issued ([`StatelessResets::issued`]) and has
+    /// not just seen retired is answered: its connection was here and has
+    /// gone. An ID from anywhere else may name a connection alive on another
+    /// worker, and a reset would close it (RFC 9000 §21.11). The reset is
+    /// smaller than the packet, so nothing is amplified and two endpoints
+    /// cannot keep resetting each other; one too small to answer that way is
+    /// dropped. Sent with `try_send_to`, like a Retry: a full socket buffer
+    /// drops it.
+    pub fn reset(&mut self, id: &[u8], received: usize, from: SocketAddr) {
+        if !self.resets.issued(id) {
+            return;
+        }
+
+        if let Ok(Some(len)) = self.resets.packet(id, received, &mut self.reply) {
+            let _ = self.socket.try_send_to(&self.reply[..len], from);
+        }
+    }
+
+    /// The transport error code for a token that does not validate (RFC 9000
+    /// §20.1).
+    pub const INVALID_TOKEN: u64 = 0x0b;
+
+    /// Answers the client Initial at the front of `data` with an Initial
+    /// that closes the connection with transport error `code`, before any
+    /// connection exists (RFC 9000 §10.2.3).
+    ///
+    /// The Initial is opened first with the client's Initial keys, and only
+    /// one that authenticates is answered: §8.1.2 asks for the close only for
+    /// an Initial that is "otherwise valid", and a datagram that is not one
+    /// costs nothing but the attempt. The answer is a few dozen octets to a
+    /// datagram of at least 1200, so nothing is amplified, and nothing is
+    /// kept: the server has no state to put in a closing period. Sent with
+    /// `try_send_to`, like a Retry.
+    pub fn refuse(&mut self, data: &[u8], from: SocketAddr, code: u64) {
+        let Some(header) = InitialHeader::parse(data) else {
+            return;
+        };
+        let Ok(keys) = InitialKeys::client(&header.dcid) else {
+            return;
+        };
+        if keys.open(data, &header).is_err() {
+            return;
+        }
+
+        let Ok(scid) = QUICRoutes::fresh_id() else {
+            return;
+        };
+        if let Ok(packet) = InitialKeys::close(&header, &scid, code) {
+            let _ = self.socket.try_send_to(&packet, from);
+        }
     }
 
     /// Answers an Initial without a token with a Retry carrying one.
@@ -517,6 +673,20 @@ pub struct QUICDriver {
     peer: SocketAddr,
     established: Option<oneshot::Sender<Result<(), Error>>>,
     send: Vec<u8>,
+    /// Where the stateless reset tokens of the IDs this connection issues
+    /// come from; random tokens are issued without it.
+    pub resets: Option<Arc<StatelessResets>>,
+    /// Streams 0-RTT packets made readable, which the application has not
+    /// been told of yet ([`QUICApplication::early_data_arrived`]).
+    early: Vec<u64>,
+    /// How long a pass may hold what it would send for the application's
+    /// answer ([`QUICConfig::ack_hold`]); `None` sends at once.
+    pub ack_hold: Option<Duration>,
+    /// When the pass that started the current hold ran.
+    held_since: Option<Instant>,
+    /// How the socket sends and receives more than one datagram per call;
+    /// shared with the listener for a server's connections.
+    pub batching: Arc<UDPBatching>,
 }
 
 /// What woke a [`QUICDriver`] up.
@@ -566,6 +736,11 @@ impl QUICDriver {
             peer,
             established: None,
             send: vec![0; QUICConfig::MAX_UDP_PAYLOAD],
+            resets: None,
+            early: Vec::new(),
+            ack_hold: None,
+            held_since: None,
+            batching: Arc::new(UDPBatching::none()),
         }
     }
 
@@ -594,6 +769,11 @@ impl QUICDriver {
             peer,
             established: Some(established),
             send: vec![0; QUICConfig::MAX_UDP_PAYLOAD],
+            resets: None,
+            early: Vec::new(),
+            ack_hold: None,
+            held_since: None,
+            batching: Arc::new(UDPBatching::none()),
         })
     }
 
@@ -620,9 +800,16 @@ impl QUICDriver {
                 application = None;
             }
 
+            // The client sends to the ID it chose until it hears from this
+            // end (RFC 9000 §7.2) — through any 0-RTT — so that ID is routed
+            // until the handshake has completed, not merely until the
+            // application starts.
+            if self.conn.is_established() {
+                self.on_established();
+            }
+
             if !acting && let Some(app) = application.as_mut() && (self.conn.is_established() || self.conn.is_in_early_data()) {
                 acting = true;
-                self.on_established();
 
                 let handshake = QUICHandshake { started: self.started, elapsed: self.started.elapsed() };
                 let report = app.on_conn_established(&mut self.conn, &handshake).map_err(Self::described);
@@ -637,21 +824,35 @@ impl QUICDriver {
                 }
             }
 
+            let mut awaiting = false;
+
             if acting && let Some(app) = application.as_mut() && app.should_act() {
                 let mut outcome = Ok(());
+                if !self.early.is_empty() {
+                    app.early_data_arrived(&self.early);
+                    self.early.clear();
+                }
                 if received {
                     outcome = app.process_reads(&mut self.conn);
                 }
                 if outcome.is_ok() && self.conn.is_established() {
                     outcome = app.process_writes(&mut self.conn);
                 }
+                // Asked on every pass, so a request handed over on a pass
+                // with nothing received is not held for on a later one.
+                let answering = app.awaiting_answer();
+                awaiting = received && outcome.is_ok() && answering;
                 if outcome.is_err() {
                     self.fail(&mut application);
                 }
             }
 
             self.refresh_ids();
-            self.flush().await;
+
+            let hold = self.hold(awaiting);
+            if hold.is_none() {
+                self.flush().await;
+            }
 
             if self.conn.is_closed() {
                 break;
@@ -665,7 +866,7 @@ impl QUICDriver {
                 let _ = established.send(Err(self.failure()));
             }
 
-            let wake = self.wait(application.as_mut().filter(|app| acting && app.should_act()), inbound_open).await;
+            let wake = self.wait(application.as_mut().filter(|app| acting && app.should_act()), inbound_open, hold).await;
             match wake {
                 QUICWake::Timer | QUICWake::Inbound(true) | QUICWake::Application(Ok(())) => {}
                 QUICWake::Inbound(false) => inbound_open = false,
@@ -678,12 +879,36 @@ impl QUICDriver {
         }
     }
 
-    /// Sleeps until the next thing there is to do.
-    pub async fn wait<A: QUICApplication>(&mut self, application: Option<&mut A>, inbound_open: bool) -> QUICWake {
-        let deadline = match (self.conn.timeout_instant(), self.deadline.filter(|_| !self.conn.is_established())) {
-            (Some(timeout), Some(deadline)) => Some(timeout.min(deadline)),
-            (timeout, deadline) => timeout.or(deadline),
+    /// Until when this pass holds what it would send, or `None` to send now.
+    ///
+    /// A pass holds when it handed the application something to answer
+    /// (`awaiting`), the connection is established and not closing, and a
+    /// hold is configured ([`QUICDriver::ack_hold`]). The hold runs from the
+    /// first pass that held, so requests arriving one after another cannot
+    /// keep the acknowledgement in past it; the first pass that does not
+    /// hold sends everything, and ends the hold.
+    pub fn hold(&mut self, awaiting: bool) -> Option<Instant> {
+        let holding = awaiting && self.conn.is_established() && !self.closing() && !self.conn.is_closed();
+
+        let until = match (holding, self.ack_hold) {
+            (true, Some(hold)) => {
+                let since = *self.held_since.get_or_insert_with(Instant::now);
+                since.checked_add(hold).filter(|until| *until > Instant::now())
+            }
+            _ => None,
         };
+
+        if until.is_none() {
+            self.held_since = None;
+        }
+        until
+    }
+
+    /// Sleeps until the next thing there is to do: a datagram, the
+    /// connection's timer, the handshake deadline, the end of a `hold`, or
+    /// the application.
+    pub async fn wait<A: QUICApplication>(&mut self, application: Option<&mut A>, inbound_open: bool, hold: Option<Instant>) -> QUICWake {
+        let deadline = [self.conn.timeout_instant(), self.deadline.filter(|_| !self.conn.is_established()), hold].into_iter().flatten().min();
 
         let Self { conn, socket, inbound, held, .. } = self;
         let arrival = Self::arrival(inbound, socket, held);
@@ -725,12 +950,16 @@ impl QUICDriver {
     ///
     /// A datagram `quiche` refuses is dropped: it says so for a packet it
     /// cannot use, and closes the connection itself when one is fatal.
+    ///
+    /// A datagram that holds a 0-RTT packet is handed over a packet at a
+    /// time, so the streams that packet made readable can be told apart
+    /// ([`QUICDriver::take_in`]).
     pub fn receive(&mut self) -> bool {
         let mut received = 0;
 
         if let Some(mut datagram) = self.held.take() {
             let info = quiche::RecvInfo { from: datagram.from, to: datagram.to };
-            let _ = self.conn.recv(&mut datagram.data, info);
+            Self::take_in(&mut self.conn, &mut self.early, &mut datagram.data, info);
             received += 1;
         }
 
@@ -742,20 +971,22 @@ impl QUICDriver {
                     };
 
                     let info = quiche::RecvInfo { from: datagram.from, to: datagram.to };
-                    let _ = self.conn.recv(&mut datagram.data, info);
+                    Self::take_in(&mut self.conn, &mut self.early, &mut datagram.data, info);
                     received += 1;
                 }
             }
 
             QUICInbound::Connected(buffer) => {
                 while received < Self::BATCH {
-                    let Ok((len, from)) = self.socket.try_recv_from(buffer) else {
+                    let Ok((len, from, segment)) = self.batching.try_receive(&self.socket, buffer) else {
                         break;
                     };
 
                     let info = quiche::RecvInfo { from, to: self.local };
-                    let _ = self.conn.recv(&mut buffer[..len], info);
-                    received += 1;
+                    for datagram in buffer[..len].chunks_mut(segment.max(1)) {
+                        Self::take_in(&mut self.conn, &mut self.early, datagram, info);
+                        received += 1;
+                    }
                 }
             }
         }
@@ -763,16 +994,74 @@ impl QUICDriver {
         received > 0
     }
 
+    /// Hands one datagram to the connection, adding to `early` every stream
+    /// a 0-RTT packet in it made readable.
+    ///
+    /// Only a long header can be 0-RTT, so a datagram that opens with a
+    /// short header goes over whole. One that holds a 0-RTT packet is split
+    /// at its packets' Length fields ([`InitialHeader::packets`]) and each
+    /// handed over alone — what `quiche` does with the coalesced packets
+    /// itself — with the readable streams compared around every 0-RTT one.
+    /// A stream that was readable before keeps whatever it was; its first
+    /// octets, which a request needs, came earlier.
+    pub fn take_in(conn: &mut QUICConnection, early: &mut Vec<u64>, data: &mut [u8], info: quiche::RecvInfo) {
+        if data.first().is_none_or(|first| first & 0x80 == 0) {
+            let _ = conn.recv(data, info);
+            return;
+        }
+
+        let packets = InitialHeader::packets(data);
+        if !packets.iter().any(|(_, zero_rtt)| *zero_rtt) {
+            let _ = conn.recv(data, info);
+            return;
+        }
+
+        for (range, zero_rtt) in packets {
+            let before: Vec<u64> = if zero_rtt { conn.readable().collect() } else { Vec::new() };
+            let _ = conn.recv(&mut data[range], info);
+
+            if zero_rtt {
+                for stream in conn.readable() {
+                    if !before.contains(&stream) && !early.contains(&stream) {
+                        early.push(stream);
+                    }
+                }
+            }
+        }
+    }
+
     /// Sends everything the connection has to send.
+    ///
+    /// Where the socket segments ([`UDPBatching::segmentation`]), packets are
+    /// gathered into runs to one address of equal length — the last may be
+    /// shorter — of up to [`UDPBatching::MAX_SEGMENTS`], and each run goes
+    /// out in one system call; elsewhere each packet goes on its own.
     ///
     /// A packet the socket fails to take is lost, and QUIC's loss recovery
     /// treats it as any other lost packet. `quiche`'s suggested send time is
     /// not waited for: pacing is off ([`QUICConfig::quiche`]).
     pub async fn flush(&mut self) {
+        let segments = if self.batching.segmentation() { UDPBatching::MAX_SEGMENTS } else { 1 };
+        let room = segments * QUICConfig::MAX_UDP_PAYLOAD;
+        if self.send.len() < room {
+            self.send.resize(room, 0);
+        }
+
+        // The run being gathered: its length so far, the length of each of
+        // its packets, and where it goes.
+        let mut filled = 0;
+        let mut segment = 0;
+        let mut to = None;
+
         loop {
-            let (len, info) = match self.conn.send(&mut self.send) {
+            if filled + QUICConfig::MAX_UDP_PAYLOAD > room {
+                self.send_run(filled, segment, to).await;
+                filled = 0;
+            }
+
+            let (len, info) = match self.conn.send(&mut self.send[filled..filled + QUICConfig::MAX_UDP_PAYLOAD]) {
                 Ok(sent) => sent,
-                Err(quiche::Error::Done) => return,
+                Err(quiche::Error::Done) => break,
                 // `quiche` closes the connection itself for most failures,
                 // but not for every one it passes up; one left open would
                 // send nothing until a timeout, which may be never.
@@ -780,20 +1069,46 @@ impl QUICDriver {
                     if self.conn.local_error().is_none() {
                         let _ = self.conn.close(false, Self::INTERNAL_ERROR, b"");
                     }
-                    return;
+                    break;
                 }
             };
 
-            let packet = &self.send[..len];
-            let _ = match self.connected {
-                true => self.socket.send(packet).await,
-                false => self.socket.send_to(packet, info.to).await,
-            };
+            // A packet joins the run when it goes the same way and is no
+            // longer than the run's packets; a shorter one ends the run.
+            // Anything else goes out after the run, as the start of the next.
+            let joins = filled > 0 && to == Some(info.to) && len <= segment;
+            if filled > 0 && !joins {
+                self.send_run(filled, segment, to).await;
+                self.send.copy_within(filled..filled + len, 0);
+                filled = 0;
+            }
+
+            if filled == 0 {
+                segment = len;
+                to = Some(info.to);
+            }
+            filled += len;
+
+            if len < segment || segments == 1 {
+                self.send_run(filled, segment, to).await;
+                filled = 0;
+            }
+        }
+
+        if filled > 0 {
+            self.send_run(filled, segment, to).await;
         }
     }
 
+    /// Sends the first `len` octets of the send buffer, packets of `segment`
+    /// octets each, to `to` — or to the peer of a connected socket.
+    async fn send_run(&self, len: usize, segment: usize, to: Option<SocketAddr>) {
+        let to = if self.connected { None } else { to };
+        let _ = self.batching.send(&self.socket, &self.send[..len], segment, to).await;
+    }
+
     /// What happens once the handshake completes: the ID the client first
-    /// sent to stops being routed.
+    /// sent to stops being routed. Harmless to call again.
     ///
     /// A dialler waiting on the handshake is told afterwards, once the
     /// application has accepted the connection, so that a dial whose
@@ -825,16 +1140,30 @@ impl QUICDriver {
         };
 
         for _ in 0..self.conn.scids_left() {
-            let Ok(id) = QUICRoutes::fresh_id() else {
+            let id = match &self.resets {
+                Some(resets) => resets.issue(),
+                None => QUICRoutes::fresh_id(),
+            };
+            let Ok(id) = id else {
                 break;
             };
 
-            let mut token = [0u8; 16];
-            if boring::rand::rand_bytes(&mut token).is_err() || !route.add(&id) {
+            let token = match &self.resets {
+                Some(resets) => resets.token(&id),
+                None => {
+                    let mut token = [0u8; StatelessResets::TOKEN_LEN];
+                    boring::rand::rand_bytes(&mut token).map(|()| u128::from_be_bytes(token)).map_err(Error::tls)
+                }
+            };
+            let Ok(token) = token else {
+                break;
+            };
+
+            if !route.add(&id) {
                 break;
             }
 
-            if self.conn.new_scid(&quiche::ConnectionId::from_ref(&id), u128::from_ne_bytes(token), false).is_err() {
+            if self.conn.new_scid(&quiche::ConnectionId::from_ref(&id), token, false).is_err() {
                 route.remove(&id);
                 break;
             }
@@ -843,7 +1172,7 @@ impl QUICDriver {
         // Retired last, so the connection is never left without a route
         // while its replacements are being added.
         while let Some(retired) = self.conn.retired_scid_next() {
-            route.remove(&retired);
+            route.retire(&retired);
         }
     }
 
@@ -915,7 +1244,9 @@ impl QUICDialer {
 
         let started = Instant::now();
         let (established, outcome) = oneshot::channel();
-        let driver = QUICDriver::client(conn, Arc::new(udp), started, config.handshake_deadline(started), established)?;
+        let batching = Arc::new(UDPBatching::enable(&udp));
+        let mut driver = QUICDriver::client(conn, Arc::new(udp), started, config.handshake_deadline(started), established)?;
+        driver.batching = batching;
 
         let task = AbortOnDrop::new(tokio::spawn(driver.run(application)));
         let outcome = outcome.await.unwrap_or_else(|_| Err(Error::TLS("the QUIC connection ended during the handshake".into())));

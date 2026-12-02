@@ -318,9 +318,19 @@ pub struct H3Session {
     /// violation is the one that counts.
     pub closing: Option<u64>,
 
-    /// Whether the connection is still in TLS early data, as the worker last
-    /// saw it; stamped on every stream that takes octets meanwhile.
+    /// Whether every stream that takes octets is to be stamped as early data.
+    ///
+    /// The worker never sets it: it learns which streams 0-RTT packets
+    /// filled ([`H3Session::early_streams`]). Kept for a caller driving a
+    /// session by hand.
     pub early_data: bool,
+    /// The streams that held octets when datagrams taken in during early
+    /// data had been processed ([`H3Session::arrived_early`]). Whatever they
+    /// carry is stamped as early data whenever it is read, so octets that
+    /// arrived in 0-RTT are marked even if they are read after the handshake.
+    /// Filled only while early data lasts, so bounded by the streams a
+    /// client may open in it.
+    pub early_streams: std::collections::HashSet<StreamID>,
 
     /// The field list an outgoing message is framed from, kept between
     /// messages so that framing one costs no list of its own.
@@ -340,6 +350,10 @@ pub struct H3Session {
     /// cell means [`Connection::security`] and [`Message::security`] cannot
     /// disagree.
     pub security: std::sync::Arc<std::sync::Mutex<Security>>,
+    /// Set once the peer's GOAWAY has stopped new requests, shared with the
+    /// paired [`H3Connection`] so that [`Connection::reusable`] answers no as
+    /// soon as it arrives rather than once the connection has drained.
+    pub going_away: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl H3Session {
@@ -391,10 +405,12 @@ impl H3Session {
             goaway_sent: None,
             closing: None,
             early_data: false,
+            early_streams: std::collections::HashSet::new(),
             fields: Vec::new(),
             block: Vec::new(),
             unblocked: Vec::new(),
             security: std::sync::Arc::new(std::sync::Mutex::new(Security::quic(None))),
+            going_away: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -786,6 +802,16 @@ impl H3Session {
         Ok(())
     }
 
+    /// Marks `streams` as holding octets that arrived in early data, so a
+    /// message on any of them reports [`Security::early_data`] however late
+    /// it is read.
+    ///
+    /// Only request streams are kept: a control or QPACK stream carries no
+    /// message to stamp.
+    pub fn arrived_early(&mut self, streams: impl Iterator<Item = u64>) {
+        self.early_streams.extend(streams.filter(|id| crate::versions::quic::QUICStreamID::is_bidi(*id)).map(StreamID));
+    }
+
     /// Records a GOAWAY from the peer.
     ///
     /// # Errors
@@ -812,6 +838,7 @@ impl H3Session {
         }
 
         self.goaway = Some(id);
+        self.going_away.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -855,7 +882,7 @@ impl H3Session {
             self.highest_peer_stream_id = self.highest_peer_stream_id.max(stream_id.0);
         }
 
-        let early = self.early_data;
+        let early = self.early_data || self.early_streams.contains(&stream_id);
         let state = self.streams.entry(stream_id).or_default();
         state.buffer.extend_from_slice(bytes);
         state.early |= early && !bytes.is_empty();
@@ -1432,6 +1459,8 @@ pub struct H3Connection {
     /// The same cell the paired [`H3Session`] holds, so what the handshake
     /// settled shows here as soon as the worker has read it.
     pub security: std::sync::Arc<std::sync::Mutex<Security>>,
+    /// The paired [`H3Session::going_away`].
+    pub going_away: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl H3Connection {
@@ -1461,6 +1490,7 @@ impl H3Connection {
             request_finalizer: crate::finalizer::RequestFinalizer::default(),
             response_finalizer: crate::finalizer::ResponseFinalizer::new(None),
             security: std::sync::Arc::clone(&session.security),
+            going_away: std::sync::Arc::clone(&session.going_away),
         };
 
         let worker = H3Worker::new(session, commands_receiver, events_sender, raw_receiver);
@@ -1673,7 +1703,7 @@ impl H3Connection {
                     self.taken.fetch_max(stream_id.0 + QUICStreamID::STEP, std::sync::atomic::Ordering::Relaxed);
                 }
 
-                self.decode(&mut message).await?;
+                self.decode(&mut message)?;
                 Ok(message)
             }
             Some(H3Event::Failed(error)) => Err(error),
@@ -1704,7 +1734,7 @@ impl H3Connection {
         self.send_message(message).await?;
 
         let mut response = response.await.map_err(|_| Error::Closed)??;
-        self.decode(&mut response).await?;
+        self.decode(&mut response)?;
         Ok(response)
     }
 
@@ -1713,12 +1743,10 @@ impl H3Connection {
     /// A server leaves request bodies as they arrived: decoding them would
     /// let any client make the server inflate a small body into a large one
     /// on every request, and whether to decode is the application's call.
-    /// Content codings are undone whole, so a coded body still arriving is
-    /// read in first.
-    async fn decode(&self, message: &mut Message) -> Result<(), Error> {
+    /// A coded body still arriving is decoded as it is read.
+    fn decode(&self, message: &mut Message) -> Result<(), Error> {
         if self.role.is_client() && message.is_compressed() {
-            message.collect_body(self.limits.max_message_body_size).await?;
-            message.decompress(self.limits.max_decompressed_body_size)?;
+            message.decompress_in_pieces(self.limits.max_decompressed_body_size, self.limits.stream_chunk_size)?;
         }
 
         Ok(())
@@ -1991,6 +2019,13 @@ impl Connection for H3Connection {
         self.id.clone()
     }
 
+    /// Whether a new request can be sent: not once the peer's GOAWAY has
+    /// arrived (RFC 9114 §5.2), nor once the worker has gone with the QUIC
+    /// connection.
+    fn reusable(&self) -> bool {
+        !self.going_away.load(std::sync::atomic::Ordering::Relaxed) && !self.commands.is_closed()
+    }
+
     fn security(&self) -> Security {
         *Lock::on(&self.security)
     }
@@ -2134,6 +2169,9 @@ pub struct H3Worker {
     /// Stream data is ack-eliciting, so the QUIC driver is about to send an
     /// acknowledgement whatever this end writes; held feedback rides on it.
     pub received_data: bool,
+    /// A request has gone to the handle since the driver last asked, so an
+    /// answer is on its way ([`QUICApplication::awaiting_answer`]).
+    pub answer_due: bool,
 }
 
 impl H3Worker {
@@ -2179,6 +2217,7 @@ impl H3Worker {
             flushing: Vec::new(),
             feedback_since: None,
             received_data: false,
+            answer_due: false,
         }
     }
 
@@ -3036,11 +3075,11 @@ impl QUICApplication for H3Worker {
     /// [`H3Session::security`] is stamped.
     fn on_conn_established(&mut self, qconn: &mut QUICConnection, _handshake: &QUICHandshake) -> QUICOutcome<()> {
         self.established = true;
-        self.session.early_data = qconn.is_in_early_data();
 
-        let mut security = QUICNegotiated::of(qconn).security();
-        security.early_data = self.session.early_data;
-        *Lock::on(&self.session.security) = security;
+        // Early data is reported per stream, from the 0-RTT packets that
+        // filled it ([`QUICApplication::early_data_arrived`]), never for the
+        // whole connection.
+        *Lock::on(&self.session.security) = QUICNegotiated::of(qconn).security();
 
         self.local_control = self.alloc_uni();
         self.local_encoder = self.alloc_uni();
@@ -3126,17 +3165,21 @@ impl QUICApplication for H3Worker {
         }
     }
 
-    /// Reads every readable stream and delivers whatever messages complete.
-    ///
-    /// Whether the connection is still in early data is read first, so that
-    /// every stream that takes octets now is marked as possibly replayed.
-    fn process_reads(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()> {
-        let early = qconn.is_in_early_data();
-        if early != self.session.early_data {
-            self.session.early_data = early;
-            Lock::on(&self.session.security).early_data = early;
-        }
+    /// Whether a request went to the handle since the last time the driver
+    /// asked: a server answers it on the handler's task, and the driver can
+    /// hold the acknowledgement of the request for the answer.
+    fn awaiting_answer(&mut self) -> bool {
+        std::mem::take(&mut self.answer_due)
+    }
 
+    /// Marks the streams 0-RTT packets made readable as possibly replayed,
+    /// whenever their octets are read ([`H3Session::arrived_early`]).
+    fn early_data_arrived(&mut self, streams: &[u64]) {
+        self.session.arrived_early(streams.iter().copied());
+    }
+
+    /// Reads every readable stream and delivers whatever messages complete.
+    fn process_reads(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()> {
         self.read_all(qconn)
     }
 
@@ -3288,6 +3331,7 @@ impl H3Worker {
                     }
                 }
                 None => {
+                    self.answer_due |= message.is_request();
                     let _ = self.events.send(H3Event::Message(message));
                 }
             }

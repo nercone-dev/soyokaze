@@ -284,7 +284,13 @@ pub struct Server {
     ///
     /// Made by [`Server::new`] from [`ServerConfig::ticket_rotation`]. Put
     /// the same keys on another `Server` to let the two resume each other's
-    /// sessions — only between servers that serve the same identity.
+    /// sessions — only between servers that serve the same identity, and,
+    /// with [`TLSConfig::early_data`] on, the same limits: 0-RTT is accepted
+    /// under the ticket alone, so the server taking it must allow at least
+    /// what the one that issued it advertised (RFC 9000 §7.4.1, RFC 9114
+    /// §7.2.4.2).
+    ///
+    /// [`TLSConfig::early_data`]: crate::tls::TLSConfig::early_data
     pub tickets: Arc<TicketKeys>,
 }
 
@@ -556,6 +562,7 @@ impl Server {
                     enable_dgram: false,
                     backlog: usize::try_from(self.config.limits.backlog).unwrap_or(usize::MAX),
                     address_validation: self.config.quic_retry,
+                    ack_hold: self.config.limits.message.quic_ack_hold,
                     ..quic::QUICConfig::default()
                 };
                 let tls = quic::QUICServerTLS {

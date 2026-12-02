@@ -15,6 +15,7 @@ nothing and stays an ordinary call.
 """
 
 import ctypes
+import math
 
 from types import TracebackType
 from typing import Callable, List, Mapping, Optional, Sequence, Type, TypeVar, Union
@@ -55,9 +56,16 @@ class ClientConfig:
     seconds (300 by default; zero waits forever); ``connection_attempt_delay`` is
     how long, in seconds, a dial waits on one address before also trying the
     next, as RFC 8305 describes (0.25 by default).
+
+    ``max_redirects`` is how many redirects :meth:`Client.send` follows (0 by
+    default: every response comes back as it came). Idle connections are kept
+    for reuse: up to ``pool_idle_per_origin`` per origin (8 by default; 0
+    turns reuse off), ``pool_idle_total`` in all (64; 0 turns it off too), each for
+    ``pool_idle_timeout`` seconds (30; 0 keeps it until the caps or the
+    server close it).
     """
 
-    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ClientLimits] = None, secure: bool = True, roots: Optional[Sequence[Union[str, bytes]]] = None, tls: Optional[TLSConfig] = None, ech: Optional[Mapping[str, Union[str, bytes]]] = None, cookies: bool = True, hsts: bool = True, max_informational_responses: Optional[int] = None, request_timeout: Optional[float] = None, connection_attempt_delay: Optional[float] = None) -> None:
+    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ClientLimits] = None, secure: bool = True, roots: Optional[Sequence[Union[str, bytes]]] = None, tls: Optional[TLSConfig] = None, ech: Optional[Mapping[str, Union[str, bytes]]] = None, cookies: bool = True, hsts: bool = True, max_informational_responses: Optional[int] = None, request_timeout: Optional[float] = None, connection_attempt_delay: Optional[float] = None, max_redirects: int = 0, pool_idle_per_origin: Optional[int] = None, pool_idle_total: Optional[int] = None, pool_idle_timeout: Optional[float] = None) -> None:
         self.versions: Optional[Sequence[Union[Version, int]]] = versions
         self.limits: Optional[ClientLimits] = limits
         self.secure: bool = secure
@@ -69,6 +77,10 @@ class ClientConfig:
         self.max_informational_responses: Optional[int] = max_informational_responses
         self.request_timeout: Optional[float] = request_timeout
         self.connection_attempt_delay: Optional[float] = connection_attempt_delay
+        self.max_redirects: int = max_redirects
+        self.pool_idle_per_origin: Optional[int] = pool_idle_per_origin
+        self.pool_idle_total: Optional[int] = pool_idle_total
+        self.pool_idle_timeout: Optional[float] = pool_idle_timeout
 
     def build(self) -> ffi.ClientConfig:
         """The ``soyokaze_client_config_t`` this stands for.
@@ -86,6 +98,30 @@ class ClientConfig:
             struct.request_timeout = self.request_timeout
         if self.connection_attempt_delay is not None:
             struct.connection_attempt_delay = self.connection_attempt_delay
+
+        if self.max_redirects < 0:
+            raise InvalidError("max_redirects cannot be negative")
+        struct.max_redirects = self.max_redirects
+
+        if self.pool_idle_per_origin is not None:
+            if self.pool_idle_per_origin < 0:
+                raise InvalidError("pool_idle_per_origin cannot be negative")
+            struct.disable_pool = self.pool_idle_per_origin == 0
+            struct.pool_idle_per_origin = self.pool_idle_per_origin
+        if self.pool_idle_total is not None:
+            if self.pool_idle_total < 0:
+                raise InvalidError("pool_idle_total cannot be negative")
+            # Zero keeps nothing, as it does in the crate; the ABI's own zero
+            # means the default, so it is said with `disable_pool`.
+            if self.pool_idle_total == 0:
+                struct.disable_pool = True
+            struct.pool_idle_total = self.pool_idle_total
+        if self.pool_idle_timeout is not None:
+            if self.pool_idle_timeout < 0:
+                raise InvalidError("pool_idle_timeout cannot be negative")
+            # The ABI reads zero as the default and infinity as "keep"; the
+            # crate's zero means "keep", which is what this mirrors.
+            struct.pool_idle_timeout = math.inf if self.pool_idle_timeout == 0 else self.pool_idle_timeout
 
         if self.versions is not None:
             versions = (ctypes.c_int32 * len(self.versions))(*[int(Version(version)) for version in self.versions])

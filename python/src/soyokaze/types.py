@@ -744,6 +744,8 @@ class Message:
         """Decodes a body that arrived coded, taking ``Content-Encoding`` off it.
 
         Raises :class:`LimitError` once the decoded body would pass ``max``.
+        A body still arriving is decoded as it is read instead, and the read
+        raises those errors; a client decodes responses this way on its own.
         """
         error = Error.out()
         status = library.soyokaze_message_decompress(self.handle, max, ctypes.byref(error))
@@ -1110,6 +1112,7 @@ class Limits:
     max_cookies: int
     max_cookies_per_domain: int
     max_hsts_entries: int
+    quic_ack_hold: float
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         defaults = library.soyokaze_limits_default()
@@ -1127,6 +1130,10 @@ class Limits:
         struct = ffi.Limits()
         for name in self.FIELDS:
             setattr(struct, name, getattr(self, name))
+        # Zero means "send at once" here, as in the crate; the ABI reads its
+        # own zero as the default, and a negative value as "at once".
+        if self.quic_ack_hold <= 0:
+            struct.quic_ack_hold = -1.0
         return struct
 
     @classmethod

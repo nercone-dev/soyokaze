@@ -174,7 +174,18 @@ All in `src/codecs/compression.rs` and `Message::{compress, decompress}`.
   header could make the decoder reserve 128 MiB before producing output.
 - `deflate` picks zlib or raw by the header (RFC 1950 §2.2) instead of retrying
   raw after a zlib failure, so a hostile body is decoded once, not twice.
-- `decode` reserves a bounded initial capacity rather than growing from zero.
+- `decode` reserves a bounded initial capacity rather than growing from zero,
+  and asks the decoder for room that doubles with what it has produced
+  (at most `Compression::DECODE_STEP` a call), never more than one octet
+  past the ceiling.
+- `br` refuses the large-window extension: RFC 7932 §9.1 caps the window at
+  2^24 − 16, and the extension let a small header ask for up to 1 GiB.
+- `gzip` checks the optional header CRC (`FHCRC`) as well as each member's
+  CRC-32 and ISIZE, and refuses a header with a reserved flag set
+  (RFC 1952 §2.3.1.2).
+- A body decoded as it arrives (`IncomingBody::decode`) is held to the same
+  ceiling as the octets pass through, so a bomb fails at the read that
+  crosses it, having held no more than one piece.
 - `decompress` leaves a `206` or a message with `Content-Range` alone: a range
   of a coded representation cannot be decoded on its own, and failing the
   whole receive on it broke range requests against pre-compressed resources.

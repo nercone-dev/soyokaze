@@ -3,6 +3,46 @@
 What changed incompatibly between releases, newest first, and what to change
 in code that used it. Changes that keep existing code working are not listed.
 
+## After 0.7.0: HTTP/3 0-RTT, stateless resets, held acknowledgements
+
+| If you | Then |
+|---|---|
+| Set `TLSConfig::early_data` on a server that also serves HTTP/3 | 0-RTT is now accepted over QUIC too; check `Message::security.early_data` there as over TCP ([TLS](tls.md#early-data-0-rtt)) |
+| Share `Server::tickets` between servers | With early data on, give them the same limits as well |
+| Built a `QUICConfig`, `Limits`, `H3Session` or `H3Connection` as a struct literal | Add `stateless_resets` and `ack_hold` (`QUICConfig`), `quic_ack_hold` (`Limits`), `going_away` (`H3Session`, `H3Connection`) and `early_streams` (`H3Session`), or start from the defaults or `H3Connection::pair` |
+| Use the C ABI | `soyokaze_limits_t` grew `quic_ack_hold` at its end, which moves every field after a `soyokaze_limits_t` in `soyokaze_client_limits_t` and `soyokaze_server_limits_t`; rebuild against the new header. Zero takes the default (1 ms), a negative value turns the hold off |
+| Kept Retry tokens across an upgrade | Tokens now begin with a format mark; ones issued before are answered with a Retry, as tokens never issued are |
+| Implemented `QUICApplication` | Nothing to do; `early_data_arrived` and `awaiting_answer` have defaults. A wrapper around another application should pass both on, as `ALPNCheckedApplication` does |
+| Relied on a QUIC server's connection IDs being wholly random | Their last four octets are now a MAC under the listener's reset key, so it can tell its own IDs |
+
+## After 0.7.0: the client reuses connections
+
+`Client::send` now keeps idle connections and reuses them for the next
+request to the same origin (see [Client](client.md#connection-reuse)), and
+can follow redirects when asked (`max_redirects`, off by default).
+
+| If you | Then |
+|---|---|
+| Relied on each `send` opening a fresh connection | Set `ClientConfig::pool.per_origin` to 0 (Python: `pool_idle_per_origin=0`; C: `disable_pool = true`) |
+| Built a `ClientConfig` or `Client` as a struct literal | Add `pool` and `max_redirects` (`ClientConfig`) or `pool` (`Client`), or start from `..ClientConfig::default()` |
+| Use the C ABI | `soyokaze_client_config_t` grew `max_redirects`, `disable_pool`, `pool_idle_per_origin`, `pool_idle_total` and `pool_idle_timeout` at its end; zero takes each default |
+| Count on `request_timeout` covering a compressed body | It now ends at the response head, as for any body; the body is held to the per-read timeouts |
+
+## After 0.7.0: coded responses stream
+
+A client now decodes a response's content coding as the body is read instead
+of reading the body in first. See [Client](client.md).
+
+| If you | Then |
+|---|---|
+| Expected a coded response's body to be `Body::Data` | Read it as any streamed body (`next_body_piece`, `read_in`, `Response::bytes`); short bodies are still `Body::Data` |
+| Relied on `send`/`receive` failing for a body that will not decode or decodes past `max_decompressed_body_size` | That failure now comes from reading the body when the body streams |
+| Read `Content-Length` of a decoded response | It is removed when the body is decoded as it streams, since the decoded length is not known |
+| Called `Compression::drain` or `Compression::ended` | Use `Compression::decode_into`, or `codecs::compression::Decoder` to decode in pieces |
+| Decoded `br` bodies using the large-window extension | They are refused: RFC 7932 does not define them |
+| Called `Message::decompress` on a message whose body is still arriving | It now decodes that body as it is read, where it used to leave it coded |
+| Read a C/Python response with `soyokaze_message_materialize` / `body()` only when it was small | A large coded response is now a streamed body like any other large one |
+
 ## After 0.7.0: safe TLS lists by default
 
 `TLSConfig` no longer falls back on BoringSSL's lists. With no change to your
@@ -21,6 +61,7 @@ and ECDSA signatures; and `prefer_server_ciphers` is on. See
 | Passed a `ciphers` list with TLS 1.3 names | They now restrict and order TLS 1.3, which they did not before |
 | Passed a `ciphers` list with only TLS 1.3 names | Set `minimum_version` to TLS 1.3 as well |
 | Built a `QUICConfig` from `QUICConfig::default()` | `idle_timeout` and `handshake_timeout` are now 30 s and 10 s instead of 0 (forever); set 0 to keep the old behaviour |
+| Called `TLSConfig::implemented_groups()` | Ask about one name with `TLSConfig::implements_group(name)` |
 
 C: `soyokaze_tls_config_default()` returns `prefer_server_ciphers = true`,
 and an absent list slice now means the safe default list.

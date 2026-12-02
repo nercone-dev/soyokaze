@@ -43,6 +43,9 @@ that used every worker but cost more CPU per request, so it is not the default.
 | TLS HTTP/2, 50 connections × 10 streams | 819k | 317k |
 | TLS, new connection per request (50) | 7.6k | 7.2k |
 | HTTP/3, 16 connections (this crate's client) | 72k | 105k |
+
+The HTTP/3 row was taken before the change below; on another machine, after
+it, soyokaze served 83k requests per second to nginx's 74k.
 | HTTP/2 client, 16 connections | 139k | 136k |
 | HTTP/1.1 client, 16 connections | 214k | 216k |
 
@@ -55,14 +58,16 @@ soyokaze grew by about 8 KiB per connection, nginx by less.
 
 ### HTTP/3
 
-HTTP/3 is the one case where nginx is ahead. Both servers run QUIC on one
-worker at full CPU, so this is CPU per request. Most of soyokaze's goes to
-sending and receiving datagrams: QUIC (quiche) acknowledges every packet at
-once, and its sender puts one stream per packet, so each request costs about
-two datagrams out where nginx sends one. Batching QPACK decoder feedback took
-soyokaze from 63k to 72k requests per second; the rest needs delayed
-acknowledgements in quiche, which this crate does not patch. The details are
-in [`.docs/performance/h3.md`](../.docs/performance/h3.md).
+Both servers run QUIC on one worker at full CPU, so HTTP/3 is CPU per
+request, and most of it goes to sending and receiving datagrams. QUIC
+(quiche) acknowledges every packet at once, so each request used to cost
+two datagrams out — an acknowledgement, then the response — where nginx
+sends one. A server now holds the acknowledgement of a request for up to
+`Limits::quic_ack_hold` (1 ms) so it leaves with the response, which took
+one-worker throughput from 63k to 83k requests per second on the machine it
+was measured on, ahead of nginx's 74k there. Batching QPACK decoder feedback
+had taken it from 63k to 72k on the machine above. The details are in
+[`.docs/performance/h3.md`](../.docs/performance/h3.md).
 
 An HTTP/3 connection is wound down with GOAWAY after
 `Limits::max_requests_per_connection` (10 000) requests, since QUIC keeps a

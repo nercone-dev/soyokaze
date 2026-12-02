@@ -2114,3 +2114,45 @@ async fn a_handle_learns_the_peer_settings_as_they_arrive() {
     let settings = connection.settings_remote().await.expect("the settings already arrived");
     assert!(settings.enable_connect_protocol);
 }
+
+/// RFC 9114 §5.2: once a client has a server's GOAWAY it sends no new
+/// requests on the connection, so a handle stops reporting the connection
+/// reusable the moment the GOAWAY arrives, not once its streams drain.
+#[test]
+fn a_servers_goaway_makes_the_connection_unfit_for_new_requests() {
+    use soyokaze::versions::connection::Connection;
+
+    let (connection, mut worker) = H3Connection::pair(client());
+    assert!(connection.reusable(), "a fresh connection carries requests");
+
+    worker.session.on_control_bytes(&Frame::GoAway { id: 8 }.encode()).expect("the GOAWAY was refused");
+    assert!(!connection.reusable(), "a connection the server is winding down must not be lent another request");
+
+    // A client's GOAWAY, at a server, speaks of pushes only and winds
+    // nothing down.
+    let (connection, mut worker) = H3Connection::pair(server());
+    worker.session.on_control_bytes(&Frame::GoAway { id: 64 }.encode()).expect("the GOAWAY was refused");
+    assert!(connection.reusable());
+}
+
+/// RFC 8470, RFC 9114 §10.9: a request whose octets arrived in 0-RTT can be
+/// replayed, so it reports early data even when it is read after the
+/// handshake has completed — the QUIC driver marks the streams that held
+/// octets when 0-RTT packets were taken in — and only those streams do.
+#[test]
+fn a_stream_that_held_0_rtt_octets_reports_early_data_whenever_it_is_read() {
+    let mut session = server();
+    let mut encoder = Encoder::new();
+    session.arrived_early([0u64, 2, 3].into_iter());
+    assert!(!session.early_data, "the handshake has completed by the time the stream is read");
+
+    for (stream, early) in [(0u64, true), (4, false)] {
+        let (block, _) = section(&mut encoder, stream, &request_fields());
+        session.on_stream_bytes(StreamID(stream), &Frame::Headers(block.into()).encode(), true).expect("the request was refused");
+
+        let message = session.take_ready().expect("no request arrived");
+        assert_eq!(message.security.early_data, early, "stream {stream}");
+    }
+
+    assert!(!session.early_streams.contains(&StreamID(2)) && !session.early_streams.contains(&StreamID(3)), "a unidirectional stream carries no message to stamp");
+}

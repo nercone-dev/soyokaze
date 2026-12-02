@@ -722,10 +722,14 @@ pub unsafe extern "C" fn soyokaze_message_compress(message: *mut Message, accept
     unsafe { ErrorHandle::conclude(error, result) }
 }
 
-/// Decodes a body that arrived coded, and takes `Content-Encoding` off it.
+/// Decodes a body that arrived coded, and takes `Content-Encoding` off it:
+/// [`Message::decompress`].
 ///
 /// `max` bounds what the decoded body may reach; passing it is
-/// [`Status::Limit`].
+/// [`Status::Limit`]. A body held in memory is decoded here. A body still
+/// arriving is decoded as it is read (`soyokaze_message_next_body_piece`,
+/// `soyokaze_message_materialize`), and that is where passing `max`, or a
+/// body that will not decode, is reported.
 ///
 /// # Safety
 ///
@@ -1186,6 +1190,11 @@ pub struct Limits {
     pub max_cookies_per_domain: u16,
     /// The number of hosts one HSTS store may remember.
     pub max_hsts_entries: u32,
+
+    /// In seconds, how long a QUIC connection may hold its acknowledgement
+    /// of a request for the response. Added after 0.7.0, so zero takes the
+    /// default (1 ms); a negative value sends at once.
+    pub quic_ack_hold: f64,
 }
 
 impl Limits {
@@ -1233,6 +1242,11 @@ impl Limits {
             max_cookies: self.max_cookies,
             max_cookies_per_domain: self.max_cookies_per_domain,
             max_hsts_entries: self.max_hsts_entries,
+            quic_ack_hold: match self.quic_ack_hold {
+                0.0 => crate::types::Limits::default().quic_ack_hold,
+                hold if hold < 0.0 => 0.0,
+                hold => hold,
+            },
         }
     }
 
@@ -1278,6 +1292,7 @@ impl Limits {
             max_cookies: limits.max_cookies,
             max_cookies_per_domain: limits.max_cookies_per_domain,
             max_hsts_entries: limits.max_hsts_entries,
+            quic_ack_hold: if limits.quic_ack_hold > 0.0 { limits.quic_ack_hold } else { -1.0 },
         }
     }
 

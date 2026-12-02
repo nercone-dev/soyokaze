@@ -18,7 +18,7 @@ The library cannot decide these for you:
 - **WebSocket origins.** Only pages from the host a handshake was sent to may
   open a WebSocket by default. If other sites' pages must connect, list them
   in `WebSocketLimits::origins` ([WebSocket](websocket.md#restricting-the-origin)).
-- **Early data.** If you turn on `TLSConfig::early_data` over TCP, answer
+- **Early data.** If you turn on `TLSConfig::early_data`, answer
   `425 Too Early` to requests with `Message::security.early_data` set that are
   not safe to replay.
 - **Admission limits.** A server holds at most 4096 connections, 256 from one
@@ -111,7 +111,7 @@ forbidden trailer field.
   ECDSA ([TLS](tls.md#tls-settings)). The server's suite order wins.
 - A client that offers ALPN protocols, none of which the server speaks, gets a
   `no_application_protocol` alert instead of HTTP/1.1.
-- 0-RTT over HTTP/3, whatever `TLSConfig::early_data` says ([TLS](tls.md#early-data-0-rtt)).
+- 0-RTT over HTTP/3 unless `TLSConfig::early_data` is on ([TLS](tls.md#early-data-0-rtt)).
 - A QUIC dial to a host with an ECH configuration, which would otherwise send
   the real server name in the clear.
 

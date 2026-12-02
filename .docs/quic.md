@@ -41,7 +41,9 @@ unasked). `cargo tree -e normal,build` lists about 70 crates, and none of
   64 KiB), looks up the destination connection ID in `QUICRoutes`, and
   forwards the datagram over that connection's channel. A
   short header is looked up without parsing (our IDs are always
-  `QUICRoutes::ID_LEN` = 16 octets, so the ID's place is known); a long
+  `QUICRoutes::ID_LEN` = 16 octets, so the ID's place is known), and one
+  that matches nothing is answered with a Stateless Reset
+  (`QUICListener::reset`; see "Stateless resets" below); a long
   header is parsed with `quiche::Header::from_slice`. What matches nothing is
   handled in `QUICListener::arrive`: anything but an Initial is dropped, an
   Initial in a datagram under 1200 octets is dropped before anything is sent
@@ -61,9 +63,12 @@ unasked). `cargo tree -e normal,build` lists about 70 crates, and none of
   (at most `QUICDriver::BATCH` = 64), fire `quiche`'s timer if due, enforce
   the handshake deadline, call `on_conn_established` once the handshake
   completes, then `process_reads` (if datagrams came) and `process_writes`,
-  issue fresh connection IDs, and send everything `quiche` will send. Then it
-  sleeps on the first of: the timer (or handshake deadline), a datagram, or
-  the application's `wait_for_data`.
+  issue fresh connection IDs, and send everything `quiche` will send — unless
+  the pass handed the application a request, when the send is held for up
+  to `QUICConfig::ack_hold` so the acknowledgement leaves with the response
+  (`performance/h3.md`). Then it sleeps on the first of: the timer (or
+  handshake deadline, or the end of a hold), a datagram, or the
+  application's `wait_for_data`.
 - **`QUICDialer::connect`** builds a client connection over a connected UDP
   socket, spawns its driver, and waits for the driver to report through a
   oneshot. The report comes after `on_conn_established` has returned, so a
@@ -123,9 +128,10 @@ soon as a packet is ready rather than at `quiche`'s suggested time.
   which the Initial carrying the token must be sent to, so replaying it
   reaches the connection it already started instead of making another — and
   expire after `QUICConfig::handshake_timeout`, capped at
-  `AddressTokens::LIFETIME` (10 s, also when the timeout is zero). The cost:
-  a client whose NAT changes its port between the Retry and its next Initial
-  is dropped and has to dial again (see `open-issues.md`).
+  `AddressTokens::LIFETIME` (10 s, also when the timeout is zero). A client
+  whose NAT changes its port between the Retry and its next Initial is
+  refused with `INVALID_TOKEN` (see "Invalid tokens" below) and dials again
+  at once.
 - **Version Negotiation for every packet type**, as above. `tokio-quiche`
   answered only what parsed as a v1 Initial.
 - **A failed dial is reported at once.** The dialler is told as soon as the
@@ -136,11 +142,11 @@ soon as a packet is ready rather than at `quiche`'s suggested time.
   `send_on_path`'s are passed up as they are) closes the connection with
   `INTERNAL_ERROR`, as `tokio-quiche` did, instead of leaving it sending
   nothing until a timeout that may never come.
-- **GSO and GRO are not used.** On Linux `tokio_quiche::listen` turned on
+- **GSO and GRO.** On Linux `tokio_quiche::listen` turned on
   `UDP_SEGMENT`, GRO and path MTU probing on the socket, and sent with GSO.
-  The driver sends one `send_to` per packet and receives one datagram per
-  `recv_from`, so on Linux a busy connection now costs more system calls.
-  macOS had none of these before either. See `open-issues.md`.
+  The driver at first sent one `send_to` per packet and received one
+  datagram per `recv_from`; both are back (see "Sending and receiving in
+  batches" below). macOS had none of these before either.
 - **A dial that loses a Happy Eyeballs race stops.** `QUICDialer::connect`
   holds its driver task in `AbortOnDrop` until the handshake completes, so a
   dropped attempt stops at once. Under `tokio-quiche` it ran on until its own
@@ -198,6 +204,144 @@ connection that Retry was for. The original DCID rides along because the
 server keeps no state between the Retry and the next Initial and has to put
 it in its transport parameters (§7.3).
 
+## Sending and receiving in batches
+
+`versions::quic::udp::UDPBatching` holds what one socket can do beyond one
+datagram per system call. `UDPBatching::enable` turns on, on Linux:
+
+- **GSO** (`UDP_SEGMENT`, kernel 4.18 on): `QUICDriver::flush` gathers
+  packets into runs to one address, of equal length but the last, up to
+  `UDPBatching::MAX_SEGMENTS` (10, about 13 KiB of send buffer per
+  connection), and sends each run with one `sendmsg` carrying the segment
+  size. A packet that cannot join — another address, longer than the run's
+  — goes out after the run as the start of the next. If the kernel or the
+  device refuses a segmented send (`EIO`, `EINVAL`, `EOPNOTSUPP`), the socket
+  stops segmenting for good and the run goes out a datagram at a time, so a
+  device without checksum offload costs one failed call, not a stall. Any
+  other failed run — a connected socket reporting an ICMP error for an
+  earlier datagram, which the kernel reports once — is sent again a datagram
+  at a time, so it costs one datagram, not the run.
+- **GRO** (`UDP_GRO`): the listener and a client's connected socket receive
+  with `recvmsg`, read the segment size from the control message, and hand
+  each datagram on alone — `QUICListener::route` still sees one datagram at
+  a time, so `MAX_DATAGRAM` and every check after it apply per datagram. A
+  receive the kernel truncated (`MSG_TRUNC`, `MSG_CTRUNC`) is dropped whole,
+  since it cannot be split right.
+- **No fragmentation** (`IP_MTU_DISCOVER`/`IPV6_MTU_DISCOVER` set to
+  `PMTUDISC_PROBE`): RFC 9000 §14 forbids fragmenting QUIC packets, and
+  Linux otherwise fragments datagrams above the path MTU it has cached.
+  `PROBE` sets DF without honouring that cache, as `tokio-quiche` and quinn
+  do; the packets are at most `MAX_UDP_PAYLOAD` (1350) anyway.
+
+Everywhere else `UDPBatching::none()` behaves exactly as the driver did
+before. The `libc` calls are in one private module, with each `unsafe`
+block's reasoning beside it; the source address of a received datagram is
+read through `socket2::SockAddr::try_init`. Tested on Linux in Docker: a run
+of six sent in one call arrives as six datagrams, with and without GRO on
+the receiver and over a connected socket, and the QUIC tests run over it.
+
+Rejected:
+
+- **`sendmmsg`/`recvmmsg`.** One call for several *different* datagrams;
+  GSO and GRO cover the common case — many full packets to one peer — with
+  less code, and are what `tokio-quiche` used.
+- **More than 10 segments.** Linux takes 64, but the send buffer is per
+  connection; at 10 it is about 13 KiB, against 1350 octets without GSO.
+
+## Invalid tokens
+
+RFC 9000 §8.1.2: a server that receives an otherwise valid Initial with an
+invalid Retry token SHOULD close at once with `INVALID_TOKEN`, since the
+client will not accept a second Retry and would otherwise wait out its
+handshake deadline. Before, the datagram was dropped, as `tokio-quiche`
+did, because `quiche` can only send a close from a connection — and making
+one runs the first step of the TLS handshake, the work a Retry is there to
+save.
+
+The close is built without `quiche`: `versions::quic::initial` derives the
+Initial keys (RFC 9001 §5.2, HKDF over `boring`'s HMAC-SHA256), protects
+and opens Initial packets (§5.3, §5.4), and `InitialKeys::close` writes an
+Initial carrying CONNECTION_CLOSE `0x1c` with the error code, packet number
+0, to the client's own connection ID. Every key and both sample packets of
+RFC 9001 Appendix A are tests, and a `quiche` client is shown to read the
+close as `INVALID_TOKEN`.
+
+- **Only for an Initial that authenticates.** `QUICListener::refuse` opens
+  the client's Initial with the client keys first, which is what "otherwise
+  valid" can be checked as without a handshake; anything else is dropped.
+- **Only for one of this crate's Retry tokens.** Tokens now begin with
+  `AddressTokens::FORMAT` (`R1`). A token that has it and does not validate
+  — wrong address or port, expired, sent to another ID, or sealed by
+  another listener's key — is an invalid Retry token. A token without it
+  was never issued here (a NEW_TOKEN token from another server once at this
+  address, say), and §8.1.3 has it treated as no token: the client gets a
+  Retry. RFC 9000 §8.1.1 asks a server to tell its kinds of token apart; this
+  crate issues no NEW_TOKEN tokens, so the format marks the one kind.
+- **No amplification, no state.** The close is about 50 octets answering a
+  datagram of at least 1200, and nothing is kept (§8.1.2: there is no
+  closing period). Sent with `try_send_to`, like a Retry.
+
+Rejected: answering the invalid token with a fresh Retry. A client "MUST
+discard" a second Retry (§17.2.5.2), so it would wait out its deadline just
+the same.
+
+## Stateless resets
+
+RFC 9000 §10.3. Without them a peer whose connection this end has forgotten
+— closed by the server's idle timeout while the client still uses it, say —
+learns nothing until its own idle timeout (30 s by default). `tokio-quiche`
+sent none, and neither did this crate at first.
+
+- **Tokens are derived, not stored.** `StatelessResets::token` is the first
+  16 octets of HMAC-SHA256 over a label and the connection ID, the
+  construction §10.3.2 suggests. The token for the first ID is set with
+  `quiche::Config::set_stateless_reset_token` just before `quiche::accept`
+  (it goes out in the transport parameters); the token for every later ID
+  is passed to `new_scid` (`QUICDriver::refresh_ids`). Before, later IDs got
+  random tokens nobody could reproduce.
+- **One key per listener, and only its own IDs are answered.** The first
+  version gave every worker of a `Server` one key, so that a worker could
+  reset what another had issued. Review found that this breaks a MUST of RFC
+  9000 §21.11: endpoints sharing a key must be arranged so that packets for
+  an ID always reach the one holding its connection, and `SO_REUSEPORT`
+  spreads packets by address and port. Anyone who saw a connection's ID — it
+  travels in the clear — could send a packet for it from another port, have
+  it reach another worker, and get back a valid reset for a connection
+  alive elsewhere; so could a client's own NAT rebinding. Now each listener
+  has a key of its own (`QUICConfig::stateless_resets` is `None` by default
+  and `Server` passes none), issues IDs that end in a 4-octet MAC of their
+  random part under that key (`StatelessResets::issue`), and answers only an
+  ID whose MAC it recognises (`StatelessResets::issued`). The MAC is over the
+  random part, so IDs share no octets that would link them (§9.5).
+  `StatelessResets::with_key` lets a caller share a key where routing does
+  guarantee §21.11 — a load balancer that routes by connection ID — and the
+  documentation says so.
+- **Retired IDs are left alone for a while.** A packet the peer sent to an
+  ID before it learnt the ID was retired arrives late; `QUICRoutes::retire`
+  remembers retired IDs for `QUICRoutes::RETIRED_FOR` (30 s, at most
+  `MAX_RETIRED`) and the listener drops packets for them. A reset for one
+  would close a live connection at a peer that checks a retired ID's token
+  — `quiche` checks the token of the first ID whatever it has moved to
+  (`Connection::is_stateless_reset`, a `TODO`). An ID removed because its
+  connection ended is not remembered: that is what resets are for.
+- **Shape and size.** `01` and random bits, random octets, then the token,
+  so it looks like any short-header packet. At most 43 octets, and always
+  smaller than the packet that provoked it (§10.3.3): that rules out
+  amplification and two endpoints resetting each other forever, and a
+  packet of 21 octets or less goes unanswered. Sent with `try_send_to`, as
+  Retry and Version Negotiation are.
+- **Only short headers.** A long-header packet for an unknown ID may be an
+  Initial; those go to `QUICListener::arrive` as before.
+
+What this does not cover: a restart (the new listener has a new key, so its
+resets carry tokens the peer ignores) and a packet that reaches another
+worker. Both need a key shared under routing that §21.11 allows, which
+`SO_REUSEPORT` is not.
+
+Rejected: a rate limit on resets. Each is smaller than its trigger, so a
+spoofed source gains nothing it could not do by sending directly, and only
+IDs the listener issued are answered.
+
 ## Rejected alternatives
 
 - **One task per listener running every connection** (the `quiche` examples'
@@ -221,24 +365,12 @@ it in its transport parameters (§7.3).
   alone, and migration is disabled. RFC 9000 §5.1.1 says an endpoint SHOULD
   keep its peer supplied, and `tokio-quiche` did, so the driver tops the peer
   up to `scids_left()` first and only then unroutes what it retired.
-- **Stateless resets.** `tokio-quiche` sent none either (its reset token
-  setting defaulted to none); a datagram for an unknown short-header ID is
-  dropped. Sending them needs a key shared by every worker so a reset can be
-  derived for an ID another worker issued, which is left for later.
 - **A refused connection dropped unstarted.** It is cheap — dropping a
   `QUICIncoming` unroutes it — but the client hears nothing until its own
   handshake deadline. `Negotiation::refuse` still starts and closes it so the
   client hears at once.
-- **GSO, GRO, `SO_TXTIME` pacing, `recvmmsg` in this change.** All
-  Linux-only, and each needs `cmsg` handling through `libc`. GSO and GRO were
-  on under `tokio-quiche` (see above); bringing them back is left for a
-  change of its own so this one stays a like-for-like replacement of the
-  dependency, and is recorded in `open-issues.md`.
-- **Answering an invalid token.** RFC 9000 §8.1.2 says a server SHOULD close
-  with `INVALID_TOKEN` when a Retry token does not validate. `quiche` can
-  only send that close in an Initial after it has processed the client's
-  Initial, which runs the TLS handshake's first step — the work a Retry is
-  there to save. The datagram is dropped instead, as `tokio-quiche` did.
+- **`SO_TXTIME` pacing and `recvmmsg`.** Pacing is off (see above), and
+  with GRO a receive already brings in a run of datagrams per call.
 - **Retry token key shared by every worker.** With `SO_REUSEPORT` the kernel
   hashes the 4-tuple, and a token is now bound to the port as well, so a
   client's second Initial that validates reaches the worker that sent the

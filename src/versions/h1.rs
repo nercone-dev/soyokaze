@@ -1866,10 +1866,18 @@ where
     /// the body has the rest read and dropped, so that the connection can
     /// carry the next message.
     ///
-    /// Returns whether the connection can go on: `false` when the body could
-    /// not be read to its end, which leaves no telling where the next message
+    /// Returns whether the connection can go on: `false` when the body was
+    /// not read to its end, which leaves no telling where the next message
     /// begins.
-    pub async fn feed(&mut self, feed: BodyFeed, signal: Arc<BodySignal>, length: BodyLength, budget: u64, limits: H1Limits) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// Returns the error the body could not be read past, as
+    /// [`H1Input::piece`] and [`H1Input::trailers`] give it. The feed is left
+    /// open, so the caller can act on the error — a server records the status
+    /// it owes the request — before failing the feed with it; the connection
+    /// cannot go on either way.
+    pub async fn feed(&mut self, feed: &BodyFeed, signal: Arc<BodySignal>, length: BodyLength, budget: u64, limits: H1Limits) -> Result<bool, Error> {
         let mut framing = Framing::of(length);
         let mut budget = budget;
         let mut received = 0;
@@ -1895,31 +1903,22 @@ where
                     if !feed.push(piece) {
                         discarded += length;
                         if discarded > limits.inline_body_size {
-                            return false;
+                            return Ok(false);
                         }
                     }
                 }
                 Ok(None) => break,
-                Err(error) => {
-                    feed.fail(error);
-                    return false;
-                }
+                Err(error) => return Err(error),
             }
         }
 
         let trailers = match length {
-            BodyLength::Chunked => match self.trailers(&mut budget, &limits).await {
-                Ok(trailers) => trailers,
-                Err(error) => {
-                    feed.fail(error);
-                    return false;
-                }
-            },
+            BodyLength::Chunked => self.trailers(&mut budget, &limits).await?,
             _ => None,
         };
 
         feed.finish(trailers);
-        length != BodyLength::Close
+        Ok(length != BodyLength::Close)
     }
 }
 
@@ -2012,7 +2011,13 @@ pub struct H1Connection<T> {
     limits: H1Limits,
     scratch: BytesMut,
     pending: VecDeque<Exchange>,
+    /// A request whose body is being read as it arrives: how many requests
+    /// are answered before it, and the status it is owed if its body fails.
+    streamed: Option<(usize, Arc<std::sync::OnceLock<u16>>)>,
     closing: bool,
+    /// A body was not read to its end, so nothing more can be read: what
+    /// follows in the transport may be the rest of that body.
+    broken: bool,
     request_finalizer: crate::finalizer::RequestFinalizer,
     response_finalizer: crate::finalizer::ResponseFinalizer,
     security: Security,
@@ -2051,7 +2056,9 @@ where
             limits,
             scratch: BytesMut::new(),
             pending: VecDeque::new(),
+            streamed: None,
             closing: false,
+            broken: false,
             request_finalizer: crate::finalizer::RequestFinalizer::default(),
             response_finalizer: crate::finalizer::ResponseFinalizer::new(None),
             security: Security::default(),
@@ -2150,7 +2157,9 @@ where
     ///
     /// Waits for that body to end. A body that could not be read to its end
     /// leaves no telling where the next message begins, so the connection is
-    /// then marked for closing.
+    /// then marked for closing, and nothing more is read from it, at either
+    /// end: a client that read on would take the rest of a body for the next
+    /// response, which a server could fill with a response of its choosing.
     ///
     /// # Errors
     ///
@@ -2162,14 +2171,55 @@ where
 
             if !usable {
                 self.closing = true;
+                self.broken = true;
             }
         }
 
-        if self.closing && self.role.is_server() && self.pending.is_empty() {
+        if self.broken || (self.closing && self.role.is_server() && self.pending.is_empty()) {
             return Err(Error::Closed);
         }
 
         self.input.as_mut().ok_or(Error::Closed)
+    }
+
+    /// Whether a connection that has sat unused since its last exchange is
+    /// still fit to carry a request: nothing awaits an answer, nothing has
+    /// arrived since, and the peer has not closed it.
+    ///
+    /// A server may close an idle connection at any time, or write something
+    /// first — a `408` before closing, say. A request sent then would fail,
+    /// or be answered with what the server wrote for nobody. This polls the
+    /// transport once without waiting: anything at all — octets, the end of
+    /// the stream, an error — means the connection is not quiet, and it is
+    /// marked for closing. It narrows the window to the moment between the
+    /// check and the request reaching the server, and cannot close it.
+    pub fn quiet(&mut self) -> bool {
+        use std::task::{Context, Poll, Waker};
+
+        if !Connection::reusable(self) || !self.pending.is_empty() {
+            return false;
+        }
+
+        let Some(input) = self.input.as_mut() else {
+            return false;
+        };
+
+        if !input.buffer.is_empty() {
+            self.closing = true;
+            return false;
+        }
+
+        let mut probe = [0u8; 1];
+        let mut window = tokio::io::ReadBuf::new(&mut probe);
+        let mut context = Context::from_waker(Waker::noop());
+
+        match std::pin::Pin::new(&mut input.reader).poll_read(&mut context, &mut window) {
+            Poll::Pending => true,
+            Poll::Ready(_) => {
+                self.closing = true;
+                false
+            }
+        }
     }
 
     /// Writes octets without flushing.
@@ -2294,7 +2344,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Limit`] when more than [`H1Connection::pipeline_depth`]
+    /// Returns [`Error::Closed`] for a request on a client connection that is
+    /// closing, [`Error::Limit`] when more than [`H1Connection::pipeline_depth`]
     /// requests are already awaiting a response or when an HTTP/1.0 request's
     /// stream of unknown length, which has to be measured before it is sent,
     /// runs past [`H1Limits::max_message_body_size`], [`Error::IO`] when a
@@ -2307,12 +2358,19 @@ where
     /// trailer RFC 9110 §6.5.1 forbids. Otherwise as [`StartLine::write`],
     /// [`Field::write`] and [`H1Connection::write_flushed`].
     pub async fn send_message(&mut self, message: Message) -> Result<(), Error> {
+        // RFC 9112 §9.6: a client that sent or received `close` sends no
+        // further request on the connection, and one whose last body was cut
+        // off cannot have its answer told apart from what is left of it.
+        if message.method.is_some() && self.role.is_client() && self.closing {
+            return Err(Error::Closed);
+        }
+
         if message.method.is_some() && self.pending.len() >= self.pipeline_depth() {
             let reason = format!("more than {} requests are awaiting a response", self.pipeline_depth());
             return Err(Error::Limit(reason));
         }
 
-        let mut message = message;
+        let mut message = self.owed(message);
         self.request_finalizer.finalize(self.role, &mut message);
         self.response_finalizer.finalize(self.role, self.security.secure, &mut message);
 
@@ -2561,11 +2619,47 @@ where
 
         match method {
             Some(method) => self.pending.push_back(Exchange::new(method, None, version)),
-            None if self.role.is_server() && !informational => drop(self.pending.pop_front()),
+            None if self.role.is_server() && !informational => {
+                self.pending.pop_front();
+                self.streamed = match self.streamed.take() {
+                    Some((0, _)) | None => None,
+                    Some((ahead, owed)) => Some((ahead - 1, owed)),
+                };
+            }
             None => {}
         }
 
         Ok(())
+    }
+
+    /// The response a server sends in place of `message`, which is the
+    /// handler's answer.
+    ///
+    /// A request whose body failed as it streamed — past
+    /// [`H1Limits::max_message_body_size`] or framed wrongly — is owed the
+    /// status the server would have refused it with had the body been read
+    /// in first: 413 or 400. A final response to that request is replaced
+    /// with the bare status unless the handler already answered with an
+    /// error status of its own (400 to 599), which is kept. Either way it
+    /// says `Connection: close`, since the connection closes after it.
+    /// Anything else, and a response the handler sent before the body
+    /// failed, goes out as it is.
+    pub fn owed(&mut self, message: Message) -> Message {
+        let answers = self.role.is_server() && message.is_response() && !message.is_informational();
+        let failed = match &self.streamed {
+            Some((0, owed)) if answers => owed.get().copied(),
+            _ => None,
+        };
+
+        let Some(status) = failed else {
+            return message;
+        };
+
+        self.closing = true;
+        match message.status_code.is_some_and(|code| (400..600).contains(&code)) {
+            true => message,
+            false => Message::response(status, self.version),
+        }
     }
 
     /// Writes a streamed body after a head already in `out`, a piece at a
@@ -2833,8 +2927,26 @@ where
                 let signal = self.signal.clone();
                 let lent = self.lent.clone();
 
+                // The status is recorded before the reader is told, so a
+                // handler that answers once its read fails is answered with
+                // it; see `H1Connection::owed`.
+                let owed = Arc::new(std::sync::OnceLock::new());
+                if self.role.is_server() {
+                    self.streamed = Some((self.pending.len(), owed.clone()));
+                }
+
                 tokio::spawn(async move {
-                    let usable = input.feed(feed, signal, length, budget, limits).await;
+                    let usable = match input.feed(&feed, signal, length, budget, limits).await {
+                        Ok(usable) => usable,
+                        Err(error) => {
+                            if let Some(status) = Self::refusal(&error, 413) {
+                                let _ = owed.set(status);
+                            }
+                            feed.fail(error);
+                            false
+                        }
+                    };
+                    drop(feed);
                     input.buffer.reclaim(limits.idle_capacity as usize);
                     lent.give_back(input, usable);
                 });
@@ -2848,12 +2960,11 @@ where
                 self.pending.push_back(exchange);
             }
 
-            // Content codings are undone whole, so a coded body still
-            // arriving is read in first, held to the ceiling on what it may
-            // arrive as.
+            // A coded body still arriving is decoded as it is read, held to
+            // the ceiling on what it may decode to; the connection holds it
+            // to the ceiling on what it may arrive as.
             if self.role.is_client() && message.is_compressed() {
-                message.collect_body(limits.max_message_body_size).await?;
-                message.decompress(limits.max_decompressed_body_size)?;
+                message.decompress_in_pieces(limits.max_decompressed_body_size, limits.stream_chunk_size)?;
             }
 
             Ok::<Message, Error>(message)
@@ -2899,7 +3010,7 @@ where
     }
 
     fn reusable(&self) -> bool {
-        !self.closing
+        !self.closing && !self.broken
     }
 
     fn security(&self) -> Security {

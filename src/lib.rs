@@ -111,13 +111,15 @@ pub mod tls;
 pub mod api {
     //! The entry points a user of the crate reaches for first.
     //!
-    //! [`client`] dials an origin, [`server`] binds ports and accepts
-    //! connections, and [`common`] holds what the two configure in common.
+    //! [`client`] dials an origin, keeping idle connections in a [`pool`],
+    //! [`server`] binds ports and accepts connections, and [`common`] holds
+    //! what the two configure in common.
     //! [`gate`] is the server's admission control, and [`cluster`] runs it
     //! across worker threads.
 
     pub mod common;
     pub mod client;
+    pub mod pool;
     pub mod server;
     pub mod gate;
     pub mod cluster;

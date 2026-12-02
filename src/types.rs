@@ -348,6 +348,125 @@ impl URL {
         let port = port.unwrap_or(Self::default_port(&scheme));
         Ok(Self { scheme, host, port, target })
     }
+
+    /// The origin this URL belongs to (RFC 6454 §4): scheme, host and port,
+    /// written as `scheme://authority` with the port always given.
+    ///
+    /// Two URLs share an origin exactly when this is equal for both, which
+    /// is what a connection may be reused across and what credentials may be
+    /// sent on to.
+    pub fn origin(&self) -> String {
+        match self.host.contains(':') {
+            true => format!("{}://[{}]:{}", self.scheme, self.host, self.port),
+            false => format!("{}://{}:{}", self.scheme, self.host, self.port),
+        }
+    }
+
+    /// Resolves a URI reference against this URL, as RFC 3986 §5.2 does —
+    /// what a `Location` field is read with (RFC 9110 §10.2.2).
+    ///
+    /// An absolute reference (`https://other.example/a`) stands on its own,
+    /// one beginning `//` takes this URL's scheme, one beginning `/` this
+    /// URL's authority, and any other is merged with this URL's path. Dot
+    /// segments are removed (§5.2.4) and the fragment is dropped, as
+    /// [`URL::parse`] drops it.
+    ///
+    /// # Errors
+    ///
+    /// As [`URL::parse`], for the reference and for what it resolves to: a
+    /// reference with a scheme this crate cannot dial, whitespace or a control
+    /// octet, or a malformed authority is refused rather than guessed at.
+    pub fn resolve(&self, reference: &str) -> Result<Self, Error> {
+        if reference.bytes().any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\') {
+            return Err(Error::Invalid(format!("reference {reference:?} carries whitespace, a control octet or a backslash")));
+        }
+
+        let reference = reference.split_once('#').map_or(reference, |(before, _)| before);
+
+        // RFC 3986 §3.1: a scheme is a letter followed by letters, digits,
+        // `+`, `-` and `.`, up to the first colon — which must come before
+        // any `/`, `?` or `#` for the colon to end a scheme at all.
+        let scheme = reference.find(':').filter(|at| {
+            let name = &reference[..*at];
+            name.bytes().next().is_some_and(|first| first.is_ascii_alphabetic()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+        });
+
+        let mut resolved = match (scheme, reference.strip_prefix("//")) {
+            (Some(_), _) => Self::parse(reference)?,
+            (None, Some(_)) => Self::parse(&format!("{}:{reference}", self.scheme))?,
+            (None, None) => {
+                let (base_path, base_query) = self.target.split_once('?').map_or((self.target.as_str(), None), |(path, query)| (path, Some(query)));
+                let (path, query) = reference.split_once('?').map_or((reference, None), |(path, query)| (path, Some(query)));
+
+                let (path, query) = match path {
+                    "" => (base_path.to_owned(), query.or(base_query)),
+                    absolute if absolute.starts_with('/') => (absolute.to_owned(), query),
+                    relative => {
+                        let directory = base_path.rfind('/').map_or("/", |at| &base_path[..=at]);
+                        (format!("{directory}{relative}"), query)
+                    }
+                };
+
+                let target = match query {
+                    Some(query) => format!("{path}?{query}"),
+                    None => path,
+                };
+
+                if !Self::is_target(&target) {
+                    return Err(Error::Invalid(format!("request target {target:?} is malformed")));
+                }
+
+                Self { target, ..self.clone() }
+            }
+        };
+
+        let (path, query) = resolved.target.split_once('?').map_or((resolved.target.as_str(), None), |(path, query)| (path, Some(query)));
+        let path = Self::remove_dot_segments(path);
+        resolved.target = match query {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        };
+
+        Ok(resolved)
+    }
+
+    /// RFC 3986 §5.2.4: removes the `.` and `..` segments from a path that
+    /// begins with `/`, so `/a/b/../c/./d` becomes `/a/c/d`. A `..` never
+    /// climbs above the root.
+    pub fn remove_dot_segments(path: &str) -> String {
+        let mut output: Vec<&str> = Vec::new();
+        let segments: Vec<&str> = path.split('/').skip(1).collect();
+
+        for (index, segment) in segments.iter().enumerate() {
+            let last = index + 1 == segments.len();
+
+            match *segment {
+                "." | ".." => {
+                    if *segment == ".." {
+                        output.pop();
+                    }
+                    // A dot segment that ends the path leaves the directory
+                    // it names, so the path still ends with a `/`.
+                    if last {
+                        output.push("");
+                    }
+                }
+                segment => output.push(segment),
+            }
+        }
+
+        let mut resolved = String::with_capacity(path.len());
+        for segment in &output {
+            resolved.push('/');
+            resolved.push_str(segment);
+        }
+
+        if resolved.is_empty() {
+            resolved.push('/');
+        }
+
+        resolved
+    }
 }
 
 /// An HTTP version.
@@ -702,6 +821,20 @@ pub enum Body {
 }
 
 impl Body {
+    /// A copy of the body, when it can be sent again.
+    ///
+    /// `None` for a [`Body::Stream`], which can be read only once. A
+    /// [`Body::File`] is copied as its path, so the copy sends the file as it
+    /// is when that copy is sent.
+    pub fn try_clone(&self) -> Option<Self> {
+        match self {
+            Self::Data(data) => Some(Self::Data(data.clone())),
+            Self::Text(text) => Some(Self::Text(text.clone())),
+            Self::File(path) => Some(Self::File(path.clone())),
+            Self::Stream(_) => None,
+        }
+    }
+
     /// The length in octets, when it is known without reading anything.
     ///
     /// `None` for a [`Body::File`], whose length is found only when it is
@@ -886,6 +1019,25 @@ impl BodyStream {
         if let Source::Incoming(body) = source {
             body.keep(keep_alive);
         }
+    }
+
+    /// Decodes a body arriving from a peer from `coding` as it is read; see
+    /// [`IncomingBody::decode`](crate::body::IncomingBody::decode). Says
+    /// whether it will: a stream that reads from anywhere else is left as it
+    /// is.
+    ///
+    /// # Errors
+    ///
+    /// As [`IncomingBody::decode`](crate::body::IncomingBody::decode).
+    pub fn decode(&mut self, coding: Compression, max: u64, piece: usize) -> Result<bool, Error> {
+        let source = self.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Source::Incoming(body) = source else {
+            return Ok(false);
+        };
+
+        body.decode(coding, max, piece)?;
+        self.length = None;
+        Ok(true)
     }
 
     /// The body arriving from a peer, when that is where this stream reads
@@ -1803,6 +1955,30 @@ impl Message {
         self.method.is_some()
     }
 
+    /// A copy of the message, when its body can be sent again; see
+    /// [`Body::try_clone`]. Everything else is copied as it is.
+    pub fn try_clone(&self) -> Option<Self> {
+        let body = match &self.body {
+            Some(body) => Some(body.try_clone()?),
+            None => None,
+        };
+
+        Some(Self {
+            version: self.version,
+            body,
+            compression: self.compression,
+            headers: self.headers.clone(),
+            trailers: self.trailers.clone(),
+            stream_id: self.stream_id,
+            connection_id: self.connection_id.clone(),
+            client: self.client,
+            security: self.security,
+            method: self.method,
+            target: self.target.clone(),
+            status_code: self.status_code,
+        })
+    }
+
     /// Whether this message is a response.
     pub fn is_response(&self) -> bool {
         self.status_code.is_some()
@@ -2109,11 +2285,34 @@ impl Message {
     /// body are each left exactly as they arrived, so [`Message::is_compressed`]
     /// keeps answering yes for them.
     ///
+    /// A body still arriving from a peer is decoded as it is read, in pieces
+    /// of up to [`BodyReader::CHUNK_SIZE`]; see
+    /// [`Message::decompress_in_pieces`].
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Limit`] once the decoded body passes `max`, and
     /// otherwise as [`Compression::decode`].
     pub fn decompress(&mut self, max: u64) -> Result<(), Error> {
+        self.decompress_in_pieces(max, BodyReader::CHUNK_SIZE as u64)
+    }
+
+    /// [`Message::decompress`], handing a body still arriving from a peer
+    /// over in decoded pieces of at most `piece` octets.
+    ///
+    /// Such a body is not read in: it is decoded as it is read
+    /// ([`IncomingBody::decode`](crate::body::IncomingBody::decode)), so a
+    /// coded body streams the way an uncoded one does, and a failure to
+    /// decode, or a decoded body past `max`, is the error its reader gets.
+    /// `Content-Length` is taken off, since the decoded length is not known
+    /// until the body has been read. A [`Body::Stream`] that reads from
+    /// anywhere else is left as it is, as a file is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Message::decompress`]; a body decoded as it is read fails only
+    /// as it is read.
+    pub fn decompress_in_pieces(&mut self, max: u64, piece: u64) -> Result<(), Error> {
         // A partial response carries a range of the coded representation
         // (RFC 9110 §14), which cannot be decoded on its own.
         if self.status_code == Some(206) {
@@ -2129,6 +2328,17 @@ impl Message {
         let Some(coding) = Compression::applied(headers.get_all("content-encoding")) else {
             return Ok(());
         };
+
+        if let Some(Body::Stream(stream)) = &mut self.body {
+            if !stream.decode(coding, max, usize::try_from(piece).unwrap_or(usize::MAX))? {
+                return Ok(());
+            }
+
+            self.compression = Some(coding);
+            headers.remove("content-encoding");
+            headers.remove("content-length");
+            return Ok(());
+        }
 
         let Some(body) = self.body.as_ref().and_then(Body::inline) else {
             return Ok(());
@@ -2864,6 +3074,15 @@ pub struct Limits {
     /// that has gone quiet still lets the peer's encoder learn what was
     /// received and evict.
     pub qpack_feedback_timeout:     f64,
+    /// In seconds, how long a QUIC connection that has just handed a request to its handler may hold back its acknowledgement for the response, so both leave in one packet (0 sends at once).
+    ///
+    /// See [`QUICConfig::ack_hold`]: without it every HTTP/3 request costs an
+    /// acknowledgement-only packet before its response. Capped at 5 ms; a
+    /// handler slower than this pays the hold once on its acknowledgement,
+    /// never on its response.
+    ///
+    /// [`QUICConfig::ack_hold`]: crate::versions::quic::QUICConfig::ack_hold
+    pub quic_ack_hold:              f64,
     /// The number of unidirectional streams a peer may open at once, per connection.
     pub max_peer_uni_streams:       u32,
     /// The number of unacknowledged QPACK field sections the encoder may track before it stops referencing the dynamic table.
@@ -2929,6 +3148,7 @@ impl Default for Limits {
             qpack_block_timeout: 5.0,
             qpack_feedback_delay: 0.002,
             qpack_feedback_timeout: 0.1,
+            quic_ack_hold: 0.001,
             max_peer_uni_streams: 32,
             max_outstanding_sections: 512,
             max_blocked_streams: 16,

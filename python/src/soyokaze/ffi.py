@@ -128,6 +128,7 @@ class Limits(Structure):
         ("max_cookies", c_uint32),
         ("max_cookies_per_domain", c_uint16),
         ("max_hsts_entries", c_uint32),
+        ("quic_ack_hold", c_double),
     ]
 
 class ClientLimits(Structure):
@@ -191,6 +192,11 @@ class ClientConfig(Structure):
         ("max_informational_responses", c_uint32),
         ("request_timeout", c_double),
         ("connection_attempt_delay", c_double),
+        ("max_redirects", c_uint32),
+        ("disable_pool", c_bool),
+        ("pool_idle_per_origin", c_uint32),
+        ("pool_idle_total", c_uint32),
+        ("pool_idle_timeout", c_double),
     ]
 
 class StoredCookie(Structure):

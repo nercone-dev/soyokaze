@@ -13,7 +13,6 @@
 //! [`Message::decompress`]: crate::types::Message::decompress
 
 use std::fmt;
-use std::io::Read;
 use std::io::Write;
 use std::str::FromStr;
 
@@ -174,37 +173,6 @@ impl Compression {
         false
     }
 
-    /// Reads a decoder out, refusing to produce more than `max` octets.
-    ///
-    /// The ceiling is what stops a small body decoding into an enormous one:
-    /// the decoder is read one octet past `max`, so passing it is noticed
-    /// without ever holding more than that. `out` is left as it was found when
-    /// anything goes wrong.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::TooLarge`] once the decoded body passes `max`, and
-    /// [`Error::Coding`] when the stream will not decode.
-    pub fn drain(reader: impl Read, max: u64, out: &mut Vec<u8>) -> Result<(), Error> {
-        let start = out.len();
-        let mut bounded = reader.take(max.saturating_add(1));
-
-        // Read straight into the buffer. Copying between the two would stage
-        // every block in a buffer of its own first, which is one whole extra
-        // pass over the body for nothing.
-        match bounded.read_to_end(out) {
-            Ok(produced) if produced as u64 <= max => Ok(()),
-            Ok(_) => {
-                out.truncate(start);
-                Err(Error::TooLarge(max))
-            }
-            Err(err) => {
-                out.truncate(start);
-                Err(Error::coding(err))
-            }
-        }
-    }
-
     /// The largest zstd window a decoder accepts, as a power of two: 2^23,
     /// the 8 MiB RFC 9659 §3 sets for the `zstd` content coding.
     pub const ZSTD_WINDOW_LOG: u32 = 23;
@@ -277,93 +245,62 @@ impl Compression {
         Ok(Bytes::from(out))
     }
 
+    /// The most a whole-body decode asks a [`Decoder`] for in one call, so
+    /// that the room it sets aside grows with the body instead of being
+    /// reserved up to the ceiling at once.
+    pub const DECODE_STEP: usize = 1024 * 1024;
+
     /// [`Compression::decode`], appending to a buffer the caller owns.
     ///
-    /// A `deflate` body is read as zlib when it opens with a zlib header and
-    /// as raw deflate otherwise: RFC 9110 §8.4.1.2 names zlib, but enough
-    /// deployed senders write the raw stream that refusing it would turn a
-    /// readable body into an error. Choosing by the header, rather than
-    /// retrying after a zlib failure, decodes each body once.
-    ///
-    /// A `deflate` or `br` body is one stream, and octets after its end are an
-    /// error rather than silently dropped. A `gzip` body may hold several members,
-    /// which RFC 1952 §2.2 defines a gzip file as; all of them are decoded,
-    /// and octets after the last that do not start another member are an
-    /// error too.
-    ///
-    /// A `zstd` body may not ask for a window larger than
-    /// [`Compression::ZSTD_WINDOW_LOG`] allows, as RFC 9659 §3 lets a decoder
-    /// insist; without that, one frame header could make the decoder reserve
-    /// up to 128 MiB before producing anything.
+    /// The body is run through a [`Decoder`] in one go, so a body decoded
+    /// whole and one decoded as it arrives are held to the same rules; they
+    /// are listed there. The ceiling is what stops a small body decoding into
+    /// an enormous one: the decoder is never asked for more than one octet
+    /// past `max`, so passing it is noticed without ever holding more than
+    /// that. `out` is left as it was found when anything goes wrong.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Settled`] for [`Compression::Auto`], and otherwise as
-    /// [`Compression::drain`].
+    /// Returns [`Error::Settled`] for [`Compression::Auto`],
+    /// [`Error::TooLarge`] once the decoded body passes `max`, and
+    /// [`Error::Coding`] when the body will not decode.
     pub fn decode_into(&self, input: &[u8], max: u64, out: &mut Vec<u8>) -> Result<(), Error> {
         let start = out.len();
+        let decoded = Self::decode_whole(Decoder::new(*self, max), input, start, out);
 
-        match self {
-            Self::Auto => Err(Error::Settled),
-
-            Self::Zstd => {
-                let mut decoder = zstd::stream::read::Decoder::new(input).map_err(Error::coding)?;
-                decoder.window_log_max(Self::ZSTD_WINDOW_LOG).map_err(Error::coding)?;
-                Self::drain(decoder, max, out)
-            }
-
-            Self::Brotli => {
-                let mut decoder = brotli::Decompressor::new(input, Self::BUFFER);
-                Self::drain(&mut decoder, max, out)?;
-
-                // The decoder stops at ISLAST (RFC 7932 §9.2) and reports
-                // whatever it had already taken in past it on the read after;
-                // what it never took in is still in `input`.
-                let mut probe = [0u8; 1];
-                let rest = match decoder.read(&mut probe) {
-                    Ok(0) => decoder.get_ref(),
-                    _ => &probe[..],
-                };
-
-                Self::ended(rest, out.len() - start, out)
-            }
-
-            Self::Gzip => Self::drain(flate2::read::MultiGzDecoder::new(input), max, out),
-
-            Self::Deflate if Self::zlib_header(input) => {
-                let mut decoder = flate2::bufread::ZlibDecoder::new(input);
-                Self::drain(&mut decoder, max, out)?;
-                Self::ended(decoder.get_ref(), out.len() - start, out)
-            }
-
-            Self::Deflate => {
-                let mut decoder = flate2::bufread::DeflateDecoder::new(input);
-                Self::drain(&mut decoder, max, out)?;
-                Self::ended(decoder.get_ref(), out.len() - start, out)
-            }
+        if decoded.is_err() {
+            out.truncate(start);
         }
+
+        decoded
     }
 
-    /// Checks that a single-stream body ended where its input did.
-    ///
-    /// RFC 1950, RFC 1951 and RFC 7932 each define one stream, ending at its
-    /// final block, and
-    /// a decoder stops reading there; `rest` is whatever input it left. Octets
-    /// past the end are not part of the body, and handing it on as though
-    /// they were not there would pass along something other than what was
-    /// sent. `produced` octets at the end of `out` are taken back off when
-    /// the body is refused, so `out` is left as it was found.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Coding`] when anything is left over.
-    pub fn ended(rest: &[u8], produced: usize, out: &mut Vec<u8>) -> Result<(), Error> {
-        if rest.is_empty() {
-            return Ok(());
-        }
+    /// Runs all of `input` through `decoder` and checks that the body ended
+    /// there, asking for room that doubles with what has been decoded.
+    fn decode_whole(decoder: Result<Decoder, Error>, input: &[u8], start: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+        let mut decoder = decoder?;
+        let mut rest = input;
 
-        out.truncate(out.len() - produced);
-        Err(Error::coding(format_args!("{} octets follow the end of the stream", rest.len())))
+        loop {
+            let room = (out.len() - start).clamp(Self::BUFFER, Self::DECODE_STEP);
+            let before = out.len();
+            out.resize(before + room, 0);
+
+            let decoded = decoder.decode(rest, &mut out[before..]);
+            let (used, written) = match decoded {
+                Ok(progress) => progress,
+                Err(error) => {
+                    out.truncate(before);
+                    return Err(error);
+                }
+            };
+            out.truncate(before + written);
+            rest = &rest[used..];
+
+            if rest.is_empty() && written < room {
+                return decoder.finish();
+            }
+        }
     }
 }
 
@@ -700,6 +637,528 @@ impl Encoder {
 impl fmt::Debug for Encoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Encoder").field("coding", &self.coding).finish_non_exhaustive()
+    }
+}
+
+/// A decoder that undoes a content coding piece by piece, as the body arrives.
+///
+/// The counterpart of [`Encoder`]: it takes the coded body in any number of
+/// pieces, and hands back at most as many decoded octets per call as the
+/// caller has room for, so neither a body that is still arriving nor one
+/// that decodes into far more than it arrived as is ever held whole. It is
+/// held to a ceiling on the decoded length as the octets pass through.
+///
+/// The body has to be one the coding defines, and nothing more:
+///
+/// - A `deflate` body is read as zlib when it opens with a zlib header and as
+///   raw deflate otherwise: RFC 9110 §8.4.1.2 names zlib, but enough deployed
+///   senders write the raw stream that refusing it would turn a readable body
+///   into an error. Choosing by the header, rather than retrying after a zlib
+///   failure, decodes each body once.
+/// - A `deflate` or `br` body is one stream (RFC 1950, RFC 1951, RFC 7932),
+///   and octets after its end are an error rather than silently dropped.
+/// - A `gzip` body may hold several members, which RFC 1952 §2.2 defines a
+///   gzip file as; all of them are decoded, each member's CRC-32 and length
+///   are checked, and octets after the last that do not start another member
+///   are an error too. A header with a reserved flag set is refused, as RFC
+///   1952 §2.3.1.2 requires.
+/// - A `zstd` body may hold several frames (RFC 8878 §3.1), and may not ask
+///   for a window larger than [`Compression::ZSTD_WINDOW_LOG`] allows, as RFC
+///   9659 §3 lets a decoder insist; without that, one frame header could make
+///   the decoder reserve up to 128 MiB before producing anything.
+/// - A `br` body may not use the large-window extension: RFC 7932 §9.1
+///   allows a window of at most 2^24 − 16 octets, and the extension would
+///   let a small header ask for up to 1 GiB.
+/// - A body that ends anywhere but at the end of a stream, frame or member —
+///   an empty one included — is refused by [`Decoder::finish`].
+pub struct Decoder {
+    coding: Compression,
+    state: DecoderState,
+    max: u64,
+    produced: u64,
+}
+
+/// The codec underneath a [`Decoder`].
+enum DecoderState {
+    /// `ended` is whether the last octets taken in completed a frame.
+    Zstd { decoder: zstd::stream::raw::Decoder<'static>, ended: bool },
+    /// Large: the state carries its Huffman tables and ring buffer inline.
+    Brotli { state: Box<brotli::BrotliState<brotli::enc::StandardAlloc, brotli::enc::StandardAlloc, brotli::enc::StandardAlloc>>, ended: bool },
+    Gzip(Box<GzipMembers>),
+    Deflate(DeflateStream),
+}
+
+/// A `deflate` body, which is zlib or raw deflate depending on its first two
+/// octets.
+struct DeflateStream {
+    /// The first octets, held until there are two to judge the header by.
+    head: [u8; 2],
+    held: usize,
+    /// How many of the held octets the inflater has taken.
+    fed: usize,
+    inflater: Option<flate2::Decompress>,
+    ended: bool,
+}
+
+/// Where a `gzip` body is within its members (RFC 1952 §2.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GzipPhase {
+    /// The fixed ten octets that open a member; `got` of them so far.
+    Header { got: usize },
+    /// The two-octet length of the extra field.
+    ExtraLength { got: usize },
+    /// The extra field, `left` octets still to skip.
+    Extra { left: usize },
+    /// The zero-terminated file name.
+    Name,
+    /// The zero-terminated comment.
+    Comment,
+    /// The two-octet header CRC.
+    HeaderCheck { got: usize },
+    /// The deflate stream.
+    Body,
+    /// The CRC-32 and length closing the member; `got` of the eight so far.
+    Trailer { got: usize },
+    /// A member has ended, and another may follow.
+    Between,
+}
+
+/// A `gzip` body being decoded, a member at a time.
+struct GzipMembers {
+    phase: GzipPhase,
+    /// The octets of a fixed part being gathered: the header, a length, a
+    /// check value or the trailer, whichever the phase is reading.
+    fixed: [u8; 10],
+    flags: u8,
+    /// The CRC of the header so far, which `FHCRC` checks.
+    header: flate2::Crc,
+    /// The CRC-32 and length of the member's decoded octets.
+    content: flate2::Crc,
+    inflater: flate2::Decompress,
+}
+
+impl Decoder {
+    /// `FTEXT` and the other flags RFC 1952 §2.3.1 defines.
+    const GZIP_FHCRC: u8 = 0x02;
+    const GZIP_FEXTRA: u8 = 0x04;
+    const GZIP_FNAME: u8 = 0x08;
+    const GZIP_FCOMMENT: u8 = 0x10;
+    /// The flag bits RFC 1952 §2.3.1.2 reserves, which must be zero.
+    const GZIP_RESERVED: u8 = 0xe0;
+
+    /// A decoder for a body carried in `coding`, refusing to produce more than
+    /// `max` decoded octets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Settled`] for [`Compression::Auto`], and
+    /// [`Error::Coding`] when the codec cannot be set up.
+    pub fn new(coding: Compression, max: u64) -> Result<Self, Error> {
+        use brotli::enc::StandardAlloc;
+
+        let state = match coding {
+            Compression::Auto => return Err(Error::Settled),
+            Compression::Zstd => {
+                let mut decoder = zstd::stream::raw::Decoder::new().map_err(Error::coding)?;
+                decoder.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(Compression::ZSTD_WINDOW_LOG)).map_err(Error::coding)?;
+                DecoderState::Zstd { decoder, ended: false }
+            }
+            Compression::Brotli => {
+                let state = brotli::BrotliState::new_strict(StandardAlloc::default(), StandardAlloc::default(), StandardAlloc::default());
+                DecoderState::Brotli { state: Box::new(state), ended: false }
+            }
+            Compression::Gzip => DecoderState::Gzip(Box::new(GzipMembers {
+                phase: GzipPhase::Header { got: 0 },
+                fixed: [0; 10],
+                flags: 0,
+                header: flate2::Crc::new(),
+                content: flate2::Crc::new(),
+                inflater: flate2::Decompress::new(false),
+            })),
+            Compression::Deflate => DecoderState::Deflate(DeflateStream { head: [0; 2], held: 0, fed: 0, inflater: None, ended: false }),
+        };
+
+        Ok(Self { coding, state, max, produced: 0 })
+    }
+
+    /// The coding this decoder reads.
+    pub fn coding(&self) -> Compression {
+        self.coding
+    }
+
+    /// The decoded octets produced so far.
+    pub fn produced(&self) -> u64 {
+        self.produced
+    }
+
+    /// Decodes from the front of `input` into `out`, and says how many
+    /// octets of `input` it used and how many of `out` it wrote.
+    ///
+    /// Unless all of `out` was written, all of `input` was used and the
+    /// decoder needs more before it can produce anything else. When `out`
+    /// filled up, call again with what is left of `input` — an empty slice
+    /// when all of it was used, since the decoder may still hold output.
+    ///
+    /// Nothing is allocated here: the decoder writes only into `out`, so the
+    /// caller decides what a call may cost. An empty `out` uses nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TooLarge`] once the decoded body passes the ceiling,
+    /// and [`Error::Coding`] when the body will not decode or carries octets
+    /// past its end. Either way the body is lost: a decoder that has failed
+    /// is not used again, and what it wrote to `out` is not part of the body.
+    pub fn decode(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Error> {
+        // One octet past the ceiling is enough to notice it was passed.
+        let allowed = usize::try_from(self.max.saturating_sub(self.produced).saturating_add(1)).unwrap_or(usize::MAX);
+        let room = out.len().min(allowed);
+        let out = &mut out[..room];
+
+        let (used, written) = match &mut self.state {
+            DecoderState::Zstd { decoder, ended } => Self::zstd(decoder, ended, input, out)?,
+            DecoderState::Brotli { state, ended } => Self::brotli(state, ended, input, out)?,
+            DecoderState::Gzip(members) => members.decode(input, out)?,
+            DecoderState::Deflate(stream) => stream.decode(input, out)?,
+        };
+
+        self.produced += written as u64;
+
+        if self.produced > self.max {
+            return Err(Error::TooLarge(self.max));
+        }
+
+        Ok((used, written))
+    }
+
+    /// Checks that the body ended where a stream, frame or member does.
+    ///
+    /// Called once all of the body has been given to [`Decoder::decode`] and
+    /// it has nothing left to hand back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Coding`] when the body was cut off part way, or never
+    /// began.
+    pub fn finish(&self) -> Result<(), Error> {
+        let ended = match &self.state {
+            DecoderState::Zstd { ended, .. } | DecoderState::Brotli { ended, .. } => *ended,
+            DecoderState::Gzip(members) => members.phase == GzipPhase::Between,
+            DecoderState::Deflate(stream) => stream.ended,
+        };
+
+        if ended { Ok(()) } else { Err(Error::coding("the coded body ends short of its end")) }
+    }
+
+    /// The error for octets that follow the end of a single-stream body.
+    fn trailing(count: usize) -> Error {
+        Error::coding(format_args!("{count} octets follow the end of the stream"))
+    }
+
+    fn zstd(decoder: &mut zstd::stream::raw::Decoder<'static>, ended: &mut bool, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Error> {
+        use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+
+        let room = out.len();
+        let mut source = InBuffer::around(input);
+        let mut written = 0;
+
+        loop {
+            let before = source.pos();
+            let mut window = OutBuffer::around(&mut out[written..]);
+            let hint = decoder.run(&mut source, &mut window).map_err(Error::coding)?;
+            let made = window.pos();
+            let size = room - written;
+            written += made;
+
+            // Only a call that moved something says where in a frame the
+            // decoder is; one given nothing to do reports the size of a
+            // frame header it would like next.
+            if made > 0 || source.pos() > before {
+                *ended = hint == 0;
+            }
+
+            // A window left unfilled means the decoder has handed back all it
+            // could from what it was given.
+            if written == room || (source.pos() == input.len() && made < size) || (made == 0 && source.pos() == before) {
+                return Ok((source.pos(), written));
+            }
+        }
+    }
+
+    fn brotli(
+        state: &mut brotli::BrotliState<brotli::enc::StandardAlloc, brotli::enc::StandardAlloc, brotli::enc::StandardAlloc>,
+        ended: &mut bool,
+        input: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, usize), Error> {
+        if *ended {
+            return if input.is_empty() { Ok((0, 0)) } else { Err(Self::trailing(input.len())) };
+        }
+
+        let (mut available_in, mut input_offset) = (input.len(), 0);
+        let (mut available_out, mut output_offset, mut total) = (out.len(), 0, 0);
+
+        let result = brotli::BrotliDecompressStream(&mut available_in, &mut input_offset, input, &mut available_out, &mut output_offset, out, &mut total, state);
+
+        match result {
+            brotli::BrotliResult::ResultSuccess => {
+                *ended = true;
+                match input_offset < input.len() {
+                    true => Err(Self::trailing(input.len() - input_offset)),
+                    false => Ok((input_offset, output_offset)),
+                }
+            }
+            brotli::BrotliResult::NeedsMoreInput | brotli::BrotliResult::NeedsMoreOutput => Ok((input_offset, output_offset)),
+            brotli::BrotliResult::ResultFailure => Err(Error::coding(format_args!("brotli: {:?}", state.error_code))),
+        }
+    }
+
+    /// Inflates from `input` into `out`, and says how much input it used,
+    /// how much output it wrote, and whether the deflate stream ended.
+    fn inflate(inflater: &mut flate2::Decompress, input: &[u8], out: &mut [u8]) -> Result<(usize, usize, bool), Error> {
+        let (mut used, mut written) = (0, 0);
+
+        loop {
+            let (taken, made) = (inflater.total_in(), inflater.total_out());
+            let status = inflater.decompress(&input[used..], &mut out[written..], flate2::FlushDecompress::None).map_err(Error::coding)?;
+            let (taken, made) = ((inflater.total_in() - taken) as usize, (inflater.total_out() - made) as usize);
+            used += taken;
+            written += made;
+
+            if status == flate2::Status::StreamEnd {
+                return Ok((used, written, true));
+            }
+
+            // Called again with nothing left to read, the inflater hands
+            // back whatever output it still held; it stops once it can do
+            // nothing more.
+            if written == out.len() || (taken == 0 && made == 0) {
+                return Ok((used, written, false));
+            }
+        }
+    }
+}
+
+impl DeflateStream {
+    fn decode(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Error> {
+        if self.ended {
+            return if input.is_empty() { Ok((0, 0)) } else { Err(Decoder::trailing(input.len())) };
+        }
+
+        let mut used = 0;
+
+        if self.inflater.is_none() {
+            let wanted = (self.head.len() - self.held).min(input.len());
+            self.head[self.held..self.held + wanted].copy_from_slice(&input[..wanted]);
+            self.held += wanted;
+            used = wanted;
+
+            if self.held < self.head.len() {
+                return Ok((used, 0));
+            }
+
+            self.inflater = Some(flate2::Decompress::new(Compression::zlib_header(&self.head)));
+        }
+
+        let Some(inflater) = &mut self.inflater else {
+            return Ok((used, 0));
+        };
+
+        let mut written = 0;
+
+        if self.fed < self.held {
+            let (taken, made, ended) = Decoder::inflate(inflater, &self.head[self.fed..self.held], out)?;
+            self.fed += taken;
+            self.ended = ended;
+            written = made;
+
+            if ended {
+                let left = self.held - self.fed + input.len() - used;
+                return if left == 0 { Ok((input.len(), written)) } else { Err(Decoder::trailing(left)) };
+            }
+
+            if self.fed < self.held {
+                return Ok((used, written));
+            }
+        }
+
+        let (taken, made, ended) = Decoder::inflate(inflater, &input[used..], &mut out[written..])?;
+        used += taken;
+        written += made;
+        self.ended = ended;
+
+        if ended && used < input.len() {
+            return Err(Decoder::trailing(input.len() - used));
+        }
+
+        Ok((used, written))
+    }
+}
+
+impl GzipMembers {
+    /// The two octets every member opens with (RFC 1952 §2.3.1).
+    const MAGIC: [u8; 2] = [0x1f, 0x8b];
+    /// The one compression method RFC 1952 defines, deflate.
+    const DEFLATE: u8 = 8;
+
+    fn decode(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Error> {
+        let (mut used, mut written) = (0, 0);
+
+        loop {
+            let rest = &input[used..];
+
+            match self.phase {
+                GzipPhase::Body => {
+                    let window = &mut out[written..];
+                    let (taken, made, ended) = Decoder::inflate(&mut self.inflater, rest, window)?;
+                    self.content.update(&window[..made]);
+                    used += taken;
+                    written += made;
+
+                    if !ended {
+                        return Ok((used, written));
+                    }
+
+                    self.phase = GzipPhase::Trailer { got: 0 };
+                }
+                _ if rest.is_empty() => return Ok((used, written)),
+                phase => used += self.header(phase, rest)?,
+            }
+        }
+    }
+
+    /// Reads what of a member's header, trailer or the gap between members
+    /// `rest` holds, and says how many octets it took.
+    fn header(&mut self, phase: GzipPhase, rest: &[u8]) -> Result<usize, Error> {
+        match phase {
+            GzipPhase::Between => {
+                self.phase = GzipPhase::Header { got: 0 };
+                Ok(0)
+            }
+            GzipPhase::Header { got } => {
+                let taken = self.gather(got, 10, rest);
+                if got + taken < 10 {
+                    self.phase = GzipPhase::Header { got: got + taken };
+                    return Ok(taken);
+                }
+
+                let header = self.fixed;
+                if header[..2] != Self::MAGIC {
+                    return Err(Error::coding("a gzip member does not start with its magic number"));
+                }
+                if header[2] != Self::DEFLATE {
+                    return Err(Error::coding(format_args!("gzip compression method {} is not deflate", header[2])));
+                }
+                if header[3] & Decoder::GZIP_RESERVED != 0 {
+                    return Err(Error::coding("a gzip header sets a reserved flag"));
+                }
+
+                self.flags = header[3];
+                self.header = flate2::Crc::new();
+                self.header.update(&header);
+                self.phase = self.after(Decoder::GZIP_FEXTRA);
+                Ok(taken)
+            }
+            GzipPhase::ExtraLength { got } => {
+                let taken = self.gather(got, 2, rest);
+                self.header.update(&rest[..taken]);
+                self.phase = match got + taken {
+                    2 => GzipPhase::Extra { left: usize::from(u16::from_le_bytes([self.fixed[0], self.fixed[1]])) },
+                    got => GzipPhase::ExtraLength { got },
+                };
+                Ok(taken)
+            }
+            GzipPhase::Extra { left } => {
+                let taken = left.min(rest.len());
+                self.header.update(&rest[..taken]);
+                self.phase = match left - taken {
+                    0 => self.after(Decoder::GZIP_FNAME),
+                    left => GzipPhase::Extra { left },
+                };
+                Ok(taken)
+            }
+            GzipPhase::Name | GzipPhase::Comment => {
+                let (taken, ended) = match crate::helpers::scan::find(rest, 0) {
+                    Some(at) => (at + 1, true),
+                    None => (rest.len(), false),
+                };
+                self.header.update(&rest[..taken]);
+                if ended {
+                    self.phase = self.after(if phase == GzipPhase::Name { Decoder::GZIP_FCOMMENT } else { Decoder::GZIP_FHCRC });
+                }
+                Ok(taken)
+            }
+            GzipPhase::HeaderCheck { got } => {
+                let taken = self.gather(got, 2, rest);
+                if got + taken < 2 {
+                    self.phase = GzipPhase::HeaderCheck { got: got + taken };
+                    return Ok(taken);
+                }
+
+                // RFC 1952 §2.3.1: the two least significant octets of the
+                // CRC-32 of every header octet before it.
+                if u16::from_le_bytes([self.fixed[0], self.fixed[1]]) != self.header.sum() as u16 {
+                    return Err(Error::coding("a gzip header fails its CRC"));
+                }
+
+                self.phase = GzipPhase::Body;
+                Ok(taken)
+            }
+            GzipPhase::Trailer { got } => {
+                let taken = self.gather(got, 8, rest);
+                if got + taken < 8 {
+                    self.phase = GzipPhase::Trailer { got: got + taken };
+                    return Ok(taken);
+                }
+
+                let crc = u32::from_le_bytes([self.fixed[0], self.fixed[1], self.fixed[2], self.fixed[3]]);
+                let size = u32::from_le_bytes([self.fixed[4], self.fixed[5], self.fixed[6], self.fixed[7]]);
+
+                if crc != self.content.sum() {
+                    return Err(Error::coding("a gzip member fails its CRC-32"));
+                }
+                // ISIZE is the length modulo 2^32 (RFC 1952 §2.3.1).
+                if size != self.content.amount() {
+                    return Err(Error::coding("a gzip member is not the length its trailer gives"));
+                }
+
+                self.content.reset();
+                self.inflater.reset(false);
+                self.phase = GzipPhase::Between;
+                Ok(taken)
+            }
+            GzipPhase::Body => Ok(0),
+        }
+    }
+
+    /// Copies up to `wanted - got` octets of `rest` into the fixed part being
+    /// gathered, after the `got` already there, and says how many it took.
+    fn gather(&mut self, got: usize, wanted: usize, rest: &[u8]) -> usize {
+        let taken = (wanted - got).min(rest.len());
+        self.fixed[got..got + taken].copy_from_slice(&rest[..taken]);
+        taken
+    }
+
+    /// The phase that reads the first optional part of the header at or after
+    /// `flag` that the member carries, or the body when none is left.
+    ///
+    /// The optional parts come in the order RFC 1952 §2.3 gives them:
+    /// `FEXTRA`, `FNAME`, `FCOMMENT`, then `FHCRC`.
+    fn after(&self, flag: u8) -> GzipPhase {
+        let order = [
+            (Decoder::GZIP_FEXTRA, GzipPhase::ExtraLength { got: 0 }),
+            (Decoder::GZIP_FNAME, GzipPhase::Name),
+            (Decoder::GZIP_FCOMMENT, GzipPhase::Comment),
+            (Decoder::GZIP_FHCRC, GzipPhase::HeaderCheck { got: 0 }),
+        ];
+        let from = order.iter().position(|(bit, _)| *bit == flag).unwrap_or(order.len());
+
+        order[from..].iter().find(|(bit, _)| self.flags & bit != 0).map_or(GzipPhase::Body, |(_, phase)| *phase)
+    }
+}
+
+impl fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder").field("coding", &self.coding).field("max", &self.max).field("produced", &self.produced).finish_non_exhaustive()
     }
 }
 

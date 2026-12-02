@@ -33,10 +33,16 @@ use boring::x509::store::X509Store;
 use crate::helpers::sync;
 
 pub mod endpoint;
+pub mod initial;
+pub mod reset;
 pub mod token;
+pub mod udp;
 
 pub use endpoint::{QUICDatagram, QUICDialer, QUICDriver, QUICInbound, QUICIncoming, QUICIncomingStream, QUICListener, QUICRoute, QUICRoutes, QUICWake};
+pub use initial::{InitialHeader, InitialKeys};
+pub use reset::StatelessResets;
 pub use token::AddressTokens;
+pub use udp::UDPBatching;
 
 /// A live QUIC connection, as the driver hands it to an application.
 pub type QUICConnection = quiche::Connection;
@@ -107,6 +113,33 @@ pub trait QUICApplication: Send + 'static {
     ///
     /// Any failure ends the connection.
     fn process_reads(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()>;
+
+    /// Called before [`QUICApplication::process_reads`] with the streams
+    /// that became readable through 0-RTT packets, whose octets anyone who
+    /// captured them could replay (RFC 9001 §9.2).
+    ///
+    /// The driver hands each 0-RTT packet to the connection on its own and
+    /// notes the streams readable after it that were not before, so a
+    /// stream filled only by 1-RTT packets in the same datagram is not
+    /// among them. Whether the connection is still in early data at the time
+    /// of the call says nothing. Called on a later pass if the application
+    /// was not acting when they arrived. Does nothing unless the application
+    /// cares.
+    fn early_data_arrived(&mut self, streams: &[u64]) {
+        let _ = streams;
+    }
+
+    /// Whether this pass handed the application something it is expected
+    /// to answer shortly — a request, for a server — so that what the pass
+    /// would send can wait a little for the answer ([`QUICConfig::ack_hold`]).
+    ///
+    /// Asked once per pass the application acts on, after
+    /// [`QUICApplication::process_writes`]; asking clears it, and only a pass
+    /// in which datagrams arrived holds. Answers no unless the application
+    /// says otherwise.
+    fn awaiting_answer(&mut self) -> bool {
+        false
+    }
 
     /// Called on every pass once the handshake has completed, after
     /// [`QUICApplication::process_reads`] and before anything is sent.
@@ -465,6 +498,32 @@ pub struct QUICConfig {
     /// someone else — makes the listener send one small packet and hold
     /// nothing, rather than start a handshake.
     pub address_validation: bool,
+    /// The key a listener issues connection IDs and derives their stateless
+    /// reset tokens under (RFC 9000 §10.3).
+    ///
+    /// `None`, the default, gives each listener a key of its own: it resets
+    /// only connections it issued IDs for, and only until it is restarted.
+    /// Give listeners one key only where a packet for an ID always reaches
+    /// the listener holding its connection — never between `SO_REUSEPORT`
+    /// workers, whose packets the kernel spreads by address and port (RFC
+    /// 9000 §21.11; see [`StatelessResets`]).
+    pub stateless_resets: Option<Arc<StatelessResets>>,
+    /// In seconds, how long a pass that handed the application a request may
+    /// hold back what it would send — the acknowledgement of that request,
+    /// above all — for the application's answer, so the two leave in one
+    /// packet instead of two. Zero sends at once.
+    ///
+    /// `quiche` acknowledges every packet that asks for it in the next
+    /// packet it sends, and a response is written on another task, so
+    /// without this an acknowledgement-only packet goes out before every
+    /// response. The hold is counted from the first pass that held, so
+    /// requests arriving back to back cannot keep an acknowledgement in for
+    /// longer; it is capped at [`QUICConfig::MAX_ACK_HOLD`], well within the
+    /// 25 ms `max_ack_delay` this end advertises (RFC 9000 §13.2.1).
+    /// [`Limits::quic_ack_hold`] by default.
+    ///
+    /// [`Limits::quic_ack_hold`]: crate::types::Limits::quic_ack_hold
+    pub ack_hold: f64,
 }
 
 impl Default for QUICConfig {
@@ -478,6 +537,8 @@ impl Default for QUICConfig {
             backlog: Self::BACKLOG,
             datagram_backlog: Self::DATAGRAM_BACKLOG,
             address_validation: true,
+            stateless_resets: None,
+            ack_hold: Limits::default().quic_ack_hold,
         }
     }
 }
@@ -504,6 +565,10 @@ impl QUICConfig {
     pub const ACTIVE_CONNECTION_ID_LIMIT: u64 = 2;
     /// How many QUIC datagrams are queued each way, when datagrams are offered.
     pub const DGRAM_QUEUE: usize = 65536;
+    /// The longest [`QUICConfig::ack_hold`] is honoured for: a fifth of the
+    /// 25 ms `max_ack_delay` `quiche` advertises, so a held acknowledgement
+    /// is never what makes the peer think a packet was lost.
+    pub const MAX_ACK_HOLD: std::time::Duration = std::time::Duration::from_millis(5);
     /// The default for [`QUICConfig::backlog`].
     pub const BACKLOG: usize = 1024;
     /// The default for [`QUICConfig::datagram_backlog`].
@@ -512,9 +577,11 @@ impl QUICConfig {
     /// The `quiche` configuration this stands for, over the TLS context
     /// `tls`.
     ///
-    /// Early data is never enabled here: see [`TLSConfig::quic_server`]. Peer
-    /// verification is whatever `tls` was built with; `quiche` leaves it
-    /// alone for a context it is handed.
+    /// Early data is whatever `tls` was built with — accepted by a server
+    /// whose [`TLSConfig::early_data`] is on, never offered by a client: see
+    /// [`TLSConfig::quic_server`] and [`TLSConfig::quic_client`]. Peer
+    /// verification is likewise `tls`'s; `quiche` leaves both alone for a
+    /// context it is handed.
     ///
     /// # Errors
     ///
@@ -551,6 +618,13 @@ impl QUICConfig {
         config.enable_dgram(self.enable_dgram, Self::DGRAM_QUEUE, Self::DGRAM_QUEUE);
 
         Ok(config)
+    }
+
+    /// How long a pass may hold what it would send for the application's
+    /// answer: [`QUICConfig::ack_hold`], capped at
+    /// [`QUICConfig::MAX_ACK_HOLD`], or `None` when it is zero.
+    pub fn ack_hold(&self) -> Option<std::time::Duration> {
+        sync::Timeout::duration(self.ack_hold).map(|hold| hold.min(Self::MAX_ACK_HOLD))
     }
 
     /// When a handshake that started at `started` has to have completed, or

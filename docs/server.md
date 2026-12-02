@@ -260,10 +260,13 @@ client is asked to stop sending it once the response is complete.
 
 A body that breaks a limit while it streams — longer than
 `max_message_body_size`, say — is an error when it is read, and the
-connection is closed (HTTP/1.1) or the stream reset (HTTP/2, HTTP/3). Answer
-`413` when reading fails with `Error::Limit` if the client should be told
-why; a small body that breaks a limit is still refused with `413` before the
-handler sees it.
+connection is closed (HTTP/1.1) or the stream reset (HTTP/2, HTTP/3). Over
+HTTP/1.1 the server then answers the request itself, as it does a small body
+refused before the handler sees it: `413` for a body past a limit, `400` for
+one framed wrongly. Whatever the handler returns in that case is replaced
+by the bare status, unless it is an error status (400–599) of its own, which
+is sent as it is — return your own `413` with an explanation if you want one.
+A response the handler sent before the body failed is not taken back.
 
 A server never decodes a request body on its own. A request arrives with its
 `Content-Encoding` intact; decode it in the handler when the decoded body is
@@ -323,6 +326,16 @@ Connections that have arrived but not yet been accepted wait in a queue of
 `listen`; past it, new connections are dropped unanswered. Datagrams for one
 connection that is not keeping up are dropped past 2048, and QUIC recovers
 them as it would lost packets.
+
+A packet for a connection the port had and has forgotten — closed by its
+idle timeout while the client still uses it, say — is answered with a
+Stateless Reset (RFC 9000 §10.3), so the client closes at once instead of
+waiting out its own idle timeout. Each listener answers only connection IDs
+it issued itself, under a key of its own: with `SO_REUSEPORT` a packet can
+reach a worker other than the one holding its connection, and a reset from
+there would close a live connection (RFC 9000 §21.11). A restarted server
+has a new key, so its resets for the old process's connections are ignored
+by clients.
 
 ### Unix sockets
 

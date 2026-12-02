@@ -947,7 +947,7 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(soyokaze::ffi::Slice, 16, 8, { data: 0, len: 8 });
     layout!(soyokaze::ffi::Buffer, 24, 8, { data: 0, len: 8, capacity: 16 });
     layout!(soyokaze::ffi::types::Port, 24, 8, { kind: 0, number: 4, path: 8, path_len: 16 });
-    layout!(soyokaze::ffi::types::Limits, 272, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, read_chunk_size: 48, stream_chunk_size: 56, idle_capacity: 64, max_pending_handshakes: 72, handshake_timeout: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112, inline_body_size: 120, max_concurrent_streams: 128, max_connection_buffer_size: 136, max_premature_resets: 144, max_encoder_table_size: 152, max_idle_frames: 160, h2_progress_octets: 168, h2_linger_timeout: 176, output_high_water: 184, max_requests_per_connection: 192, qpack_block_timeout: 200, qpack_feedback_delay: 208, qpack_feedback_timeout: 216, max_peer_uni_streams: 224, max_outstanding_sections: 228, max_blocked_streams: 232, tunnel_backlog: 236, command_backlog: 240, websocket_linger_timeout: 248, websocket_max_fragments: 256, max_cookies: 260, max_cookies_per_domain: 264, max_hsts_entries: 268 });
+    layout!(soyokaze::ffi::types::Limits, 280, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, read_chunk_size: 48, stream_chunk_size: 56, idle_capacity: 64, max_pending_handshakes: 72, handshake_timeout: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112, inline_body_size: 120, max_concurrent_streams: 128, max_connection_buffer_size: 136, max_premature_resets: 144, max_encoder_table_size: 152, max_idle_frames: 160, h2_progress_octets: 168, h2_linger_timeout: 176, output_high_water: 184, max_requests_per_connection: 192, qpack_block_timeout: 200, qpack_feedback_delay: 208, qpack_feedback_timeout: 216, max_peer_uni_streams: 224, max_outstanding_sections: 228, max_blocked_streams: 232, tunnel_backlog: 236, command_backlog: 240, websocket_linger_timeout: 248, websocket_max_fragments: 256, max_cookies: 260, max_cookies_per_domain: 264, max_hsts_entries: 268, quic_ack_hold: 272 });
     layout!(soyokaze::ffi::api::gate::Rate, 16, 8, { period: 0, count: 8 });
     layout!(soyokaze::ffi::api::server::Rate, 16, 8, { period: 0, count: 8 });
     layout!(soyokaze::ffi::cookies::StoredCookie, 88, 8, { name: 0, value: 16, domain: 32, host_only: 48, path: 56, secure: 72, expires_in: 80 });
@@ -955,12 +955,12 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(soyokaze::ffi::tls::TLSConfig, 56, 8, { ciphers: 0, groups: 16, signature_algorithms: 32, prefer_server_ciphers: 48, session_tickets: 49, early_data: 50, certificate_compression: 51, minimum_version: 52 });
     layout!(soyokaze::ffi::tls::Security, 32, 8, { secure: 0, early_data: 1, tls: 2, tls_version: 4, tls_group: 8, tls_cipher: 12, quic: 16, quic_version: 24 });
     layout!(soyokaze::ffi::tls::ECHEntry, 32, 8, { host: 0, config_list: 16 });
-    layout!(soyokaze::ffi::api::client::ClientLimits, 280, 8, { message: 0, connection_timeout: 272 });
-    layout!(soyokaze::ffi::api::client::ClientConfig, 96, 8, { versions: 0, version_count: 8, limits: 16, secure: 24, cookies: 25, hsts: 26, roots: 32, root_count: 40, tls: 48, ech: 56, ech_count: 64, max_informational_responses: 72, request_timeout: 80, connection_attempt_delay: 88 });
+    layout!(soyokaze::ffi::api::client::ClientLimits, 288, 8, { message: 0, connection_timeout: 280 });
+    layout!(soyokaze::ffi::api::client::ClientConfig, 120, 8, { versions: 0, version_count: 8, limits: 16, secure: 24, cookies: 25, hsts: 26, roots: 32, root_count: 40, tls: 48, ech: 56, ech_count: 64, max_informational_responses: 72, request_timeout: 80, connection_attempt_delay: 88, max_redirects: 96, disable_pool: 100, pool_idle_per_origin: 104, pool_idle_total: 108, pool_idle_timeout: 112 });
     layout!(soyokaze::ffi::websocket::FrameHead, 24, 8, { fin: 0, opcode: 1, masked: 2, mask: 3, start: 8, length: 16 });
     layout!(soyokaze::ffi::websocket::WebSocketLimits, 56, 8, { max_message_size: 0, websocket_max_fragments: 8, websocket_linger_timeout: 16, read_timeout: 24, write_timeout: 32, read_chunk_size: 40, idle_capacity: 48 });
     layout!(soyokaze::ffi::api::server::HandlerCallbacks, 40, 8, { context: 0, on_request: 8, accept_websocket: 16, on_websocket: 24, websocket_any_origin: 32 });
-    layout!(soyokaze::ffi::api::server::ServerLimits, 320, 8, { message: 0, backlog: 272, max_connections: 276, max_connections_per_ip: 280, max_connection_rate: 288, rate_count: 296, max_connection_history: 304, worker_stack_size: 312 });
+    layout!(soyokaze::ffi::api::server::ServerLimits, 328, 8, { message: 0, backlog: 280, max_connections: 284, max_connections_per_ip: 288, max_connection_rate: 296, rate_count: 304, max_connection_history: 312, worker_stack_size: 320 });
     layout!(soyokaze::ffi::api::server::ServerConfig, 152, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136, disable_quic_retry: 144 });
     layout!(soyokaze::ffi::versions::h1::H1Limits, 120, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, inline_body_size: 48, max_concurrent_streams: 56, read_chunk_size: 64, stream_chunk_size: 72, idle_capacity: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112 });
     layout!(soyokaze::ffi::versions::h2::H2Limits, 144, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_headers_size: 24, max_header_count: 32, max_concurrent_streams: 36, max_connection_buffer_size: 40, max_premature_resets: 48, max_idle_frames: 52, output_high_water: 56, max_encoder_table_size: 64, read_chunk_size: 72, stream_chunk_size: 80, idle_capacity: 88, read_timeout: 96, write_timeout: 104, receive_timeout: 112, send_timeout: 120, progress_octets: 128, linger_timeout: 136 });
@@ -2229,6 +2229,21 @@ fn newer_config_fields_read_zero_as_their_default() {
     assert_eq!(built.config.connection_attempt_delay, soyokaze::ClientConfig::CONNECTION_ATTEMPT_DELAY);
     assert_eq!(built.config.request_timeout, 2.5);
 
+    // Fields added after a release take their default at zero; the pool's
+    // own zero (keep forever) is reached through infinity.
+    let pooled = ClientConfig { max_redirects: 0, disable_pool: false, pool_idle_per_origin: 0, pool_idle_total: 0, pool_idle_timeout: 0.0, ..ClientConfig::DEFAULT };
+    let built = unsafe { pooled.build() }.expect("a zeroed config must build");
+    assert_eq!(built.config.pool, soyokaze::api::pool::PoolLimits::default());
+    assert_eq!(built.config.max_redirects, 0);
+
+    let tuned = ClientConfig { max_redirects: 4, pool_idle_per_origin: 2, pool_idle_total: 3, pool_idle_timeout: f64::INFINITY, ..ClientConfig::DEFAULT };
+    let built = unsafe { tuned.build() }.expect("a tuned config must build");
+    assert_eq!(built.config.max_redirects, 4);
+    assert_eq!(built.config.pool, soyokaze::api::pool::PoolLimits { per_origin: 2, total: 3, idle_timeout: 0.0 });
+
+    let off = unsafe { ClientConfig { disable_pool: true, ..ClientConfig::DEFAULT }.build() }.expect("a config without a pool must build");
+    assert!(!off.pool.enabled());
+
     let mut tls = soyokaze_tls_config_default();
     assert_eq!(tls.minimum_version, 0x0303);
     tls.minimum_version = 0;
@@ -2393,4 +2408,23 @@ fn the_c_defaults_bound_connections_and_requests() {
 
     let client = soyokaze::ffi::api::client::soyokaze_client_config_default();
     assert_eq!(client.request_timeout, soyokaze::ClientConfig::REQUEST_TIMEOUT);
+}
+
+/// `quic_ack_hold` was added after a release, so a zero in the C struct takes
+/// the default, and "send at once" is said with a negative value — and comes
+/// back that way.
+#[test]
+fn the_acknowledgement_hold_crosses_with_zero_as_its_default() {
+    let mut limits = soyokaze_limits_default();
+    assert_eq!(limits.quic_ack_hold, soyokaze::Limits::default().quic_ack_hold);
+
+    limits.quic_ack_hold = 0.0;
+    assert_eq!(limits.parse().quic_ack_hold, soyokaze::Limits::default().quic_ack_hold, "zero takes the default");
+
+    limits.quic_ack_hold = -1.0;
+    assert_eq!(limits.parse().quic_ack_hold, 0.0, "a negative value sends at once");
+    assert!(soyokaze::ffi::types::Limits::build(&limits.parse()).quic_ack_hold < 0.0, "and is said the same way going back");
+
+    limits.quic_ack_hold = 0.003;
+    assert_eq!(limits.parse().quic_ack_hold, 0.003);
 }

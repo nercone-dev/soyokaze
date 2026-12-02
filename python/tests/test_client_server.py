@@ -348,3 +348,51 @@ async def test_a_unix_socket_mode_of_zero_leaves_the_umask_its_say():
         listener.close()
         path.unlink(missing_ok=True)
         bare.unlink(missing_ok=True)
+
+async def test_a_redirect_is_followed_only_when_asked_for():
+    """RFC 9110 §15.4: a client may follow a redirect; this one does so only
+    when ``max_redirects`` allows it, and returns it as it came otherwise."""
+    async def redirecting(request: Request) -> Response:
+        if request.path() == "/old":
+            return Response(302, headers=soyokaze.Headers([("location", "/new")]))
+        return PlainTextResponse(request.target)
+
+    server, handle, origin = await serve(redirecting)
+    try:
+        response = await Client().get(f"{origin}/old")
+        assert response.status_code == 302
+        assert response.headers.get("location") == "/new"
+
+        following = Client(ClientConfig(max_redirects=3))
+        response = await following.get(f"{origin}/old")
+        assert response.status_code == 200
+        assert await response.bytes() == b"/new"
+    finally:
+        await handle.close(5)
+
+async def test_pool_settings_are_checked_and_accepted():
+    for config in (ClientConfig(pool_idle_per_origin=0), ClientConfig(pool_idle_per_origin=2, pool_idle_total=4, pool_idle_timeout=0.5), ClientConfig(pool_idle_timeout=0)):
+        Client(config)
+
+    assert ClientConfig(pool_idle_total=0).build().disable_pool, "a total of zero keeps nothing, as it does in the crate"
+
+    for bad in (dict(max_redirects=-1), dict(pool_idle_per_origin=-1), dict(pool_idle_total=-1), dict(pool_idle_timeout=-1.0)):
+        with pytest.raises(soyokaze.InvalidError):
+            ClientConfig(**bad).build()
+
+async def test_requests_in_turn_still_succeed_with_and_without_a_pool():
+    server, handle, origin = await serve()
+    try:
+        for client in (Client(), Client(ClientConfig(pool_idle_per_origin=0))):
+            for index in range(3):
+                response = await client.get(f"{origin}/turn/{index}")
+                assert await response.bytes() == f"/turn/{index}".encode()
+    finally:
+        await handle.close(5)
+
+def test_the_acknowledgement_hold_crosses_with_the_crates_meaning():
+    """Zero sends at once, as in the crate; the ABI says that with a negative
+    value, since its own zero takes the default."""
+    assert Limits().quic_ack_hold == 0.001
+    assert Limits(quic_ack_hold=0).build().quic_ack_hold < 0
+    assert Limits(quic_ack_hold=0.004).build().quic_ack_hold == 0.004

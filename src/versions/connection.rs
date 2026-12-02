@@ -35,8 +35,9 @@ pub trait Connection {
 
     /// Whether another message may be exchanged over this connection.
     ///
-    /// Only HTTP/1.x can answer no, when the peer asked to close or the
-    /// connection is being wound down.
+    /// HTTP/1.x answers no when the peer asked to close or the connection is
+    /// being wound down; HTTP/2 and HTTP/3 once the connection has closed or
+    /// the peer's GOAWAY has stopped new streams.
     fn reusable(&self) -> bool {
         true
     }
@@ -127,6 +128,34 @@ pub enum AnyConnection {
 }
 
 impl AnyConnection {
+    /// Whether a connection that has sat unused is still fit to carry a
+    /// request: [`H1Connection::quiet`] for HTTP/1.x, which has to look at
+    /// the transport to know, and [`Connection::reusable`] for HTTP/2 and
+    /// HTTP/3, whose drivers read the transport all along.
+    ///
+    /// [`H1Connection::quiet`]: crate::versions::h1::H1Connection::quiet
+    pub fn quiet(&mut self) -> bool {
+        match self {
+            Self::H1(connection) => connection.quiet(),
+            Self::H2(connection) => connection.reusable(),
+            Self::H3(connection) => connection.reusable(),
+        }
+    }
+
+    /// Waits until the connection could carry another exchange as far as
+    /// the last one is concerned.
+    ///
+    /// HTTP/1.x carries one message at a time, and a response body still
+    /// arriving holds the connection's read half until it ends — whole, or
+    /// cut short, or let go of by its reader. This waits for that; check
+    /// [`Connection::reusable`] after it. HTTP/2 and HTTP/3 carry each body
+    /// on a stream of its own, so for them there is nothing to wait for.
+    pub async fn settle(&mut self) {
+        if let Self::H1(connection) = self {
+            let _ = connection.reclaim().await;
+        }
+    }
+
     /// Hands back the byte stream underneath one exchange, for a protocol
     /// that takes the exchange over — a `CONNECT` tunnel, or a WebSocket.
     ///

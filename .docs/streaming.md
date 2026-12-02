@@ -161,6 +161,36 @@ A body that streams can only fail as it is read: its reader gets the error,
 and the connection is closed, since there is no telling where the next
 message begins.
 
+On HTTP/1.1 the server still answers such a request with the status it
+would have refused it with before streaming — 413 past
+`max_message_body_size`, 400 for bad framing (`H1Connection::refusal`).
+The body task records the status in a `OnceLock` the connection shares
+(`H1Connection::streamed`, with how many requests are answered before this
+one) *before* it fails the feed, so a handler that answers once its read
+fails always finds it recorded. `H1Connection::owed` then replaces the
+handler's final response to that request with the bare status and closes
+the connection. `H1Input::feed` returns the error instead of failing the
+feed itself, so that the order is the caller's to set.
+
+Decisions:
+
+- A handler's own error answer (400–599) is kept: it may carry an
+  explanation, and it already tells the client the request failed. Any other
+  answer is replaced, since a 2xx or 3xx would tell the client that a request
+  whose content the server never read had succeeded.
+- A response sent before the body failed is not touched — it is already on
+  the wire — and the connection closes after it as before.
+- Only HTTP/1.1. HTTP/2 and HTTP/3 reset just the stream whose body failed
+  (`CANCEL` / `H3_EXCESSIVE_LOAD`), which already tells the client the
+  request was not taken, and leave the connection's other streams alone;
+  the HTTP/1.1 case was the one where the client learnt nothing but a
+  closed connection.
+
+Rejected: answering at once from the body task, without waiting for the
+handler. The handler still owns the exchange and would send a second
+response on a connection that has already answered, which the client would
+read as the answer to its next request.
+
 ### A reader that lets go
 
 Dropping an `IncomingBody` before its end tells the connection nobody will
@@ -185,10 +215,71 @@ half, and the body task keeps the read half.
 
 ### Content codings
 
-A client undoes a response's content coding whole, so a coded body still
-arriving is read in first (held to `max_message_body_size`) and then decoded
-(held to `max_decompressed_body_size`). A streaming decoder would let a coded
-body stream too; it is in [open-issues.md](open-issues.md).
+A client undoes a response's content coding as the body is read. Before,
+a coded body still arriving was read in first (held to
+`max_message_body_size`) and then decoded whole, so a coded body did not
+stream, and a large download was held twice over in memory.
+
+- `codecs::compression::Decoder` is the counterpart of `Encoder`: it takes
+  the coded body in any pieces, hands back at most the room the caller gives
+  it per call, and holds the decoded total to a ceiling as the octets pass
+  through. It drives each codec at its lowest level (`flate2::Decompress`,
+  `zstd`'s raw decoder, `BrotliDecompressStream`) so that output is bounded
+  per call; a `Write`-based decoder would produce everything one input piece
+  decodes to at once, which for a small piece of a bomb is the whole bomb.
+  gzip's member framing (RFC 1952 header, CRC-32 and ISIZE) is read by the
+  decoder itself, since `flate2` does not expose its header parser.
+- `Compression::decode` runs the whole body through the same `Decoder`, so
+  a body decoded whole and one decoded as it arrives obey one set of rules.
+  Two things changed for the whole-body path as a result: a `br` body using
+  the large-window extension is now refused (the old `brotli::Decompressor`
+  accepted windows up to 1 GiB, which RFC 7932 does not define), and the
+  public `Compression::drain` and `Compression::ended`, which only served the
+  old path, are gone.
+- `IncomingBody::decode` attaches a decoder to a body still arriving; its
+  pieces are then the decoded octets, at most `stream_chunk_size` each. The
+  connection still holds the coded octets to `max_message_body_size` as they
+  arrive, and flow control still follows the reader, since the decoder takes
+  the next coded piece only when the reader asks for more.
+- `Message::decompress_in_pieces` (and `decompress`, which uses
+  `BodyReader::CHUNK_SIZE`) does this for a streamed body, removes
+  `Content-Encoding` and `Content-Length`, and decodes a body in memory
+  whole as before. A `Body::Stream` from anywhere but a peer is left alone.
+
+A body that will not decode, or decodes past `max_decompressed_body_size`,
+now fails as it is read rather than at `receive`; small bodies, which arrive
+with their head, still fail at `receive`. Then:
+
+- The reader's half lets go of the body (`IncomingBody::let_go`, what
+  dropping it does), so the connection stops holding and asking for octets
+  nobody will read: HTTP/2 resets the stream, HTTP/1.1 reads past a little
+  and then gives the connection up.
+- An HTTP/1.1 connection whose body was not read to its end is never read
+  from again, at either end (`H1Connection::broken`). Before, only a server
+  stopped; a client went on to parse the rest of the body as the next
+  response, so a server could plant a response inside a body. Streaming
+  decode made this reachable from any undecodable body, which is how it was
+  found. A client connection that is closing also refuses another request
+  (RFC 9112 §9.6).
+
+`Decoder::decode` writes into a slice the caller passes and allocates
+nothing. `IncomingBody` makes one `stream_chunk_size` buffer per decoded
+body, the first time coded octets arrive, decodes each piece into it and
+copies out only what was written, so a piece that decodes small is not held
+at `stream_chunk_size`. An earlier version appended to a `Vec` and zeroed
+`room` octets on every call; with one-octet chunks that was a 64 KiB memset
+per octet received.
+
+A coded body that ends without a single octet — its last chunk, or an
+empty final DATA frame, arriving after the head — is an empty body, not a
+coding error: a body held in memory is `None` when empty and never reaches
+the decoder, and a streamed one must not answer differently because of when
+its end arrived.
+
+Rejected: decoding in `BodyReader`, the way it encodes. A received body is
+also read through `IncomingBody` directly (`Body::read_in`,
+`Message::next_body_piece`, the C and Python readers), which would have
+bypassed it.
 
 ## Driving a connection
 

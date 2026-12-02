@@ -980,3 +980,88 @@ fn any_number_of_empty_pieces_costs_no_stack() {
 
     assert_eq!(reader.join().expect("the reader did not overflow its stack"), Bytes::from_static(b"ok"));
 }
+
+/// RFC 3986 §5.4: every example reference, resolved against its base URI
+/// `http://a/b/c/d;p?q`. The fragment never reaches a request target, so it
+/// is dropped from what each resolves to (RFC 9110 §4.2.5).
+#[test]
+fn references_resolve_as_rfc_3986_says() {
+    let base = soyokaze::URL::parse("http://a/b/c/d;p?q").expect("the base did not parse");
+
+    let examples = [
+        // §5.4.1, normal examples.
+        ("g", "http://a:80", "/b/c/g"),
+        ("./g", "http://a:80", "/b/c/g"),
+        ("g/", "http://a:80", "/b/c/g/"),
+        ("/g", "http://a:80", "/g"),
+        ("//g", "http://g:80", "/"),
+        ("?y", "http://a:80", "/b/c/d;p?y"),
+        ("g?y", "http://a:80", "/b/c/g?y"),
+        ("#s", "http://a:80", "/b/c/d;p?q"),
+        ("g#s", "http://a:80", "/b/c/g"),
+        ("g?y#s", "http://a:80", "/b/c/g?y"),
+        (";x", "http://a:80", "/b/c/;x"),
+        ("g;x", "http://a:80", "/b/c/g;x"),
+        ("g;x?y#s", "http://a:80", "/b/c/g;x?y"),
+        ("", "http://a:80", "/b/c/d;p?q"),
+        (".", "http://a:80", "/b/c/"),
+        ("./", "http://a:80", "/b/c/"),
+        ("..", "http://a:80", "/b/"),
+        ("../", "http://a:80", "/b/"),
+        ("../g", "http://a:80", "/b/g"),
+        ("../..", "http://a:80", "/"),
+        ("../../", "http://a:80", "/"),
+        ("../../g", "http://a:80", "/g"),
+        // §5.4.2, abnormal examples.
+        ("../../../g", "http://a:80", "/g"),
+        ("../../../../g", "http://a:80", "/g"),
+        ("/./g", "http://a:80", "/g"),
+        ("/../g", "http://a:80", "/g"),
+        ("g.", "http://a:80", "/b/c/g."),
+        (".g", "http://a:80", "/b/c/.g"),
+        ("g..", "http://a:80", "/b/c/g.."),
+        ("..g", "http://a:80", "/b/c/..g"),
+        ("./../g", "http://a:80", "/b/g"),
+        ("./g/.", "http://a:80", "/b/c/g/"),
+        ("g/./h", "http://a:80", "/b/c/g/h"),
+        ("g/../h", "http://a:80", "/b/c/h"),
+        ("g;x=1/./y", "http://a:80", "/b/c/g;x=1/y"),
+        ("g;x=1/../y", "http://a:80", "/b/c/y"),
+        ("g?y/./x", "http://a:80", "/b/c/g?y/./x"),
+        ("g?y/../x", "http://a:80", "/b/c/g?y/../x"),
+        ("g#s/./x", "http://a:80", "/b/c/g"),
+        ("g#s/../x", "http://a:80", "/b/c/g"),
+        // An absolute reference stands on its own, its path normalised too.
+        ("https://other.example:8443/x/../y?z", "https://other.example:8443", "/y?z"),
+    ];
+
+    for (reference, origin, target) in examples {
+        let resolved = base.resolve(reference).unwrap_or_else(|error| panic!("{reference:?} did not resolve: {error}"));
+        assert_eq!((resolved.origin().as_str(), resolved.target.as_str()), (origin, target), "resolving {reference:?}");
+    }
+}
+
+/// A reference naming a scheme this crate cannot dial — `g:h` in RFC 3986
+/// §5.4.1, or the `http:g` §5.4.2 leaves to the parser — is refused rather
+/// than read as something else, and so is one that could not be sent.
+#[test]
+fn references_that_cannot_be_dialled_are_refused() {
+    let base = soyokaze::URL::parse("http://a/b/c/d;p?q").expect("the base did not parse");
+
+    for reference in ["g:h", "http:g", "ftp://a/b", "javascript:alert(1)", "/a b", "/a\r\nb", "//", "http://[::1"] {
+        assert!(base.resolve(reference).is_err(), "{reference:?} resolved");
+    }
+}
+
+/// RFC 6454 §4: an origin is the scheme, host and port, the port given even
+/// where the scheme implies it.
+#[test]
+fn an_origin_is_scheme_host_and_port() {
+    let origin = |url: &str| soyokaze::URL::parse(url).expect("the url did not parse").origin();
+
+    assert_eq!(origin("https://Example.com/a?b"), "https://example.com:443");
+    assert_eq!(origin("https://example.com:443/"), origin("https://example.com/"));
+    assert_ne!(origin("http://example.com/"), origin("https://example.com/"));
+    assert_ne!(origin("https://example.com:8443/"), origin("https://example.com/"));
+    assert_eq!(origin("http://[::1]:8080/"), "http://[::1]:8080");
+}

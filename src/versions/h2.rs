@@ -2812,7 +2812,7 @@ impl H2Connection {
         match delivery {
             Some(Delivery::Message(mut message)) => {
                 self.release(&message);
-                self.stamp(&mut message).await?;
+                self.stamp(&mut message)?;
                 Ok(message)
             }
             Some(Delivery::Failed(error)) => Err(error),
@@ -2868,7 +2868,7 @@ impl H2Connection {
         self.transmit(message, Some(responder)).await?;
 
         let mut message = response.await.map_err(|_| Error::Closed)??;
-        self.stamp(&mut message).await?;
+        self.stamp(&mut message)?;
         Ok(message)
     }
 
@@ -2888,16 +2888,15 @@ impl H2Connection {
     /// Only a client decodes on its own: a server leaves a request body
     /// coded, so a peer cannot make it inflate a small body into a large one
     /// by asking (see `.docs/security/messages.md`).
-    async fn stamp(&self, message: &mut Message) -> Result<(), Error> {
+    fn stamp(&self, message: &mut Message) -> Result<(), Error> {
         message.connection_id = Some(self.id.clone());
         message.client = self.client;
         self.security.apply(message);
 
         if self.role.is_client() && message.is_compressed() {
-            // Content codings are undone whole, so a coded body is read in
-            // first, held to the ceiling on what it may arrive as.
-            message.collect_body(self.limits.max_message_body_size).await?;
-            message.decompress(self.limits.max_decompressed_body_size)?;
+            // A coded body still arriving is decoded as it is read, held to
+            // the ceiling on what it may decode to.
+            message.decompress_in_pieces(self.limits.max_decompressed_body_size, self.limits.stream_chunk_size)?;
         }
 
         Ok(())

@@ -7,11 +7,15 @@
 //! HMAC-SHA256 under a key no one else holds:
 //!
 //! ```text
-//! tag (32) | issued (8) | family (1) | address (4 or 16) | port (2)
-//!          | Retry SCID length (1) | Retry SCID | original DCID
+//! format (2) | tag (32) | issued (8) | family (1) | address (4 or 16) | port (2)
+//!                       | Retry SCID length (1) | Retry SCID | original DCID
 //! ```
 //!
-//! The tag covers everything after it. `issued` is the milliseconds since the
+//! `format` marks a token as a Retry token of this crate's, so that one that
+//! fails to validate can be told from a token this endpoint never issued
+//! (RFC 9000 §8.1.1 asks a server to tell its kinds of token apart): the
+//! first is refused with `INVALID_TOKEN` (§8.1.2), the second treated as no
+//! token at all (§8.1.3). The tag covers everything after it. `issued` is the milliseconds since the
 //! [`AddressTokens`] was made, which is enough to expire a token, since only
 //! the endpoint that issued it ever reads it. The Retry's source connection
 //! ID is bound so that the token is good only in an Initial sent to that ID
@@ -37,11 +41,13 @@ pub struct AddressTokens {
 impl AddressTokens {
     /// In octets, the HMAC key.
     pub const KEY_LEN: usize = 32;
-    /// In octets, the tag a token starts with.
+    /// The octets every Retry token this crate issues starts with.
+    pub const FORMAT: [u8; 2] = *b"R1";
+    /// In octets, the tag that follows the format.
     pub const TAG_LEN: usize = 32;
-    /// In octets, everything before the address: the tag, the issue time and
-    /// the address family.
-    pub const HEADER_LEN: usize = Self::TAG_LEN + 8 + 1;
+    /// In octets, everything before the address: the format, the tag, the
+    /// issue time and the address family.
+    pub const HEADER_LEN: usize = Self::FORMAT.len() + Self::TAG_LEN + 8 + 1;
     /// The longest a listener honours a token for, whatever its handshake
     /// deadline: a client answers a Retry within a round trip, and a token
     /// that lives longer only widens the window for replaying it.
@@ -85,7 +91,8 @@ impl AddressTokens {
         let (family, bound) = Self::bound(peer);
 
         let mut token = Vec::with_capacity(Self::HEADER_LEN + bound.len() + 1 + retry_scid.len() + original_dcid.len());
-        token.resize(Self::TAG_LEN, 0);
+        token.extend_from_slice(&Self::FORMAT);
+        token.resize(Self::FORMAT.len() + Self::TAG_LEN, 0);
         token.extend_from_slice(&issued.to_be_bytes());
         token.push(family);
         token.extend_from_slice(&bound);
@@ -93,9 +100,17 @@ impl AddressTokens {
         token.extend_from_slice(retry_scid);
         token.extend_from_slice(original_dcid);
 
-        let tag = boring::hash::hmac_sha256(&self.key, &token[Self::TAG_LEN..]).map_err(Error::tls)?;
-        token[..Self::TAG_LEN].copy_from_slice(&tag);
+        let sealed = Self::FORMAT.len() + Self::TAG_LEN;
+        let tag = boring::hash::hmac_sha256(&self.key, &token[sealed..]).map_err(Error::tls)?;
+        token[Self::FORMAT.len()..sealed].copy_from_slice(&tag);
         Ok(token)
+    }
+
+    /// Whether `token` is laid out as a Retry token of this crate's, whether
+    /// or not it validates: one that does not is an invalid Retry token
+    /// (RFC 9000 §8.1.2) rather than one this endpoint knows nothing of.
+    pub fn is_retry_token(token: &[u8]) -> bool {
+        token.len() >= Self::HEADER_LEN && token.starts_with(&Self::FORMAT)
     }
 
     /// The original destination connection ID a token carries, when the
@@ -103,11 +118,11 @@ impl AddressTokens {
     /// whose source connection ID was `dcid` — the ID the Initial carrying
     /// the token was sent to — and is not yet expired.
     pub fn validate<'t>(&self, token: &'t [u8], dcid: &[u8], peer: &SocketAddr, now: Instant) -> Option<&'t [u8]> {
-        if token.len() < Self::HEADER_LEN {
+        if !Self::is_retry_token(token) {
             return None;
         }
 
-        let (tag, sealed) = token.split_at(Self::TAG_LEN);
+        let (tag, sealed) = token[Self::FORMAT.len()..].split_at(Self::TAG_LEN);
         let expected = boring::hash::hmac_sha256(&self.key, sealed).ok()?;
         if !boring::memcmp::eq(&expected, tag) {
             return None;

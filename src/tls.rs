@@ -442,7 +442,7 @@ impl TLSConfig {
                     .find(|(name, _)| entry.contains(name))
                     .map(|(_, nid)| *nid);
 
-                id == Id::EC && wanted.map_or(true, |nid| curve == Some(nid))
+                id == Id::EC && wanted.is_none_or(|nid| curve == Some(nid))
             } else if rsa {
                 matches!(id, Id::RSA | Id::RSA_PSS)
             } else if entry.starts_with("ed25519") {
@@ -459,19 +459,13 @@ impl TLSConfig {
         }
     }
 
-    /// The names BoringSSL gives the groups it implements.
-    pub fn implemented_groups() -> Vec<&'static str> {
-        let count = unsafe { boring_sys::SSL_get_all_group_names(std::ptr::null_mut(), 0) };
-        let mut names: Vec<*const std::os::raw::c_char> = vec![std::ptr::null(); count];
-        let written = unsafe { boring_sys::SSL_get_all_group_names(names.as_mut_ptr(), names.len()) };
-        names.truncate(written);
-
-        // The names are static strings inside BoringSSL's own tables.
-        names
-            .into_iter()
-            .filter(|name| !name.is_null())
-            .filter_map(|name| unsafe { std::ffi::CStr::from_ptr(name) }.to_str().ok())
-            .collect()
+    /// Whether the linked BoringSSL implements the group it knows as `name`.
+    ///
+    /// The name is offered alone to a scratch context, the same call a
+    /// [`TLSConfig::groups`] list goes through, so a group counts as
+    /// implemented exactly when a list naming it would be accepted.
+    pub fn implements_group(name: &str) -> bool {
+        SslContextBuilder::new(SslMethod::tls()).is_ok_and(|mut builder| builder.set_curves_list(name).is_ok())
     }
 
     /// The name BoringSSL knows an IANA group name by, when it differs.
@@ -501,11 +495,7 @@ impl TLSConfig {
     pub fn default_groups() -> &'static str {
         static GROUPS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-        GROUPS.get_or_init(|| {
-            let implemented = Self::implemented_groups();
-
-            Self::GROUPS.iter().map(|name| Self::group_name(name)).filter(|name| implemented.contains(name)).collect::<Vec<_>>().join(":")
-        })
+        GROUPS.get_or_init(|| Self::GROUPS.iter().map(|name| Self::group_name(name)).filter(|name| Self::implements_group(name)).collect::<Vec<_>>().join(":"))
     }
 
     /// Installs a cipher list on a context, TLS 1.3 entries apart from the
@@ -792,8 +782,8 @@ impl TLSConfig {
     /// goes on changing it after it is handed over.
     ///
     /// Early data is never enabled here, whatever [`TLSConfig::early_data`]
-    /// says: 0-RTT requests are replayable, and the HTTP/3 path has no way yet
-    /// to tell a caller which of its requests rode in on it.
+    /// says: sending 0-RTT needs a session kept from an earlier connection,
+    /// and a client keeps none, so offering it would do nothing.
     ///
     /// # Errors
     ///
@@ -816,13 +806,19 @@ impl TLSConfig {
     ///
     /// [`QUICConfig::quiche`]: crate::versions::quic::QUICConfig::quiche
     ///
-    /// Early data is never enabled here, whatever [`TLSConfig::early_data`]
-    /// says. A 0-RTT request can be replayed by anyone who captured it, which
+    /// Early data is accepted when [`TLSConfig::early_data`] says so, as over
+    /// TCP. A 0-RTT request can be replayed by anyone who captured it, which
     /// is only safe when the handler can see that it arrived early (RFC 8470,
-    /// RFC 9114 §10.9) — and the QUIC stack does not hand its TLS session out
-    /// for [`Security::early_data`] to be read from. Accepting early data that
-    /// then reports itself as ordinary data would make every replay look
-    /// legitimate, so it is refused until it can be reported.
+    /// RFC 9114 §10.9): the QUIC driver tells HTTP/3 which streams held
+    /// octets taken in during early data, and every message on one reports
+    /// [`Security::early_data`].
+    ///
+    /// The QUIC stack names its early data context as a constant, so whether
+    /// a ticket's 0-RTT is compatible with this server's transport
+    /// parameters and HTTP/3 settings (RFC 9000 §7.4.1, RFC 9114 §7.2.4.2)
+    /// rests on the ticket keys: tickets are sealed with keys made by one
+    /// `Server`, whose settings do not change while it runs. Servers that
+    /// share ticket keys have to share their limits as well.
     ///
     /// `tickets` is as for [`TLSConfig::server`], and matters more here: the
     /// QUIC stack builds one context per endpoint, so without shared keys a
@@ -836,7 +832,6 @@ impl TLSConfig {
         self.check_key(&identity.private_key()?)?;
         identity.install(&mut builder)?;
         self.install_above(TLSVersion::V1_3, &mut builder)?;
-        Self::disable_early_data(&mut builder);
         builder.set_verify(SslVerifyMode::NONE);
 
         if let Some(tickets) = tickets {

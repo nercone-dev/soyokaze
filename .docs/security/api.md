@@ -235,7 +235,8 @@ How each part is done:
   implements `X25519MLKEM768` and `MLKEM1024` but not `SecP384r1MLKEM1024`,
   `SecP256r1MLKEM768` or `MLKEM768`, and `SSL_CTX_set1_groups_list` refuses
   the whole list over one unknown name. `TLSConfig::default_groups` keeps the
-  names in `TLSConfig::GROUPS` that `SSL_get_all_group_names` reports, so the
+  names in `TLSConfig::GROUPS` that a scratch context accepts on their own
+  (`TLSConfig::implements_group`), so the
   list in effect today is `X25519MLKEM768:MLKEM1024:P-384:P-256`, and a
   BoringSSL that gains a missing group under its IANA name picks it up with
   no change here. The result is computed once per process (`OnceLock`),
@@ -243,7 +244,12 @@ How each part is done:
   filtered: a list the caller writes is
   passed as written, so a typo fails instead of vanishing. BoringSSL calls the
   NIST curves `P-256`/`P-384` and knows `secp256r1` by no name, so
-  `TLSConfig::group_name` maps the IANA names onto its own.
+  `TLSConfig::group_name` maps the IANA names onto its own. The groups were
+  first read from `SSL_get_all_group_names`, which hands back C string
+  pointers that had to be read with `CStr::from_ptr`; CodeQL flagged that
+  read (`rust/access-invalid-pointer`), and asking `set_curves_list` about
+  each name needs no `unsafe` and tests exactly what a list will be checked
+  against. It costs one scratch context per name, once per process.
 - **Maximum version.** TLS 1.3 is set as the maximum explicitly, so a later
   BoringSSL that enables some newer version by default does not have it
   negotiated before this crate has been checked against it.
@@ -274,20 +280,80 @@ Considered and not done:
   "default" as an absent string, which would then have meant the unsafe list
   again; `None` meaning the safe list keeps all three in step.
 
-## 0-RTT is off for QUIC (tls.rs, quic.rs)
+## 0-RTT over QUIC (tls.rs, quic.rs, quic/endpoint.rs, h3.rs)
 
-The QUIC server context inherited `TLSConfig::early_data`, but `Security::quic`
-can never report `early_data`: the QUIC stack does not hand out its TLS
-session. Accepted 0-RTT requests would therefore look like ordinary requests to
-a handler, and every replay would look legitimate (RFC 8470, RFC 9114 §10.9).
-`TLSConfig::quic_server` and `quic_client` now turn early data off after
-applying the rest of the configuration, and `QUICConfig::quiche` never calls
-`quiche::Config::enable_early_data`. It can be re-enabled once the
-HTTP/3 layer can stamp `Security::early_data` from the connection.
+0-RTT was first refused over QUIC whatever `TLSConfig::early_data` said:
+`Security::quic` could not report `early_data`, so accepted 0-RTT requests
+would have looked like ordinary ones to a handler, and every replay would
+have looked legitimate (RFC 8470, RFC 9114 §10.9). Honouring the setting
+"only when the caller asked" was rejected for that reason.
 
-Honouring `TLSConfig::early_data` for QUIC "only when the caller asked" was
-rejected: the caller who asked would still get requests that misreport
-themselves, which is the defect.
+The HTTP/3 layer did already stamp each stream that took octets while
+`quiche::Connection::is_in_early_data` held (`H3Session::early_data`, read
+at every pass). What was missing was the batch: the driver takes in up to
+`QUICDriver::BATCH` datagrams before the application reads, so 0-RTT packets
+and the packet completing the handshake taken in together left the
+connection out of early data by the time HTTP/3 looked, and the 0-RTT
+request read as ordinary.
+
+Now:
+
+- `QUICDriver::take_in` hands a datagram holding a 0-RTT packet to
+  `quiche` a packet at a time (`InitialHeader::packets` splits it at the
+  Length fields), and notes the streams readable after each 0-RTT packet
+  that were not before. The driver passes them to
+  `QUICApplication::early_data_arrived` (a new method with an empty
+  default) before `process_reads` — on a later pass if the application was
+  not acting.
+- `H3Worker` records the bidirectional ones (`H3Session::arrived_early`,
+  `early_streams`); a message on one of them reports
+  `Security::early_data` whenever its octets are read. Nothing else is
+  marked: HTTP/3 no longer reads `is_in_early_data` itself, and the
+  connection-wide `Security::early_data` stays false.
+- A stream already readable before a 0-RTT packet is not marked by it. Its
+  first octets, which a request needs, came first, in 1-RTT — or in an
+  earlier 0-RTT packet that marked it — so 0-RTT packets replayed on their
+  own cannot form its request.
+
+The first version read `is_in_early_data` before and after every datagram
+instead. Review found that it marked a request sent in 1-RTT in the same
+datagram as the client's Finished — while the server is still in early
+data until it reads that Finished — which a handler answering `425` would
+refuse, and the client would send again the same way. It also found that
+the driver stopped routing the client's first connection ID when the
+application started in early data rather than when the handshake completed;
+a client whose Initial is lost sends it again to that ID, with its 0-RTT,
+and that started a second connection. The ID is now routed until the
+handshake completes. Both are tests.
+- `TLSConfig::quic_server` no longer turns early data off; the context gets
+  `TLSConfig::early_data` as a TCP context does. Off by default, as over
+  TCP. `quic_client` still never offers it: the client keeps no sessions.
+
+Why this is enough for replay: a replay is a copy of the client's 0-RTT
+packets sent by someone without its keys, so every octet of a replayed
+request arrives in a 0-RTT packet, and the stream it opens becomes readable
+through one.
+
+Compatibility of 0-RTT with changed settings (RFC 9000 §7.4.1, RFC 9114
+§7.2.4.2) is not checked by `quiche`, which sets the early data context to a
+constant (`b"quiche"`, with a `TODO` to include transport parameters and
+SETTINGS). Tickets here are sealed by `Server::tickets`, made per `Server`,
+whose limits do not change while it runs, so a ticket can only come back to
+a server with the settings it was issued under — unless the caller shares
+ticket keys between servers, which `Server::tickets` now documents as
+requiring the same limits.
+
+A Retry (`ServerConfig::quic_retry`, on by default) drops the client's first
+flight, 0-RTT included. Clients that resend 0-RTT after the Retry get it
+accepted; `quiche` clients resend the request in 1-RTT, which is reported as
+ordinary — correctly, since it arrived after the handshake. Both are tests
+(`tests/quic.rs`, `early_data`), driven by a bare `quiche` client that
+resumes a session.
+
+Rejected: marking every request on a resumed connection that accepted 0-RTT
+as early, a connection-wide flag. A request
+sent after the handshake would be answered `425 Too Early`, and RFC 8470
+§5.2 has the client retry it the same way, after the handshake, for ever.
 
 ## Connection ceilings and a request deadline by default (server.rs, client.rs)
 

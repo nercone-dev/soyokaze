@@ -79,6 +79,7 @@ See [WebSocket](websocket.md#limits).
 | `stream_chunk_size` | 64 KiB | Largest piece a file or stream body is read and sent in, and so about the most of one a connection holds at once |
 | `inline_body_size` | 64 KiB | Body size up to which an HTTP/1 head and body go out as one write |
 | `output_high_water` | 64 KiB | Buffered HTTP/2 output at which a body write flushes |
+| `quic_ack_hold` | 1 ms | How long an HTTP/3 server may hold the acknowledgement of a request for its response, so both leave in one packet; at most 5 ms, 0 sends at once |
 
 The remaining fields (`qpack_*`, `max_peer_uni_streams`,
 `max_outstanding_sections`, `max_blocked_streams`, `tunnel_backlog`,

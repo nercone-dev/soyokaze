@@ -25,10 +25,11 @@ use tokio::net::TcpStream;
 use tokio::net::UnixStream;
 
 use crate::api::common::VERSIONS;
+use crate::api::pool::{Pool, PoolLimits};
 use crate::cookies::CookieJar;
 use crate::hsts::HSTSStore;
 use crate::helpers::text::Text;
-use crate::types::{ALPN, Body, ConnectionID, Limits, Message, Method, Port, Request, Response, TransportKind, URL, Version};
+use crate::types::{ALPN, Body, ConnectionID, Headers, Limits, Message, Method, Port, Request, Response, TransportKind, URL, Version};
 use crate::tls::Security;
 use crate::versions::connection::{AnyConnection, Connection, Transport};
 use crate::versions::common::Error;
@@ -95,8 +96,8 @@ pub struct ClientConfig {
     pub max_informational_responses: u32,
 
     /// In seconds, how long [`Client::request`] may take as a whole, from
-    /// sending the request to the final response's head — and through its
-    /// body when the body is decoded there (a compressed response).
+    /// sending the request to the final response's head. A body is read
+    /// after that, held to the per-read timeouts.
     /// [`ClientConfig::REQUEST_TIMEOUT`] (5 minutes) by default; zero waits
     /// forever.
     ///
@@ -118,6 +119,20 @@ pub struct ClientConfig {
     /// tried. [`ClientConfig::CONNECTION_ATTEMPT_DELAY`] (250 ms, RFC 8305
     /// §8's recommendation) by default. Zero starts every attempt at once.
     pub connection_attempt_delay: f64,
+
+    /// How many idle connections [`Client::send`] keeps for reuse, and for
+    /// how long; see [`Pool`]. On by default; a
+    /// [`PoolLimits::per_origin`] of zero turns reuse off, so every request
+    /// dials a connection of its own and closes it.
+    pub pool: PoolLimits,
+
+    /// How many redirects [`Client::send`] follows before it returns the
+    /// redirect it is given. Zero, the default, follows none: every response
+    /// comes back as it came.
+    ///
+    /// Following one rewrites the request as RFC 9110 §15.4 describes; see
+    /// [`Client::redirect`].
+    pub max_redirects: u32,
 }
 
 impl ClientConfig {
@@ -160,6 +175,8 @@ impl Default for ClientConfig {
             max_informational_responses: Self::MAX_INFORMATIONAL_RESPONSES,
             request_timeout: Self::REQUEST_TIMEOUT,
             connection_attempt_delay: Self::CONNECTION_ATTEMPT_DELAY,
+            pool: PoolLimits::default(),
+            max_redirects: 0,
         }
     }
 }
@@ -182,10 +199,10 @@ impl Default for ClientLimits {
 
 /// An HTTP client.
 ///
-/// Holds the configuration a connection is made with, and the cookie and HSTS
-/// state that outlives one request. It does not pool connections: each
-/// [`Client::send`] dials, exchanges, and closes. Use [`Client::connect`] or
-/// [`Client::open`] to hold a connection open yourself.
+/// Holds the configuration a connection is made with, the cookie and HSTS
+/// state that outlives one request, and the idle connections
+/// [`Client::send`] reuses. Use [`Client::connect`] or [`Client::open`] to
+/// hold a connection of your own.
 pub struct Client {
     /// How this client is configured.
     pub config: ClientConfig,
@@ -200,6 +217,9 @@ pub struct Client {
     /// [`Client::trust_store`] on the first QUIC dial and shared by every one
     /// after it.
     pub trusted: std::sync::OnceLock<Arc<X509Store>>,
+    /// The idle connections [`Client::send`] reuses, held to
+    /// [`ClientConfig::pool`].
+    pub pool: Arc<Pool>,
 }
 
 impl Default for Client {
@@ -214,7 +234,9 @@ impl Client {
         let jar = config.cookies.then(|| Arc::new(CookieJar::new().with_limits(config.limits.message)));
         let store = config.hsts.then(|| Arc::new(HSTSStore::new().with_limits(config.limits.message)));
 
-        Self { config, jar, store, connector: std::sync::OnceLock::new(), trusted: std::sync::OnceLock::new() }
+        let pool = Pool::new(config.pool);
+
+        Self { config, jar, store, connector: std::sync::OnceLock::new(), trusted: std::sync::OnceLock::new(), pool }
     }
 
     /// The TLS configuration this client dials with.
@@ -770,10 +792,24 @@ impl Client {
     /// unless the request carries one, and `Host` by the connection's own
     /// [`Client::request_finalizer`]; and any `Set-Cookie` and
     /// `Strict-Transport-Security` on the response are taken into the
-    /// client's state. One connection is opened for the request and closed
-    /// after it.
+    /// client's state.
     ///
-    /// Redirects are not followed — the response is returned as it came.
+    /// The connection comes from [`Client::pool`] when one to the same origin
+    /// is idle there, and goes back to it once the exchange is over — for
+    /// HTTP/1.x, once the response body has been read or let go of — so a
+    /// run of requests to one origin pays for one handshake. A pooled
+    /// connection the server has closed meanwhile fails the request before
+    /// any response arrives; the request is then sent again on a fresh
+    /// connection, but only when that is safe: its method is idempotent
+    /// (RFC 9110 §9.2.2), which RFC 9112 §9.3.1 makes the condition for
+    /// retrying automatically, and its body can be sent again (not a
+    /// [`Body::Stream`]).
+    ///
+    /// Redirects are followed up to [`ClientConfig::max_redirects`] times —
+    /// none by default — as [`Client::redirect`] describes; past that, or for
+    /// a redirect that cannot be followed, the redirect is returned as it
+    /// came. `response.is_redirection()` and `response.headers.get("location")`
+    /// say where it points.
     ///
     /// ```no_run
     /// # async fn example() -> Result<(), soyokaze::Error> {
@@ -795,33 +831,103 @@ impl Client {
     /// this client can dial, and otherwise as [`Client::open`] and
     /// [`Client::request`].
     pub async fn send(&self, request: Request) -> Result<Response, Error> {
-        let now = Instant::now();
         let mut url = URL::parse(&request.target)?;
-        self.apply_hsts(&mut url, now);
+        let mut request = Message::from(request);
+        let mut followed = 0;
 
-        let mut connection = self.open(&url).await?;
+        loop {
+            self.apply_hsts(&mut url, Instant::now());
 
+            if followed >= self.config.max_redirects {
+                return Response::try_from(self.exchange(&url, request).await?);
+            }
+
+            // Kept before the jar adds its cookies, so a redirect starts from
+            // what the caller sent. The fields are kept apart from the rest,
+            // so a request whose body cannot be sent again can still be
+            // redirected to a `GET`.
+            let method = request.method.unwrap_or(Method::GET);
+            let headers = request.headers.clone();
+            let kept = request.try_clone();
+            let response = self.exchange(&url, request).await?;
+
+            match Self::redirect(&url, method, &headers, kept.as_ref(), &response) {
+                Some((next, onward)) => {
+                    drop(response);
+                    url = next;
+                    request = onward;
+                    followed += 1;
+                }
+                None => return Response::try_from(response),
+            }
+        }
+    }
+
+    /// One exchange of [`Client::send`]: the request to `url` on a pooled or
+    /// fresh connection, retried once when that is safe, with the cookie and
+    /// HSTS state read before and learnt after.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::send`].
+    pub async fn exchange(&self, url: &URL, request: Message) -> Result<Message, Error> {
+        let now = Instant::now();
+        let origin = url.origin();
         let mut request = request;
+
         if let Some(jar) = &self.jar
             && !request.headers.contains("cookie")
-            && let Some(cookie) = jar.cookie(&url, now)
+            && let Some(cookie) = jar.cookie(url, now)
         {
             request.headers.append("cookie", cookie);
         }
 
-        let mut message = Message::from(request);
-        message.target = Some(Text::from(url.target.as_str()));
-        message.version = connection.version();
-        message.security.secure = url.is_secure();
+        request.target = Some(Text::from(url.target.as_str()));
+        request.security.secure = url.is_secure();
 
-        let response = self.request(&mut connection, message).await;
-        connection.close().await;
-        let response = response?;
+        // A file that cannot be opened fails here, before a connection is
+        // involved, rather than as an I/O error on a pooled connection that
+        // would be taken for one the server had closed.
+        if let Some(Body::File(path)) = &request.body {
+            tokio::fs::metadata(path.as_str()).await?;
+        }
+
+        let pooled = self.pool.take(&origin);
+        let reused = pooled.is_some();
+        let mut connection = match pooled {
+            Some(connection) => connection,
+            None => self.open(url).await?,
+        };
+
+        let retry = reused && request.method.is_some_and(|method| method.is_idempotent());
+        let replay = retry.then(|| request.try_clone()).flatten();
+
+        request.version = connection.version();
+        let mut response = self.request(&mut connection, request).await;
+
+        if let (Err(error), Some(mut replay)) = (&response, replay)
+            && Self::stale(error)
+        {
+            connection.close().await;
+            connection = self.open(url).await?;
+            replay.version = connection.version();
+            response = self.request(&mut connection, replay).await;
+        }
+
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                connection.close().await;
+                return Err(error);
+            }
+        };
+
+        self.release(&origin, connection, &response).await;
 
         if let Some(jar) = &self.jar {
             let set: Vec<&str> = response.headers.get_all("set-cookie").collect();
             if !set.is_empty() {
-                jar.learn(&url, &set, now);
+                jar.learn(url, &set, now);
             }
         }
         if let Some(store) = &self.store
@@ -830,8 +936,130 @@ impl Client {
             store.learn(&url.host, policy, url.is_secure(), now);
         }
 
-        Response::try_from(response)
+        Ok(response)
     }
+
+    /// Whether a request that failed with `error` on a pooled connection
+    /// failed because the connection had gone — closed by the peer while it
+    /// sat idle — rather than because of the request.
+    ///
+    /// Only a closed or broken transport counts. A timeout may mean the
+    /// server is still working on the request, and a protocol error that the
+    /// response was wrong; sending again on either could act twice.
+    pub fn stale(error: &Error) -> bool {
+        matches!(error, Error::Closed | Error::IO(_))
+    }
+
+    /// Hands a connection back after an exchange: to the pool when it can
+    /// carry another request, and closed otherwise.
+    ///
+    /// An HTTP/1.x response whose body is still arriving holds the
+    /// connection until the body has been read or let go of, so the
+    /// connection goes back from a task of its own once it has ([`AnyConnection::settle`]).
+    pub async fn release(&self, origin: &str, connection: AnyConnection, response: &Message) {
+        let mut connection = connection;
+
+        if !self.pool.enabled() || !connection.reusable() {
+            connection.close().await;
+            return;
+        }
+
+        let arriving = matches!(connection, AnyConnection::H1(_)) && matches!(response.body, Some(Body::Stream(_)));
+        if !arriving {
+            self.pool.put(origin, connection);
+            return;
+        }
+
+        let pool = Arc::downgrade(&self.pool);
+        let origin = origin.to_owned();
+
+        tokio::spawn(async move {
+            connection.settle().await;
+            match pool.upgrade() {
+                Some(pool) => pool.put(&origin, connection),
+                None => connection.close().await,
+            }
+        });
+    }
+
+    /// The URL and request a redirect leads to, or `None` when `response`
+    /// is not one this client follows.
+    ///
+    /// A 301, 302, 303, 307 or 308 with a `Location` is followed (RFC 9110
+    /// §15.4), resolved against `url` (§10.2.2) and only to `http` or
+    /// `https`. The request is `previous`, what the caller sent the last time,
+    /// rewritten as §15.4 asks:
+    ///
+    /// - The method becomes `GET` on a 303 (a `HEAD` stays `HEAD`), and on a
+    ///   301 or 302 that answered a `POST` (§15.4.2, §15.4.3, which allow
+    ///   it, as every browser does). The content goes with it: the body,
+    ///   trailers and the content-specific fields §15.4 lists.
+    /// - Otherwise the method and content are sent again, which needs a body
+    ///   that can be ([`Body::try_clone`]); a streamed one cannot be, and the
+    ///   redirect is not followed. `previous` is the request that was sent,
+    ///   `None` when it could not be copied; `headers` are its fields, which
+    ///   a rewritten request keeps either way.
+    /// - Sent to another origin, `Authorization`, `Proxy-Authorization`,
+    ///   `Cookie` and `Host` are taken off: they were meant for the origin
+    ///   that redirected (§15.4 items 2 and 3). The jar fills in `Cookie`
+    ///   again for wherever the request goes.
+    pub fn redirect(url: &URL, method: Method, headers: &Headers, previous: Option<&Message>, response: &Message) -> Option<(URL, Message)> {
+        let status = response.status_code?;
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return None;
+        }
+
+        let location = response.headers.get("location")?;
+        let next = url.resolve(location).ok()?;
+        if !matches!(next.scheme.as_str(), "http" | "https") {
+            return None;
+        }
+
+        let rewritten = match (status, method) {
+            (303, Method::HEAD) => None,
+            (303, _) | (301 | 302, Method::POST) => Some(Method::GET),
+            _ => None,
+        };
+
+        let mut onward = match (rewritten, previous) {
+            (Some(method), _) => {
+                let mut onward = Message::request(method, next.target.as_str(), Version::V1_1);
+                onward.headers = headers.clone();
+                for field in Self::CONTENT_FIELDS {
+                    onward.headers.remove(field);
+                }
+                onward
+            }
+            (None, Some(previous)) => previous.try_clone()?,
+            (None, None) => return None,
+        };
+
+        if next.origin() != url.origin() {
+            for field in ["authorization", "proxy-authorization", "cookie", "host"] {
+                onward.headers.remove(field);
+            }
+        }
+
+        onward.target = Some(Text::from(next.target.as_str()));
+        Some((next, onward))
+    }
+
+    /// The content-specific fields RFC 9110 §15.4 item 5 has taken off a
+    /// redirected request whose method became `GET` or `HEAD`, with the
+    /// framing fields the dropped body was sent with.
+    pub const CONTENT_FIELDS: [&'static str; 11] = [
+        "content-encoding",
+        "content-language",
+        "content-location",
+        "content-type",
+        "content-length",
+        "digest",
+        "content-digest",
+        "repr-digest",
+        "last-modified",
+        "transfer-encoding",
+        "trailer",
+    ];
 
     /// A `GET` of `url`; see [`Client::send`].
     ///

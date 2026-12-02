@@ -167,6 +167,20 @@ pub struct ClientConfig {
     /// In seconds, how long a dial waits on one address before also trying
     /// the next (RFC 8305). Zero or below takes the default, 0.25.
     pub connection_attempt_delay: f64,
+    /// How many redirects `soyokaze_client_send` follows. Zero, the default,
+    /// follows none.
+    pub max_redirects: u32,
+    /// Whether every request dials a connection of its own instead of reusing
+    /// an idle one. False, the default, keeps idle connections.
+    pub disable_pool: bool,
+    /// The most idle connections kept for one origin. Zero takes the default, 8.
+    pub pool_idle_per_origin: u32,
+    /// The most idle connections kept in all. Zero takes the default, 64.
+    pub pool_idle_total: u32,
+    /// In seconds, how long a connection may sit idle. Zero or below takes
+    /// the default, 30; a non-finite value keeps it until the caps or the
+    /// peer close it.
+    pub pool_idle_timeout: f64,
 }
 
 impl ClientConfig {
@@ -186,6 +200,11 @@ impl ClientConfig {
         max_informational_responses: crate::api::client::ClientConfig::MAX_INFORMATIONAL_RESPONSES,
         request_timeout: crate::api::client::ClientConfig::REQUEST_TIMEOUT,
         connection_attempt_delay: crate::api::client::ClientConfig::CONNECTION_ATTEMPT_DELAY,
+        max_redirects: 0,
+        disable_pool: false,
+        pool_idle_per_origin: crate::api::pool::PoolLimits::PER_ORIGIN as u32,
+        pool_idle_total: crate::api::pool::PoolLimits::TOTAL as u32,
+        pool_idle_timeout: crate::api::pool::PoolLimits::IDLE_TIMEOUT,
     };
 
     /// The [`Client`] this configures.
@@ -213,6 +232,28 @@ impl ClientConfig {
 
         if crate::helpers::sync::Timeout::armed(self.connection_attempt_delay) {
             config.connection_attempt_delay = self.connection_attempt_delay;
+        }
+
+        config.max_redirects = self.max_redirects;
+
+        if self.disable_pool {
+            config.pool.per_origin = 0;
+        } else {
+            if self.pool_idle_per_origin != 0 {
+                config.pool.per_origin = self.pool_idle_per_origin as usize;
+            }
+            if self.pool_idle_total != 0 {
+                config.pool.total = self.pool_idle_total as usize;
+            }
+        }
+
+        // An infinite timeout keeps a connection until the caps or the peer
+        // close it, which the crate's own zero means; zero here is the
+        // default, as every field added after a release takes it.
+        if self.pool_idle_timeout.is_infinite() && self.pool_idle_timeout > 0.0 {
+            config.pool.idle_timeout = 0.0;
+        } else if crate::helpers::sync::Timeout::armed(self.pool_idle_timeout) {
+            config.pool.idle_timeout = self.pool_idle_timeout;
         }
 
         let versions = unsafe { Version::parse_all(self.versions, self.version_count) }?;

@@ -216,6 +216,9 @@ typedef struct {
     uint32_t max_cookies;
     uint16_t max_cookies_per_domain;
     uint32_t max_hsts_entries;
+
+    /* Added after 0.7.0. */
+    double quic_ack_hold; /* seconds a QUIC acknowledgement may wait for its response; 0 takes 0.001, negative sends at once */
 } soyokaze_limits_t;
 
 soyokaze_limits_t soyokaze_limits_default(void);
@@ -511,7 +514,10 @@ soyokaze_status_t soyokaze_message_next_body_piece(const soyokaze_runtime_t *run
  * permits none. The body must already be in memory. */
 soyokaze_status_t soyokaze_message_compress(soyokaze_message_t *message, int32_t accepted, soyokaze_error_t **error);
 /* Decodes a body that arrived coded and takes Content-Encoding off it. `max`
- * bounds what the decoded body may reach; passing it is SOYOKAZE_STATUS_LIMIT. */
+ * bounds what the decoded body may reach; passing it is SOYOKAZE_STATUS_LIMIT.
+ * A body still arriving is decoded as it is read instead, and the read is
+ * where those failures are reported. A client decodes responses this way on
+ * its own, so a large coded response arrives a piece at a time. */
 soyokaze_status_t soyokaze_message_decompress(soyokaze_message_t *message, uint64_t max, soyokaze_error_t **error);
 
 /* What the transport underneath turned out to be. Stamped on every message a
@@ -876,6 +882,12 @@ typedef struct {
     uint32_t max_informational_responses; /* 1xx responses read past; 0 takes 8 */
     double request_timeout;               /* seconds for a whole request; 300 in the default, 0 waits forever */
     double connection_attempt_delay;      /* RFC 8305 seconds before trying the next address; 0 takes 0.25 */
+    /* Added after 0.7.0. */
+    uint32_t max_redirects;               /* redirects soyokaze_client_send follows; 0 follows none */
+    bool disable_pool;                    /* true dials a connection for every request instead of reusing idle ones */
+    uint32_t pool_idle_per_origin;        /* idle connections kept per origin; 0 takes 8 */
+    uint32_t pool_idle_total;             /* idle connections kept in all; 0 takes 64 */
+    double pool_idle_timeout;             /* seconds a connection may sit idle; 0 takes 30, INFINITY keeps it */
 } soyokaze_client_config_t;
 
 /* What a NULL config stands for; adjust it and pass it back. */

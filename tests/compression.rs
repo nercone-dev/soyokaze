@@ -455,3 +455,317 @@ mod streaming {
         assert!(matches!(Encoder::new(Compression::Auto), Err(Error::Settled)));
     }
 }
+
+mod decoding {
+    //! `Decoder`, which undoes a coding piece by piece. Whatever pieces the
+    //! coded body arrives in and however little room each call is given, the
+    //! octets it hands back joined together must be the body the sender
+    //! coded, and it must refuse exactly what the formats themselves refuse.
+
+    use super::*;
+    use soyokaze::codecs::compression::Decoder;
+
+    /// Runs `body` through a decoder in pieces of `size` octets, into `room`
+    /// octets a call, and checks the promise `decode` makes on every call:
+    /// unless it filled the room, it used all of its input.
+    fn decode_in_pieces(coding: Compression, body: &[u8], size: usize, room: usize, max: u64) -> Result<Vec<u8>, Error> {
+        let mut decoder = Decoder::new(coding, max)?;
+        let mut decoded = Vec::new();
+        let mut out = vec![0u8; room];
+
+        for piece in body.chunks(size.max(1)) {
+            let mut rest = piece;
+            loop {
+                let (used, written) = decoder.decode(rest, &mut out)?;
+                assert!(used <= rest.len() && written <= room, "{coding}: a call reported more than it was given");
+                assert!(written == room || used == rest.len(), "{coding}: a call neither filled its room ({written} of {room}) nor used its input ({used} of {})", rest.len());
+                rest = &rest[used..];
+                decoded.extend_from_slice(&out[..written]);
+                if rest.is_empty() && written < room {
+                    break;
+                }
+            }
+        }
+
+        decoder.finish()?;
+        Ok(decoded)
+    }
+
+    fn content() -> Vec<u8> {
+        let mut content = vec![b'a'; 70_000];
+        content.extend(noise(30_000));
+        content
+    }
+
+    #[test]
+    fn any_pieces_and_any_room_decode_to_the_body_in_every_coding() {
+        let content = content();
+
+        for &coding in Compression::CODINGS {
+            let encoded = coding.encode(&content).expect("the fixture did not encode");
+
+            for size in [1, 2, 3, 7, 4096, encoded.len()] {
+                for room in [1, 13, 8192, 1 << 20] {
+                    // One octet in and one out at a time is slow; the
+                    // smallest sizes are checked against the smaller rooms
+                    // only where it is quick enough to matter.
+                    if size < 4 && room < 8192 {
+                        continue;
+                    }
+
+                    let decoded = decode_in_pieces(coding, &encoded, size, room, ROOMY).unwrap_or_else(|error| panic!("{coding} in pieces of {size}, room {room}: {error}"));
+                    assert!(decoded == content, "{coding} in pieces of {size}, room {room} decoded to something else");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_other_implementations_produce_decodes_an_octet_at_a_time() {
+        for (coding, encoded) in VECTORS {
+            for room in [1, 64] {
+                assert_eq!(decode_in_pieces(*coding, &octets(encoded), 1, room, ROOMY).as_deref(), Ok(PLAINTEXT), "{coding} with room {room}");
+            }
+        }
+
+        assert_eq!(decode_in_pieces(Compression::Deflate, &octets(RAW_DEFLATE), 1, 1, ROOMY).as_deref(), Ok(PLAINTEXT), "raw deflate");
+    }
+
+    /// RFC 1950, 1951, 1952, 7932 and 8878 each mark where a body ends, so a
+    /// body cut short anywhere — or never begun — has not been read whole.
+    #[test]
+    fn a_body_that_ends_short_is_refused_at_its_end() {
+        for (coding, encoded) in VECTORS {
+            let encoded = octets(encoded);
+
+            for cut in 0..encoded.len() {
+                for size in [1, encoded.len().max(1)] {
+                    assert!(decode_in_pieces(*coding, &encoded[..cut], size, 64, ROOMY).is_err(), "{coding} cut to {cut} of {} octets decoded", encoded.len());
+                }
+            }
+        }
+
+        let raw = octets(RAW_DEFLATE);
+        for cut in 0..raw.len() {
+            assert!(decode_in_pieces(Compression::Deflate, &raw[..cut], 1, 64, ROOMY).is_err(), "raw deflate cut to {cut} decoded");
+        }
+    }
+
+    /// Octets past the end are refused whether they arrive with the last
+    /// piece of the body or in a piece of their own.
+    #[test]
+    fn octets_after_the_end_are_refused_however_they_arrive() {
+        let mut bodies: Vec<(Compression, Vec<u8>)> = VECTORS.iter().map(|(coding, encoded)| (*coding, octets(encoded))).collect();
+        bodies.push((Compression::Deflate, octets(RAW_DEFLATE)));
+
+        for (coding, mut encoded) in bodies {
+            let length = encoded.len();
+            encoded.extend_from_slice(b"trailing");
+
+            for size in [1, length, encoded.len()] {
+                assert!(decode_in_pieces(coding, &encoded, size, 64, ROOMY).is_err(), "{coding} with trailing octets in pieces of {size} decoded");
+            }
+        }
+    }
+
+    #[test]
+    fn the_ceiling_is_held_as_the_octets_pass_through() {
+        let content = vec![0u8; 256 * 1024];
+
+        for &coding in Compression::CODINGS {
+            let encoded = coding.encode(&content).expect("the fixture did not encode");
+
+            let exact = decode_in_pieces(coding, &encoded, 1024, 4096, content.len() as u64);
+            assert_eq!(exact.map(|decoded| decoded.len()), Ok(content.len()), "{coding}: a body of exactly the ceiling must decode");
+
+            let over = decode_in_pieces(coding, &encoded, 1024, 4096, content.len() as u64 - 1);
+            assert_eq!(over, Err(Error::TooLarge(content.len() as u64 - 1)), "{coding}: one octet past the ceiling must be refused");
+        }
+    }
+
+    #[test]
+    fn a_decoder_never_writes_more_than_one_octet_past_the_ceiling() {
+        // A small body that decodes to a great deal: the decoder is given far
+        // more room than the ceiling, and must stop just past it.
+        for &coding in Compression::CODINGS {
+            let bomb = coding.encode(&vec![0u8; 1024 * 1024]).expect("the fixture did not encode");
+            let mut decoder = Decoder::new(coding, 1000).expect("the decoder did not start");
+            let mut out = vec![0xa5u8; 64 * 1024];
+
+            assert_eq!(decoder.decode(&bomb, &mut out), Err(Error::TooLarge(1000)), "{coding}");
+            assert!(out[1001..].iter().all(|octet| *octet == 0xa5), "{coding}: the decoder wrote past the ceiling");
+        }
+    }
+
+    /// Whole-body decoding sets aside room that grows with what it has
+    /// decoded, not with the ceiling it was given.
+    #[test]
+    fn decoding_whole_does_not_reserve_the_ceiling() {
+        let small = Compression::Gzip.encode(b"tiny").expect("the fixture did not encode");
+        let decoded = Compression::Gzip.decode(&small, u64::MAX).expect("the body did not decode");
+        assert_eq!(&decoded[..], b"tiny");
+
+        let mut out = Vec::new();
+        Compression::Gzip.decode_into(&small, 1 << 40, &mut out).expect("the body did not decode");
+        assert!(out.capacity() <= 2 * Compression::BUFFER, "{} octets set aside for a four-octet body", out.capacity());
+    }
+
+    #[test]
+    fn auto_names_no_coding_to_decode() {
+        assert!(matches!(Decoder::new(Compression::Auto, ROOMY), Err(Error::Settled)));
+    }
+
+    #[test]
+    fn a_decoder_reports_what_it_reads_and_has_produced() {
+        let mut decoder = Decoder::new(Compression::Gzip, ROOMY).expect("the decoder did not start");
+        assert_eq!(decoder.coding(), Compression::Gzip);
+
+        let mut out = [0u8; 1024];
+        decoder.decode(&octets(VECTORS[0].1), &mut out).expect("the body did not decode");
+        assert_eq!(decoder.produced(), PLAINTEXT.len() as u64);
+    }
+
+    /// A gzip member written field by field (RFC 1952 §2.3): `flags` picks
+    /// the optional parts, and the CRC-32 and length close it.
+    fn member(flags: u8, content: &[u8]) -> Vec<u8> {
+        let mut member = vec![0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 255];
+
+        if flags & 0x04 != 0 {
+            member.extend_from_slice(&5u16.to_le_bytes());
+            member.extend_from_slice(b"extra");
+        }
+        if flags & 0x08 != 0 {
+            member.extend_from_slice(b"name.txt\0");
+        }
+        if flags & 0x10 != 0 {
+            member.extend_from_slice(b"a comment\0");
+        }
+        if flags & 0x02 != 0 {
+            let mut crc = flate2::Crc::new();
+            crc.update(&member);
+            member.extend_from_slice(&(crc.sum() as u16).to_le_bytes());
+        }
+
+        let mut deflated = Vec::new();
+        {
+            use std::io::Write;
+            let mut encoder = flate2::write::DeflateEncoder::new(&mut deflated, flate2::Compression::default());
+            encoder.write_all(content).expect("the fixture did not deflate");
+            encoder.finish().expect("the fixture did not deflate");
+        }
+        member.extend_from_slice(&deflated);
+
+        let mut crc = flate2::Crc::new();
+        crc.update(content);
+        member.extend_from_slice(&crc.sum().to_le_bytes());
+        member.extend_from_slice(&(content.len() as u32).to_le_bytes());
+        member
+    }
+
+    fn both_ways(body: &[u8]) -> [Result<Vec<u8>, Error>; 2] {
+        [decode_in_pieces(Compression::Gzip, body, 1, 7, ROOMY), Compression::Gzip.decode(body, ROOMY).map(|decoded| decoded.to_vec())]
+    }
+
+    #[test]
+    fn every_optional_part_of_a_gzip_header_is_read() {
+        for flags in 0..0x20u8 {
+            for result in both_ways(&member(flags, PLAINTEXT)) {
+                assert_eq!(result.as_deref(), Ok(PLAINTEXT), "a member with flags {flags:#04x}");
+            }
+        }
+    }
+
+    /// RFC 1952 §2.2: a gzip file is a series of members.
+    #[test]
+    fn every_gzip_member_is_decoded() {
+        let mut body = member(0x08, b"first ");
+        body.extend(member(0x02, b"second"));
+
+        for result in both_ways(&body) {
+            assert_eq!(result.as_deref(), Ok(&b"first second"[..]));
+        }
+    }
+
+    #[test]
+    fn a_gzip_member_that_breaks_its_format_is_refused() {
+        let good = member(0x1e, PLAINTEXT);
+        let length = good.len();
+
+        let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+
+        let mut magic = good.clone();
+        magic[1] = 0x8c;
+        cases.push(("a wrong magic number", magic));
+
+        let mut method = good.clone();
+        method[2] = 7;
+        cases.push(("a method other than deflate", method));
+
+        // RFC 1952 §2.3.1.2: a decoder must refuse a reserved flag.
+        for bit in [0x20u8, 0x40, 0x80] {
+            let mut reserved = member(bit, PLAINTEXT);
+            reserved[3] = bit;
+            cases.push(("a reserved flag", reserved));
+        }
+
+        let crc_at = 10 + 2 + 5 + 9 + 10;
+        let mut header_crc = good.clone();
+        header_crc[crc_at] ^= 1;
+        cases.push(("a header CRC that does not match", header_crc));
+
+        let mut content_crc = good.clone();
+        content_crc[length - 8] ^= 1;
+        cases.push(("a CRC-32 that does not match", content_crc));
+
+        let mut size = good.clone();
+        size[length - 4] ^= 1;
+        cases.push(("an ISIZE that does not match", size));
+
+        let mut garbage = good.clone();
+        garbage.extend_from_slice(&[0, 0, 0, 0]);
+        cases.push(("zeros after the last member", garbage));
+
+        for (what, body) in cases {
+            for result in both_ways(&body) {
+                assert!(result.is_err(), "a member with {what} decoded");
+            }
+        }
+    }
+
+    /// RFC 7932 §9.1 gives a window of at most 2^24 − 16 octets; the
+    /// large-window extension is another format and is refused.
+    #[test]
+    fn a_large_window_brotli_stream_is_refused() {
+        let params = brotli::enc::BrotliEncoderParams { large_window: true, lgwin: 26, quality: 5, ..Default::default() };
+        let mut source = PLAINTEXT;
+        let mut encoded = Vec::new();
+        brotli::BrotliCompress(&mut source, &mut encoded, &params).expect("the fixture did not encode");
+
+        assert!(decode_in_pieces(Compression::Brotli, &encoded, 1, 64, ROOMY).is_err(), "a large-window stream decoded");
+        assert!(Compression::Brotli.decode(&encoded, ROOMY).is_err(), "a large-window stream decoded whole");
+    }
+
+    /// RFC 9659 §3: a decoder may refuse a zstd window over 8 MiB.
+    #[test]
+    fn a_zstd_window_past_eight_mebibytes_is_refused() {
+        use std::io::Write;
+
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).expect("the fixture did not start");
+        encoder.set_parameter(zstd::stream::raw::CParameter::WindowLog(25)).expect("the window was refused");
+        encoder.write_all(&noise(64 * 1024)).expect("the fixture did not encode");
+        let encoded = encoder.finish().expect("the fixture did not end");
+
+        assert!(decode_in_pieces(Compression::Zstd, &encoded, 1024, 4096, ROOMY).is_err(), "a 32 MiB window decoded");
+        assert!(Compression::Zstd.decode(&encoded, ROOMY).is_err(), "a 32 MiB window decoded whole");
+    }
+
+    /// RFC 8878 §3.1: zstd data is one or more frames.
+    #[test]
+    fn every_zstd_frame_is_decoded() {
+        let mut body = Compression::Zstd.encode(b"first ").expect("the fixture did not encode").to_vec();
+        body.extend_from_slice(&Compression::Zstd.encode(b"second").expect("the fixture did not encode"));
+
+        assert_eq!(decode_in_pieces(Compression::Zstd, &body, 3, 5, ROOMY).as_deref(), Ok(&b"first second"[..]));
+        assert_eq!(Compression::Zstd.decode(&body, ROOMY).as_deref(), Ok(&b"first second"[..]));
+    }
+}

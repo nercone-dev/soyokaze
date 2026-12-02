@@ -87,6 +87,14 @@ impl<W: QUICApplication> QUICApplication for ALPNCheckedApplication<W> {
     fn process_writes(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()> {
         self.worker.process_writes(qconn)
     }
+
+    fn early_data_arrived(&mut self, streams: &[u64]) {
+        self.worker.early_data_arrived(streams);
+    }
+
+    fn awaiting_answer(&mut self) -> bool {
+        self.worker.awaiting_answer()
+    }
 }
 
 /// A connection that has arrived but not yet been negotiated.

@@ -1,14 +1,15 @@
 # Client
 
 A `Client` dials origins and makes requests. It holds the configuration, a
-cookie jar and an HSTS store; it does not pool connections. The names below are
-the same in Rust and Python.
+cookie jar, an HSTS store, and the idle connections it reuses. The names below
+are the same in Rust and Python.
 
 ## One-off requests
 
 `get`, `head`, `delete` and `options` take a URL; `post`, `put` and `patch`
-take a URL and a body. Each dials, makes one request, closes the connection,
-and returns a `Response`:
+take a URL and a body. Each makes one request — on an idle connection to the
+same origin if the client has one, on a new one otherwise — and returns a
+`Response`:
 
 ```rust
 let client = soyokaze::Client::default();
@@ -45,14 +46,62 @@ response = await client.send(request)
 Before dialling, `send` upgrades the URL to `https`/`wss` if the HSTS store
 says the host requires it, and fills in `Cookie` from the jar unless the
 request carries one. After the response arrives, `Set-Cookie` and
-`Strict-Transport-Security` are taken into the client's state. Redirects are
-not followed: the response is returned as it came, and
-`response.is_redirection()` and `response.headers.get("location")` say where
-it points.
+`Strict-Transport-Security` are taken into the client's state, from every
+response a redirect passes through as well as the last.
+
+### Redirects
+
+Redirects are not followed unless you ask: by default the response is
+returned as it came, and `response.is_redirection()` and
+`response.headers.get("location")` say where it points. Set
+`ClientConfig::max_redirects` (Python: `max_redirects=`) to follow up to that
+many. Following one does what RFC 9110 §15.4 describes:
+
+- `Location` is resolved against the URL that was requested, and only
+  `http` and `https` targets are followed.
+- A `303` is followed with `GET` (a `HEAD` stays `HEAD`), and so is a `301`
+  or `302` that answered a `POST`; the body goes, with `Content-Type`,
+  `Content-Length` and the other content fields. Every other redirect —
+  `307`, `308`, and a `301`/`302` to any other method — sends the same
+  method and body again. A body that cannot be sent twice (a stream) cannot
+  be, and that redirect is returned instead.
+- To another origin (scheme, host or port), `Authorization`,
+  `Proxy-Authorization`, `Cookie` and `Host` you set are dropped; the cookie
+  jar fills in the cookies that belong there.
+- Past `max_redirects`, the last redirect is returned rather than an error.
+
+### Connection reuse
+
+A connection `send` used goes back into `Client::pool` when the exchange is
+over, and the next request to the same origin (scheme, host and port) takes
+it instead of dialling. Over HTTP/1.1 a connection goes back only once its
+response body has been read or dropped, and never after `Connection: close`.
+Each connection carries one `send` at a time, so requests made at once to one
+origin each get a connection of their own; share one yourself
+(`AnyConnection::share`) to multiplex them over HTTP/2 or HTTP/3.
+
+| Setting (`ClientConfig::pool`) | Python | Default | Meaning |
+|---|---|---|---|
+| `per_origin` | `pool_idle_per_origin` | 8 | Idle connections kept per origin; 0 turns reuse off, so every request dials and closes its own |
+| `total` | `pool_idle_total` | 64 | Idle connections kept in all; past it the oldest is closed |
+| `idle_timeout` | `pool_idle_timeout` | 30 s | How long a connection may sit idle before it is closed; 0 keeps it until the caps or the server close it |
+
+A server may close an idle connection at any time. An idle HTTP/1.1
+connection is checked before it is reused, and one the server has closed, or
+written anything to, is not. If the server closes it anyway while the request
+is on its way, the request fails before `send` returns a response; it is then
+sent again on a new connection — but only if its method is idempotent (`GET`,
+`HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) and its body is not a stream,
+the conditions RFC 9112 §9.3.1 sets for retrying on its own. A `POST` that
+fails this way returns the error, since the server may have acted on it.
 
 The response body is decoded from its `Content-Encoding` (zstd, Brotli, gzip,
 deflate) automatically, up to `Limits::max_decompressed_body_size` (256 MiB by
-default).
+default). The response then carries no `Content-Encoding`, and
+`response.compression` names the coding that came off. A body too long to
+arrive with the response head is decoded as you read it, so `Content-Length`
+is taken off too, and a body that will not decode, or that decodes past the
+limit, is an error from the read rather than from `send`.
 
 ### Uploading files and streams
 
@@ -140,8 +189,9 @@ if let Some(Body::Stream(stream)) = response.body.take()
 
 A body that ends short of its length, or whose server reset the stream, is an
 error when it is read, never a body that merely looks complete. A response in
-a content coding is decoded whole before it is returned, so it does not
-arrive a piece at a time.
+a content coding streams the same way, decoded a piece at a time
+(each piece at most `Limits::stream_chunk_size`); one whose coding is cut off
+before its end is an error at the end of the body.
 
 `Client::connect(host, port)` dials a `Port` directly instead of a URL, and
 `connect_stream` builds a connection over a transport you already have.
@@ -166,7 +216,7 @@ transport, the dial fails with `Error::Version`.
 | Setting | Default | Bounds |
 |---|---|---|
 | `ClientLimits::connection_timeout` | 10 s | Establishing one connection, TLS handshake included |
-| `ClientConfig::request_timeout` | 300 s | One whole `request`, from sending to the final response's head (through the body when a compressed body is decoded); 0 waits forever. Raise it for uploads or long polls that take longer |
+| `ClientConfig::request_timeout` | 300 s | One whole `request`, from sending to the final response's head; 0 waits forever. Raise it for uploads or long polls that take longer |
 | `ClientConfig::connection_attempt_delay` | 250 ms | How long one address is tried before the next is also tried |
 | `Limits::read_timeout`, `write_timeout`, `receive_timeout`, `send_timeout` | see [Limits](limits.md) | Each read, write and message |
 

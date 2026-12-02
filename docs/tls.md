@@ -37,7 +37,7 @@ the server and the client, over TCP and QUIC:
 | `signature_algorithms` | `ecdsa_secp521r1_sha512:ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256` | Signature algorithms accepted and used |
 | `prefer_server_ciphers` | true | Server's suite and group order win, in TLS 1.2 and 1.3 (server only). A client whose key share is for a group the server ranks lower pays one HelloRetryRequest round trip |
 | `session_tickets` | true | Resumption through tickets |
-| `early_data` | false | 0-RTT on resumed TLS-over-TCP sessions |
+| `early_data` | false | 0-RTT on resumed sessions, TCP and QUIC, as a server |
 | `certificate_compression` | false | RFC 8879 zlib certificate compression |
 
 `None` in a list field means the default above, never BoringSSL's own (wider)
@@ -109,9 +109,18 @@ Early data can be replayed by an attacker, so it is off by default.
   request that arrived as early data has `Message::security.early_data` set;
   answer `425 Too Early` (RFC 8470) to any such request that is not safe to
   replay.
-- **Over QUIC** it is never accepted, whatever the setting, because the QUIC
-  stack does not report which requests arrived as early data, so a handler
-  could not tell them apart.
+- **Over QUIC** a server accepts it the same way, when `TLSConfig::early_data`
+  is on: a request any of whose octets arrived in 0-RTT has
+  `Message::security.early_data` set, even when it is read after the
+  handshake completed, and a request sent after the handshake does not.
+  With `ServerConfig::quic_retry` on (the default), the Retry drops the
+  client's first flight, so 0-RTT takes effect only with clients that send
+  it again after the Retry; clients built on `quiche` send the request after
+  the handshake instead, and it is reported as ordinary. Servers that share
+  ticket keys (`Server::tickets`) must share their limits too, since 0-RTT is
+  accepted under the ticket alone.
+- **As a client** the library never sends early data: it keeps no sessions to
+  resume.
 
 ## Encrypted Client Hello
 

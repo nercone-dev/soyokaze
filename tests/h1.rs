@@ -1283,6 +1283,300 @@ async fn a_received_body_past_the_decoded_ceiling_is_refused() {
     assert!(matches!(failure, Error::Limit(_)), "a body past the ceiling must be a limit failure, not {failure}");
 }
 
+/// Incompressible octets, so a coded body is as long as the content and is
+/// too long to be handed over whole.
+fn incompressible(length: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+/// A coded response body too long to arrive with its head is decoded as it
+/// is read, in pieces no larger than `stream_chunk_size`, rather than read
+/// in whole first; what comes out is the content the server coded, with the
+/// fields describing it rather than the coded octets.
+#[tokio::test]
+async fn a_coded_body_too_long_to_hold_is_decoded_as_it_is_read() {
+    let piece = 16 * 1024;
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(1024 * 1024);
+    let mut client = dialled(client_pipe, Limits { stream_chunk_size: piece, ..limits() });
+    ask(&mut client, Method::GET).await;
+
+    let content = incompressible(512 * 1024);
+    let coded = Compression::Gzip.encode(&content).expect("the fixture did not encode");
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\r\n", coded.len());
+
+    let writer = tokio::spawn(async move {
+        server_pipe.write_all(head.as_bytes()).await.expect("the fixture did not write");
+        server_pipe.write_all(&coded).await.expect("the fixture did not write");
+        server_pipe
+    });
+
+    let mut answer = client.receive().await.expect("the response did not arrive");
+    assert!(matches!(answer.body, Some(Body::Stream(_))), "a body this long must stream rather than be read in first");
+    assert_eq!(answer.compression, Some(Compression::Gzip), "the coding that came off is recorded");
+    assert!(!answer.headers.contains("content-encoding"), "the body is no longer coded");
+    assert!(!answer.headers.contains("content-length"), "the declared length counted the coded octets");
+
+    let mut decoded = Vec::new();
+    while let Some(read) = answer.next_body_piece().await.expect("the body did not decode") {
+        assert!(read.len() as u64 <= piece, "a piece of {} octets is past stream_chunk_size", read.len());
+        decoded.extend_from_slice(&read);
+    }
+
+    assert!(decoded == content, "the decoded body is not what was coded");
+    drop(writer.await);
+}
+
+/// The decoded ceiling holds for a body that streams too: its reader is told
+/// once the decoded octets pass it.
+#[tokio::test]
+async fn a_streamed_body_past_the_decoded_ceiling_fails_as_it_is_read() {
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(1024 * 1024);
+    let mut client = dialled(client_pipe, Limits { max_decompressed_body_size: 200 * 1024, ..limits() });
+    ask(&mut client, Method::GET).await;
+
+    let coded = Compression::Gzip.encode(&incompressible(512 * 1024)).expect("the fixture did not encode");
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\r\n", coded.len());
+
+    let writer = tokio::spawn(async move {
+        server_pipe.write_all(head.as_bytes()).await.expect("the fixture did not write");
+        let _ = server_pipe.write_all(&coded).await;
+        server_pipe
+    });
+
+    let answer = client.receive().await.expect("the response head did not arrive");
+    let failure = answer.body.expect("the response has a body").read_in(u64::MAX).await.expect_err("a body past the ceiling was read whole");
+    assert!(matches!(failure, Error::Limit(_)), "a body past the ceiling must be a limit failure, not {failure}");
+    drop(writer.await);
+}
+
+/// A coded body that stops short of its coding's end is refused at its end,
+/// even though every octet its `Content-Length` promised arrived.
+#[tokio::test]
+async fn a_streamed_coded_body_cut_short_fails_at_its_end() {
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(1024 * 1024);
+    let mut client = dialled(client_pipe, limits());
+    ask(&mut client, Method::GET).await;
+
+    let mut coded = Compression::Zstd.encode(&incompressible(256 * 1024)).expect("the fixture did not encode").to_vec();
+    coded.truncate(coded.len() - 3);
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-encoding: zstd\r\ncontent-length: {}\r\n\r\n", coded.len());
+
+    let writer = tokio::spawn(async move {
+        server_pipe.write_all(head.as_bytes()).await.expect("the fixture did not write");
+        server_pipe.write_all(&coded).await.expect("the fixture did not write");
+        server_pipe
+    });
+
+    let answer = client.receive().await.expect("the response head did not arrive");
+    let failure = answer.body.expect("the response has a body").read_in(u64::MAX).await.expect_err("a truncated coding was read whole");
+    assert!(matches!(failure, Error::Protocol(_)), "a body that will not decode is a protocol failure, not {failure}");
+    drop(writer.await);
+}
+
+/// A server whose request body streams past `max_message_body_size` reads
+/// `body`'s pieces, sends `answer`, and hands back what reached the client.
+async fn answer_after_a_failed_body(head: &str, body: Vec<u8>, answer: Message) -> String {
+    let ceiling = Limits { max_message_body_size: 100 * 1024, ..limits() };
+    let (mut peer, server_pipe) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), ceiling);
+
+    let head = head.to_owned();
+    let writer = tokio::spawn(async move {
+        peer.write_all(head.as_bytes()).await.expect("the fixture did not write");
+        let _ = peer.write_all(&body).await;
+        peer
+    });
+
+    let request = server.receive().await.expect("the request head did not arrive");
+    assert!(matches!(request.body, Some(Body::Stream(_))), "the body must stream for this test to mean anything");
+
+    let mut body_read = request.body.expect("the request has a body");
+    let failure = body_read.read_in(u64::MAX).await.expect_err("the body should have failed");
+    let _ = server.send(answer).await;
+    drop(server);
+
+    let mut peer = writer.await.expect("the writer panicked");
+    let mut wire = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), peer.read_to_end(&mut wire)).await;
+    let wire = String::from_utf8_lossy(&wire).into_owned();
+    assert!(matches!(failure, Error::Limit(_) | Error::Protocol(_)), "unexpected failure {failure}");
+    wire
+}
+
+/// RFC 9110 §15.5.14: content larger than the server is willing to process
+/// is answered 413, and RFC 9112 §9.6 lets it close the connection. That
+/// holds for a body read as it streams as for one read in first, whatever
+/// the handler answered once its read failed.
+#[tokio::test]
+async fn a_streamed_body_past_the_ceiling_is_answered_413() {
+    let body = vec![b'x'; 300 * 1024];
+
+    // A fixed length past the ceiling is refused before it is read at all,
+    // so the body is sent chunked, whose length is only learnt as it comes.
+    let mut chunked = Vec::new();
+    for chunk in body.chunks(16 * 1024) {
+        chunked.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        chunked.extend_from_slice(chunk);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+
+    let wire = answer_after_a_failed_body(
+        "POST /upload HTTP/1.1\r\nhost: example.test\r\ntransfer-encoding: chunked\r\n\r\n",
+        chunked,
+        Message::from(soyokaze::PlainTextResponse::new("stored")),
+    )
+    .await;
+
+    assert!(wire.starts_with("HTTP/1.1 413 "), "a body past the ceiling must be answered 413, not {:?}", wire.lines().next());
+    assert!(wire.to_ascii_lowercase().contains("connection: close"), "the body was not read to its end, so the connection must close");
+    assert!(!wire.contains("stored"), "the handler's answer must not go out");
+}
+
+/// RFC 9112 §7.1: a chunk that is not followed by CRLF is malformed, which
+/// RFC 9110 §15.5.1 answers with 400.
+#[tokio::test]
+async fn a_streamed_body_framed_wrongly_is_answered_400() {
+    // 80 KiB: past what is read in whole, short of the 100 KiB ceiling.
+    let mut chunked = Vec::new();
+    for _ in 0..5 {
+        chunked.extend_from_slice(format!("{:x}\r\n", 16 * 1024).as_bytes());
+        chunked.extend_from_slice(&[b'y'; 16 * 1024]);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"4\r\nabcdXX");
+
+    let wire = answer_after_a_failed_body(
+        "POST / HTTP/1.1\r\nhost: example.test\r\ntransfer-encoding: chunked\r\n\r\n",
+        chunked,
+        Message::response(204, Version::V1_1),
+    )
+    .await;
+
+    assert!(wire.starts_with("HTTP/1.1 400 "), "a malformed body must be answered 400, not {:?}", wire.lines().next());
+}
+
+/// A handler that answers a failed body with an error of its own keeps it:
+/// it may carry an explanation the bare status would not.
+#[tokio::test]
+async fn a_handlers_own_error_answer_to_a_failed_body_is_kept() {
+    let mut chunked = Vec::new();
+    for _ in 0..20 {
+        chunked.extend_from_slice(format!("{:x}\r\n", 16 * 1024).as_bytes());
+        chunked.extend_from_slice(&[b'z'; 16 * 1024]);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+
+    let mut own = Message::from(soyokaze::PlainTextResponse::new("too big, try the bulk endpoint"));
+    own.status_code = Some(413);
+
+    let wire = answer_after_a_failed_body("POST / HTTP/1.1\r\nhost: example.test\r\ntransfer-encoding: chunked\r\n\r\n", chunked, own).await;
+
+    assert!(wire.starts_with("HTTP/1.1 413 "), "{:?}", wire.lines().next());
+    assert!(wire.contains("try the bulk endpoint"), "the handler's own error must go out as it was");
+    assert!(wire.to_ascii_lowercase().contains("connection: close"), "RFC 9112 §9.6: the connection closes after it, and the answer must say so");
+}
+
+/// A streamed body that arrives whole leaves the handler's answer alone.
+#[tokio::test]
+async fn a_streamed_body_that_arrives_whole_leaves_the_answer_alone() {
+    let (mut peer, server_pipe) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+    let body = vec![b'w'; 200 * 1024];
+    let head = format!("POST / HTTP/1.1\r\nhost: example.test\r\ncontent-length: {}\r\n\r\n", body.len());
+
+    let writer = tokio::spawn(async move {
+        peer.write_all(head.as_bytes()).await.expect("the fixture did not write");
+        peer.write_all(&body).await.expect("the fixture did not write");
+        peer
+    });
+
+    let request = server.receive().await.expect("the request did not arrive");
+    let mut read = request.body.expect("the request has a body");
+    read.read_in(u64::MAX).await.expect("the body did not arrive");
+    assert_eq!(read.inline().map(|data| data.len()), Some(200 * 1024));
+
+    server.send(Message::from(soyokaze::PlainTextResponse::new("stored"))).await.expect("the answer did not send");
+    let mut peer = writer.await.expect("the writer panicked");
+    let mut wire = vec![0u8; 4096];
+    let count = peer.read(&mut wire).await.expect("nothing came back");
+    let wire = String::from_utf8_lossy(&wire[..count]).into_owned();
+
+    assert!(wire.starts_with("HTTP/1.1 200 "), "{:?}", wire.lines().next());
+    assert!(wire.ends_with("stored"));
+}
+
+/// A coded response whose body turns out to be empty — its last chunk
+/// arriving after its head — is an empty body, as it would be had both
+/// arrived together: no coding was applied to nothing.
+#[tokio::test]
+async fn a_coded_body_that_ends_empty_is_empty() {
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits());
+    ask(&mut client, Method::GET).await;
+
+    let writer = tokio::spawn(async move {
+        server_pipe.write_all(b"HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n").await.expect("the fixture did not write");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        server_pipe.write_all(b"0\r\n\r\n").await.expect("the fixture did not write");
+        server_pipe
+    });
+
+    let answer = client.receive().await.expect("the response did not arrive");
+    let mut body = answer.body.expect("a chunked response has a body, if an empty one");
+    body.read_in(u64::MAX).await.expect("an empty coded body must not fail");
+    assert_eq!(body.inline().map(|data| data.len()), Some(0));
+    drop(writer.await);
+}
+
+/// A response body a client stopped reading part way leaves the rest of it
+/// in the transport. Nothing after it may be read as the next response: a
+/// server could otherwise write a response of its choosing into the body.
+#[tokio::test]
+async fn a_client_does_not_read_past_a_body_it_did_not_finish() {
+    for coded in [false, true] {
+        let (client_pipe, mut server_pipe) = tokio::io::duplex(4 * 1024 * 1024);
+        let mut client = dialled(client_pipe, limits());
+        ask(&mut client, Method::GET).await;
+
+        // Inside the body, a response the client must never see as one.
+        let mut body = Vec::new();
+        while body.len() < 1024 * 1024 {
+            body.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nforgedHTTP/1.1 200 OK\r\n");
+        }
+        let coding = if coded { "content-encoding: gzip\r\n" } else { "" };
+        let head = format!("HTTP/1.1 200 OK\r\n{coding}content-length: {}\r\n\r\n", body.len());
+
+        let writer = tokio::spawn(async move {
+            server_pipe.write_all(head.as_bytes()).await.expect("the fixture did not write");
+            let _ = server_pipe.write_all(&body).await;
+            server_pipe
+        });
+
+        let mut answer = client.receive().await.expect("the response head did not arrive");
+        // A coded body that is not gzip fails at its first piece; an uncoded
+        // one is read once and let go of.
+        let first = answer.next_body_piece().await;
+        assert_eq!(first.is_err(), coded, "coded: {coded}");
+        drop(answer);
+
+        let next = client.send(Message::request(Method::GET, "/", Version::V1_1)).await;
+        let reply = client.receive().await;
+        assert!(next.is_err() || reply.is_err(), "coded: {coded}: the connection carried on past an unfinished body");
+        assert!(!matches!(reply, Ok(ref message) if message.status_code == Some(200)), "coded: {coded}: the rest of a body was read as a response");
+        drop(writer);
+    }
+}
+
 // ---------------------------------------------------------------- conformance
 
 async fn answered(request: &str, mut response: Message) -> String {
