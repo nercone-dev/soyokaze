@@ -12,11 +12,10 @@ name: Bench
 #
 # docs/performance.md describes the method and what the numbers mean.
 
+# Runs by hand and from release.yml; not on pushes or pull requests, since
+# it takes six runners and its numbers gate nothing.
+
 on:
-  push:
-    branches: [main]
-  schedule:
-    - cron: "17 3 * * 1"
   workflow_dispatch:
     inputs:
       bench_time:
@@ -25,12 +24,24 @@ on:
       load_time:
         description: Seconds each load run lasts
         default: "5"
+  workflow_call:
+    inputs:
+      bench_time:
+        description: Seconds each benchmark case is measured for
+        type: string
+        default: "0.2"
+      load_time:
+        description: Seconds each load run lasts
+        type: string
+        default: "5"
 
 permissions:
   contents: read
 
+# github.workflow is the caller's name when this runs from workflow_call;
+# "-bench-" keeps this group apart from the caller's and from test.yml's.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-bench-${{ github.ref }}
   cancel-in-progress: true
 
 env:

@@ -7,10 +7,33 @@ they are built the way they are.
 
 | Workflow | When | What |
 |---|---|---|
-| `test.yml` | push to `main`, pull requests | tests, FFI, Python, docs, and `conformance.yml` |
-| `release.yml` | a published release | the same tests and `conformance.yml`, before anything is built or published |
-| `conformance.yml` | called by the two above; by hand | h2spec, Autobahn, interoperability |
-| `bench.yml` | push to `main`, weekly, by hand | `cargo bench` and load runs on six platforms |
+| `test.yml` | push to `main`, pull requests, by hand; called by `release.yml` | tests, FFI, Python, docs, `conformance.yml` and OSV-Scanner |
+| `release.yml` | a published release | `test.yml` and `bench.yml`, before anything is built or published |
+| `conformance.yml` | called by `test.yml`; by hand | h2spec, Autobahn, interoperability |
+| `bench.yml` | by hand; called by `release.yml` | `cargo bench` and load runs on six platforms |
+
+## Reusable workflows
+
+`test.yml`, `conformance.yml` and `bench.yml` are reusable (`workflow_call`),
+and `release.yml` calls `test.yml` and `bench.yml` rather than carrying its
+own copies of their jobs. Until 2026-12 `release.yml` repeated every job of
+`test.yml`, which let the two drift apart.
+
+- `test.yml` takes a `profile` input (`dev` by default). `release.yml` passes
+  `release`, so the release gate tests the optimised build that is shipped,
+  as it did before. Steps use `--profile "$PROFILE"` and read build output
+  from `target/$PROFILE_DIR` (Cargo writes the `dev` profile to
+  `target/debug` and any other profile to its own name).
+- `cargo doc` runs with `RUSTDOCFLAGS=-D warnings` on every run, not only on
+  releases as before: a warning that would block a release is better found on
+  the pull request that adds it.
+- In a called workflow `github.workflow` is the *caller's* name, so
+  `test.yml` and `bench.yml` called from the same release run would have
+  shared their workflow-level concurrency group and cancelled each other.
+  Their groups carry `-test-` and `-bench-` to keep them apart.
+- `release.yml`'s `update` job needs both `test` and `bench`. Benchmarks have
+  no threshold, but one that panics is a regression and blocks the release;
+  the Windows jobs keep `continue-on-error` and do not.
 
 ## Conformance (`conformance.yml`)
 
@@ -66,8 +89,13 @@ paths, and one breaking is a regression (it is how the QPACK benchmarks that
 still assumed a 4096-octet starting table were found).
 
 Measurement times are short by default (`SOYOKAZE_BENCH_TIME=0.2`,
-`LOAD_TIME=5`) to keep six jobs affordable; `workflow_dispatch` takes longer
-ones.
+`LOAD_TIME=5`) to keep six jobs affordable; `workflow_dispatch` and
+`workflow_call` take longer ones (`bench_time`, `load_time`).
+
+`bench.yml` runs only by hand and from `release.yml`. Until 2026-12 it also
+ran on every push to `main` and weekly; that spent six runners (and the one
+`macos-latest`) per push on numbers that gate nothing, so it was cut back to
+the points where the numbers are read: before a release and on request.
 
 ## Platform notes
 
@@ -91,9 +119,11 @@ ones.
 
 GitHub runs at most one `macos-latest` job at a time for this account, and a
 job that waits for that runner for more than about 30 minutes is canceled. Up
-to ten jobs ask for `macos-latest` after a push to `main`: three in
-`test.yml`, one in `conformance.yml` and one in `bench.yml`, which all start
-together, plus five in `release.yml`. So whenever the job that got the runner
+to ten jobs asked for `macos-latest` after a release: three in `test.yml`,
+one in `conformance.yml` and one in `bench.yml` from the push of the
+`Release X.Y.Z` commit, plus five in `release.yml`. (Since 2026-12 `bench.yml`
+no longer runs on pushes, and `release.yml`'s test jobs are `test.yml`'s, but
+a release still asks for the runner from two runs at once.) So whenever the job that got the runner
 took longer than 30 minutes, the ones behind it were canceled and the run
 failed. Re-running the failed jobs by hand after the others had finished got
 it through.
@@ -140,7 +170,7 @@ Considered and not used:
   `gh run rerun --failed`). It treats the symptom, needs `actions: write`,
   and has to tell a queue timeout apart from a real failure.
 - **Moving all macOS work into one job.** The workflows start independently
-  (push, schedule, release), so they would still compete for the runner, and
+  (push, pull request, release, by hand), so they would still compete for the runner, and
   the jobs would lose their separate results.
 
 ## Dependabot (`dependabot.yml`)
@@ -170,15 +200,16 @@ an `ignore` entry to `dependabot.yml` instead, where it can be read and
 reviewed.
 
 Advisories in transitive dependencies are reported by OSV-Scanner (`test.yml`,
-`release.yml`) to Code Scanning, not by Dependabot alerts.
+and so `release.yml`) to Code Scanning, not by Dependabot alerts.
 
 ## Considered and not done
 
 - **One workflow for conformance and benchmarks.** Conformance has a pass or
   fail answer and belongs in every pull request; benchmarks are expensive and
   have none. Kept apart.
-- **Benchmarks on pull requests.** Six runners per push, and numbers that do
-  not gate anything; `main`, a weekly run and a manual trigger cover it.
+- **Benchmarks on pushes and pull requests.** Six runners per push, and
+  numbers that do not gate anything; the release run and a manual trigger
+  cover it.
 - **Autobahn on macOS.** GitHub's macOS runners have no Docker.
 - **Windows as a supported platform.** The crate's own Unix-only parts
   (Unix sockets, the race-free socket placement in `PrivateDirectory`) have no

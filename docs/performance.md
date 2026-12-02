@@ -92,7 +92,7 @@ The same checks run in GitHub Actions (details in [`.docs/ci.md`](../.docs/ci.md
 - `conformance.yml`, on every push and pull request and before a release:
   h2spec over TLS and h2c, the Autobahn testsuite, and curl and nginx
   interoperability over HTTP/1.1, h2c, HTTP/2 and HTTP/3.
-- `bench.yml`, on pushes to `main`, weekly, and on demand: `cargo bench` and
+- `bench.yml`, before each release and on demand: `cargo bench` and
   the load runs above on Linux, macOS and Windows, each on x86_64 and AArch64,
   with nginx alongside on Linux and macOS. Results are in each job's summary
   and in its artifacts. Windows is supported only in part (Linux and macOS

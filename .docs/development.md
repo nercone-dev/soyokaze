@@ -19,7 +19,7 @@ cargo clippy --all-features
 ```
 
 C, against the shared library and against the static library (`release.yml`
-runs both checks again with `--release`):
+runs `test.yml` with the `release` profile, so these run again optimised):
 
 ```bash
 cargo build --lib
@@ -111,7 +111,8 @@ The workflows and the reasons behind them are in [ci.md](ci.md).
 A release is made by publishing a GitHub release whose tag is the version
 (`vX.Y.Z` or `X.Y.Z`). `release.yml` then:
 
-1. runs the full test suite and `conformance.yml`;
+1. runs `test.yml` (the full test suite and `conformance.yml`) with the
+   `release` profile, and `bench.yml`;
 2. writes the version into `Cargo.toml` and `python/pyproject.toml`, refreshes
    both lock files, and pushes a `Release X.Y.Z` commit to `main`;
 3. builds the library and the Python wheels for each platform, and attaches the

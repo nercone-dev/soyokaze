@@ -3,7 +3,8 @@ name: Conformance
 # Runs the external conformance suites and interoperability checks against
 # the example servers: h2spec (HTTP/2 and HPACK), the Autobahn testsuite
 # (WebSocket), and curl and nginx (HTTP/1.1, h2c, HTTP/2 and HTTP/3, in both
-# directions). Called from test.yml and release.yml, and runnable on its own.
+# directions). Called from test.yml (and so from release.yml), and runnable
+# on its own.
 # The reasons for each accepted exception are in docs/performance.md.
 
 on:
