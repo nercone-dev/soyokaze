@@ -31,7 +31,15 @@ struct Fixed {
 }
 
 impl Handler for Fixed {
-    async fn on_request(&self, _request: Request) -> Response {
+    async fn on_request(&self, mut request: Request) -> Response {
+        // The answer waits for the end of the request, so a request the peer
+        // resets or breaks half way is never answered: a conformance tool
+        // that sends a bad frame behind a request then finds the error, not
+        // a response that beat the frame onto the wire.
+        if request.bytes().await.is_err() {
+            return Response::new(400);
+        }
+
         Response::new(200).with_header("content-type", "text/plain").with_body(self.body.clone())
     }
 }

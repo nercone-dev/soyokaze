@@ -47,6 +47,16 @@ release gate run exactly the same thing.
   allowed by name. One case is allowed, and only on h2c: the plaintext port
   also serves HTTP/1.1, so h2spec's invalid preface, which does not begin like
   HTTP/2's, is a malformed HTTP/1.1 request there (nginx answers the same way).
+  `bench_server`'s handler reads the whole request before it answers. Without
+  that, a stream the library hands over at HEADERS is answered at once, and
+  any h2spec case that sends a bad frame behind an unfinished request (a
+  second HEADERS, DATA after RST_STREAM, bad trailers, a wrong
+  `content-length`, a WINDOW_UPDATE overflow) races its own response: the
+  server is right to answer, but h2spec reads the response as the missing
+  error. Which cases lost the race changed from run to run (up to five a
+  run), and a loaded runner made it worse. Waiting for the request removes the
+  race instead of allowing the cases by name, which would also hide a server
+  that really stopped rejecting them.
 - **Autobahn testsuite** (WebSocket, `fuzzingclient`) against
   `examples/ws_echo_server.rs`, in Docker with host networking, every case but
   12.* and 13.* (permessage-deflate, which the crate does not implement).
