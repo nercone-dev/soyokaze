@@ -28,6 +28,7 @@ use soyokaze::versions::connection::Connection;
 use soyokaze::versions::common::{self, Buffer};
 use soyokaze::versions::h1::{self, H1Connection};
 use soyokaze::versions::h2::{Frame as H2Frame, FrameHeader, FrameType, H2Connection};
+use soyokaze::finalizer::RequestFinalizer;
 use soyokaze::versions::h3::{Frame as H3Frame, H3Connection, H3Session, Settings};
 use soyokaze::versions::quic::Varint;
 
@@ -478,7 +479,13 @@ fn http2_cycle(group: &mut Group) {
         // A connection runs on a task of its own, so it is built inside the
         // runtime that drives it.
         let (mut client, mut server) = runtime.block_on(async {
-            (H2Connection::new(client_io, Role::UserAgent, id(), Limits::default()), H2Connection::new(server_io, Role::Origin, id(), Limits::default()))
+            (
+                // RFC 9113 §8.3.1: a request names its authority, which the
+                // client's finalizer adds as it would for a connection it
+                // dialled; without it the server refuses the request.
+                H2Connection::new(client_io, Role::UserAgent, id(), Limits::default()).with_request_finalizer(RequestFinalizer::new(Some("www.example.com"))),
+                H2Connection::new(server_io, Role::Origin, id(), Limits::default()),
+            )
         });
 
         let fields = Section::request().headers();
@@ -487,6 +494,7 @@ fn http2_cycle(group: &mut Group) {
         let request = || {
             let mut request = Message::request(Method::GET, "/assets/app.7f3c9a2b.module.js", Version::V2_0);
             request.headers = fields.clone();
+            request.security.secure = true;
             request
         };
 

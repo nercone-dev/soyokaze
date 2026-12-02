@@ -33,6 +33,7 @@ use soyokaze::cookies::{Cookie, SetCookie};
 use soyokaze::codecs::compression::Compression;
 use soyokaze::codecs::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
 use soyokaze::codecs::qpack::{Decoder as QpackDecoder, Encoder as QpackEncoder};
+use soyokaze::finalizer::RequestFinalizer;
 use soyokaze::helpers::text::Text;
 use soyokaze::codecs::{base64, huffman};
 use soyokaze::types::{Body, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Role, StreamID, URL, Version};
@@ -300,7 +301,13 @@ fn connection_cycles() {
         // A connection runs on a task of its own, so it is built inside the
         // runtime that drives it.
         let (mut client, mut server) = runtime.block_on(async {
-            (H2Connection::new(client_io, Role::UserAgent, id(), Limits::default()), H2Connection::new(server_io, Role::Origin, id(), Limits::default()))
+            (
+                // RFC 9113 §8.3.1: a request names its authority, which the
+                // client's finalizer adds as it would for a connection it
+                // dialled; without it the server refuses the request.
+                H2Connection::new(client_io, Role::UserAgent, id(), Limits::default()).with_request_finalizer(RequestFinalizer::new(Some("www.example.com"))),
+                H2Connection::new(server_io, Role::Origin, id(), Limits::default()),
+            )
         });
 
         group.footprint(name, CYCLES, |_| {
@@ -309,6 +316,7 @@ fn connection_cycles() {
                     for _ in 0..depth {
                         let mut request = Message::request(Method::GET, "/assets/app.7f3c9a2b.module.js", Version::V2_0);
                         request.headers = fields.clone();
+                        request.security.secure = true;
                         client.send(request).await.expect("the request did not go out");
                     }
                 };
