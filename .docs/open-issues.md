@@ -37,13 +37,6 @@ Redirects are returned as they came; following them needs the RFC 9110 §15.4
 method rewriting (303 to GET, 301/302 POST to GET) and dropping
 `Authorization` and `Cookie` across origins.
 
-## A streamed body to an HTTP/1.0 peer cannot report failure
-
-A body of unknown length to HTTP/1.0 is delimited by closing the connection,
-so a source that fails part way leaves a body that looks complete. HTTP/1.0
-has no way to say otherwise. A server that must not risk it gives such
-streams a length, which turns a failure into a short `Content-Length` body.
-
 ## A streamed HTTP/1.1 body that fails cannot be answered with a status
 
 A request body that streams to its handler can only fail as it is read: the
