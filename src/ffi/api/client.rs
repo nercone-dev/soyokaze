@@ -160,8 +160,9 @@ pub struct ClientConfig {
     /// How many interim (1xx) responses a request reads past before giving
     /// up. Zero takes the default, 8.
     pub max_informational_responses: u32,
-    /// In seconds, how long one request may take as a whole. Zero or below
-    /// waits forever, which is the default.
+    /// In seconds, how long one request may take as a whole. 300 in
+    /// [`ClientConfig::DEFAULT`]; zero or below waits forever, so a
+    /// zero-initialised struct waits forever too.
     pub request_timeout: f64,
     /// In seconds, how long a dial waits on one address before also trying
     /// the next (RFC 8305). Zero or below takes the default, 0.25.
@@ -183,7 +184,7 @@ impl ClientConfig {
         ech: std::ptr::null(),
         ech_count: 0,
         max_informational_responses: crate::api::client::ClientConfig::MAX_INFORMATIONAL_RESPONSES,
-        request_timeout: 0.0,
+        request_timeout: crate::api::client::ClientConfig::REQUEST_TIMEOUT,
         connection_attempt_delay: crate::api::client::ClientConfig::CONNECTION_ATTEMPT_DELAY,
     };
 

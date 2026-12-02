@@ -60,7 +60,8 @@ in Rust and `str` or `bytes` in Python. The frame-level calls
 (`send_message(opcode, payload)`, `receive_message()`, `send(frame)`,
 `receive()`) remain for code that needs the opcode or single frames.
 
-`accept_websocket` is where to check the request's `Origin` and cookies; see
+`accept_websocket` is where to check the request's cookies and anything else
+the application needs. Other sites' pages are already refused by default; see
 [Restricting the origin](#restricting-the-origin). The socket is closed when
 `on_websocket` returns, if it is not already.
 
@@ -143,7 +144,7 @@ else goes out, so the peer never sees half a frame.
 | `websocket_max_fragments` | 4096 frames per message |
 | `websocket_linger_timeout` | 10 s |
 | `read_timeout`, `write_timeout` | 30 s each; `write_timeout` applies to each frame |
-| `origins` | `None` (any origin) |
+| `origins` | `Origins::SAME_ORIGIN` (pages from the host the request was sent to) |
 | `subprotocols` | none |
 
 A server sets them by overriding `Handler::websocket_limits`. To pass on the
@@ -152,19 +153,44 @@ limits the server was configured with, convert them:
 
 ## Restricting the origin
 
-A browser lets any page open a WebSocket to any server, and sends the page's
-origin in `Origin` (RFC 6455 §10.2). If cross-site pages must not connect,
-refuse them in `accept_websocket` — `Handshake::origin_allowed` /
-`Handshake.origin_allowed` checks a request against a list — or set
-`WebSocketLimits::origins`, which answers any other origin with
-`403 Forbidden`:
+A browser lets any page open a WebSocket to any server, cookies included, and
+sends the page's origin in `Origin` (RFC 6455 §10.2). Without a check, any
+site a user visits can open a socket to your server as that user
+(cross-site WebSocket hijacking).
+
+**By default only the same origin is accepted.** A handshake whose `Origin`
+is not the host it was sent to is answered `403 Forbidden`, even when
+`accept_websocket` returned true. "The same origin" means:
+
+- The origin's host and port equal the request's `Host` (or `:authority`),
+  ignoring ASCII case; a port that is the scheme's default may be left out on
+  either side.
+- A request that arrived over TLS must come from an `https` page. One that
+  arrived in plaintext may come from `http` or `https`, since a proxy that
+  terminates TLS in front of the server passes an `https` page's request on
+  as plaintext.
+- A handshake without `Origin` comes from a non-browser client, which could
+  claim any origin anyway, and is accepted.
+- `null`, a repeated `Origin`, or a request without exactly one `Host` is
+  never the same origin.
+
+If the proxy in front of the server rewrites `Host`, the default refuses
+every browser; list the public origin instead.
+
+The check stops other sites' pages from using a user's cookies. It does not
+stop DNS rebinding, where the attacker's own name points at your server, so
+`Host` and `Origin` agree: a server that trusts the network position of its
+clients (a tool on `localhost`, say) still has to check `Host` itself.
+
+To admit other origins, set `WebSocketLimits::origins`:
 
 ```rust
 use soyokaze::websocket::{Origins, WebSocketLimits};
 
 impl soyokaze::Handler for Chat {
     fn websocket_limits(&self) -> WebSocketLimits {
-        WebSocketLimits { origins: Some(Origins::new(&["https://app.example"])), ..WebSocketLimits::default() }
+        // The listed origins and the server's own; Origins::new(...) admits only the list.
+        WebSocketLimits { origins: Some(Origins::with_same_origin(&["https://app.example"])), ..WebSocketLimits::default() }
     }
 }
 ```
@@ -172,14 +198,26 @@ impl soyokaze::Handler for Chat {
 - List origins as browsers send them: scheme, host, and a port only when it is
   not the default. Matching ignores ASCII case. `null` accepts the opaque origin
   a sandboxed page sends.
-- A handshake without `Origin` comes from a non-browser client, which could
-  claim any origin anyway. It is accepted unless `Origins::absent` is false.
-- A handshake with more than one `Origin` is refused.
+- `Origins::absent` set to false refuses handshakes without `Origin` too.
+- `origins: None` accepts any origin. Do that only when `accept_websocket`
+  checks the origin itself, or when the socket trusts no cookie or other
+  ambient credential.
 
-The default is no restriction.
+In Python and C, the same default applies. A handler that is reached from
+other origins sets `websocket_any_origin` (a class attribute on the Python
+`Handler`, a field at the end of `soyokaze_handler_t`) and checks the origin
+in `accept_websocket` with `Handshake.origin_allowed` /
+`soyokaze_websocket_origin_allowed` and `Handshake.same_origin` /
+`soyokaze_websocket_same_origin`; an upgrade it refuses reaches `on_request`,
+which can answer `403`:
 
-In Python and C, check the origin in `accept_websocket`; an upgrade it refuses
-reaches `on_request`, which can answer `403`.
+```python
+class Chat(Handler):
+    websocket_any_origin = True
+
+    def accept_websocket(self, request):
+        return Handshake.same_origin(request) or Handshake.origin_allowed(request, ["https://app.example"])
+```
 
 ## Subprotocols
 

@@ -576,6 +576,21 @@ class Handshake:
         return library.soyokaze_websocket_origin_allowed(message.handle, array, len(slices), absent)
 
     @classmethod
+    def same_origin(cls, request: Union[Request, Message]) -> bool:
+        """Whether a handshake's ``Origin`` names the host it was sent to.
+
+        The origin's host and port are compared with the request's ``Host``
+        (or ``:authority``), ignoring ASCII case and a port that is the
+        scheme's default; a request that arrived over TLS must also come from
+        an ``https`` page. An absent, repeated or ``null`` ``Origin`` is never
+        the same origin. This is the check a server applies by default; a
+        :class:`Handler <api.server.Handler>` that sets
+        ``websocket_any_origin`` calls it itself to keep same-origin pages.
+        """
+        message = request if isinstance(request, Message) else Message.from_request(request)
+        return library.soyokaze_websocket_same_origin(message.handle)
+
+    @classmethod
     def forbidden(cls, request: Message, version: Optional[Version] = None) -> Message:
         """The ``403 Forbidden`` that turns away a handshake from an origin that is not allowed."""
         version = request.version if version is None else version

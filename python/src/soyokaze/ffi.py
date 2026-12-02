@@ -405,7 +405,7 @@ ON_WEBSOCKET = CFUNCTYPE(None, c_void_p, c_void_p, c_void_p)
 class HandlerCallbacks(Structure):
     """A server's handler as C sees it: ``soyokaze_handler_t``."""
 
-    _fields_ = [("context", c_void_p), ("on_request", ON_REQUEST), ("accept_websocket", ACCEPT_WEBSOCKET), ("on_websocket", ON_WEBSOCKET)]
+    _fields_ = [("context", c_void_p), ("on_request", ON_REQUEST), ("accept_websocket", ACCEPT_WEBSOCKET), ("on_websocket", ON_WEBSOCKET), ("websocket_any_origin", c_bool)]
 
 class Library:
     """The shared library the bindings call through, and how it is reached."""
@@ -837,6 +837,7 @@ Library.declare("soyokaze_websocket_interrupt", None, c_void_p)
 Library.declare("soyokaze_websocket_interrupt_send", None, c_void_p)
 Library.declare("soyokaze_websocket_interrupt_receive", None, c_void_p)
 Library.declare("soyokaze_websocket_origin_allowed", c_bool, c_void_p, POINTER(Slice), c_size_t, c_bool)
+Library.declare("soyokaze_websocket_same_origin", c_bool, c_void_p)
 Library.declare("soyokaze_websocket_forbidden", c_void_p, c_void_p, c_int32)
 Library.declare("soyokaze_websocket_guid", Slice)
 Library.declare("soyokaze_websocket_version", Slice)

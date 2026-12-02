@@ -74,6 +74,10 @@ impl Gate {
     /// subscriber as one peer.
     pub const IPV6_PREFIX: u8 = 64;
 
+    /// RFC 6052 §2.1's Well-Known Prefix for IPv4-embedded IPv6 addresses,
+    /// `64:ff9b::/96`, whose last 32 bits are the IPv4 address.
+    pub const NAT64_PREFIX: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0);
+
     /// A gate with these limits, grouping IPv6 by [`Gate::IPV6_PREFIX`].
     pub fn new(max_connections: u32, max_connections_per_ip: u32, max_connection_rate: Vec<(f64, u32)>, max_connection_history: usize) -> Arc<Self> {
         Self::with_prefix(max_connections, max_connections_per_ip, max_connection_rate, max_connection_history, Self::IPV6_PREFIX)
@@ -131,14 +135,22 @@ impl Gate {
     /// An IPv4 address stands for itself. An IPv4-mapped IPv6 address
     /// (`::ffff:a.b.c.d`, which a dual-stack socket reports IPv4 peers as) is
     /// the IPv4 address it carries, so one peer is not counted twice for
-    /// arriving over both families. Any other IPv6 address is cut down to its
-    /// first [`Gate::ipv6_prefix`] bits.
+    /// arriving over both families. An address in RFC 6052's well-known
+    /// NAT64 prefix ([`Gate::NAT64_PREFIX`], `64:ff9b::/96`) is likewise the
+    /// IPv4 client it carries, so the clients a translator maps there are not
+    /// all one peer. Any other IPv6 address is cut down to its first
+    /// [`Gate::ipv6_prefix`] bits.
     pub fn key(&self, ip: std::net::IpAddr) -> std::net::IpAddr {
         match ip {
             std::net::IpAddr::V4(_) => ip,
             std::net::IpAddr::V6(v6) => {
                 if let Some(v4) = v6.to_ipv4_mapped() {
                     return std::net::IpAddr::V4(v4);
+                }
+
+                let bits = u128::from(v6);
+                if bits >> 32 == u128::from(Self::NAT64_PREFIX) >> 32 {
+                    return std::net::IpAddr::V4(std::net::Ipv4Addr::from(bits as u32));
                 }
 
                 let mask = u128::MAX.checked_shl(128 - u32::from(self.ipv6_prefix)).unwrap_or(0);

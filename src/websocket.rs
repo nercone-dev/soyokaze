@@ -1202,6 +1202,12 @@ impl AnyConnection {
 /// [`AnyConnection::accept_websocket`] and [`Handshake::answer`], which turn
 /// an origin it does not permit away with `403 Forbidden` (RFC 6455 §4.2.2).
 ///
+/// [`Origins::SAME_ORIGIN`] is the default: a page may open a socket to the
+/// host that served it and to no other, the policy browsers apply to
+/// `fetch` without CORS. Cross-site WebSocket hijacking is then closed
+/// without any configuration, and a server reached from other origins lists
+/// them in [`Origins::allowed`].
+///
 /// The list is `'static` so that [`WebSocketLimits`] stays a plain value that
 /// is copied wherever a connection is built; a list read at run time is
 /// leaked once, at start-up, with [`Box::leak`].
@@ -1217,17 +1223,35 @@ pub struct Origins {
     /// without comes from some other client, which can claim any origin it
     /// likes; the check protects browsers' users, not the server.
     pub absent: bool,
+    /// Whether an `Origin` naming the host the request was sent to is
+    /// accepted as well, whatever [`Origins::allowed`] lists; see
+    /// [`Handshake::same_origin`].
+    pub same_origin: bool,
 }
 
 impl Origins {
-    /// Accepts `allowed`, and handshakes that carry no `Origin`.
+    /// The default policy: the request's own host, and handshakes that carry
+    /// no `Origin`.
+    pub const SAME_ORIGIN: Self = Self { allowed: &[], absent: true, same_origin: true };
+
+    /// Accepts exactly `allowed`, and handshakes that carry no `Origin`.
+    ///
+    /// The request's own host is not added: list it too if pages it serves
+    /// open sockets, or use [`Origins::with_same_origin`].
     pub const fn new(allowed: &'static [&'static str]) -> Self {
-        Self { allowed, absent: true }
+        Self { allowed, absent: true, same_origin: false }
+    }
+
+    /// Accepts `allowed` and the request's own host, and handshakes that
+    /// carry no `Origin`.
+    pub const fn with_same_origin(allowed: &'static [&'static str]) -> Self {
+        Self { allowed, absent: true, same_origin: true }
     }
 
     /// Whether `request` comes from an origin this accepts.
     pub fn permits(&self, request: &Message) -> bool {
         Handshake::origin_allowed(&request.headers, self.allowed, self.absent)
+            || (self.same_origin && Handshake::same_origin(&request.headers, request.security.secure))
     }
 }
 
@@ -1254,6 +1278,54 @@ impl Handshake {
 
         let origin = origin.trim();
         allowed.iter().any(|candidate| candidate.trim().eq_ignore_ascii_case(origin))
+    }
+
+    /// Whether a handshake's `Origin` names the host it was sent to.
+    ///
+    /// The origin's host and port (RFC 6454 §6.2's serialisation, after the
+    /// scheme) are compared with the request's `Host` — which also carries a
+    /// received `:authority` — ignoring ASCII case, with a port that is the
+    /// default for the scheme left out on either side (the request's scheme
+    /// is `https` over TLS and, in plaintext, taken to be the origin's, as a
+    /// TLS-terminating proxy forwards it). The scheme is compared
+    /// only when `secure`: a request that arrived over TLS must come from an
+    /// `https` page, while one that arrived in plaintext may come from either,
+    /// since a proxy that terminates TLS in front of the server hands on an
+    /// `https` page's request as plaintext. An `Origin` that is absent,
+    /// repeated, `null`, or not an `http`/`https` origin, or a request without
+    /// exactly one `Host`, is never the same origin.
+    pub fn same_origin(headers: &Headers, secure: bool) -> bool {
+        let mut origins = headers.get_all("origin");
+        let mut hosts = headers.get_all("host");
+
+        let (Some(origin), None, Some(host), None) = (origins.next(), origins.next(), hosts.next(), hosts.next()) else {
+            return false;
+        };
+
+        let Some((scheme, authority)) = origin.trim().split_once("://") else {
+            return false;
+        };
+
+        let https = match scheme.to_ascii_lowercase().as_str() {
+            "https" => true,
+            "http" if !secure => false,
+            _ => return false,
+        };
+
+        if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+            return false;
+        }
+
+        // Over TLS the request's own scheme is https. In plaintext it may
+        // still be the page's: a proxy that terminated TLS for an https page
+        // may forward `Host` with the public port (`:443`) spelled out.
+        let origin_port = if https { ":443" } else { ":80" };
+        let host_port = if secure { ":443" } else { origin_port };
+        let origin_authority = authority.strip_suffix(origin_port).unwrap_or(authority);
+        let host = host.trim();
+        let host_authority = host.strip_suffix(host_port).unwrap_or(host);
+
+        !host_authority.is_empty() && origin_authority.eq_ignore_ascii_case(host_authority)
     }
 
     /// The `403 Forbidden` turning away a handshake from an origin that is
@@ -1368,7 +1440,8 @@ pub struct WebSocketLimits {
     /// In bytes, the buffer size above which an idle socket gives memory back.
     pub idle_capacity: u64,
     /// The origins a server accepts a handshake from, or `None` to accept
-    /// any, which is the default.
+    /// any. [`Origins::SAME_ORIGIN`] by default, so only pages from the host
+    /// the request was sent to may open a socket.
     pub origins: Option<Origins>,
     /// The subprotocols (RFC 6455 §1.9) this end speaks, most preferred
     /// first; none by default.
@@ -1408,7 +1481,7 @@ impl From<Limits> for WebSocketLimits {
             write_timeout: limits.write_timeout,
             read_chunk_size: limits.read_chunk_size,
             idle_capacity: limits.idle_capacity,
-            origins: None,
+            origins: Some(Origins::SAME_ORIGIN),
             subprotocols: &[],
         }
     }

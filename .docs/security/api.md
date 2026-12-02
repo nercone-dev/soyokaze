@@ -175,6 +175,105 @@ guessed at (a future `0x0305` silently becoming "no floor" or "1.2" would be
 wrong either way). Exposed over FFI as `soyokaze_tls_config_t.minimum_version`
 (zero takes the default) and in Python as `TLSConfig(minimum_version=...)`.
 
+## Safe TLS lists by default (tls.rs)
+
+Before, a `None` in `TLSConfig::ciphers`, `groups` or `signature_algorithms`
+left the list to whatever the context had: the `mozilla_intermediate_v5`
+profile on a server (ECDHE-RSA, ChaCha20 and DHE-RSA suites included), the
+`boring` connector's `DEFAULT:!aNULL:...` on a client, BoringSSL's own groups
+(X25519 first) and every signature algorithm BoringSSL implements, RSA
+PKCS#1 v1.5 among them. TLS 1.3 suites could not be restricted at all, and
+`prefer_server_ciphers` was off. The crate's defaults were therefore whatever
+its dependencies' defaults happened to be, and could change under it.
+
+Now `None` means a list the crate fixes, on both sides and on every context
+(TCP and QUIC alike), never the dependency's:
+
+| Field | Default |
+|---|---|
+| versions | TLS 1.2 and 1.3 (`set_min_proto_version` and `set_max_proto_version`) |
+| `ciphers` (`TLSConfig::CIPHERS`) | `TLS_AES_256_GCM_SHA384` > `TLS_AES_128_GCM_SHA256` > `ECDHE-ECDSA-AES256-GCM-SHA384` |
+| `groups` (`TLSConfig::GROUPS`) | `X25519MLKEM768` > `SecP384r1MLKEM1024` > `SecP256r1MLKEM768` > `MLKEM1024` > `MLKEM768` > `secp384r1` > `secp256r1` |
+| `signature_algorithms` (`TLSConfig::SIGNATURE_ALGORITHMS`) | `ecdsa_secp521r1_sha512` > `ecdsa_secp384r1_sha384` > `ecdsa_secp256r1_sha256` |
+| `prefer_server_ciphers` | true |
+
+How each part is done:
+
+- **TLS 1.3 suites.** `SSL_CTX_set_cipher_list` ignores TLS 1.3 names, so
+  `TLSConfig::install_ciphers` splits the one `ciphers` list: entries named as
+  in RFC 8446 (`TLSCipher::TLS13`) go to `SSL_CTX_set1_tls13_ciphers`, the
+  rest to `SSL_CTX_set_strict_cipher_list`. One list was kept, rather than a
+  second field like OpenSSL's `ciphersuites`, so existing strings keep
+  working and the order of preference is written once. A list with no TLS 1.3
+  entry keeps BoringSSL's built-in TLS 1.3 suites, as before; a list with no
+  TLS 1.2 entry is refused unless `minimum_version` is TLS 1.3, since TLS 1.2
+  would otherwise be left with whatever the profile had. QUIC contexts go
+  through `TLSConfig::install_above` with TLS 1.3 as the floor, so the check
+  does not apply to them. An empty list is refused: with a TLS 1.3 minimum
+  it would otherwise have installed nothing and left BoringSSL's suites.
+- **TLS 1.3 names in rules.** BoringSSL's rule syntax (`!`, `-`, `+`,
+  `[a|b]`) works on its TLS 1.2 list, where TLS 1.3 suites do not appear, so
+  `!TLS_CHACHA20_POLY1305_SHA256` matched nothing and silently left ChaCha20
+  on. An entry that contains an RFC 8446 name but is not exactly one is now
+  refused.
+- **Strict cipher list.** The lenient `SSL_CTX_set_cipher_list` skipped names
+  it did not know, so a typo silently narrowed (or emptied a part of) the
+  list. The strict one refuses the whole list, which surfaces when the
+  context is built.
+- **Server preference in TLS 1.3.** BoringSSL's TLS 1.3 server always walks
+  its own list (`prioritize_client_pref=false`) and ignores
+  `SSL_OP_CIPHER_SERVER_PREFERENCE`. With `prefer_server_ciphers` off, every
+  TLS 1.3 suite but the last is installed with
+  `SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT`, which makes them one group in
+  which the client's order decides; TLS 1.2 keeps using the option. The
+  setting therefore means the same thing in both versions. BoringSSL also
+  uses `SSL_OP_CIPHER_SERVER_PREFERENCE` to pick the key exchange group in
+  the server's order, which can cost a client a HelloRetryRequest when its
+  key share is for a group the server ranks lower; accepted, since the
+  stronger group is the point of the order.
+- **Groups BoringSSL lacks.** The BoringSSL that `boring` 5.6.1 builds
+  implements `X25519MLKEM768` and `MLKEM1024` but not `SecP384r1MLKEM1024`,
+  `SecP256r1MLKEM768` or `MLKEM768`, and `SSL_CTX_set1_groups_list` refuses
+  the whole list over one unknown name. `TLSConfig::default_groups` keeps the
+  names in `TLSConfig::GROUPS` that `SSL_get_all_group_names` reports, so the
+  list in effect today is `X25519MLKEM768:MLKEM1024:P-384:P-256`, and a
+  BoringSSL that gains a missing group under its IANA name picks it up with
+  no change here. The result is computed once per process (`OnceLock`),
+  since a client builds a context per HTTP/3 dial. Only the default is
+  filtered: a list the caller writes is
+  passed as written, so a typo fails instead of vanishing. BoringSSL calls the
+  NIST curves `P-256`/`P-384` and knows `secp256r1` by no name, so
+  `TLSConfig::group_name` maps the IANA names onto its own.
+- **Maximum version.** TLS 1.3 is set as the maximum explicitly, so a later
+  BoringSSL that enables some newer version by default does not have it
+  negotiated before this crate has been checked against it.
+
+Consequences, accepted on purpose:
+
+- **ECDSA certificates only.** Both TLS 1.2 (the one ECDHE-ECDSA suite) and
+  TLS 1.3 (the signature algorithms) need an ECDSA key. A server with an RSA
+  certificate fails every handshake, and a default client cannot reach an
+  RSA-only server. Either side widens `ciphers` and `signature_algorithms`
+  to deal with RSA; `docs/tls.md` shows how. Building a server context with
+  an RSA identity still succeeds, and every handshake then fails with "no
+  common signature algorithm"; see `../open-issues.md`.
+- **No X25519 alone, no ChaCha20.** A peer that offers only X25519 (no hybrid,
+  no NIST curve) or only ChaCha20-Poly1305 is refused. Hardware without AES
+  instructions pays for AES-GCM in software.
+
+Considered and not done:
+
+- **Filtering unknown names out of caller-supplied lists.** Rejected: it turns
+  a typo into a silently weaker list. Only the crate's own default is
+  filtered, and only against what BoringSSL reports.
+- **A compliance policy (`SSL_CTX_set_compliance_policy`).** The CNSA and FIPS
+  policies fix lists close to these, but not these, and change with
+  BoringSSL; explicit lists say exactly what is allowed.
+- **Leaving `None` as "the dependency's default" and writing the safe lists
+  into `TLSConfig::default()` as `Some`.** The C and Python bindings express
+  "default" as an absent string, which would then have meant the unsafe list
+  again; `None` meaning the safe list keeps all three in step.
+
 ## 0-RTT is off for QUIC (tls.rs, quic.rs)
 
 The QUIC server context inherited `TLSConfig::early_data`, but `Security::quic`
@@ -189,6 +288,78 @@ HTTP/3 layer can stamp `Security::early_data` from the connection.
 Honouring `TLSConfig::early_data` for QUIC "only when the caller asked" was
 rejected: the caller who asked would still get requests that misreport
 themselves, which is the defect.
+
+## Connection ceilings and a request deadline by default (server.rs, client.rs)
+
+Before, `ServerLimits::max_connections` and `max_connections_per_ip` were 0
+(unbounded) and `ClientConfig::request_timeout` was 0 (forever), on the
+principle that a server limits nothing it was not asked to. That left a
+default server open to having every file descriptor and its memory taken by
+one peer's connections, silent ones included, and left the only bound on a
+default client request the sum of the per-step timeouts (up to `send_timeout`
+30 min plus several `receive_timeout`s).
+
+Now:
+
+- **`ServerLimits::MAX_CONNECTIONS` = 4096.** Reference points: HAProxy 1.x
+  defaulted to 2000; later versions default to what `ulimit -n` permits,
+  commonly 1024; Apache's prefork MPM 256 and event MPM 400 workers. Those
+  count threads or processes; a connection here costs buffers, so the ceiling
+  sits higher, yet still well within a small machine's memory at the default
+  `Limits`. It is not a file descriptor guard: the soft `ulimit -n` is
+  commonly 1024 on Linux and 256 on macOS, below it, and when that runs out
+  accepts fail and `AcceptBackoff` pauses the port, as before. The docs say to
+  keep `max_connections` below `ulimit -n`.
+- **`ServerLimits::MAX_CONNECTIONS_PER_IP` = 256.** One browser opens at most
+  6 connections per host over HTTP/1.1 and has a 256-socket pool (Chromium
+  defaults), and one connection over HTTP/2 or HTTP/3, so a single user is
+  never refused; dozens behind one NAT fit; one address can hold at most a
+  sixteenth of the total. The price is paid behind a reverse proxy or load
+  balancer, where every connection comes from the proxy: the proxy is held to
+  256 upstream connections until the ceiling is lifted. Accepted and
+  documented in `docs/server.md` and `docs/upgrading.md`, since a server
+  exposed directly is the case a default has to protect, and one behind a
+  proxy is configured by someone who knows of the proxy.
+- **NAT64.** With per-address limits on by default, `Gate::key` also treats
+  RFC 6052's well-known prefix `64:ff9b::/96` like an IPv4-mapped address:
+  clients a translator in front of the server maps there are counted by the
+  IPv4 address they carry, instead of all of them sharing one `/64`.
+  Network-specific NAT64 prefixes cannot be recognised and still group by
+  `/64`. IPv6 counts by `/64` as before. Setting it turns on
+  the gate's per-address bookkeeping: a lock per accept and one map entry per
+  address with an open connection, bounded by `max_connections`.
+- **`ClientConfig::REQUEST_TIMEOUT` = 300 s,** the same as
+  `Limits::receive_timeout`. Go's `http.Client`, Python `requests` and
+  `reqwest` have no total deadline by default, which is a known foot-gun;
+  `httpx` defaults to 5 s per phase. Five minutes bounds a stuck exchange
+  without cutting ordinary slow responses. It is below `send_timeout`
+  (30 min), so an upload that takes longer than five minutes to send needs it
+  raised; accepted, since such uploads are rare and the caller knows of them.
+
+Considered and not done:
+
+- **Deriving `max_connections` from `RLIMIT_NOFILE`,** as HAProxy 2.x does.
+  Platform-specific code and a default that changes with the environment; a
+  fixed number is easier to reason about, and the fd limit still applies
+  underneath.
+- **A default connection rate limit.** A sensible rate depends on the
+  application (an API, a page with many assets), and the counts above already
+  bound what a flood can hold.
+- **Changing the zero-initialised C struct's meaning.** Zero has always meant
+  unbounded / forever for these fields; the `_default()` calls carry the new
+  values, as for every other field.
+- **The standalone `Gate::new` / `soyokaze_gate_new`** keep taking every
+  limit explicitly; they are building blocks, not a server's default.
+
+## QUIC timeouts by default (quic.rs)
+
+`QUICConfig::default()` had `idle_timeout` and `handshake_timeout` at zero,
+which waits forever. `Server` and `Client` always overwrite both from
+`Limits`, but code that builds a `QUICListener` or `QUICDialer` directly from
+the default got endpoints a silent peer could hold indefinitely. The defaults
+are now `Limits::default().read_timeout` (30 s) and
+`Limits::default().handshake_timeout` (10 s), the same values `Server` and
+`Client` pass in. Zero still means "forever" for a caller who sets it.
 
 ## QUIC client: ECH, IP literals, fallback, deadlines (client.rs, quic.rs)
 
@@ -252,7 +423,8 @@ themselves, which is the defect.
 the receive timeout, so a server that streamed `100 Continue` held the request
 forever (compare golang/go#65035). `ClientConfig::max_informational_responses`
 (default 8) bounds them, failing with `Error::Limit`, and
-`ClientConfig::request_timeout` (default 0, i.e. off) bounds the whole exchange.
+`ClientConfig::request_timeout` bounds the whole exchange (default 300 s; it
+was 0, off, until "Connection ceilings and a request deadline by default").
 
 When the request carries `Message::stream_id`, responses and stream errors for
 other streams are skipped (and counted against the same ceiling). A request
@@ -277,9 +449,14 @@ while it builds `ClientConfig` from its default. They are now exposed over FFI
 on `soyokaze_client_config_t` (and in Python on `ClientConfig`); moving them
 into `ClientLimits` would now be an ABI change on top, so they stay.
 
-The default `request_timeout` stays off because long polls and slow uploads
-are legitimate and the per-read timeouts plus the informational ceiling already
-bound a hostile server.
+The default `request_timeout` was first left off, because long polls and slow
+uploads are legitimate and the per-read timeouts plus the informational
+ceiling already bound a hostile server. It was later turned on (300 s): those
+bounds still let one request run to the sum of every step's timeout, over half
+an hour, and a caller expecting an answer is better served by a deadline it can
+lift than by one it has to know to add. Long polls and uploads beyond five
+minutes now opt out; see "Connection ceilings and a request deadline by
+default".
 
 ## Gate: IPv6 grouping and eviction (gate.rs)
 

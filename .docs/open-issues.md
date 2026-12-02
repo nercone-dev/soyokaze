@@ -106,3 +106,14 @@ close after it has started the handshake. A client whose NAT rebinds between
 the Retry and its next Initial therefore hears nothing until its handshake
 deadline. Turning `ServerConfig::quic_retry` off avoids it at the cost of
 address validation. See `quic.md`.
+
+## A key the signature algorithms cannot use is accepted
+
+`TLSConfig::server` and `quic_server` build a context from an identity whose
+key no algorithm in `TLSConfig::signature_algorithms` can sign with — an RSA
+key under the ECDSA-only default — and every handshake then fails with "no
+common signature algorithm", seen only by peers. Checking the key type
+against the configured algorithms when the context is built would surface
+it at start-up. BoringSSL offers `SSL_get_signature_algorithm_key_type`, but
+the configured list is only held as names, so the check needs the names
+mapped to codes first.

@@ -40,8 +40,9 @@ from .gate import Gate
 class ServerLimits:
     """The limits a server applies on top of the per-message :class:`Limits`.
 
-    The defaults leave admission unbounded, so a server limits nothing it
-    was not asked to. ``max_connection_rate`` is a list of
+    By default at most 4096 connections are open at once, and at most 256 from
+    one address (an IPv6 address counting as its /64); zero lifts either
+    limit. Rates are not limited until ``max_connection_rate`` is given. ``max_connection_rate`` is a list of
     ``(period_seconds, count)`` pairs, every one of which must be satisfied.
     """
 
@@ -88,8 +89,8 @@ class ServerLimits:
 class ServerConfig:
     """How a :class:`Server` is configured.
 
-    Every field has a working default: every supported version offered, no
-    admission limits, ``SO_REUSEPORT`` on, a Unix socket only its owner and
+    Every field has a working default: every supported version offered, at
+    most 4096 connections open and 256 from one address, ``SO_REUSEPORT`` on, a Unix socket only its owner and
     group may connect to, and no identity, which leaves a TCP port in plaintext and a QUIC port
     unservable.
 
@@ -378,7 +379,17 @@ class Handler:
     A coroutine function taking a request is a handler too, when all it does
     is answer requests; :meth:`Server.serve` wraps it in one. Each method may
     be a coroutine or an ordinary function.
+
+    ``websocket_any_origin`` is ``False`` by default: the library answers
+    ``403 Forbidden`` to every WebSocket handshake whose ``Origin`` is not the
+    host it was sent to, even one :meth:`accept_websocket` accepted. Set it to
+    ``True`` on a handler that is reached from other origins, and check the
+    origin in :meth:`accept_websocket` with
+    :meth:`Handshake.origin_allowed <soyokaze.websocket.Handshake.origin_allowed>`
+    and :meth:`Handshake.same_origin <soyokaze.websocket.Handshake.same_origin>`.
     """
+
+    websocket_any_origin: bool = False
 
     def on_request(self, request: Request) -> Union[Response, Awaitable[Response]]:
         """Answers one request.
@@ -394,9 +405,11 @@ class Handler:
         """Whether to accept this WebSocket upgrade; ``False`` by default.
 
         An accepted one becomes a WebSocket handed to :meth:`on_websocket`,
-        and a refused one goes to :meth:`on_request`. This is where to check
-        ``Origin``: a browser lets any site open a WebSocket to any server,
-        cookies included.
+        and a refused one goes to :meth:`on_request`. After this, the library
+        answers ``403`` to a handshake from a page on another host, unless
+        ``websocket_any_origin`` is set; a handler that sets it checks
+        ``Origin`` here, since a browser lets any site open a WebSocket to any
+        server, cookies included.
         """
         return False
 
@@ -518,9 +531,10 @@ class Server:
         accepts no upgrade, so its WebSocket callbacks are left null and the
         library refuses upgrades without a call into Python.
         """
+        any_origin = bool(getattr(handler, "websocket_any_origin", False))
         if type(handler).accept_websocket is Handler.accept_websocket:
-            return ffi.HandlerCallbacks(None, callbacks[0], ffi.ACCEPT_WEBSOCKET(), ffi.ON_WEBSOCKET())
-        return ffi.HandlerCallbacks(None, callbacks[0], callbacks[1], callbacks[2])
+            return ffi.HandlerCallbacks(None, callbacks[0], ffi.ACCEPT_WEBSOCKET(), ffi.ON_WEBSOCKET(), any_origin)
+        return ffi.HandlerCallbacks(None, callbacks[0], callbacks[1], callbacks[2], any_origin)
 
     def versions(self) -> List[Version]:
         """The versions this server accepts, in the order it accepts them."""

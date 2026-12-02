@@ -810,3 +810,14 @@ fn a_request_without_a_stream_is_matched_to_its_own_response() {
 
     cluster.close(Some(1.0));
 }
+
+#[test]
+fn a_default_quic_config_does_not_wait_forever() {
+    let config = QUICConfig::default();
+    let limits = soyokaze::types::Limits::default();
+
+    assert!(config.idle_timeout > 0.0, "a silent peer must not hold a connection forever");
+    assert!(config.handshake_timeout > 0.0, "a peer that stops mid-handshake must not hold a connection forever");
+    assert_eq!(config.idle_timeout, limits.read_timeout, "the same idle bound a Server or Client passes in");
+    assert_eq!(config.handshake_timeout, limits.handshake_timeout, "the same handshake bound a Server or Client passes in");
+}

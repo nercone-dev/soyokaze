@@ -63,6 +63,31 @@ impl TLSVersion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TLSCipher(pub u16);
 
+impl TLSCipher {
+    /// `TLS_AES_128_GCM_SHA256`, a TLS 1.3 suite (RFC 8446 §B.4).
+    pub const AES_128_GCM_SHA256: Self = Self(0x1301);
+    /// `TLS_AES_256_GCM_SHA384`, a TLS 1.3 suite (RFC 8446 §B.4).
+    pub const AES_256_GCM_SHA384: Self = Self(0x1302);
+    /// `TLS_CHACHA20_POLY1305_SHA256`, a TLS 1.3 suite (RFC 8446 §B.4).
+    pub const CHACHA20_POLY1305_SHA256: Self = Self(0x1303);
+
+    /// The TLS 1.3 suites BoringSSL implements, by their RFC 8446 names.
+    pub const TLS13: [(&'static str, Self); 3] = [
+        ("TLS_AES_128_GCM_SHA256", Self::AES_128_GCM_SHA256),
+        ("TLS_AES_256_GCM_SHA384", Self::AES_256_GCM_SHA384),
+        ("TLS_CHACHA20_POLY1305_SHA256", Self::CHACHA20_POLY1305_SHA256),
+    ];
+
+    /// The TLS 1.3 suite `name` stands for, when it names one.
+    ///
+    /// TLS 1.3 suites are configured apart from the older ones — they fix the
+    /// AEAD and hash only, not the key exchange or the signature — which is
+    /// why a cipher list has to be split by this before it is installed.
+    pub fn tls13(name: &str) -> Option<Self> {
+        Self::TLS13.iter().find(|(known, _)| *known == name).map(|(_, cipher)| *cipher)
+    }
+}
+
 /// A TLS named group, as the two-octet code that appears on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TLSGroup(pub u16);
@@ -255,38 +280,60 @@ impl Format {
 
 /// The TLS details a context is built with, beyond its identity and roots.
 ///
-/// Every field has a working default, so `TLSConfig::default()` changes
-/// nothing about how a context would otherwise behave: the profile's cipher
-/// suites, BoringSSL's groups, every signature algorithm, the client's suite
-/// order, session tickets on, early data off and certificates uncompressed.
+/// Every field has a default that is safe on its own, so
+/// `TLSConfig::default()` is the configuration to start from rather than an
+/// empty one: TLS 1.2 and 1.3 only, [`TLSConfig::CIPHERS`],
+/// [`TLSConfig::GROUPS`] and [`TLSConfig::SIGNATURE_ALGORITHMS`], the
+/// server's suite order, session tickets on, early data off and certificates
+/// uncompressed. Each list admits only forward-secret, authenticated
+/// encryption and ECDSA signatures, so the defaults serve and reach only peers
+/// that hold an ECDSA certificate; widen [`TLSConfig::ciphers`] and
+/// [`TLSConfig::signature_algorithms`] to deal with RSA ones.
 ///
 /// The string fields take the OpenSSL list syntax, entries separated by `:`
 /// and most preferred first — the same strings an Nginx `ssl_ciphers`,
-/// `ssl_ecdh_curve` or `SignatureAlgorithms` directive would carry.
+/// `ssl_ecdh_curve` or `SignatureAlgorithms` directive would carry. `None`
+/// takes the list named above, never BoringSSL's own, wider default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TLSConfig {
-    /// The cipher suites to allow, for TLS 1.2 and 1.3 in one list.
+    /// The cipher suites to allow, for TLS 1.2 and 1.3 in one list, most
+    /// preferred first.
     ///
-    /// BoringSSL keeps a built-in preference order for the TLS 1.3 suites, so
-    /// entries naming them are tolerated but change nothing; what this
-    /// restricts and orders is TLS 1.2. `None` keeps the profile's list.
+    /// Entries with an RFC 8446 name ([`TLSCipher::TLS13`]) restrict and
+    /// order TLS 1.3; every other entry restricts and orders TLS 1.2, and an
+    /// entry BoringSSL does not know fails the build of the context rather
+    /// than being skipped. A list with no TLS 1.3 entry leaves TLS 1.3 to
+    /// BoringSSL's built-in suites, and a list with no TLS 1.2 entry is only
+    /// accepted with [`TLSConfig::minimum_version`] at TLS 1.3. `None` is
+    /// [`TLSConfig::CIPHERS`].
     pub ciphers: Option<String>,
 
     /// The key exchange groups to offer, most preferred first.
     ///
-    /// Which names exist — `X25519`, `prime256v1`, `secp384r1`, and the
-    /// post-quantum hybrids — depends on the BoringSSL linked in. `None`
-    /// keeps BoringSSL's defaults.
+    /// Which names exist — `P-256`, `P-384`, `X25519`, `X25519MLKEM768`,
+    /// `MLKEM1024` and so on — depends on the BoringSSL linked in, and a name
+    /// it does not know fails the build of the context. `None` is
+    /// [`TLSConfig::GROUPS`], less the groups this BoringSSL does not
+    /// implement; see [`TLSConfig::default_groups`].
     pub groups: Option<String>,
 
-    /// The signature algorithms to accept, as `ecdsa_secp384r1_sha384` names.
+    /// The signature algorithms to accept and sign with, as
+    /// `ecdsa_secp384r1_sha384` names, most preferred first.
     ///
-    /// `None` accepts everything BoringSSL would.
+    /// `None` is [`TLSConfig::SIGNATURE_ALGORITHMS`].
     pub signature_algorithms: Option<String>,
 
     /// Whether the server's suite order wins over the client's.
     ///
-    /// Read by a server; a client's context ignores it.
+    /// On by default, so the order of [`TLSConfig::ciphers`] decides rather
+    /// than whatever a client happens to list first. Off, the client's order
+    /// decides among the suites the server allows. Read by a server, for TLS
+    /// 1.2 and 1.3 alike; a client's context ignores it.
+    ///
+    /// BoringSSL applies the same switch to key exchange groups: on, the
+    /// order of [`TLSConfig::groups`] decides too, so a client that sent a key
+    /// share only for a group the server ranks lower is asked for another
+    /// with a HelloRetryRequest, one extra round trip.
     pub prefer_server_ciphers: bool,
 
     /// Whether sessions may resume over tickets. On by default; turning it
@@ -323,7 +370,7 @@ impl Default for TLSConfig {
             ciphers: None,
             groups: None,
             signature_algorithms: None,
-            prefer_server_ciphers: false,
+            prefer_server_ciphers: true,
             session_tickets: true,
             early_data: false,
             certificate_compression: false,
@@ -342,6 +389,133 @@ impl TLSConfig {
     /// back to it, and [`TLSConfig::minimum_version`] may raise it but never
     /// lower it.
     pub const MINIMUM_VERSION: TLSVersion = TLSVersion::V1_2;
+
+    /// The cipher suites [`TLSConfig::ciphers`] stands for when it is `None`.
+    ///
+    /// AES-256-GCM before AES-128-GCM for TLS 1.3, and for TLS 1.2 only
+    /// ECDHE with ECDSA and AES-256-GCM: forward secrecy and an AEAD always,
+    /// the larger key first. ChaCha20-Poly1305, CBC suites, RSA key transport
+    /// and static or finite-field Diffie-Hellman are left out.
+    pub const CIPHERS: &'static str = "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:ECDHE-ECDSA-AES256-GCM-SHA384";
+
+    /// The key exchange groups [`TLSConfig::groups`] stands for when it is
+    /// `None`, most preferred first, by the names IANA registers them under.
+    ///
+    /// Post-quantum groups (hybrids first, then pure ML-KEM) come before the
+    /// classical NIST curves they fall back to. X25519 alone is left out.
+    /// Not every BoringSSL implements every group here, so the list a context
+    /// actually gets is [`TLSConfig::default_groups`].
+    pub const GROUPS: [&'static str; 7] = ["X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768", "MLKEM1024", "MLKEM768", "secp384r1", "secp256r1"];
+
+    /// The signature algorithms [`TLSConfig::signature_algorithms`] stands
+    /// for when it is `None`: ECDSA alone, the larger curve first.
+    pub const SIGNATURE_ALGORITHMS: &'static str = "ecdsa_secp521r1_sha512:ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256";
+
+    /// The names BoringSSL gives the groups it implements.
+    pub fn implemented_groups() -> Vec<&'static str> {
+        let count = unsafe { boring_sys::SSL_get_all_group_names(std::ptr::null_mut(), 0) };
+        let mut names: Vec<*const std::os::raw::c_char> = vec![std::ptr::null(); count];
+        let written = unsafe { boring_sys::SSL_get_all_group_names(names.as_mut_ptr(), names.len()) };
+        names.truncate(written);
+
+        // The names are static strings inside BoringSSL's own tables.
+        names
+            .into_iter()
+            .filter(|name| !name.is_null())
+            .filter_map(|name| unsafe { std::ffi::CStr::from_ptr(name) }.to_str().ok())
+            .collect()
+    }
+
+    /// The name BoringSSL knows an IANA group name by, when it differs.
+    ///
+    /// BoringSSL calls the NIST curves `P-256`, `P-384` and `P-521`, and
+    /// reports only those names from `SSL_get_all_group_names`. It also
+    /// accepts `prime256v1`, `secp384r1` and `secp521r1` in a list, but not
+    /// `secp256r1`, so the IANA names are mapped onto the primary ones.
+    pub fn group_name(iana: &str) -> &str {
+        match iana {
+            "secp256r1" => "P-256",
+            "secp384r1" => "P-384",
+            "secp521r1" => "P-521",
+            name => name,
+        }
+    }
+
+    /// [`TLSConfig::GROUPS`] as BoringSSL names them, less the groups it does
+    /// not implement, joined into one list.
+    ///
+    /// Groups are matched by name, so a BoringSSL that gains one of the
+    /// missing groups under its IANA name picks it up without a change here.
+    ///
+    /// The linked BoringSSL cannot change while the process runs, so the list
+    /// is worked out once and kept; a client building a context per HTTP/3
+    /// dial does not redo it.
+    pub fn default_groups() -> &'static str {
+        static GROUPS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+        GROUPS.get_or_init(|| {
+            let implemented = Self::implemented_groups();
+
+            Self::GROUPS.iter().map(|name| Self::group_name(name)).filter(|name| implemented.contains(name)).collect::<Vec<_>>().join(":")
+        })
+    }
+
+    /// Installs a cipher list on a context, TLS 1.3 entries apart from the
+    /// rest, as [`TLSConfig::ciphers`] describes.
+    ///
+    /// With `prefer_server` off, the TLS 1.3 suites are marked as equally
+    /// preferred, which is how BoringSSL lets a server follow the client's
+    /// order among them; TLS 1.2 follows the client unless
+    /// `SSL_OP_CIPHER_SERVER_PREFERENCE` says otherwise.
+    ///
+    /// BoringSSL's TLS 1.2 rule syntax (`!`, `-`, `+`, `[a|b]`) has no effect
+    /// on TLS 1.3 suites, so an entry that uses it on an RFC 8446 name is
+    /// refused rather than silently doing nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when BoringSSL rejects either half, when the
+    /// list names no suite at all, when a TLS 1.3 name is used in a rule, and
+    /// when the list has no TLS 1.2 entry while `minimum` still admits TLS
+    /// 1.2.
+    pub fn install_ciphers(list: &str, prefer_server: bool, minimum: TLSVersion, builder: &mut SslContextBuilder) -> Result<(), Error> {
+        let mut tls13: Vec<u16> = Vec::new();
+        let mut tls12: Vec<&str> = Vec::new();
+
+        for entry in list.split(':').map(str::trim).filter(|entry| !entry.is_empty()) {
+            match TLSCipher::tls13(entry) {
+                Some(cipher) if !tls13.contains(&cipher.0) => tls13.push(cipher.0),
+                Some(_) => {}
+                None if TLSCipher::TLS13.iter().any(|(name, _)| entry.contains(name)) => {
+                    return Err(Error::TLS(format!("`{entry}`: a TLS 1.3 suite can only be listed by its plain name; leave it out to exclude it")));
+                }
+                None => tls12.push(entry),
+            }
+        }
+
+        if tls12.is_empty() && tls13.is_empty() {
+            return Err(Error::TLS("the cipher list names no cipher suite".into()));
+        }
+
+        if tls12.is_empty() {
+            if minimum.0 < TLSVersion::V1_3.0 {
+                return Err(Error::TLS("the cipher list has no TLS 1.2 suite, so the minimum version must be TLS 1.3".into()));
+            }
+        } else {
+            builder.set_strict_cipher_list(&tls12.join(":")).map_err(Error::tls)?;
+        }
+
+        if !tls13.is_empty() {
+            let equal = if prefer_server { 0 } else { boring_sys::SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT as u32 };
+            let flags: Vec<u32> = (0..tls13.len()).map(|index| if index + 1 < tls13.len() { equal } else { 0 }).collect();
+
+            if unsafe { boring_sys::SSL_CTX_set1_tls13_ciphers(builder.as_ptr(), tls13.as_ptr(), flags.as_ptr(), tls13.len()) } != 1 {
+                return Err(Error::tls(boring::error::ErrorStack::get()));
+            }
+        }
+
+        Ok(())
+    }
 
     /// The BoringSSL constant for a [`TLSVersion`], when it names one.
     pub fn ssl_version(version: TLSVersion) -> Option<SslVersion> {
@@ -375,19 +549,38 @@ impl TLSConfig {
     /// not know, or a list that leaves nothing usable — and as
     /// [`TLSConfig::minimum`].
     pub fn install(&self, builder: &mut SslContextBuilder) -> Result<(), Error> {
-        builder.set_min_proto_version(Some(self.minimum()?)).map_err(Error::tls)?;
+        self.install_above(self.minimum_version, builder)
+    }
 
-        if let Some(ciphers) = &self.ciphers {
-            builder.set_cipher_list(ciphers).map_err(Error::tls)?;
+    /// [`TLSConfig::install`] on a context that can never speak anything
+    /// older than `floor`, whatever [`TLSConfig::minimum_version`] says.
+    ///
+    /// A QUIC context passes TLS 1.3 (RFC 9001 §4.2), so a cipher list
+    /// without TLS 1.2 suites is fine there even while the TCP contexts
+    /// built from the same configuration still admit TLS 1.2.
+    ///
+    /// # Errors
+    ///
+    /// As [`TLSConfig::install`]; [`TLSConfig::minimum_version`] is checked
+    /// even when `floor` is higher.
+    pub fn install_above(&self, floor: TLSVersion, builder: &mut SslContextBuilder) -> Result<(), Error> {
+        let configured = self.minimum()?;
+        let (minimum, version) = match Self::ssl_version(floor) {
+            Some(raised) if floor.0 > self.minimum_version.0 => (floor, raised),
+            _ => (self.minimum_version, configured),
+        };
+
+        builder.set_min_proto_version(Some(version)).map_err(Error::tls)?;
+        builder.set_max_proto_version(Some(SslVersion::TLS1_3)).map_err(Error::tls)?;
+
+        Self::install_ciphers(self.ciphers.as_deref().unwrap_or(Self::CIPHERS), self.prefer_server_ciphers, minimum, builder)?;
+
+        match &self.groups {
+            Some(groups) => builder.set_curves_list(groups).map_err(Error::tls)?,
+            None => builder.set_curves_list(Self::default_groups()).map_err(Error::tls)?,
         }
 
-        if let Some(groups) = &self.groups {
-            builder.set_curves_list(groups).map_err(Error::tls)?;
-        }
-
-        if let Some(algorithms) = &self.signature_algorithms {
-            builder.set_sigalgs_list(algorithms).map_err(Error::tls)?;
-        }
+        builder.set_sigalgs_list(self.signature_algorithms.as_deref().unwrap_or(Self::SIGNATURE_ALGORITHMS)).map_err(Error::tls)?;
 
         if self.prefer_server_ciphers {
             builder.set_options(SslOptions::CIPHER_SERVER_PREFERENCE);
@@ -559,7 +752,7 @@ impl TLSConfig {
     pub fn quic_client(&self, store: &X509Store) -> Result<SslContextBuilder, Error> {
         let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(Error::tls)?;
         builder.set_cert_store_ref(store);
-        self.install(&mut builder)?;
+        self.install_above(TLSVersion::V1_3, &mut builder)?;
         Self::disable_early_data(&mut builder);
 
         builder.set_verify(SslVerifyMode::PEER);
@@ -592,7 +785,7 @@ impl TLSConfig {
     pub fn quic_server(&self, identity: &Identity, ech: Option<&ECHKeys>, tickets: Option<&std::sync::Arc<TicketKeys>>) -> Result<SslContextBuilder, Error> {
         let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(Error::tls)?;
         identity.install(&mut builder)?;
-        self.install(&mut builder)?;
+        self.install_above(TLSVersion::V1_3, &mut builder)?;
         Self::disable_early_data(&mut builder);
         builder.set_verify(SslVerifyMode::NONE);
 

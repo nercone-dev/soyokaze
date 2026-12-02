@@ -212,3 +212,12 @@ async fn a_tcp_dial_moves_past_an_address_that_does_not_answer() {
     assert_eq!(stream.expect("the live address must be reached").peer_addr().expect("no peer").port(), port);
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
 }
+
+#[test]
+fn a_default_request_has_a_deadline() {
+    let config = ClientConfig::default();
+
+    assert!(config.request_timeout > 0.0, "a default client must not wait on one request forever");
+    assert!(config.request_timeout.is_finite());
+    assert_eq!(config.request_timeout, ClientConfig::REQUEST_TIMEOUT);
+}

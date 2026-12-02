@@ -708,13 +708,16 @@ uint32_t soyokaze_hsts_store_max_entries(const soyokaze_hsts_store_t *store);
 /* The TLS details a context is built with, beyond its identity and roots.
  * Start from soyokaze_tls_config_default() and adjust. Each string is an
  * OpenSSL list, entries separated by ':' and most preferred first; an absent
- * slice keeps that field's default. BoringSSL keeps its built-in order for
- * the TLS 1.3 suites, so `ciphers` restricts and orders TLS 1.2. */
+ * slice takes soyokaze's safe default list, never BoringSSL's wider one. In
+ * `ciphers`, entries with an RFC 8446 name (TLS_AES_256_GCM_SHA384, ...)
+ * restrict and order TLS 1.3 and the rest TLS 1.2. The defaults admit ECDSA
+ * certificates only; see docs/tls.md. */
 typedef struct {
     soyokaze_slice_t ciphers;              /* TLS 1.2 and 1.3 in one list */
     soyokaze_slice_t groups;               /* key exchange groups */
     soyokaze_slice_t signature_algorithms; /* ecdsa_secp384r1_sha384 names */
-    bool prefer_server_ciphers;
+    bool prefer_server_ciphers;            /* true in soyokaze_tls_config_default();
+                                            * a zeroed struct turns it off */
     bool session_tickets;
     bool early_data;
     bool certificate_compression;          /* RFC 8879 zlib */
@@ -869,7 +872,7 @@ typedef struct {
     size_t ech_count;
     /* Added after 0.6.3; zero keeps the default unless said otherwise. */
     uint32_t max_informational_responses; /* 1xx responses read past; 0 takes 8 */
-    double request_timeout;               /* seconds for a whole request; 0 waits forever */
+    double request_timeout;               /* seconds for a whole request; 300 in the default, 0 waits forever */
     double connection_attempt_delay;      /* RFC 8305 seconds before trying the next address; 0 takes 0.25 */
 } soyokaze_client_config_t;
 
@@ -1095,6 +1098,11 @@ soyokaze_message_t *soyokaze_websocket_refusal(const soyokaze_message_t *request
 bool soyokaze_websocket_origin_allowed(const soyokaze_message_t *request,
                                        const soyokaze_slice_t *origins, size_t origin_count,
                                        bool absent);
+/* Whether a handshake's Origin names the host it was sent to: the Origin's
+ * host and port against the Host (or :authority), ignoring ASCII case and a
+ * default port; over TLS the Origin must also be https. Absent, repeated or
+ * "null" Origins are never the same origin. Added after 0.7.0. */
+bool soyokaze_websocket_same_origin(const soyokaze_message_t *request);
 soyokaze_message_t *soyokaze_websocket_forbidden(const soyokaze_message_t *request, soyokaze_version_t version);
 bool soyokaze_websocket_token_present(const soyokaze_headers_t *headers,
                                       const uint8_t *name, size_t name_len,
@@ -1131,6 +1139,11 @@ typedef struct {
     soyokaze_on_request_t on_request;
     soyokaze_accept_websocket_t accept_websocket;
     soyokaze_on_websocket_t on_websocket;
+    /* Added after 0.7.0; zero keeps the default. False answers 403 to every
+     * handshake whose Origin is not the host it was sent to, even one
+     * accept_websocket accepted. True leaves the Origin to accept_websocket
+     * (see soyokaze_websocket_origin_allowed, soyokaze_websocket_same_origin). */
+    bool websocket_any_origin;
 } soyokaze_handler_t;
 
 /* The limits a server applies on top of the per-message ones. Start from
@@ -1138,8 +1151,8 @@ typedef struct {
 typedef struct {
     soyokaze_limits_t message;
     uint32_t backlog;                /* a TCP listen backlog; a QUIC port's accept queue */
-    uint32_t max_connections;        /* 0 is unbounded */
-    uint32_t max_connections_per_ip; /* 0 is unbounded */
+    uint32_t max_connections;        /* 4096 in the default; 0 is unbounded */
+    uint32_t max_connections_per_ip; /* 256 in the default; 0 is unbounded */
     const soyokaze_rate_t *max_connection_rate; /* NULL means none */
     size_t rate_count;
     size_t max_connection_history;

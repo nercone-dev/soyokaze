@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use boring::ssl::SslContextBuilder;
 
-use crate::types::{ALPN, Role, Version};
+use crate::types::{ALPN, Limits, Role, Version};
 use crate::versions::common::Error;
 use crate::tls::{ECHKeys, Identity, Security, TLSConfig, TicketKeys};
 use boring::x509::store::X509Store;
@@ -422,9 +422,18 @@ pub struct QUICConfig {
     /// The versions offered by ALPN.
     pub versions: Vec<Version>,
     /// In seconds, how long the connection may sit idle (0 waits forever).
+    ///
+    /// [`Limits::read_timeout`] (30 seconds) by default, the value a
+    /// [`Server`] or [`Client`] passes in from its own limits, so a peer that
+    /// goes quiet does not hold a connection forever.
+    ///
+    /// [`Limits::read_timeout`]: crate::types::Limits::read_timeout
+    /// [`Server`]: crate::api::server::Server
+    /// [`Client`]: crate::api::client::Client
     pub idle_timeout: f64,
     /// In seconds, how long the handshake may take before the connection is
-    /// abandoned (0 waits forever).
+    /// abandoned (0 waits forever). [`Limits::handshake_timeout`] (10
+    /// seconds) by default.
     ///
     /// The QUIC counterpart of [`Limits::handshake_timeout`]: without it, a
     /// peer that sends an Initial and then goes quiet holds its connection
@@ -462,8 +471,8 @@ impl Default for QUICConfig {
     fn default() -> Self {
         Self {
             versions: vec![Version::V3_0],
-            idle_timeout: 0.0,
-            handshake_timeout: 0.0,
+            idle_timeout: Limits::default().read_timeout,
+            handshake_timeout: Limits::default().handshake_timeout,
             max_streams_bidi: None,
             enable_dgram: false,
             backlog: Self::BACKLOG,

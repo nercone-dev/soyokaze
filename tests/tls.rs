@@ -560,10 +560,10 @@ fn tls_exchange(server_tls: tls::TLSConfig, client_tls: tls::TLSConfig, version:
     response
 }
 
-/// RFC 8446 §4.2.7: the named group codes the handshake carries; secp384r1
-/// is 0x0018 and x25519 is 0x001D.
+/// RFC 8446 §4.2.7: the named group codes the handshake carries; secp256r1
+/// is 0x0017 and secp384r1 is 0x0018.
+const SECP256R1: u16 = 0x0017;
 const SECP384R1: u16 = 0x0018;
-const X25519: u16 = 0x001d;
 
 #[test]
 fn a_server_restricted_to_one_group_settles_the_handshake_on_it() {
@@ -581,12 +581,12 @@ fn a_server_restricted_to_one_group_settles_the_handshake_on_it() {
 
 #[test]
 fn a_client_preferring_one_group_settles_the_handshake_on_it() {
-    let client_tls = tls::TLSConfig { groups: Some("X25519".into()), ..tls::TLSConfig::default() };
+    let client_tls = tls::TLSConfig { groups: Some("P-256".into()), ..tls::TLSConfig::default() };
 
     let response = tls_exchange(tls::TLSConfig::default(), client_tls, Version::V2_0, Port::TCP(0))
         .expect("a group the server also supports must not fail the handshake");
 
-    assert_eq!(response.security.tls_group.map(|group| group.0), Some(X25519));
+    assert_eq!(response.security.tls_group.map(|group| group.0), Some(SECP256R1));
 }
 
 #[test]
@@ -1192,4 +1192,335 @@ fn a_config_too_long_for_a_list_is_refused() {
     let fits = tls::ECHKeys::generate("public.example", 1).expect("ECH keys must generate");
     let list = fits.config_list().expect("a generated config fits a list");
     assert_eq!(usize::from(u16::from_be_bytes([list[0], list[1]])), fits.config.len());
+}
+
+/// RFC 8446 §B.4 and RFC 8442 §6: the cipher suite codes the default list
+/// names. `TLS_AES_*` are TLS 1.3 suites; the `ECDHE_ECDSA` ones are TLS 1.2.
+const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
+const TLS_AES_256_GCM_SHA384: u16 = 0x1302;
+const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
+const ECDHE_ECDSA_AES128_GCM_SHA256: u16 = 0xc02b;
+const ECDHE_ECDSA_AES256_GCM_SHA384: u16 = 0xc02c;
+
+/// draft-ietf-tls-ecdhe-mlkem and draft-ietf-tls-mlkem: the IANA codes of
+/// X25519MLKEM768 and MLKEM1024.
+const X25519MLKEM768: u16 = 0x11ec;
+const MLKEM1024: u16 = 0x0202;
+
+/// RFC 5246 §A.1: TLS 1.2 is 0x0303.
+const TLS_1_2: u16 = 0x0303;
+
+/// Runs a soyokaze server with `server_tls` and dials it with a bare
+/// BoringSSL client that `configure` shapes, so a test can offer exactly what
+/// it means to offer. Returns what the handshake settled, or `None` when it
+/// failed.
+fn offer_to(server_tls: tls::TLSConfig, configure: impl FnOnce(&mut boring::ssl::SslConnectorBuilder)) -> Option<Security> {
+    use boring::ssl::{SslConnector, SslMethod, SslVerifyMode};
+
+    let issued = issue("localhost");
+    let identity = Identity::new(vec![issued.certificate_pem.into_bytes()], issued.key_pem.into_bytes());
+
+    let server = Server::new(ServerConfig { versions: vec![Version::V1_1], identity: Some(identity), tls: server_tls, ..ServerConfig::default() });
+    let cluster = server.run(Echo, &[Port::TCP(0)], 1).expect("the port did not open");
+    let port = cluster.address().expect("the cluster has no address").port();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
+
+    let settled = runtime.block_on(async move {
+        let mut builder = SslConnector::builder(SslMethod::tls()).expect("no connector");
+        builder.set_verify(SslVerifyMode::NONE);
+        configure(&mut builder);
+
+        let transport = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("the port refused a connection");
+        let config = builder.build().configure().expect("no configuration");
+
+        let stream = tokio::time::timeout(std::time::Duration::from_secs(10), tokio_boring::connect(config, "localhost", transport))
+            .await
+            .expect("the handshake hung");
+
+        stream.ok().map(|stream| Security::of(stream.ssl()))
+    });
+
+    cluster.close(Some(1.0));
+    settled
+}
+
+/// Sets the TLS 1.3 suites a bare client offers, in its order of preference.
+fn offer_tls13(builder: &mut boring::ssl::SslConnectorBuilder, ciphers: &[u16]) {
+
+    let set = unsafe { boring_sys::SSL_CTX_set1_tls13_ciphers(builder.as_ptr(), ciphers.as_ptr(), std::ptr::null(), ciphers.len()) };
+    assert_eq!(set, 1, "BoringSSL refused the test's TLS 1.3 suites");
+}
+
+/// Limits a bare client to TLS 1.2 and to `ciphers`.
+fn offer_tls12(builder: &mut boring::ssl::SslConnectorBuilder, ciphers: &str) {
+    builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_2)).expect("TLS 1.2 was refused");
+    builder.set_strict_cipher_list(ciphers).expect("the test's cipher list was refused");
+}
+
+#[test]
+fn the_defaults_settle_on_the_most_preferred_suite_and_group() {
+    let response = tls_exchange(tls::TLSConfig::default(), tls::TLSConfig::default(), Version::V2_0, Port::TCP(0))
+        .expect("two default ends must complete a handshake");
+
+    assert_eq!(response.security.tls_version.map(|version| version.0), Some(TLS_1_3));
+    assert_eq!(response.security.tls_cipher.map(|cipher| cipher.0), Some(TLS_AES_256_GCM_SHA384), "AES-256-GCM is listed first");
+    assert_eq!(response.security.tls_group.map(|group| group.0), Some(X25519MLKEM768), "X25519MLKEM768 is listed first");
+}
+
+#[test]
+fn a_default_server_admits_only_the_listed_tls13_suites() {
+    for (cipher, admitted) in [(TLS_AES_256_GCM_SHA384, true), (TLS_AES_128_GCM_SHA256, true), (TLS_CHACHA20_POLY1305_SHA256, false)] {
+        let settled = offer_to(tls::TLSConfig::default(), |builder| offer_tls13(builder, &[cipher]));
+
+        assert_eq!(settled.is_some(), admitted, "0x{cipher:04x} must be admitted only if the default list names it");
+
+        if let Some(security) = settled {
+            assert_eq!(security.tls_cipher.map(|settled| settled.0), Some(cipher));
+        }
+    }
+}
+
+#[test]
+fn a_default_server_admits_only_the_listed_tls12_suite() {
+    let settled = offer_to(tls::TLSConfig::default(), |builder| offer_tls12(builder, "ECDHE-ECDSA-AES256-GCM-SHA384"))
+        .expect("the one TLS 1.2 suite on the default list must be admitted");
+
+    assert_eq!(settled.tls_version.map(|version| version.0), Some(TLS_1_2));
+    assert_eq!(settled.tls_cipher.map(|cipher| cipher.0), Some(ECDHE_ECDSA_AES256_GCM_SHA384));
+
+    for unlisted in ["ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-ECDSA-CHACHA20-POLY1305", "ECDHE-ECDSA-AES256-SHA", "AES256-GCM-SHA384"] {
+        assert!(
+            offer_to(tls::TLSConfig::default(), |builder| offer_tls12(builder, unlisted)).is_none(),
+            "{unlisted} is not on the default list and must not be negotiated",
+        );
+    }
+}
+
+#[test]
+fn a_server_refuses_anything_older_than_tls12() {
+    // A CBC suite exists in TLS 1.1 and 1.2 alike, so with it on the server's
+    // list only the version can tell the two handshakes apart.
+    let cbc = tls::TLSConfig { ciphers: Some("TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES128-SHA".into()), ..tls::TLSConfig::default() };
+
+    let at_tls12 = offer_to(cbc.clone(), |builder| offer_tls12(builder, "ECDHE-ECDSA-AES128-SHA"));
+    assert!(at_tls12.is_some(), "the control: the suite itself must be acceptable at TLS 1.2");
+
+    let at_tls11 = offer_to(cbc, |builder| {
+        builder.set_strict_cipher_list("ECDHE-ECDSA-AES128-SHA").expect("the test's cipher list was refused");
+        builder.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_1)).expect("TLS 1.1 was refused");
+        builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_1)).expect("TLS 1.1 was refused");
+    });
+    assert!(at_tls11.is_none(), "RFC 8996: TLS 1.1 MUST NOT be negotiated");
+}
+
+#[test]
+fn a_default_server_admits_only_the_listed_signature_algorithms() {
+    let offering = |algorithms: &'static str| {
+        move |builder: &mut boring::ssl::SslConnectorBuilder| {
+            offer_tls12(builder, "ECDHE-ECDSA-AES256-GCM-SHA384");
+            builder.set_sigalgs_list(algorithms).expect("the test's algorithms were refused");
+        }
+    };
+
+    assert!(offer_to(tls::TLSConfig::default(), offering("ecdsa_secp256r1_sha256")).is_some(), "the P-256 key signs a listed algorithm");
+    assert!(offer_to(tls::TLSConfig::default(), offering("ecdsa_sha1")).is_none(), "ecdsa_sha1 is not on the default list");
+}
+
+#[test]
+fn a_default_server_admits_only_the_listed_groups() {
+    for (group, code) in [("X25519MLKEM768", X25519MLKEM768), ("MLKEM1024", MLKEM1024), ("P-384", SECP384R1), ("P-256", SECP256R1)] {
+        let settled = offer_to(tls::TLSConfig::default(), |builder| builder.set_curves_list(group).expect("the test's group was refused"));
+
+        assert_eq!(settled.and_then(|security| security.tls_group).map(|group| group.0), Some(code), "{group} is on the default list");
+    }
+
+    for unlisted in ["X25519", "P-521"] {
+        let settled = offer_to(tls::TLSConfig::default(), |builder| builder.set_curves_list(unlisted).expect("the test's group was refused"));
+
+        assert!(settled.is_none(), "{unlisted} is not on the default list and must not be negotiated");
+    }
+}
+
+#[test]
+fn a_default_server_prefers_its_own_suite_order() {
+    let preferring_aes128 = |builder: &mut boring::ssl::SslConnectorBuilder| offer_tls13(builder, &[TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384]);
+
+    let settled = offer_to(tls::TLSConfig::default(), preferring_aes128).expect("both suites are on the default list");
+    assert_eq!(settled.tls_cipher.map(|cipher| cipher.0), Some(TLS_AES_256_GCM_SHA384), "TLS 1.3: the server's first choice must win");
+
+    let deferring = tls::TLSConfig { prefer_server_ciphers: false, ..tls::TLSConfig::default() };
+    let settled = offer_to(deferring, preferring_aes128).expect("both suites are on the default list");
+    assert_eq!(settled.tls_cipher.map(|cipher| cipher.0), Some(TLS_AES_128_GCM_SHA256), "TLS 1.3: with preference off, the client's order wins");
+
+    let both = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384";
+    let server_list = Some("TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256".to_owned());
+
+    let preferring = tls::TLSConfig { ciphers: server_list.clone(), ..tls::TLSConfig::default() };
+    let settled = offer_to(preferring, |builder| offer_tls12(builder, both)).expect("both suites are on the server's list");
+    assert_eq!(settled.tls_cipher.map(|cipher| cipher.0), Some(ECDHE_ECDSA_AES256_GCM_SHA384), "TLS 1.2: the server's first choice must win");
+
+    let deferring = tls::TLSConfig { ciphers: server_list, prefer_server_ciphers: false, ..tls::TLSConfig::default() };
+    let settled = offer_to(deferring, |builder| offer_tls12(builder, both)).expect("both suites are on the server's list");
+    assert_eq!(settled.tls_cipher.map(|cipher| cipher.0), Some(ECDHE_ECDSA_AES128_GCM_SHA256), "TLS 1.2: with preference off, the client's order wins");
+}
+
+/// A self-signed RSA certificate for `localhost` and its key, as PEM.
+fn issue_rsa() -> (Vec<u8>, Vec<u8>) {
+    use boring::asn1::Asn1Time;
+    use boring::hash::MessageDigest;
+    use boring::pkey::PKey;
+    use boring::rsa::Rsa;
+    use boring::x509::extension::SubjectAlternativeName;
+    use boring::x509::{X509Builder, X509NameBuilder};
+
+    let key = PKey::from_rsa(Rsa::generate(2048).expect("no RSA key")).expect("no key");
+
+    let mut name = X509NameBuilder::new().expect("no name");
+    name.append_entry_by_text("CN", "localhost").expect("no common name");
+    let name = name.build();
+
+    let mut builder = X509Builder::new().expect("no certificate");
+    builder.set_version(2).expect("no version");
+    builder.set_subject_name(&name).expect("no subject");
+    builder.set_issuer_name(&name).expect("no issuer");
+    builder.set_pubkey(&key).expect("no public key");
+    builder.set_not_before(&Asn1Time::days_from_now(0).expect("no time")).expect("no start");
+    builder.set_not_after(&Asn1Time::days_from_now(1).expect("no time")).expect("no end");
+    let san = SubjectAlternativeName::new().dns("localhost").build(&builder.x509v3_context(None, None)).expect("no SAN");
+    builder.append_extension(&san).expect("the SAN was refused");
+    builder.sign(&key, MessageDigest::sha256()).expect("the certificate was not signed");
+
+    (builder.build().to_pem().expect("no PEM"), key.private_key_to_pem_pkcs8().expect("no key PEM"))
+}
+
+#[test]
+fn a_default_client_refuses_an_rsa_server_until_told_otherwise() {
+    let (certificate, key) = issue_rsa();
+    let rsa = tls::TLSConfig {
+        ciphers: Some("TLS_AES_256_GCM_SHA384:ECDHE-RSA-AES256-GCM-SHA384".into()),
+        signature_algorithms: Some("rsa_pss_rsae_sha256".into()),
+        ..tls::TLSConfig::default()
+    };
+
+    let server = Server::new(ServerConfig {
+        versions: vec![Version::V1_1],
+        identity: Some(Identity::new(vec![certificate.clone()], key)),
+        tls: rsa.clone(),
+        ..ServerConfig::default()
+    });
+
+    let cluster = server.run(Echo, &[Port::TCP(0)], 1).expect("the port did not open");
+    let port = cluster.address().expect("the cluster has no address").port();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
+
+    let (default, widened) = runtime.block_on(async move {
+        let dial = |tls: tls::TLSConfig| {
+            let client = Client::new(ClientConfig { versions: vec![Version::V1_1], roots: Some(vec![certificate.clone()]), tls, ..ClientConfig::default() });
+            async move { client.connect("localhost", Port::TCP(port)).await.map(|connection| connection.security()) }
+        };
+
+        (dial(tls::TLSConfig::default()).await, dial(rsa).await)
+    });
+
+    cluster.close(Some(1.0));
+
+    assert!(default.is_err(), "the default list accepts ECDSA signatures only");
+    assert!(widened.is_ok(), "a client that lists an RSA signature algorithm must reach an RSA server");
+}
+
+#[test]
+fn the_default_groups_keep_the_listed_order() {
+    let groups: Vec<&str> = tls::TLSConfig::default_groups().split(':').collect();
+    let position = |name: &str| groups.iter().position(|group| *group == name).unwrap_or_else(|| panic!("{name} must be on the default list"));
+
+    // Every BoringSSL this crate builds with implements these four; the
+    // others on the requested list join between them once it does.
+    assert!(position("X25519MLKEM768") < position("MLKEM1024"));
+    assert!(position("MLKEM1024") < position("P-384"));
+    assert!(position("P-384") < position("P-256"));
+    assert_eq!(groups.first(), Some(&"X25519MLKEM768"), "the most preferred group comes first");
+
+    for unlisted in ["X25519", "P-521", "X25519Kyber768Draft00", "P256Kyber768Draft00"] {
+        assert!(!groups.contains(&unlisted), "{unlisted} is not on the requested list");
+    }
+}
+
+#[test]
+fn a_default_client_offers_only_the_listed_suites_and_groups() {
+    let tls13_only = |ciphers: &str| tls::TLSConfig { ciphers: Some(ciphers.into()), minimum_version: tls::TLSVersion::V1_3, ..tls::TLSConfig::default() };
+
+    let chacha = tls_exchange(tls13_only("TLS_CHACHA20_POLY1305_SHA256"), tls::TLSConfig::default(), Version::V2_0, Port::TCP(0));
+    assert!(chacha.is_err(), "a default client must not accept ChaCha20-Poly1305");
+
+    let aes128 = tls_exchange(tls13_only("TLS_AES_128_GCM_SHA256"), tls::TLSConfig::default(), Version::V2_0, Port::TCP(0))
+        .expect("a default client offers AES-128-GCM");
+    assert_eq!(aes128.security.tls_cipher.map(|cipher| cipher.0), Some(TLS_AES_128_GCM_SHA256));
+
+    let x25519 = tls::TLSConfig { groups: Some("X25519".into()), ..tls::TLSConfig::default() };
+    assert!(tls_exchange(x25519, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).is_err(), "a default client must not settle on X25519 alone");
+
+    let mlkem = tls::TLSConfig { groups: Some("MLKEM1024".into()), ..tls::TLSConfig::default() };
+    let settled = tls_exchange(mlkem, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).expect("a default client offers MLKEM1024");
+    assert_eq!(settled.security.tls_group.map(|group| group.0), Some(MLKEM1024));
+}
+
+#[test]
+fn the_default_lists_hold_over_quic_too() {
+    let quic = |client: tls::TLSConfig| tls_exchange(tls::TLSConfig::default(), client, Version::V3_0, Port::QUIC(0));
+    let tls13_only = |ciphers: &str| tls::TLSConfig { ciphers: Some(ciphers.into()), minimum_version: tls::TLSVersion::V1_3, ..tls::TLSConfig::default() };
+
+    assert!(quic(tls::TLSConfig::default()).is_ok(), "two default ends complete an HTTP/3 handshake");
+    assert!(quic(tls13_only("TLS_CHACHA20_POLY1305_SHA256")).is_err(), "ChaCha20-Poly1305 is not on the default list");
+    assert!(quic(tls::TLSConfig { groups: Some("X25519".into()), ..tls::TLSConfig::default() }).is_err(), "X25519 alone is not on the default list");
+    assert!(quic(tls13_only("TLS_AES_128_GCM_SHA256")).is_ok(), "AES-128-GCM is on the default list");
+}
+
+#[test]
+fn a_cipher_list_without_a_tls12_suite_needs_tls13_as_the_minimum() {
+    let issued = issue("localhost");
+    let identity = Identity::new(vec![issued.certificate_pem.into_bytes()], issued.key_pem.into_bytes());
+    let only_tls13 = Some("TLS_AES_256_GCM_SHA384".to_owned());
+
+    let with_tls12 = tls::TLSConfig { ciphers: only_tls13.clone(), ..tls::TLSConfig::default() };
+    assert!(with_tls12.server(&identity, &[Version::V2_0], None, None).is_err(), "TLS 1.2 would be left with no suite");
+
+    let without_tls12 = tls::TLSConfig { ciphers: only_tls13, minimum_version: tls::TLSVersion::V1_3, ..tls::TLSConfig::default() };
+    assert!(without_tls12.server(&identity, &[Version::V2_0], None, None).is_ok());
+}
+
+#[test]
+fn a_tls13_only_cipher_list_builds_a_quic_context_whatever_the_minimum() {
+    let issued = issue("localhost");
+    let identity = Identity::new(vec![issued.certificate_pem.into_bytes()], issued.key_pem.into_bytes());
+    let tls = tls::TLSConfig { ciphers: Some("TLS_AES_256_GCM_SHA384".into()), ..tls::TLSConfig::default() };
+
+    assert!(tls.quic_server(&identity, None, None).is_ok(), "RFC 9001 §4.2: QUIC never speaks TLS 1.2, so it needs no TLS 1.2 suite");
+    assert!(tls.quic_client(&tls::TLSConfig::trust_store(&[]).expect("no store")).is_ok());
+}
+
+#[test]
+fn a_cipher_list_that_names_nothing_is_refused() {
+    for empty in ["", ":", " : "] {
+        let tls = tls::TLSConfig { ciphers: Some(empty.into()), minimum_version: tls::TLSVersion::V1_3, ..tls::TLSConfig::default() };
+
+        assert!(tls.client(&[], &[Version::V2_0]).is_err(), "{empty:?} must not fall back on BoringSSL's own suites");
+    }
+}
+
+#[test]
+fn a_rule_on_a_tls13_suite_is_refused_rather_than_ignored() {
+    for rule in ["!TLS_CHACHA20_POLY1305_SHA256", "-TLS_CHACHA20_POLY1305_SHA256", "+TLS_AES_128_GCM_SHA256", "[TLS_AES_128_GCM_SHA256|TLS_AES_256_GCM_SHA384]"] {
+        let tls = tls::TLSConfig { ciphers: Some(format!("{rule}:ECDHE-ECDSA-AES256-GCM-SHA384")), ..tls::TLSConfig::default() };
+
+        assert!(tls.client(&[], &[Version::V2_0]).is_err(), "{rule} would have no effect on TLS 1.3 and must be refused");
+    }
+}
+
+#[test]
+fn a_cipher_list_with_one_unknown_entry_is_refused_whole() {
+    let tls = tls::TLSConfig { ciphers: Some("ECDHE-ECDSA-AES256-GCM-SHA384:NO-SUCH-CIPHER".into()), ..tls::TLSConfig::default() };
+
+    assert!(tls.client(&[], &[Version::V2_0]).is_err(), "a typo must not silently narrow the list");
 }

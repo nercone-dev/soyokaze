@@ -1244,3 +1244,70 @@ async fn a_success_to_connect_is_never_sent_by_the_default_loop() {
 
     handle.close(Some(5.0)).await;
 }
+
+/// A default gate, from one address: the per-address ceiling is reached
+/// first, and other addresses are still admitted until the total ceiling.
+#[test]
+fn the_default_limits_bound_connections_per_address_and_in_total() {
+    let limits = soyokaze::ServerLimits::default();
+    assert!(limits.max_connections > 0, "a default server must not take connections without bound");
+    assert!(limits.max_connections_per_ip > 0, "one address must not take every connection by default");
+    assert!(limits.max_connections_per_ip < limits.max_connections, "one address must leave room for others");
+
+    let gate = limits.gate();
+    let now = std::time::Instant::now();
+    let one: std::net::IpAddr = [192, 0, 2, 1].into();
+
+    let held: Vec<_> = (0..limits.max_connections_per_ip).map(|_| gate.admit(Some(one), now).expect("under the per-address ceiling")).collect();
+    assert!(gate.admit(Some(one), now).is_none(), "the address at its ceiling must be refused");
+
+    let other: std::net::IpAddr = [192, 0, 2, 2].into();
+    assert!(gate.admit(Some(other), now).is_some(), "another address is not held to the first one's count");
+
+    // RFC 6177: one end site is a /64, so the addresses inside it are one peer.
+    let site = |host: u16| std::net::IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 1, 0, 0, 0, host));
+    let in_site: Vec<_> = (0..limits.max_connections_per_ip).map(|host| gate.admit(Some(site(host as u16)), now).expect("under the per-address ceiling")).collect();
+    assert!(gate.admit(Some(site(0xffff)), now).is_none(), "a /64 is one peer by default");
+
+    drop((held, in_site));
+}
+
+#[test]
+fn the_default_total_ceiling_holds_across_addresses() {
+    let limits = soyokaze::ServerLimits::default();
+    let gate = limits.gate();
+    let now = std::time::Instant::now();
+
+    let per_ip = limits.max_connections_per_ip;
+    let addresses = limits.max_connections.div_ceil(per_ip);
+    let mut held = Vec::new();
+
+    for index in 0..addresses {
+        let address: std::net::IpAddr = std::net::Ipv4Addr::from(0x0a00_0000 + index).into();
+        for _ in 0..per_ip.min(limits.max_connections - held.len() as u32) {
+            held.push(gate.admit(Some(address), now).expect("under both ceilings"));
+        }
+    }
+
+    assert_eq!(held.len() as u32, limits.max_connections);
+    let fresh: std::net::IpAddr = [198, 51, 100, 1].into();
+    assert!(gate.admit(Some(fresh), now).is_none(), "a server at its total ceiling must refuse even a new address");
+
+    held.pop();
+    assert!(gate.admit(Some(fresh), now).is_some(), "a slot given back admits the next connection");
+}
+
+/// RFC 6052 §2.2: in `64:ff9b::/96` the IPv4 address is the last 32 bits, so
+/// the clients a NAT64 translator maps there are as many peers as there are
+/// IPv4 addresses, and the same peer as that IPv4 address.
+#[test]
+fn a_nat64_address_counts_as_the_ipv4_client_it_carries() {
+    let gate = soyokaze::ServerLimits::default().gate();
+    let embedded = |a: u8, b: u8, c: u8, d: u8| std::net::IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])));
+
+    assert_eq!(gate.key(embedded(192, 0, 2, 33)), std::net::IpAddr::from([192, 0, 2, 33]));
+    assert_ne!(gate.key(embedded(192, 0, 2, 33)), gate.key(embedded(198, 51, 100, 7)), "two IPv4 clients behind the translator are two peers");
+
+    let outside = std::net::IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0xc000, 0x0221));
+    assert!(outside.is_ipv6() && gate.key(outside).is_ipv6(), "a network-specific prefix is not the well-known one");
+}

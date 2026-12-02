@@ -13,7 +13,7 @@ user-facing summary of the resulting behaviour is
 | [h3.md](h3.md) | HTTP/3 and QPACK: error codes, tunnels, framing, control streams, resource bounds |
 | [messages.md](messages.md) | URLs, cookies, public suffixes, HSTS, content codings, header fields, never-indexed fields, trailers |
 | [websocket.md](websocket.md) | Full duplex, failing the connection, the `Origin` check, handshake and framing checks |
-| [api.md](api.md) | Accepting, shutting down, session tickets, ALPN, TLS versions, 0-RTT, the QUIC client, admission, Unix sockets |
+| [api.md](api.md) | Accepting, shutting down, session tickets, ALPN, TLS versions and default lists, 0-RTT, QUIC timeouts, the QUIC client, admission, Unix sockets |
 | [ffi.md](ffi.md) | Memory safety at the C ABI and in the Python bindings |
 
 Most notes describe a change against what the code did before ("before, ...;
@@ -35,5 +35,6 @@ These recur through every note:
 - **Follow the RFC text, including SHOULD.** Tests are derived from the RFC,
   not from the implementation.
 - **Leave application decisions to the application,** with a safe default:
-  admission limits, WebSocket origins, decoding request bodies, public
-  suffixes.
+  admission limits (bounded connection counts unless configured), WebSocket
+  origins (same origin unless configured),
+  decoding request bodies, public suffixes.

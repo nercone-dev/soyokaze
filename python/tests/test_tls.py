@@ -39,25 +39,25 @@ def test_a_pkcs12_archive_that_will_not_parse_is_refused():
     with pytest.raises(soyokaze.TLSError):
         Identity.from_pkcs12(b"not an archive", "")
 
-def test_a_tls_config_defaults_to_changing_nothing():
+def test_a_tls_config_defaults_to_the_safe_lists():
     struct = TLSConfig().build()
 
-    assert not struct.ciphers.data, "an absent list keeps the profile's ciphers"
+    assert not struct.ciphers.data, "an absent list takes the crate's safe default list"
     assert not struct.groups.data
     assert not struct.signature_algorithms.data
-    assert not struct.prefer_server_ciphers
+    assert struct.prefer_server_ciphers, "the server's suite order wins by default"
     assert struct.session_tickets, "tickets are on unless turned off"
     assert not struct.early_data
     assert not struct.certificate_compression
 
 def test_a_tls_config_carries_its_lists_and_flags():
-    config = TLSConfig(ciphers="ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305", groups="X25519:P-256", signature_algorithms="ecdsa_secp384r1_sha384", prefer_server_ciphers=True, session_tickets=False, early_data=True, certificate_compression=True)
+    config = TLSConfig(ciphers="ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305", groups="X25519:P-256", signature_algorithms="ecdsa_secp384r1_sha384", prefer_server_ciphers=False, session_tickets=False, early_data=True, certificate_compression=True)
 
     struct = config.build()
 
     assert ctypes.string_at(struct.groups.data, struct.groups.len) == b"X25519:P-256"
     assert ctypes.string_at(struct.signature_algorithms.data, struct.signature_algorithms.len) == b"ecdsa_secp384r1_sha384"
-    assert struct.prefer_server_ciphers
+    assert not struct.prefer_server_ciphers
     assert not struct.session_tickets
     assert struct.early_data
     assert struct.certificate_compression

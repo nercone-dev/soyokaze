@@ -15,14 +15,16 @@ The library cannot decide these for you:
 - **Where a fetched URL may go.** If you fetch URLs supplied by others and must
   not reach internal hosts, check the address the host resolves to. Parsing a
   URL safely does not decide where it is allowed to go.
-- **WebSocket origins.** If cross-site pages must not open a WebSocket to your
-  server, set `WebSocketLimits::origins` ([WebSocket](websocket.md#restricting-the-origin)).
-  The default accepts any origin.
+- **WebSocket origins.** Only pages from the host a handshake was sent to may
+  open a WebSocket by default. If other sites' pages must connect, list them
+  in `WebSocketLimits::origins` ([WebSocket](websocket.md#restricting-the-origin)).
 - **Early data.** If you turn on `TLSConfig::early_data` over TCP, answer
   `425 Too Early` to requests with `Message::security.early_data` set that are
   not safe to replay.
-- **Admission limits.** A server limits no connection counts or rates unless
-  asked to; see [Server](server.md#admission-limits).
+- **Admission limits.** A server holds at most 4096 connections, 256 from one
+  address, by default. Size them for your machine and your clients, and add
+  `max_connection_rate` if you need rates limited; see
+  [Server](server.md#admission-limits).
 - **Public suffixes.** Give the client's cookie jar a Public Suffix List if it
   must refuse cookies for domains such as `co.uk`
   ([Client](client.md#public-suffixes)).
@@ -102,8 +104,11 @@ forbidden trailer field.
 
 ### TLS
 
-- Nothing older than TLS 1.2, on either side. TLS 1.3 alone can be required
-  with `TLSConfig::minimum_version`.
+- Nothing older than TLS 1.2 or newer than TLS 1.3, on either side. TLS 1.3
+  alone can be required with `TLSConfig::minimum_version`.
+- By default, any cipher suite but AES-GCM with forward secrecy, any key
+  exchange but the post-quantum groups and P-384/P-256, and any signature but
+  ECDSA ([TLS](tls.md#tls-settings)). The server's suite order wins.
 - A client that offers ALPN protocols, none of which the server speaks, gets a
   `no_application_protocol` alert instead of HTTP/1.1.
 - 0-RTT over HTTP/3, whatever `TLSConfig::early_data` says ([TLS](tls.md#early-data-0-rtt)).
@@ -141,7 +146,8 @@ Cookie lifetimes are capped at 400 days, and `Expires` is honoured.
 - **Session tickets** are sealed with random in-memory keys that rotate every
   48 hours ([TLS](tls.md#session-tickets)).
 - **A client** gives up after `ClientConfig::max_informational_responses` 1xx
-  responses (8), and `ClientConfig::request_timeout` can bound a whole request.
+  responses (8), and after `ClientConfig::request_timeout` (5 minutes) for one
+  whole request.
 - **HSTS** `max-age` values too large to represent are clamped rather than
   ignored, and when the store is full the host group with the most entries
   loses one first, so one domain cannot evict every other host's policy.

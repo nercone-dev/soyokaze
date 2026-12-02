@@ -468,3 +468,13 @@ async def test_a_server_started_after_its_serve_was_cancelled_is_closed(monkeypa
             socket.create_connection(("127.0.0.1", port), timeout=1).close()
     finally:
         monkeypatch.undo()
+
+def test_a_default_server_and_client_are_bounded():
+    from soyokaze import ClientConfig
+    from soyokaze.api.server import ServerLimits
+
+    limits = ServerLimits()
+    assert limits.max_connections > 0, "a default server must not take connections without bound"
+    assert 0 < limits.max_connections_per_ip < limits.max_connections, "one address must leave room for others"
+
+    assert ClientConfig().build().request_timeout > 0, "a default client must not wait on one request forever"

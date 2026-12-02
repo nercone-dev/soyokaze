@@ -113,7 +113,8 @@ static void check_layouts(void) {
     assert(client_limits.message.max_header_count == 100);
 
     soyokaze_server_limits_t server_limits = soyokaze_server_limits_default();
-    assert(server_limits.max_connections == 0);
+    assert(server_limits.max_connections == 4096);
+    assert(server_limits.max_connections_per_ip == 256);
     assert(server_limits.max_connection_history == 1024);
 
     soyokaze_hsts_policy_t policy;
@@ -254,11 +255,12 @@ OFFSET(soyokaze_websocket_limits_t, read_timeout, 24);
 OFFSET(soyokaze_websocket_limits_t, write_timeout, 32);
 OFFSET(soyokaze_websocket_limits_t, read_chunk_size, 40);
 OFFSET(soyokaze_websocket_limits_t, idle_capacity, 48);
-LAYOUT(soyokaze_handler_t, 32, 8);
+LAYOUT(soyokaze_handler_t, 40, 8);
 OFFSET(soyokaze_handler_t, context, 0);
 OFFSET(soyokaze_handler_t, on_request, 8);
 OFFSET(soyokaze_handler_t, accept_websocket, 16);
 OFFSET(soyokaze_handler_t, on_websocket, 24);
+OFFSET(soyokaze_handler_t, websocket_any_origin, 32);
 LAYOUT(soyokaze_server_limits_t, 304, 8);
 OFFSET(soyokaze_server_limits_t, message, 0);
 OFFSET(soyokaze_server_limits_t, backlog, 256);
@@ -537,6 +539,7 @@ static void check_server_config(void) {
     assert(soyokaze_server_new(&defaults) == NULL);
 
     soyokaze_client_config_t client = soyokaze_client_config_default();
+    assert(client.request_timeout == 300.0);
     assert(client.max_informational_responses == 8);
     assert(client.connection_attempt_delay == 0.25);
     soyokaze_client_t *built = soyokaze_client_new(&client);

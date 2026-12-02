@@ -146,9 +146,11 @@ is the common case and needs no type.
 `Handler::accept_websocket(&Request) -> bool` decides whether an upgrade is
 accepted; the default is `false`, and a refused upgrade reaches `on_request`
 like any other request. The decision is made per request because that is
-where the `Origin` check belongs (cross-site WebSocket hijacking is defended
-there, see [security/websocket.md](security/websocket.md)), so the hook that
-enables WebSockets is the same one that guards them.
+where an application's own `Origin` and cookie checks belong (cross-site
+WebSocket hijacking, see [security/websocket.md](security/websocket.md)), so
+the hook that enables WebSockets is the same one that guards them. A
+same-origin check runs after it by default (`WebSocketLimits::origins`), so a
+handler that forgets to check still refuses other sites' pages.
 
 Rejected: accepting whenever `on_websocket` is implemented. Rust cannot tell
 whether a default method was overridden, so the two languages would have

@@ -240,3 +240,52 @@ def test_a_forbidden_origin_is_answered_with_403():
     response = Handshake.forbidden(request)
     assert response.status_code == 403, "RFC 6455 §4.2.2"
     assert response.version == Version.V1_1
+
+def handshake_to(host: str, origin: str, secure: bool) -> Message:
+    """An upgrade request to ``host`` from ``origin``, over TLS when ``secure``."""
+    request = Upgrade.request(host, "/chat", Upgrade.nonce())
+    request.append_header("origin", origin)
+    request.secure = secure
+    return request
+
+def test_the_same_origin_is_the_host_and_port_the_request_was_sent_to():
+    assert Handshake.same_origin(handshake_to("example.test", "https://example.test", True))
+    assert Handshake.same_origin(handshake_to("example.test:443", "https://example.test", True)), "RFC 6454 §6.2 omits the default port"
+    assert Handshake.same_origin(handshake_to("example.test", "https://example.test", False)), "a TLS-terminating proxy hands an https page's request on as plaintext"
+    assert not Handshake.same_origin(handshake_to("example.test", "http://example.test", True)), "over TLS the page must be https"
+    assert not Handshake.same_origin(handshake_to("example.test", "https://evil.example", True))
+    assert not Handshake.same_origin(handshake_to("example.test", "https://example.test:8443", True)), "a different port is a different origin"
+    assert not Handshake.same_origin(handshake_to("example.test", "null", True))
+
+async def upgrade_status(port: int, origin: str) -> bytes:
+    """The status line a server answers a raw HTTP/1.1 upgrade from ``origin`` with."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(
+            f"GET /chat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: {origin}\r\n\r\n".encode()
+        )
+        await writer.drain()
+        return await asyncio.wait_for(reader.readline(), PATIENCE)
+    finally:
+        writer.close()
+
+class AnyOrigin(Upgrading):
+    websocket_any_origin = True
+
+async def test_a_server_refuses_a_foreign_origin_by_default():
+    server = Server()
+    handle = await server.serve(Upgrading(echo), [Port.TCP(0)])
+    try:
+        assert (await upgrade_status(handle.port, "https://evil.example")).startswith(b"HTTP/1.1 403"), "RFC 6455 §10.2: refused without configuration"
+        assert (await upgrade_status(handle.port, f"http://127.0.0.1:{handle.port}")).startswith(b"HTTP/1.1 101"), "the same origin is accepted"
+    finally:
+        await handle.close(5)
+
+async def test_a_handler_may_leave_the_origin_to_itself():
+    server = Server()
+    handle = await server.serve(AnyOrigin(echo), [Port.TCP(0)])
+    try:
+        assert (await upgrade_status(handle.port, "https://evil.example")).startswith(b"HTTP/1.1 101"), "websocket_any_origin hands the decision to accept_websocket"
+    finally:
+        await handle.close(5)

@@ -48,8 +48,9 @@ use crate::helpers::sync;
 
 /// How a [`Server`] is configured.
 ///
-/// Every field has a working default: every supported version offered, no
-/// admission limits, every interface bound, `SO_REUSEPORT` allowed where
+/// Every field has a working default: every supported version offered, at
+/// most 4096 connections open and 256 from one address ([`ServerLimits`]),
+/// every interface bound, `SO_REUSEPORT` allowed where
 /// several workers share a port, a Unix socket only its owner and group may
 /// connect to, and no identity, which leaves a TCP port in plaintext and a
 /// QUIC port unservable.
@@ -1084,8 +1085,18 @@ impl Listener {
 
 /// The limits a server applies on top of the per-message [`Limits`].
 ///
-/// These are what the admission [`Gate`] enforces. The defaults leave
-/// admission unbounded, so a server limits nothing it was not asked to.
+/// These are what the admission [`Gate`] enforces. The defaults bound how
+/// many connections the server, and any one address, may hold open
+/// ([`ServerLimits::MAX_CONNECTIONS`], [`ServerLimits::MAX_CONNECTIONS_PER_IP`]),
+/// so one peer cannot hold every connection and a flood cannot grow memory
+/// without bound; rates are left unlimited until asked for. The process's
+/// file descriptor limit (`ulimit -n`) still applies underneath: keep
+/// `max_connections` below it.
+///
+/// Behind a reverse proxy or load balancer every connection comes from the
+/// proxy's address, so the per-address ceiling caps the proxy's upstream
+/// connections at 256: set [`ServerLimits::max_connections_per_ip`] to zero
+/// (or to what the proxy may open) there.
 #[derive(Debug, Clone)]
 pub struct ServerLimits {
     /// The limits each connection holds itself to.
@@ -1097,16 +1108,19 @@ pub struct ServerLimits {
     ///
     /// [`QUICConfig::backlog`]: quic::QUICConfig::backlog
     pub backlog: u32,
-    /// The number of connections that may be open at once. Zero is unbounded.
+    /// The number of connections that may be open at once.
+    /// [`ServerLimits::MAX_CONNECTIONS`] by default; zero is unbounded.
     ///
     /// Counted from the accept, so a connection still negotiating is one of
     /// them. A connection that never finishes negotiating is exactly what a
     /// ceiling is for, and one that only counted what had finished would not
     /// bound it.
     pub max_connections: u32,
-    /// The number of connections one address may have open. Zero is unbounded.
+    /// The number of connections one address may have open.
+    /// [`ServerLimits::MAX_CONNECTIONS_PER_IP`] by default; zero is unbounded.
     ///
-    /// Counted from the accept, as [`ServerLimits::max_connections`] is.
+    /// Counted from the accept, as [`ServerLimits::max_connections`] is. An
+    /// IPv6 address counts as its [`ServerConfig::ipv6_prefix`] network.
     pub max_connections_per_ip: u32,
     /// Rate limits as `[(period in seconds, count), ...]`; every entry must be
     /// satisfied, so several together shape both bursts and sustained rate.
@@ -1123,6 +1137,26 @@ pub struct ServerLimits {
 }
 
 impl ServerLimits {
+    /// The default for [`ServerLimits::max_connections`].
+    ///
+    /// The order of what other servers allow by default: HAProxy 1.x 2000,
+    /// later HAProxy the `ulimit -n` (commonly 1024), Apache's prefork 256
+    /// and event MPM 400 workers. A connection that negotiates and then idles
+    /// costs this crate buffers rather than a thread, so the ceiling sits
+    /// above those, while still well below what a modest machine's memory
+    /// holds at the default [`Limits`]. Where `ulimit -n` is lower, accepts
+    /// fail first and pause the port ([`AcceptBackoff`]).
+    pub const MAX_CONNECTIONS: u32 = 4096;
+
+    /// The default for [`ServerLimits::max_connections_per_ip`].
+    ///
+    /// One browser opens at most 6 connections to one host over HTTP/1.1 and
+    /// holds at most 256 in its whole pool (Chromium's defaults), and one
+    /// HTTP/2 or HTTP/3 connection otherwise. 256 therefore never refuses one
+    /// user, leaves room for dozens behind one NAT, and keeps any one address
+    /// to a sixteenth of [`ServerLimits::MAX_CONNECTIONS`].
+    pub const MAX_CONNECTIONS_PER_IP: u32 = 256;
+
     /// The admission [`Gate`] these limits describe.
     ///
     /// A fresh one each time, grouping IPv6 addresses by
@@ -1141,8 +1175,8 @@ impl Default for ServerLimits {
         Self {
             message: Limits::default(),
             backlog: 1024,
-            max_connections: 0,
-            max_connections_per_ip: 0,
+            max_connections: Self::MAX_CONNECTIONS,
+            max_connections_per_ip: Self::MAX_CONNECTIONS_PER_IP,
             max_connection_rate: Vec::new(),
             max_connection_history: 1024,
             worker_stack_size: 8 * 1024 * 1024,
@@ -1212,10 +1246,14 @@ pub trait Handler: Send + Sync + 'static {
     /// [`Handler::on_request`]. `false` by default, so a handler that does
     /// not mean to speak WebSocket never does.
     ///
-    /// This is where to check `Origin`: a browser lets any site open a
-    /// WebSocket to any server, cookies included, so a server that relies on
-    /// cookies has to refuse origins it does not know (see
-    /// [`Handshake::origin_allowed`]).
+    /// `Origin` is checked after this, by [`Handler::websocket_limits`]'s
+    /// [`WebSocketLimits::origins`]: by default a handshake from a page on
+    /// another host is answered `403` even if this returns true. A handler
+    /// reached from other origins sets that to `None` and checks the origin
+    /// here instead (see [`Handshake::origin_allowed`] and
+    /// [`Handshake::same_origin`]).
+    ///
+    /// [`Handshake::same_origin`]: crate::websocket::Handshake::same_origin
     ///
     /// It is a future so that the decision may look something up — a
     /// session, say — before it is made.

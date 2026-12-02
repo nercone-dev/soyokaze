@@ -13,22 +13,25 @@ use crate::tls::{ECHConfigList, ECHKeys, Identity};
 ///
 /// The C half of [`TLSConfig`], field for field. Each string is an OpenSSL
 /// list, entries separated by `:` and most preferred first; an absent slice
-/// keeps that field's default, the way [`TLSConfig::default`] would.
+/// takes the safe list [`TLSConfig::default`] stands for, never BoringSSL's
+/// own, wider default.
 ///
 /// [`TLSConfig`]: crate::tls::TLSConfig
 /// [`TLSConfig::default`]: crate::tls::TLSConfig::default
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TLSConfig {
-    /// The cipher suites to allow, for TLS 1.2 and 1.3 in one list. BoringSSL
-    /// keeps its built-in order for the TLS 1.3 suites, so what this
-    /// restricts and orders is TLS 1.2.
+    /// The cipher suites to allow, for TLS 1.2 and 1.3 in one list; entries
+    /// with an RFC 8446 name restrict and order TLS 1.3, the rest TLS 1.2.
     pub ciphers: Slice,
     /// The key exchange groups to offer, most preferred first.
     pub groups: Slice,
-    /// The signature algorithms to accept, as `ecdsa_secp384r1_sha384` names.
+    /// The signature algorithms to accept and sign with, as
+    /// `ecdsa_secp384r1_sha384` names.
     pub signature_algorithms: Slice,
-    /// Whether the server's suite order wins over the client's.
+    /// Whether the server's suite order wins over the client's. True in
+    /// [`soyokaze_tls_config_default`]; a zero-initialised struct has it off,
+    /// which is one more reason to start from that call.
     pub prefer_server_ciphers: bool,
     /// Whether sessions may resume over tickets.
     pub session_tickets: bool,

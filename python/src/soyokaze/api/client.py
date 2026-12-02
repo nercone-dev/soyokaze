@@ -52,7 +52,7 @@ class ClientConfig:
 
     ``max_informational_responses`` bounds the 1xx responses a request reads
     past (8 by default); ``request_timeout`` bounds a whole request in
-    seconds (``None`` or zero waits forever); ``connection_attempt_delay`` is
+    seconds (300 by default; zero waits forever); ``connection_attempt_delay`` is
     how long, in seconds, a dial waits on one address before also trying the
     next, as RFC 8305 describes (0.25 by default).
     """

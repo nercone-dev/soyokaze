@@ -95,7 +95,10 @@ pub struct ClientConfig {
     pub max_informational_responses: u32,
 
     /// In seconds, how long [`Client::request`] may take as a whole, from
-    /// sending the request to the final response's head. Zero waits forever.
+    /// sending the request to the final response's head — and through its
+    /// body when the body is decoded there (a compressed response).
+    /// [`ClientConfig::REQUEST_TIMEOUT`] (5 minutes) by default; zero waits
+    /// forever.
     ///
     /// The per-read timeouts in [`ClientLimits::message`] bound each step;
     /// this bounds their sum.
@@ -118,6 +121,19 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    /// The default for [`ClientConfig::request_timeout`], in seconds.
+    ///
+    /// The per-step timeouts in [`Limits`] each allow a server to stretch one
+    /// step out, so their sum can run to over half an hour; this bounds what a
+    /// caller waits for one answer. Five minutes is the same as
+    /// [`Limits::receive_timeout`] for one whole message. An upload that takes
+    /// longer than that to send, which [`Limits::send_timeout`] (30 minutes)
+    /// would allow, needs this raised.
+    ///
+    /// [`Limits::receive_timeout`]: crate::types::Limits::receive_timeout
+    /// [`Limits::send_timeout`]: crate::types::Limits::send_timeout
+    pub const REQUEST_TIMEOUT: f64 = 300.0;
+
     /// The default for [`ClientConfig::connection_attempt_delay`], in
     /// seconds: RFC 8305 §8 recommends 250 ms.
     pub const CONNECTION_ATTEMPT_DELAY: f64 = 0.25;
@@ -142,7 +158,7 @@ impl Default for ClientConfig {
             cookies: true,
             hsts: true,
             max_informational_responses: Self::MAX_INFORMATIONAL_RESPONSES,
-            request_timeout: 0.0,
+            request_timeout: Self::REQUEST_TIMEOUT,
             connection_attempt_delay: Self::CONNECTION_ATTEMPT_DELAY,
         }
     }

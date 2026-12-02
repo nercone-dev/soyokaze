@@ -1090,13 +1090,96 @@ fn a_missing_or_repeated_origin_follows_the_policy() {
 }
 
 #[test]
-fn origins_default_to_no_restriction() {
-    assert_eq!(websocket::WebSocketLimits::default().origins, None);
+fn origins_default_to_the_same_origin() {
+    assert_eq!(websocket::WebSocketLimits::default().origins, Some(websocket::Origins::SAME_ORIGIN));
+    assert_eq!(websocket::WebSocketLimits::from(soyokaze::types::Limits::default()).origins, Some(websocket::Origins::SAME_ORIGIN));
+
+    let default = websocket::Origins::SAME_ORIGIN;
+    assert!(default.permits(&handshake_from(&["http://example.test"])), "a page from the host the request was sent to");
+    assert!(!default.permits(&handshake_from(&["https://evil.example"])), "RFC 6455 §10.2: another site's page must not reach the server");
+    assert!(default.permits(&handshake_from(&[])), "a client that sends no Origin is not a browser");
 
     let origins = websocket::Origins::new(&["https://app.example"]);
     assert!(origins.absent, "a policy built from a list accepts non-browser clients");
     assert!(origins.permits(&handshake_from(&["https://app.example"])));
     assert!(!origins.permits(&handshake_from(&["https://evil.example"])));
+    assert!(!origins.permits(&handshake_from(&["http://example.test"])), "a list alone admits only what it lists");
+
+    let both = websocket::Origins::with_same_origin(&["https://app.example"]);
+    assert!(both.permits(&handshake_from(&["https://app.example"])));
+    assert!(both.permits(&handshake_from(&["http://example.test"])));
+    assert!(!both.permits(&handshake_from(&["https://evil.example"])));
+}
+
+/// A handshake to `host`, from `origins`, that arrived over TLS when `secure`.
+fn handshake_to(host: &str, origins: &[&str], secure: bool) -> Message {
+    let key = websocket::Upgrade::nonce().expect("no randomness was available");
+    let mut request = websocket::Upgrade::request(host, "/chat", &key, Version::V1_1);
+    for origin in origins {
+        request.headers.append("origin", *origin);
+    }
+    request.security.secure = secure;
+    request
+}
+
+fn same_origin(host: &str, origin: &str, secure: bool) -> bool {
+    websocket::Handshake::same_origin(&handshake_to(host, &[origin], secure).headers, secure)
+}
+
+#[test]
+fn the_same_origin_is_the_host_and_port_the_request_was_sent_to() {
+    // RFC 6454 §5: two origins are the same when scheme, host and port are.
+    assert!(same_origin("example.test", "https://example.test", true));
+    assert!(same_origin("example.test", "HTTPS://EXAMPLE.TEST", true), "RFC 6454 §4: scheme and host compare without case");
+    assert!(same_origin("example.test:8443", "https://example.test:8443", true));
+    assert!(same_origin("[::1]:8080", "http://[::1]:8080", false));
+
+    // RFC 6454 §6.2 omits the scheme's default port; the Host may carry it.
+    assert!(same_origin("example.test:443", "https://example.test", true));
+    assert!(same_origin("example.test", "https://example.test:443", true));
+    assert!(same_origin("example.test:80", "http://example.test", false));
+
+    assert!(!same_origin("example.test", "https://example.test:8443", true), "a different port is a different origin");
+    assert!(!same_origin("example.test:8443", "https://example.test", true));
+    assert!(!same_origin("example.test", "https://evil.example", true));
+    assert!(!same_origin("example.test", "https://sub.example.test", true), "a subdomain is another origin");
+    assert!(!same_origin("example.test", "https://example.test.evil", true), "a prefix is not a match");
+    assert!(!same_origin("sub.example.test", "https://example.test", true));
+}
+
+#[test]
+fn over_tls_the_same_origin_must_be_https() {
+    // RFC 6454 §5: a different scheme is a different origin.
+    assert!(!same_origin("example.test", "http://example.test", true), "a plaintext page is another origin than the TLS server");
+    assert!(same_origin("example.test", "http://example.test", false));
+}
+
+/// Not RFC 6454, which would call the two different origins: the crate's
+/// policy for plaintext requests, which a TLS-terminating proxy produces from
+/// an https page, documented in `.docs/security/websocket.md`.
+#[test]
+fn in_plaintext_an_https_page_on_the_same_host_is_accepted_by_policy() {
+    assert!(same_origin("example.test", "https://example.test", false), "behind a TLS-terminating proxy the page is https while the request is not");
+    assert!(same_origin("example.test:443", "https://example.test", false), "a proxy may forward the public port with the Host");
+    assert!(!same_origin("example.test:80", "https://example.test", false), "port 80 is not where an https page lives");
+    assert!(!same_origin("example.test:443", "http://example.test", false), "port 443 is not where an http page lives");
+}
+
+#[test]
+fn an_origin_that_is_not_a_plain_http_origin_is_never_the_same() {
+    for origin in ["null", "", "example.test", "ws://example.test", "wss://example.test", "file://example.test", "https://", "https://example.test/", "https://example.test/chat", "https://user@example.test", "https://example.test?x", "https://example.test#x"] {
+        assert!(!same_origin("example.test", origin, true), "{origin:?} is not the serialised origin of the request's host");
+    }
+
+    let absent = handshake_to("example.test", &[], true);
+    assert!(!websocket::Handshake::same_origin(&absent.headers, true), "an absent Origin is decided by `absent`, not by this check");
+
+    let repeated = handshake_to("example.test", &["https://example.test", "https://example.test"], true);
+    assert!(!websocket::Handshake::same_origin(&repeated.headers, true), "RFC 6454 §7.3: a user agent sends at most one Origin");
+
+    let mut two_hosts = handshake_to("example.test", &["https://example.test"], true);
+    two_hosts.headers.append("host", "evil.example");
+    assert!(!websocket::Handshake::same_origin(&two_hosts.headers, true), "RFC 9112 §3.2: a request with more than one Host is invalid");
 }
 
 #[test]
@@ -1174,8 +1257,27 @@ async fn accept_websocket_refuses_a_foreign_origin_with_403() {
 async fn without_an_allowlist_any_origin_is_accepted() {
     let (mut peer, connection, mut request) = upgrade_from("https://anywhere.example").await;
 
-    let accepted = connection.accept_websocket(&mut request, limits()).await;
+    let open = websocket::WebSocketLimits { origins: None, ..limits().into() };
+    let accepted = connection.accept_websocket(&mut request, open).await;
     assert!(accepted.is_ok());
+    assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 101"));
+}
+
+#[tokio::test]
+async fn by_default_a_foreign_origin_is_answered_with_403() {
+    let (mut peer, connection, mut request) = upgrade_from("https://evil.example").await;
+
+    let answer = websocket::Handshake::answer(connection, &mut request, limits()).await;
+    assert!(matches!(answer, websocket::Answer::Refused(_)), "RFC 6455 §10.2: cross-site WebSocket hijacking is refused without configuration");
+    assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 403"));
+}
+
+#[tokio::test]
+async fn by_default_the_same_origin_is_accepted() {
+    let (mut peer, connection, mut request) = upgrade_from("http://example.test").await;
+
+    let accepted = connection.accept_websocket(&mut request, limits()).await;
+    assert!(accepted.is_ok(), "a page from the host the request was sent to must reach it");
     assert!(status_line(&mut peer).await.starts_with("HTTP/1.1 101"));
 }
 
@@ -1662,7 +1764,7 @@ async fn a_socket_the_handler_left_open_is_closed_when_it_returns() {
     let transport: Box<dyn Transport> = Box::new(transport);
     let connection = AnyConnection::H1(H1Connection::new(transport, Role::Origin, id(), limits()));
 
-    peer.write_all(format!("{UPGRADE_FROM}https://app.example\r\n\r\n").as_bytes()).await.expect("the fixture did not write");
+    peer.write_all(format!("{UPGRADE_FROM}http://example.test\r\n\r\n").as_bytes()).await.expect("the fixture did not write");
     let serving = tokio::spawn(std::sync::Arc::new(Silent).on_connection(connection));
 
     assert!(head(&mut peer).await.starts_with("http/1.1 101"));
@@ -1675,4 +1777,26 @@ async fn a_socket_the_handler_left_open_is_closed_when_it_returns() {
     assert_eq!(frame, [0x88, 0x02, 0x03, 0xe8], "an unmasked close frame carrying 1000");
 
     serving.await.expect("the connection task failed");
+}
+
+/// A handler that accepts every upgrade, so whatever refuses one is the
+/// origin policy below it.
+#[tokio::test]
+async fn a_handler_that_accepts_every_upgrade_still_refuses_a_foreign_origin_by_default() {
+    use soyokaze::Handler;
+    use soyokaze::versions::connection::{AnyConnection, Transport};
+    use soyokaze::versions::h1::H1Connection;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut peer, transport) = tokio::io::duplex(64 * 1024);
+    let transport: Box<dyn Transport> = Box::new(transport);
+    let connection = AnyConnection::H1(H1Connection::new(transport, Role::Origin, id(), limits()));
+
+    peer.write_all(format!("{UPGRADE_FROM}https://evil.example\r\n\r\n").as_bytes()).await.expect("the fixture did not write");
+    let serving = tokio::spawn(std::sync::Arc::new(Silent).on_connection(connection));
+
+    assert!(head(&mut peer).await.starts_with("http/1.1 403"), "RFC 6455 §4.2.2: a refused origin is answered with 403");
+
+    drop(peer);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), serving).await;
 }

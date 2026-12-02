@@ -71,9 +71,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let body = Bytes::from(vec![b'a'; arguments.size]);
 
-    let plain = Server::new(ServerConfig::default());
+    // Load tools dial from one loopback address, and the runs measure
+    // throughput, not admission: the connection ceilings are off.
+    let unbounded = soyokaze::ServerLimits { max_connections: 0, max_connections_per_ip: 0, ..soyokaze::ServerLimits::default() };
+    let plain = Server::new(ServerConfig { limits: unbounded.clone(), ..ServerConfig::default() });
     let secure = Server::new(ServerConfig {
         identity: Some(Identity::new(vec![issued.cert.pem().into_bytes()], issued.signing_key.serialize_pem().into_bytes())),
+        limits: unbounded,
         ..ServerConfig::default()
     });
 

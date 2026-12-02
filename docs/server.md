@@ -373,15 +373,38 @@ connection is accepted, before it negotiates:
 | Field | Default | Meaning |
 |---|---|---|
 | `backlog` | 1024 | TCP listen backlog |
-| `max_connections` | 0 (unbounded) | Connections open at once, server-wide |
-| `max_connections_per_ip` | 0 (unbounded) | Connections open at once from one address |
+| `max_connections` | 4096 | Connections open at once, server-wide; 0 is unbounded |
+| `max_connections_per_ip` | 256 | Connections open at once from one address; 0 is unbounded |
 | `max_connection_rate` | none | `[(seconds, count), ...]`; every entry must hold |
 | `max_connection_history` | 1024 | Addresses whose recent connections are remembered for the rate limit |
 
 The limits are shared by every port and every worker of one server. An IPv6
 peer is identified by its first `ServerConfig::ipv6_prefix` bits (64 by
-default), since one host usually controls a whole /64. Nothing is limited by
-default: a server limits only what it is asked to.
+default), since one host usually controls a whole /64.
+
+The connection counts are bounded by default so that one peer cannot hold
+every connection, silent ones included, and memory stays bounded. The
+process's file descriptor limit (`ulimit -n`, commonly 1024 on Linux and 256
+on macOS) still applies underneath; keep `max_connections` below it. 256 per
+address is more than one browser ever opens (at most 6 per
+host over HTTP/1.1, 256 in its whole pool), with room for dozens of users
+behind one NAT. Raise it for a service many users reach through one address
+(a large corporate proxy or carrier-grade NAT), and raise `max_connections`
+on a machine sized for more; set either to 0 to lift it. Rates are not limited
+unless `max_connection_rate` is set. Load tests from one address hit the
+per-address ceiling first.
+
+**Behind a reverse proxy or load balancer,** every connection comes from the
+proxy's address, so the per-address ceiling caps the proxy at 256 upstream
+connections, and requests past that fail at the proxy (nginx answers 502). Set
+`max_connections_per_ip` to 0 there, or to what the proxy may open. A proxy
+that connects over a Unix socket is not counted per address, but still counts
+toward `max_connections`.
+
+Other addresses that stand for many clients: the clients a NAT64 translator
+in front of the server maps into `64:ff9b::/96` are counted by the IPv4
+address they carry, as IPv4-mapped addresses are; link-local (`fe80::/64`)
+and Teredo clients sharing a relay count as one /64.
 
 `Limits::max_pending_handshakes` (256) and `Limits::handshake_timeout` (10 s)
 bound connections that have been accepted but have not finished negotiating.

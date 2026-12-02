@@ -157,11 +157,15 @@ class Security:
 class TLSConfig:
     """The TLS details a context is built with, beyond its identity and roots.
 
-    Every field has a working default, so ``TLSConfig()`` changes nothing
-    about how a context would otherwise behave. Each string is an OpenSSL
-    list, entries separated by ``:`` and most preferred first; ``None`` keeps
-    that field's default. BoringSSL keeps its built-in order for the TLS 1.3
-    suites, so ``ciphers`` restricts and orders TLS 1.2.
+    Every field has a default that is safe on its own: TLS 1.2 and 1.3 only,
+    forward-secret AEAD suites, post-quantum groups before the NIST curves,
+    ECDSA signatures only, and the server's suite order. Each string is an
+    OpenSSL list, entries separated by ``:`` and most preferred first;
+    ``None`` takes soyokaze's safe list, never BoringSSL's wider default. In
+    ``ciphers``, entries with an RFC 8446 name (``TLS_AES_256_GCM_SHA384``
+    and so on) restrict and order TLS 1.3, and the rest TLS 1.2. The defaults
+    serve and reach only peers with an ECDSA certificate; widen ``ciphers``
+    and ``signature_algorithms`` to deal with RSA ones.
 
     ``minimum_version`` is the oldest TLS version to negotiate, as a
     :class:`TLSVersion` (``TLSVersion.V1_2`` by default; ``TLSVersion.V1_3``
@@ -169,7 +173,7 @@ class TLSConfig:
     context with it fails.
     """
 
-    def __init__(self, ciphers: Optional[str] = None, groups: Optional[str] = None, signature_algorithms: Optional[str] = None, prefer_server_ciphers: bool = False, session_tickets: bool = True, early_data: bool = False, certificate_compression: bool = False, minimum_version: Optional[int] = None) -> None:
+    def __init__(self, ciphers: Optional[str] = None, groups: Optional[str] = None, signature_algorithms: Optional[str] = None, prefer_server_ciphers: bool = True, session_tickets: bool = True, early_data: bool = False, certificate_compression: bool = False, minimum_version: Optional[int] = None) -> None:
         self.ciphers: Optional[str] = ciphers
         self.groups: Optional[str] = groups
         self.signature_algorithms: Optional[str] = signature_algorithms

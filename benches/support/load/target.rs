@@ -87,9 +87,12 @@ impl Target {
     pub fn start(workload: &Workload) -> Self {
         let certificate = workload.needs_identity().then(Certificate::localhost);
 
+        // Every load client dials from one loopback address, and these runs
+        // measure throughput, not admission: the connection ceilings are off.
         let config = ServerConfig {
             versions: vec![workload.version],
             identity: certificate.as_ref().map(Certificate::identity),
+            limits: soyokaze::ServerLimits { max_connections: 0, max_connections_per_ip: 0, ..soyokaze::ServerLimits::default() },
             ..ServerConfig::default()
         };
 

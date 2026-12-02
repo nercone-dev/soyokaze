@@ -72,6 +72,20 @@ pub struct HandlerCallbacks {
     pub accept_websocket: Option<AcceptWebSocket>,
     /// Runs each accepted WebSocket.
     pub on_websocket: Option<OnWebSocket>,
+    /// Whether an upgrade from any `Origin` reaches `accept_websocket`.
+    ///
+    /// False, the default, answers `403 Forbidden` to every handshake whose
+    /// `Origin` is not the host it was sent to, even one `accept_websocket`
+    /// accepted, as [`Origins::SAME_ORIGIN`] does for a Rust handler. True
+    /// leaves the origin to `accept_websocket`, which then checks it with
+    /// [`soyokaze_websocket_origin_allowed`] or
+    /// [`soyokaze_websocket_same_origin`]. Named for turning the check off so
+    /// that zero keeps the default.
+    ///
+    /// [`Origins::SAME_ORIGIN`]: crate::websocket::Origins::SAME_ORIGIN
+    /// [`soyokaze_websocket_origin_allowed`]: crate::ffi::websocket::soyokaze_websocket_origin_allowed
+    /// [`soyokaze_websocket_same_origin`]: crate::ffi::websocket::soyokaze_websocket_same_origin
+    pub websocket_any_origin: bool,
 }
 
 /// A [`Handler`] that answers through the callbacks of a
@@ -99,6 +113,11 @@ impl CallbackHandler {
     /// [`HandlerCallbacks`].
     pub unsafe fn of(callbacks: *const HandlerCallbacks, limits: crate::websocket::WebSocketLimits, count: &std::sync::Arc<CallbackCount>) -> Option<Self> {
         let callbacks = unsafe { callbacks.as_ref() }?;
+        let mut limits = limits;
+
+        if callbacks.websocket_any_origin {
+            limits.origins = None;
+        }
 
         Some(Self {
             on_request: callbacks.on_request?,
@@ -343,9 +362,11 @@ pub struct ServerLimits {
     /// The listen backlog for a TCP socket, and the number of connections a
     /// QUIC port holds before they are accepted.
     pub backlog: u32,
-    /// The number of connections that may be open at once. Zero is unbounded.
+    /// The number of connections that may be open at once. 4096 in
+    /// [`soyokaze_server_limits_default`]; zero is unbounded.
     pub max_connections: u32,
-    /// The number of connections one address may have open. Zero is unbounded.
+    /// The number of connections one address may have open. 256 in
+    /// [`soyokaze_server_limits_default`]; zero is unbounded.
     pub max_connections_per_ip: u32,
     /// Rate limits, every one of which must be satisfied. Null means none.
     pub max_connection_rate: *const Rate,
@@ -416,7 +437,7 @@ pub extern "C" fn soyokaze_server_limits_default() -> ServerLimits {
 /// How a [`Server`] is configured.
 ///
 /// Passing null wherever one of these is asked for takes every default: every
-/// version on offer, no ceilings, `SO_REUSEPORT` on, a Unix socket its owner
+/// version on offer, the default connection ceilings, `SO_REUSEPORT` on, a Unix socket its owner
 /// and group may connect to, every interface bound, and no identity, which leaves a TCP port in plaintext and a
 /// QUIC port unservable. A null pointer inside the struct takes that field's
 /// default the same way.

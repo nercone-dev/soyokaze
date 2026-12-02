@@ -320,10 +320,10 @@ any site can open a socket as the user (cross-site WebSocket hijacking).
   servers could not restrict the origin. See `.docs/api.md`.
 - `Handshake::forbidden(request, version)` builds the 403, on the request's
   stream for HTTP/2 and HTTP/3.
-- `Origins { allowed, absent }` set as `WebSocketLimits::origins` is applied
-  by `Handshake::answer` (403, and the connection keeps serving) and by
-  `AnyConnection::accept_websocket` (403, then `Error::Protocol`). The default
-  is `None`: no restriction, as before.
+- `Origins { allowed, absent, same_origin }` set as `WebSocketLimits::origins`
+  is applied by `Handshake::answer` (403, and the connection keeps serving)
+  and by `AnyConnection::accept_websocket` (403, then `Error::Protocol`). The
+  default is `Origins::SAME_ORIGIN`; see "Same origin by default" below.
 
 Choices:
 
@@ -346,7 +346,8 @@ Choices:
   callback (heavier, and not `Copy` either).
 - The C `soyokaze_websocket_limits_t` does not carry the list: changing that
   struct would change the ABI and the Python mirror of it. C and Python
-  servers check the origin in `accept_websocket` instead.
+  servers get the same-origin default, and one that opts out with
+  `websocket_any_origin` checks the origin in `accept_websocket` instead.
 
 ## Handshake and framing checks
 
@@ -364,8 +365,72 @@ All in `src/websocket.rs`.
 - An HTTP/1.1 upgrade request must carry `Host` (RFC 6455 §4.2.1), and an
   extended CONNECT must offer `Sec-WebSocket-Version: 13` (RFC 8441 §5).
 
-An `Origin` allowlist (`WebSocketLimits::origins`) was added later, off by
-default since which origins are allowed is an application decision; see "The
-Origin check" above.
+An `Origin` allowlist (`WebSocketLimits::origins`) was added later, at first
+off by default since which origins are allowed is an application decision. It
+is now same-origin by default; see "Same origin by default" below.
+
+## Same origin by default
+
+Before, `WebSocketLimits::origins` defaulted to `None`, so a server that
+accepted WebSockets and trusted cookies was open to cross-site WebSocket
+hijacking until someone configured an allowlist. Browsers protect `fetch`
+without CORS by the same-origin policy, but not WebSocket (RFC 6455 §10.2
+leaves the check to the server), so the library default was the weak point.
+Now `WebSocketLimits::from(Limits)` (and so `WebSocketLimits::default()`)
+sets `Some(Origins::SAME_ORIGIN)`: no list, `absent: true`,
+`same_origin: true`.
+
+`Handshake::same_origin(headers, secure)` decides "same":
+
+- **Authority comparison.** The origin's text after `scheme://` against the
+  request's `Host`, which also holds a received `:authority` (HTTP/2 and
+  HTTP/3 decode it into `host`), ignoring ASCII case. A trailing `:443` /
+  `:80` is dropped on each side by that side's scheme (the origin's own;
+  the request's is `https` over TLS and, in plaintext, the origin's, because
+  a TLS-terminating proxy may forward `Host: name:443`), because RFC 6454
+  §6.2 omits the default port while a `Host` may carry it. A plaintext
+  `Host: name:80` therefore does not match an `https` page.
+- **DNS rebinding** is not covered: the attacker's name resolves to the
+  server, so `Host` and `Origin` agree. No victim cookies are sent for the
+  attacker's name, so cookie-based hijacking stays closed; servers that trust
+  network position must check `Host`, as `docs/websocket.md` says.
+- **Scheme only over TLS.** A request that arrived over TLS needs an `https`
+  origin, closing the case of a plaintext page on the same host. A plaintext
+  request accepts either, because a proxy that terminates TLS hands an
+  `https` page's request on as plaintext; requiring `http` there would refuse
+  every browser behind such a proxy, the most common deployment. Gorilla
+  WebSocket's default `CheckOrigin` compares the host alone, for the same
+  reason.
+- **Refused shapes.** `null`, a non-`http(s)` scheme, a path, query, fragment
+  or userinfo after the authority, a repeated `Origin`, and a request without
+  exactly one `Host` are never the same origin. An absent `Origin` is not
+  decided here; `absent` decides it, as before.
+- **Combining.** `Origins::permits` is `origin_allowed(list) ||
+  (same_origin && Handshake::same_origin(..))`. `Origins::new(list)` keeps
+  `same_origin: false`, so an existing allowlist is not widened;
+  `Origins::with_same_origin(list)` adds it.
+
+C and Python servers get the same default through
+`WebSocketLimits::from(Limits)`, which `soyokaze_server_serve`/`_run` pass to
+the callback handler. `soyokaze_websocket_limits_t` cannot carry the policy
+(see above), so the opt-out is `websocket_any_origin`, a field added at the
+end of `soyokaze_handler_t` (zero keeps the default, as every later field
+does) and a class attribute on the Python `Handler`. The check runs after
+`accept_websocket` (it is in `Handshake::answer`), so a handler that opts out
+does its own check there, with `soyokaze_websocket_same_origin` /
+`Handshake.same_origin` and `soyokaze_websocket_origin_allowed`.
+
+Considered and not done:
+
+- **Comparing the scheme always.** Breaks every TLS-terminating proxy setup;
+  see above.
+- **Comparing against a configured public host** instead of `Host`. Needs
+  configuration to work at all, which is what a default must not need. A
+  proxy that rewrites `Host` is served by listing the public origin.
+- **Refusing a missing `Origin`.** Adds no protection (a non-browser client
+  can send any `Origin`) and breaks non-browser clients, as before.
+- **Putting the flag on `soyokaze_server_config_t`.** The Rust `Server` takes
+  WebSocket settings from the handler (`Handler::websocket_limits`), so the
+  C handler struct is the symmetric place.
 
 Open items are listed in `../open-issues.md`.

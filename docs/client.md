@@ -166,7 +166,7 @@ transport, the dial fails with `Error::Version`.
 | Setting | Default | Bounds |
 |---|---|---|
 | `ClientLimits::connection_timeout` | 10 s | Establishing one connection, TLS handshake included |
-| `ClientConfig::request_timeout` | 0 (none) | One whole `request`, from sending to the final response's head |
+| `ClientConfig::request_timeout` | 300 s | One whole `request`, from sending to the final response's head (through the body when a compressed body is decoded); 0 waits forever. Raise it for uploads or long polls that take longer |
 | `ClientConfig::connection_attempt_delay` | 250 ms | How long one address is tried before the next is also tried |
 | `Limits::read_timeout`, `write_timeout`, `receive_timeout`, `send_timeout` | see [Limits](limits.md) | Each read, write and message |
 

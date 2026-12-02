@@ -398,6 +398,27 @@ pub unsafe extern "C" fn soyokaze_websocket_origin_allowed(request: *const crate
     crate::websocket::Handshake::origin_allowed(&request.headers, &allowed, absent)
 }
 
+/// Whether a handshake's `Origin` names the host it was sent to, as
+/// [`Handshake::same_origin`] decides it, with the request's own
+/// `security.secure`.
+///
+/// What a handler with `websocket_any_origin` set calls to keep same-origin
+/// pages while it decides other origins itself. Returns false when `request`
+/// is null.
+///
+/// [`Handshake::same_origin`]: crate::websocket::Handshake::same_origin
+///
+/// # Safety
+///
+/// `request` must either be null or be a handle that has not been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_websocket_same_origin(request: *const crate::types::Message) -> bool {
+    match unsafe { request.as_ref() } {
+        Some(request) => crate::websocket::Handshake::same_origin(&request.headers, request.security.secure),
+        None => false,
+    }
+}
+
 /// The `403 Forbidden` that turns away a handshake from an origin that is not
 /// allowed.
 ///
@@ -871,8 +892,9 @@ pub unsafe extern "C" fn soyokaze_websocket_token_present(headers: *const crate:
 /// What one WebSocket connection may spend on the peer's behalf.
 ///
 /// The C half of [`WebSocketLimits`], field for field but for its
-/// `origins`, which a C server checks itself with
-/// [`soyokaze_websocket_origin_allowed`], and its `subprotocols`, which the
+/// `origins`, which a C server leaves at the same-origin default or turns
+/// off with `soyokaze_handler_t.websocket_any_origin` (and then checks itself
+/// with [`soyokaze_websocket_origin_allowed`]), and its `subprotocols`, which the
 /// C handshake functions do not offer or select. Derived from a [`Limits`] when a
 /// connection is built, so a caller sets these through that rather than here.
 ///

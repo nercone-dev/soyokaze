@@ -434,13 +434,13 @@ fn a_client_takes_its_defaults_from_a_null_configuration() {
 }
 
 #[test]
-fn a_tls_config_defaults_to_changing_nothing() {
+fn a_tls_config_defaults_to_the_safe_lists() {
     let defaults = soyokaze_tls_config_default();
 
-    assert!(defaults.ciphers.data.is_null(), "an absent list keeps the profile's ciphers");
+    assert!(defaults.ciphers.data.is_null(), "an absent list takes the crate's safe default list");
     assert!(defaults.groups.data.is_null());
     assert!(defaults.signature_algorithms.data.is_null());
-    assert!(!defaults.prefer_server_ciphers);
+    assert!(defaults.prefer_server_ciphers, "the server's suite order wins by default");
     assert!(defaults.session_tickets, "tickets are on unless turned off, as the crate documents");
     assert!(!defaults.early_data);
     assert!(!defaults.certificate_compression);
@@ -497,7 +497,7 @@ extern "C" fn echo(context: *mut c_void, request: *mut Message) -> *mut Message 
 /// The handler a test serves: `on_request`, with WebSockets accepted and
 /// run by `on_websocket` when one is given.
 fn handler(on_request: soyokaze::ffi::api::server::OnRequest, on_websocket: Option<soyokaze::ffi::api::server::OnWebSocket>, context: *mut c_void) -> HandlerCallbacks {
-    HandlerCallbacks { context, on_request: Some(on_request), accept_websocket: on_websocket.map(|_| accept_every as soyokaze::ffi::api::server::AcceptWebSocket), on_websocket }
+    HandlerCallbacks { context, on_request: Some(on_request), accept_websocket: on_websocket.map(|_| accept_every as soyokaze::ffi::api::server::AcceptWebSocket), on_websocket, websocket_any_origin: false }
 }
 
 /// Accepts every WebSocket upgrade.
@@ -959,7 +959,7 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(soyokaze::ffi::api::client::ClientConfig, 96, 8, { versions: 0, version_count: 8, limits: 16, secure: 24, cookies: 25, hsts: 26, roots: 32, root_count: 40, tls: 48, ech: 56, ech_count: 64, max_informational_responses: 72, request_timeout: 80, connection_attempt_delay: 88 });
     layout!(soyokaze::ffi::websocket::FrameHead, 24, 8, { fin: 0, opcode: 1, masked: 2, mask: 3, start: 8, length: 16 });
     layout!(soyokaze::ffi::websocket::WebSocketLimits, 56, 8, { max_message_size: 0, websocket_max_fragments: 8, websocket_linger_timeout: 16, read_timeout: 24, write_timeout: 32, read_chunk_size: 40, idle_capacity: 48 });
-    layout!(soyokaze::ffi::api::server::HandlerCallbacks, 32, 8, { context: 0, on_request: 8, accept_websocket: 16, on_websocket: 24 });
+    layout!(soyokaze::ffi::api::server::HandlerCallbacks, 40, 8, { context: 0, on_request: 8, accept_websocket: 16, on_websocket: 24, websocket_any_origin: 32 });
     layout!(soyokaze::ffi::api::server::ServerLimits, 304, 8, { message: 0, backlog: 256, max_connections: 260, max_connections_per_ip: 264, max_connection_rate: 272, rate_count: 280, max_connection_history: 288, worker_stack_size: 296 });
     layout!(soyokaze::ffi::api::server::ServerConfig, 152, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136, disable_quic_retry: 144 });
     layout!(soyokaze::ffi::versions::h1::H1Limits, 120, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, inline_body_size: 48, max_concurrent_streams: 56, read_chunk_size: 64, stream_chunk_size: 72, idle_capacity: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112 });
@@ -2004,7 +2004,7 @@ fn a_server_without_a_request_callback_is_refused() {
     let server = unsafe { soyokaze_server_new(ptr::null()) };
     let port = Port { kind: PortKind::TCP as i32, number: 0, path: ptr::null(), path_len: 0 };
 
-    let without = HandlerCallbacks { context: ptr::null_mut(), on_request: None, accept_websocket: None, on_websocket: None };
+    let without = HandlerCallbacks { context: ptr::null_mut(), on_request: None, accept_websocket: None, on_websocket: None, websocket_any_origin: false };
 
     for callbacks in [ptr::null(), &without as *const HandlerCallbacks] {
         let mut handle = ptr::null_mut();
@@ -2351,4 +2351,46 @@ mod streaming {
         unsafe { soyokaze_runtime_free(runtime) };
         let _ = std::fs::remove_file(&path);
     }
+}
+
+#[test]
+fn a_c_handler_refuses_foreign_origins_unless_it_takes_the_decision() {
+    use soyokaze::ffi::api::server::{CallbackHandler, CallbackCount};
+
+    let count = CallbackCount::new();
+    let limits = soyokaze::websocket::WebSocketLimits::default();
+
+    let mut callbacks = handler(echo, None, ptr::null_mut());
+    let guarded = unsafe { CallbackHandler::of(&callbacks, limits, &count) }.expect("the callbacks are usable");
+    assert_eq!(guarded.limits.origins, Some(soyokaze::websocket::Origins::SAME_ORIGIN), "zero keeps the same-origin default");
+
+    callbacks.websocket_any_origin = true;
+    let open = unsafe { CallbackHandler::of(&callbacks, limits, &count) }.expect("the callbacks are usable");
+    assert_eq!(open.limits.origins, None, "the handler takes the origin decision itself");
+}
+
+#[test]
+fn the_c_same_origin_check_reads_the_request_and_its_transport() {
+    use soyokaze::ffi::websocket::soyokaze_websocket_same_origin;
+
+    let key = soyokaze::websocket::Upgrade::nonce().expect("no randomness was available");
+    let mut request = soyokaze::websocket::Upgrade::request("example.test", "/chat", &key, Version::V1_1);
+    request.headers.append("origin", "http://example.test");
+
+    assert!(unsafe { soyokaze_websocket_same_origin(&request) });
+
+    request.security.secure = true;
+    assert!(!unsafe { soyokaze_websocket_same_origin(&request) }, "over TLS the page must be https");
+
+    assert!(!unsafe { soyokaze_websocket_same_origin(ptr::null()) });
+}
+
+#[test]
+fn the_c_defaults_bound_connections_and_requests() {
+    let limits = soyokaze::ffi::api::server::soyokaze_server_limits_default();
+    assert_eq!(limits.max_connections, soyokaze::ServerLimits::MAX_CONNECTIONS);
+    assert_eq!(limits.max_connections_per_ip, soyokaze::ServerLimits::MAX_CONNECTIONS_PER_IP);
+
+    let client = soyokaze::ffi::api::client::soyokaze_client_config_default();
+    assert_eq!(client.request_timeout, soyokaze::ClientConfig::REQUEST_TIMEOUT);
 }
