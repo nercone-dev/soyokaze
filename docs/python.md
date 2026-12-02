@@ -1,207 +1,211 @@
 # Python
 
-The `soyokaze` package calls the library's [C ABI](c.md) through `ctypes`. Its
-modules mirror the crate: `soyokaze.types`, `soyokaze.api`, `soyokaze.tls`,
-`soyokaze.websocket`, `soyokaze.cookies`, `soyokaze.hsts` and
-`soyokaze.helpers`, with the common names re-exported from `soyokaze`.
+The Python package is a binding over the same shared library the C API exposes,
+reached through `ctypes`. The names and shape are the Rust crate's: `Request`,
+`Response`, `Headers`, the ready-made responses, `Handler`, `Server`, `Client`,
+`WebSocketConnection`, `Limits`, `Port` and the rest. Read the Rust pages for what
+each does; this page is what differs.
 
-## Finding the library
-
-The package looks for the shared library in this order:
-
-1. the path in the `SOYOKAZE_LIBRARY` environment variable;
-2. the copy shipped inside the installed package;
-3. the crate's own `target/release` and `target/debug` directories, when the
-   package is run from inside the repository;
-4. the system loader.
-
-## Async
-
-Everything that waits on a peer (a request, a response, a frame, a server
-shutting down) is a coroutine; everything that only reads or builds a value
-already in hand is an ordinary call.
-
-The library's calls block the calling thread, so each one runs on a worker
-thread (`soyokaze.runtime.Threads`) while the event loop carries on. A call
-holds its thread for as long as it waits, so the `Limits` timeouts are what
-bound how long; a call still waiting keeps the interpreter from exiting.
-
-## The same API as Rust
-
-`Headers`, `Request`, `Response`, the ready-made responses, `Handler`, `Client`
-and `WebSocketConnection` have the crate's names, methods and defaults, so a
-program reads the same in either language. Where Python does it differently,
-it is because the language does:
-
-| | Rust | Python |
-|---|---|---|
-| A body | `Option<Body>`: `Data`, `Text`, `File` | `None`, `bytes`, `str`, `pathlib.Path` |
-| A ready-made response | `PlainTextResponse::new("hi")` returns a `Response` | `PlainTextResponse("hi")` is a `Response` subclass |
-| Fields at construction | `.with_header(...)` | `headers={...}` as well (the `with_` methods work too); a status code only through `with_status_code`, except on a plain `Response(status_code)` |
-| JSON | `JSONResponse::new(text)`; no `json()` | `JSONResponse(obj)`; `await request.json()` |
-| A WebSocket message | `WebSocketMessage::Text` / `Binary` | `str` / `bytes` |
-| `Message` from a request | `Message::from(request)` | `Message.from_request(request)` |
-| A request from a `Message` | `Request::try_from(message)` | `Request.from_message(message)` |
-| A field section | methods only | methods, plus `headers["name"]`, `in`, `del` |
-| A streamed body | `BodyStream::new(reader, length)` or `BodyStream::channel(capacity, length)` | `BodyStream(source, length, capacity)`: the source is Python code, so it is always fed through the crate's channel |
-| A struct with `Default` | `Settings { max_frame_size, ..Settings::default() }` | `Settings.default()`, then set the attribute; the constructor takes every field |
-| A buffer frames are taken from | `Frame::take(&mut BytesMut)` | `Frame.take(bytearray)` |
-| Closing on scope exit | none: call `close(timeout)` | `async with` closes a `ServerHandle` or `Cluster` with `close(None)` |
-
-`Request` and `Response` are plain Python objects; they cross into the
-library only when a request is sent or a response returned.
-
-Arguments the crate requires are required here too: there are no
-Python-only defaults for a version (`Message.request(method, target,
-version)`, `Persistence.keep_alive(headers, version)`), a header case
-(`Field.encode(name, value, case)`), a passphrase, an ECH `config_id`, the
-`secure` flag of `HSTSStore.learn` or `Handshake.same_origin(headers,
-secure)`, the limits of a `Gate`, the `timeout` of `ServerHandle.close` and
-`Cluster.close`, or a `BodyStream`'s `length` and `capacity`. Parameter names
-are the crate's as well, and a call that returns a `Result` in the crate
-raises its error here: `BodySender.send` raises `ClosedError` once nothing
-reads the stream.
-
-The ready-made responses take what their `new` takes —
-`TextResponse(content_type, content)`, `PlainTextResponse(content)`,
-`RedirectResponse(location)` and so on — and are subclasses of `Response`; the
-named text responses are subclasses of `TextResponse`. They take one keyword
-the crate's do not, `headers=`.
-
-`headers=` on a ready-made response adds each field to the response, with
-one exception: a `Content-Type` passed there replaces the label, and a
-`Location` passed to `RedirectResponse` replaces the redirect's own, since
-each of those fields carries a single value (RFC 9110 §8.3, §10.2.2). The
-crate's ready-made responses take no headers; there the same is done with
-`response.headers.set("content-type", ...)`.
-
-Where a crate function takes `impl Into<...>`, the Python one takes either
-type: `CookieJar` takes a `CookieLimits` or a full `Limits`, and `HSTSStore`
-an `HSTSLimits` or a full `Limits`. A `parse` that returns `Option` in the
-crate returns `None` here rather than raising (`HSTSPolicy.parse`,
-`Method.parse`).
-
-A few differences come from the C ABI the bindings are built on rather than
-from the language, and may go away as it grows:
-
-- `codecs.date` has only `Civil.from_days`, `HTTPDate.format` and the
-  `DAYS`, `MONTHS` and `LENGTH` constants. Reading an `HTTP-date`
-  (`HTTPDate::parse`) and the rest of `Civil` are not there.
-- `qpack.Encoder.encode` returns `(block, instructions)`: the encoder stream
-  octets come back with the field section.
-- `hpack.Encoder.encode_field` refuses a field marked `never_indexed` (unless
-  its name is one that is never indexed anyway); `encode` keeps the mark.
-- `qpack.Decoder.resolve` and `resolve_name` take no Required Insert Count:
-  they resolve as the crate does for a reference outside any field section.
-- `h2.Frame.Headers` has no `dependency`: frames are built without one.
-- `Handshake.origin_allowed` also takes a `Request` or `Message` in place of
-  its field section.
-
-## Servers
-
-A handler is a `Handler` subclass, or a function that takes a `Request` and
-returns a `Response`. Every method may be a coroutine; it then runs on the
-event loop that `Server.serve` was awaited from, so serve from the loop the
-program keeps running.
-
-```python
-from soyokaze import PlainTextResponse, Port, Request, Response, Server, ServerConfig
-
-async def hello(request: Request) -> Response:
-    return PlainTextResponse(f"Hello, {request.path()}!")
-
-server = Server(ServerConfig(certificate=cert_pem, key=key_pem))
-async with await server.serve(hello, [Port.TCP(8443), Port.QUIC(8443)]) as handle:
-    ...
+```bash
+uv add soyokaze
 ```
 
-- The server frames the response in the request's version and stream; a
-  handler never sets either.
-- A handler that raises, or returns something that is not a `Response`,
-  answers with a bare `500`, and the traceback is printed to stderr.
-- WebSockets: see [WebSocket](websocket.md#accepting).
-- `await handle.close(timeout)` stops the server, aborting connections still
-  running after `timeout` seconds (`None` waits for them). `ServerHandle` is
-  also an async context manager; leaving it awaits `close(None)`.
-  `handle.port` is the port the first listener bound, which is how to learn a
-  port the kernel chose.
-- `await Server.run(handler, ports, workers)` runs on several threads and
-  returns a `Cluster`; a `workers` of zero means one per core.
+Python 3.10 or newer; Linux or macOS on x86_64 or AArch64. The wheel contains the
+compiled library.
 
-See [Server](server.md) for everything a request and a response carry.
+## Where the library is found
 
-## Clients
+In order: the `SOYOKAZE_LIBRARY` environment variable, the copy bundled with the
+package, the repository's `target/release` or `target/debug` when run from a
+checkout, and the system loader.
+
+## Async model
+
+The library's own surface is async but reaches Python through a C ABI that
+blocks the calling thread. The bindings make it async anyway: a call that waits
+on a peer is run on a worker thread (`ctypes` releases the GIL for the length of
+a foreign call) and the event loop is handed back until it returns, so nothing
+else awaiting is held up.
+
+- **Everything that waits on a peer is a coroutine.** Everything that only reads
+  or builds what is already in hand is an ordinary call. `Request.path()` is a
+  call; `Client.get()` and `response.text()` are awaited.
+- Library worker threads are `soyokaze.Threads`; a runtime is `soyokaze.Runtime`.
+  One default of each serves the process. Most code never touches either.
+
+## Serving
 
 ```python
-client = soyokaze.Client()
+import asyncio
+from soyokaze import Handler, PlainTextResponse, Port, Request, Response, Server
+
+class Hello(Handler):
+    async def on_request(self, request: Request) -> Response:
+        return PlainTextResponse(f"Hello, {request.path()}!")
+
+async def main() -> None:
+    async with await Server().serve(Hello(), [Port.TCP(8080)]) as handle:
+        await asyncio.Event().wait()
+
+asyncio.run(main())
+```
+
+- A coroutine function taking a request is a handler too.
+- Each `Handler` method may be a coroutine or an ordinary function. A method that
+  waits for nothing may stay an ordinary function and then runs on the library's
+  thread **without the event loop hearing of it**.
+- **A coroutine handler runs on the event loop that `serve` was awaited from, so
+  that loop has to keep running for as long as the server does.** Awaiting
+  `handle.close(...)` at the end of the program is what keeps it running.
+- Raising from `on_request` answers with a bare `500`, and the traceback goes to
+  stderr. The exception text is never sent to the peer.
+- A refused WebSocket upgrade arrives in `on_request` like any request; over HTTP/2
+  and HTTP/3 as a `CONNECT`, which a `2xx` would turn into a tunnel, so answer it
+  with a `4xx`.
+- `handle.port` is the first bound port (useful with `Port.TCP(0)`), `handle.ports`
+  and `handle.addresses` all of them, and `await handle.close(timeout)` stops the
+  server. Use `async with` to close on exit.
+- `await Server().run(handler, ports, workers=0)` runs several worker threads
+  (0 means one per core) and returns a `Cluster`. Every worker's callbacks reach
+  the **one** event loop `run` was awaited from, so a CPU-bound Python handler is
+  still bound by the GIL and the loop; workers help the library's I/O, not your
+  handler code.
+
+Configuration is `ServerConfig(...)` and `ServerLimits(...)` with the Rust fields as
+keyword arguments (`address` is text, `accept_backoff` a `(initial, maximum)`
+tuple). `certificate=` and `key=` are shorthand for an identity of one chain
+entry; `identity=Identity(...)` is the general form. Unset arguments take the
+library's defaults.
+
+## Requests and responses
+
+```python
+from soyokaze import Request, Response, JSONResponse, FileResponse, Headers
+
+Request("POST", "/items", headers={"content-type": "application/json"}, body=b"{}")
+Response(404, headers={"x-reason": "gone"}, body="not here")
+JSONResponse({"ok": True})           # serialized with json.dumps; Rust takes JSON text
+FileResponse("public/index.html")     # path or pathlib.Path; streamed, never held whole
+```
+
+A body is `None`, `bytes`, `str`, a `pathlib.Path` (streamed from disk), a
+`BodyStream`, or a native body handed over by the library. `headers` takes a
+`Headers`, a mapping, or an iterable of pairs; a ready-made response's `headers=`
+**replaces** `Content-Type` (and `Location` on `RedirectResponse`) instead of
+appending a second.
+
+Reading: `await response.text()`, `await response.bytes()`.
+
+### Produced bodies
+
+```python
+import asyncio
+from soyokaze import BodyStream, Response
+
+async def events():
+    for n in range(10):
+        yield f"data: {n}\n\n".encode()
+        await asyncio.sleep(1)
+
+Response(200, headers={"content-type": "text/event-stream"},
+         body=BodyStream(events(), None, BodyStream.CAPACITY))
+```
+
+`BodyStream(source, length, capacity)`: `source` is an async iterable of `bytes`
+(iterated on the event loop), an iterable of `bytes`, or a binary file object
+(both read on a thread of their own). `length` `None` means chunked over HTTP/1.1
+and ended by the stream over HTTP/2 and HTTP/3. A source that raises, or yields
+past `length`, cuts the body off so the peer sees an incomplete message. A stream
+can be sent once.
+
+## Client
+
+```python
+from soyokaze import Client, ClientConfig
+
+client = Client(ClientConfig(max_redirects=5, roots=[open("ca.pem", "rb").read()]))
 response = await client.get("https://example.com/")
-print(response.status_code, await response.text())
-
-response = await client.send(soyokaze.Request("POST", "https://example.com/items", body=b"..."))
+await client.post("https://example.com/items", b"...")
 ```
 
-To hold a connection open, work one level down with `Message`:
+`ClientConfig` has the Rust fields, with the pool as three arguments:
+`pool_idle_per_origin` (8; 0 turns reuse off), `pool_idle_total` (64) and
+`pool_idle_timeout` (30 s). `client.jar` and `client.store` are the cookie jar and
+HSTS store.
+
+## WebSocket
 
 ```python
-async with await client.open(soyokaze.URL("https://example.com/")) as connection:
-    request = soyokaze.Message.request(soyokaze.Method.GET, "/", connection.version)
-    response = await client.request(connection, request)
+from soyokaze import CloseCode, Error, Handler, Request, Response, WebSocketConnection
+
+class Echo(Handler):
+    async def on_request(self, request: Request) -> Response:
+        return Response(404)
+
+    async def accept_websocket(self, request: Request) -> bool:
+        return request.path() == "/echo"
+
+    async def on_websocket(self, websocket: WebSocketConnection, request: Request) -> None:
+        try:
+            while (message := await websocket.read()) is not None:
+                await websocket.write(message)
+        except Error:
+            pass
+        await websocket.close(CloseCode.NORMAL, "")
 ```
 
-### Bodies that are still arriving
+- `read()` returns `str`, `bytes`, or `None` once closed. `write()` takes `str` or
+  `bytes`. `receive_message()` is the same read; `receive()` reads one frame where
+  you want frame-level control.
+- The socket is **already full duplex**: one task can await `read()` while another
+  `write()`s. Calls in the same direction run one after another in the order
+  asked, and frames never interleave. There is no `split()` in Python.
+- It is an async context manager: `async with await client.websocket(url) as ws:`
+  runs the closing handshake on exit.
+- **Origin checking is a single switch in Python and C:** `Handler.websocket_any_origin`
+  is `False` by default, and the library then answers `403` to every handshake
+  whose `Origin` is not the host it was sent to, even one `accept_websocket`
+  accepted. Set it to `True` on a handler reached from other origins, and check the
+  origin in `accept_websocket` with `Handshake.origin_allowed` and
+  `Handshake.same_origin`. (Rust offers an `Origins` list through
+  `websocket_limits`; see [WebSocket](websocket.md).)
 
-A request reaches its handler, and a response its client, as soon as its
-field section has arrived. A body still arriving is a `NativeBody`: read it a
-piece at a time as it arrives, or read it in whole with `await
-request.bytes()`, which keeps what it read and puts any trailer section in
-`request.trailers`.
+## Cancellation
 
-```python
-async def upload(request: soyokaze.Request) -> soyokaze.Response:
-    size = 0
-    if isinstance(request.body, soyokaze.NativeBody):
-        async for piece in request.body:
-            size += len(piece)
-    return soyokaze.PlainTextResponse(f"{size} octets")
-```
+Cancelling the task that awaits a call **on a connection or a WebSocket**
+interrupts the call: it gives up, and the connection is left fit only to be
+closed, since it may have stopped partway through a message. A cancelled
+WebSocket receive leaves sending working and vice versa; the direction given up
+on is fit only for `close()`.
 
-A body that ends short, or whose stream the peer reset, raises when it is
-read rather than looking complete.
+A call that works on no connection (`Client.send`, reading a body) runs on until
+the library returns, and only the waiting stops; the objects it uses are kept
+alive until then.
 
-## Concurrency and cancellation
-
-- Calls on one connection or message run one at a time, in the order they were
-  made. A WebSocket is full duplex: a send runs while a receive waits, and only
-  calls in the same direction wait for each other.
-- Cancelling the task that awaits a call on a connection or WebSocket (for
-  example with `asyncio.wait_for`) interrupts the call. The connection can then
-  only be closed, since it may have stopped part-way through a message. For a
-  WebSocket only the cancelled direction is affected: after a cancelled receive
-  you can still send, including the close.
-- A call that works on no connection, such as `Client.send` or reading a body,
-  runs on until the library returns; only the waiting stops.
-- Native handles are freed only when every call using them has finished, so
-  letting an object be garbage-collected while a call is in flight is safe.
+Cancelling therefore does not abort a request on the wire the way it does in some
+other clients. If you need a hard deadline, set `request_timeout`.
 
 ## Errors
 
-Every failure raises a subclass of `soyokaze.Error`: `ClosedError`,
-`ProtocolError`, `LimitError`, `StreamError`, `TimeoutError`, `TLSError`,
-`VersionError`, `IOError` and `InvalidError` (`TimeoutError` and `IOError`
-shadow the built-in names, and are subclasses of them), plus
-`soyokaze.errors.RuntimeError`, which is not re-exported from `soyokaze`.
-`StreamError` means one stream failed and the connection is still usable; its
-`id` and `code` are the stream and the error code it is reset with, as on the
-crate's `Error::Stream { id, code, reason }`.
+Every failure is an exception under `soyokaze.Error`, with the Rust variants'
+names: `ClosedError`, `ProtocolError`, `LimitError`, `StreamError`, `TimeoutError`,
+`TLSError`, `VersionError`, `IOError`, `InvalidError`, plus `RuntimeError` for the
+statuses only the C boundary raises. `str(error)` reads exactly as the crate's
+`Display` renders the same failure; `error.reason` is the payload, and a
+`StreamError` has `id` and `code`.
 
-An exception reads, through `str()`, exactly as the crate's `Display`
-renders the same failure (`protocol violation: ...`, `stream 3 failed with
-0x8: ...`), and `error.reason` is the variant's payload without that prefix.
-`Error.on_stream(id, code)` narrows a `ProtocolError` or `LimitError` to a
-`StreamError` carrying the same reason, as `Error::on_stream` does.
+Note that `TimeoutError`, `IOError` and `RuntimeError` **have the names of builtin
+exceptions**, so importing them by name shadows the builtins. Import `soyokaze`
+and write `soyokaze.TimeoutError` where both are in play.
 
-`soyokaze.errors.RuntimeError` has no crate variant behind it: it is the C
-ABI's `SOYOKAZE_STATUS_RUNTIME`, which the boundary raises when the runtime a
-call needs is missing or cannot be built. A deadline that passed is
-`soyokaze.helpers.sync.Elapsed`, a `soyokaze.TimeoutError`, as the crate's
-`Elapsed` converts into `Error::Timeout`.
+## Everything else
+
+The package mirrors the crate's modules, so `soyokaze.codecs.hpack`,
+`soyokaze.versions.h2`, `soyokaze.cookies`, `soyokaze.tls`, and so on, hold the
+same standalone pieces as `soyokaze::codecs::hpack` etc. `soyokaze.version` is
+the library's version. Every test in `python/tests/test_rust_parity.py` pins a
+Python name to what the crate's signature or documentation promises, so a
+drifted default is caught.
+
+Examples to run: [`python/examples/loopback.py`](../python/examples/loopback.py),
+[`python/examples/websocket_loopback.py`](../python/examples/websocket_loopback.py).

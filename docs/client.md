@@ -1,273 +1,153 @@
 # Client
 
-A `Client` dials origins and makes requests. It holds the configuration, a
-cookie jar, an HSTS store, and the idle connections it reuses. The names below
-are the same in Rust and Python.
-
-## One-off requests
-
-`get`, `head`, `delete` and `options` take a URL; `post`, `put` and `patch`
-take a URL and a body. Each makes one request — on an idle connection to the
-same origin if the client has one, on a new one otherwise — and returns a
-`Response`:
-
 ```rust
-let client = soyokaze::Client::default();
+let client = Client::default();
 let mut response = client.get("https://example.com/").await?;
 let text = response.text().await?;
-println!("{} {text}", response.status_code);
 ```
 
-```python
-client = soyokaze.Client()
-response = await client.get("https://example.com/")
-print(response.status_code, await response.text())
-```
+`Client::default()` is `Client::new(ClientConfig::default())`. A client is meant
+to be created once and shared: it holds the connection pool, the cookie jar and
+the HSTS store.
 
-For anything more — fields, another method — build a `Request` whose target is
-the absolute URL and pass it to `send`:
+## Sending requests
+
+| Call | Purpose |
+|---|---|
+| `get`, `head`, `delete`, `options` | A request with no body, from a URL string |
+| `post`, `put`, `patch` | A request with a body (`impl Into<Body>`) |
+| `send(Request)` | Any method, headers and body. `request.target` is the absolute URL |
+| `websocket(url)` | Opens a WebSocket (see [WebSocket](websocket.md)) |
+| `open(&URL)` / `connect(host, Port)` | A connection you drive yourself |
+| `request(&mut connection, message)` | One exchange on a connection from `open` |
 
 ```rust
-use soyokaze::{Method, Request};
+use soyokaze::{Client, Method, Request};
 
 let request = Request::new(Method::POST, "https://example.com/items")
     .with_header("content-type", "application/json")
     .with_body(r#"{"name":"soyokaze"}"#);
-let response = client.send(request).await?;
+let mut response = Client::default().send(request).await?;
 ```
 
-```python
-from soyokaze import Method, Request
+The scheme decides the transport: `http` dials plain TCP, `https` dials TLS over
+TCP, or QUIC when the client offers only HTTP/3. The version is negotiated by
+ALPN, so you do not name it.
 
-request = Request(Method.POST, "https://example.com/items", headers={"content-type": "application/json"}, body=b'{"name":"soyokaze"}')
-response = await client.send(request)
-```
+A `Response` body is read a piece at a time. `response.text()` and
+`response.bytes()` collect it, bounded by the limits; for large bodies read the
+`BodyReader`/`BodyStream` instead of collecting (see [Messages](messages.md)).
 
-Before dialling, `send` upgrades the URL to `https`/`wss` if the HSTS store
-says the host requires it, and fills in `Cookie` from the jar unless the
-request carries one. After the response arrives, `Set-Cookie` and
-`Strict-Transport-Security` are taken into the client's state, from every
-response a redirect passes through as well as the last.
+## What `send` does for you
 
-### Redirects
+- **HSTS** is applied to the URL first (`http` becomes `https`, `ws` becomes
+  `wss`, port 80 becomes 443) when the store knows the host.
+- **Cookies**: `Cookie` is filled in from the jar unless the request already has
+  one; `Set-Cookie` on the response is learned.
+- **`Host`/`:authority`** is filled in from the connection.
+- **Connection reuse**: an idle connection to the same origin is taken from the
+  pool and returned after the exchange (for HTTP/1.x, once the response body has
+  been read or dropped). A run of requests to one origin pays for one handshake.
+- **Retry on a stale pooled connection**: if the server closed a pooled
+  connection meanwhile and the failure came before any response, the request is
+  sent again on a fresh connection, but only when that is safe: the method is
+  idempotent (RFC 9110 §9.2.2) and the body can be sent again (not a
+  `Body::Stream`).
+- **Redirects** are followed up to `max_redirects` times (see below).
+- **Compression**: `Accept-Encoding: zstd, br, gzip, deflate` is added unless the
+  request has one (never on `CONNECT`), and a compressed response is handed to
+  you decoded, within `Limits::max_decompressed_body_size`.
 
-Redirects are not followed unless you ask: by default the response is
-returned as it came, and `response.is_redirection()` and
-`response.headers.get("location")` say where it points. Set
-`ClientConfig::max_redirects` (Python: `max_redirects=`) to follow up to that
-many. Following one does what RFC 9110 §15.4 describes:
+## Redirects
 
-- `Location` is resolved against the URL that was requested, and only
-  `http` and `https` targets are followed.
-- A `303` is followed with `GET` (a `HEAD` stays `HEAD`), and so is a `301`
-  or `302` that answered a `POST`; the body goes, with `Content-Type`,
-  `Content-Length` and the other content fields. Every other redirect —
-  `307`, `308`, and a `301`/`302` to any other method — sends the same
-  method and body again. A body that cannot be sent twice (a stream) cannot
-  be, and that redirect is returned instead.
-- To another origin (scheme, host or port), `Authorization`,
-  `Proxy-Authorization`, `Cookie` and `Host` you set are dropped; the cookie
-  jar fills in the cookies that belong there.
-- Past `max_redirects`, the last redirect is returned rather than an error.
+`max_redirects` is **0 by default**: every response, redirects included, comes
+back as it came, with `response.is_redirection()` and
+`response.headers.get("location")` to tell you where it points. Set it to follow.
 
-### Connection reuse
+When following, a 301, 302, 303, 307 or 308 with a `Location` is resolved
+against the current URL and followed only to `http` or `https`. The request is
+rewritten as RFC 9110 §15.4 describes:
 
-A connection `send` used goes back into `Client::pool` when the exchange is
-over, and the next request to the same origin (scheme, host and port) takes
-it instead of dialling. Over HTTP/1.1 a connection goes back only once its
-response body has been read or dropped, and never after `Connection: close`.
-Each connection carries one `send` at a time, so requests made at once to one
-origin each get a connection of their own; share one yourself
-(`AnyConnection::share`) to multiplex them over HTTP/2 or HTTP/3.
+- a 303 becomes `GET` (a `HEAD` stays `HEAD`), and so does a 301 or 302 answering
+  a `POST`; the body and content fields go with it;
+- otherwise the method and body are sent again, which needs a body that can be
+  copied. **A streamed body cannot, so that redirect is not followed;**
+- sent to another origin, `Authorization`, `Proxy-Authorization`, `Cookie` and
+  `Host` are removed. The jar fills in `Cookie` again for wherever the request
+  goes.
 
-| Setting (`ClientConfig::pool`) | Python | Default | Meaning |
-|---|---|---|---|
-| `per_origin` | `pool_idle_per_origin` | 8 | Idle connections kept per origin; 0 turns reuse off, so every request dials and closes its own |
-| `total` | `pool_idle_total` | 64 | Idle connections kept in all; past it the oldest is closed |
-| `idle_timeout` | `pool_idle_timeout` | 30 s | How long a connection may sit idle before it is closed; 0 keeps it until the caps or the server close it |
+Past `max_redirects`, or for a redirect that cannot be followed, the redirect
+response is returned.
 
-A server may close an idle connection at any time. An idle HTTP/1.1
-connection is checked before it is reused, and one the server has closed, or
-written anything to, is not. If the server closes it anyway while the request
-is on its way, the request fails before `send` returns a response; it is then
-sent again on a new connection — but only if its method is idempotent (`GET`,
-`HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) and its body is not a stream,
-the conditions RFC 9112 §9.3.1 sets for retrying on its own. A `POST` that
-fails this way returns the error, since the server may have acted on it.
+## Configuration
 
-The response body is decoded from its `Content-Encoding` (zstd, Brotli, gzip,
-deflate) automatically, up to `Limits::max_decompressed_body_size` (256 MiB by
-default). The response then carries no `Content-Encoding`, and
-`response.compression` names the coding that came off. A body too long to
-arrive with the response head is decoded as you read it, so `Content-Length`
-is taken off too, and a body that will not decode, or that decodes past the
-limit, is an error from the read rather than from `send`.
-
-### Uploading files and streams
-
-A request body that is a file (`Body::file(path)`, a `pathlib.Path`) or a
-stream (`Body::Stream`, `BodyStream`) is read a piece at a time while it is
-sent, never whole, exactly as a response body is on a server (see
-[Server](server.md#files-and-streamed-bodies)). A file goes out with
-`Content-Length`; a stream of unknown length is chunked over HTTP/1.1.
-HTTP/1.0 has no way to end a request body of unknown length, so on an
-HTTP/1.0 connection such a stream is read into memory and measured first.
-
-```rust
-let request = Request::new(Method::PUT, "https://example.com/upload").with_body(Body::file("backup.tar"));
-```
-
-```python
-request = Request(Method.PUT, "https://example.com/upload", body=pathlib.Path("backup.tar"))
-```
-
-A response body is still received whole, up to
-`Limits::max_message_body_size` (64 MiB by default); raise it for large
-downloads.
-
-## Holding a connection open
-
-To send several requests over one connection, open it yourself and use
-`Client::request`, which works one level down, with the `Message` every
-connection carries:
-
-```rust
-use soyokaze::{Message, Method, URL};
-use soyokaze::versions::connection::Connection;
-
-let url = URL::parse("https://example.com/")?;
-let mut connection = client.open(&url).await?;
-
-for target in ["/a", "/b"] {
-    let request = Message::request(Method::GET, target, connection.version());
-    let response = client.request(&mut connection, request).await?;
-}
-
-connection.close().await;
-```
-
-`request` reads past informational (1xx) responses, up to
-`ClientConfig::max_informational_responses` (8), and returns the final one.
-Over HTTP/1.1, after `request` returns an error the exchange is left
-unfinished: close the connection rather than send another request over it.
-
-Over HTTP/2 and HTTP/3 each request goes out on a stream of its own and only
-that stream's response answers it, so several can be in flight at once.
-`connection.share()` hands out another handle on the same connection for
-another task:
-
-```rust
-let other = connection.share().expect("HTTP/2 and HTTP/3 connections can be shared");
-let (first, second) = tokio::join!(
-    async { let mut connection = connection; connection.request(Message::request(Method::GET, "/a", version), 8).await },
-    async { let mut connection = other; connection.request(Message::request(Method::GET, "/b", version), 8).await },
-);
-```
-
-### Response bodies
-
-A response is returned as soon as its field section has arrived. A small body
-that arrived with it is already in memory; a larger one, or one the server is
-still producing, arrives while you read it. `response.bytes().await?` and
-`response.text().await?` read it in and keep it, putting any trailer section
-in `response.trailers`; they take `&mut self`, so bind the response with `let
-mut`. To handle the body as it arrives instead, take the stream apart:
-
-```rust
-use soyokaze::Body;
-
-if let Some(Body::Stream(stream)) = response.body.take()
-    && let Ok(mut body) = stream.into_incoming()
-{
-    while let Some(piece) = body.next().await {
-        let piece = piece?;
-        // ...
-    }
-    let trailers = body.trailers();
-}
-```
-
-A body that ends short of its length, or whose server reset the stream, is an
-error when it is read, never a body that merely looks complete. A response in
-a content coding streams the same way, decoded a piece at a time
-(each piece at most `Limits::stream_chunk_size`); one whose coding is cut off
-before its end is an error at the end of the body.
-
-`Client::connect(host, port)` dials a `Port` directly instead of a URL, and
-`connect_stream` builds a connection over a transport you already have.
-
-## Which version is used
-
-| Dial | Version |
-|---|---|
-| `http://` URL, or a plaintext `connect` | HTTP/1.1, or the one version pinned in `ClientConfig::versions` (for example HTTP/2 alone for h2c) |
-| `https://` URL over TCP | HTTP/2 or HTTP/1.1, negotiated by ALPN |
-| `https://` URL with `versions` set to HTTP/3 only | HTTP/3 over QUIC |
-| `connect` with `Port::QUIC` | HTTP/3 |
-
-The default `versions` list includes HTTP/3, but an `https://` URL is dialled
-over TCP unless HTTP/3 is the only version offered: the client does not
-discover HTTP/3 through `Alt-Svc`. A version the caller pinned is never
-silently exchanged for another; if it cannot be spoken over the chosen
-transport, the dial fails with `Error::Version`.
-
-## Timeouts
-
-| Setting | Default | Bounds |
+| Field | Default | Meaning |
 |---|---|---|
-| `ClientLimits::connection_timeout` | 10 s | Establishing one connection, TLS handshake included |
-| `ClientConfig::request_timeout` | 300 s | One whole `request`, from sending to the final response's head; 0 waits forever. Raise it for uploads or long polls that take longer |
-| `ClientConfig::connection_attempt_delay` | 250 ms | How long one address is tried before the next is also tried |
-| `Limits::read_timeout`, `write_timeout`, `receive_timeout`, `send_timeout` | see [Limits](limits.md) | Each read, write and message |
+| `versions` | HTTP/3, HTTP/2, HTTP/1.1 | Versions offered, in order of preference. Exactly one entry pins the version; `V3_0` alone makes `open` dial QUIC |
+| `limits` | see below | Ceilings for each connection |
+| `secure` | `true` | Whether `connect` wraps a stream transport in TLS (`open` and `send` decide from the URL scheme) |
+| `roots` | platform store | Certificates to trust instead (DER or PEM; a bundle can be one entry) |
+| `tls` | defaults | Cipher suites, groups, minimum version, tickets, early data |
+| `ech` | none | Per-host ECH config lists; the host `*` applies where no exact entry matches |
+| `cookies` | `true` | Keep a `CookieJar` across requests |
+| `hsts` | `true` | Keep an `HSTSStore` across requests |
+| `max_informational_responses` | 8 | 1xx responses read past before giving up on a final one |
+| `request_timeout` | 300 s | Whole time from sending to the final response's head. 0 waits forever. The body is read after that, held to the per-read timeouts |
+| `connection_attempt_delay` | 0.25 s | RFC 8305 Happy Eyeballs delay between attempts on a host's addresses |
+| `pool` | 8 per origin, 64 total, 30 s idle | Idle connections kept for reuse. `per_origin = 0` turns reuse off |
+| `max_redirects` | 0 | Redirects followed |
 
-When a host resolves to several addresses, the client races them as RFC 8305
-("Happy Eyeballs") describes: the addresses are interleaved by family, and each
-further attempt starts once `connection_attempt_delay` passes or the previous
-attempt fails. The first to succeed wins. This matters most over QUIC, where an
-address nobody listens on never refuses the packet. Zero starts every attempt
+`ClientLimits` holds `message` (the [`Limits`](limits.md) each connection holds
+itself to) and `connection_timeout` (10 s: establishing one connection, TLS
+handshake included).
+
+### Uploads that take longer than five minutes
+
+`request_timeout` bounds the sum of the per-step timeouts. `Limits::send_timeout`
+allows 30 minutes, which is more than `request_timeout`, so an upload that takes
+longer than five minutes needs `request_timeout` raised.
+
+### Dialling
+
+A host that resolves to several addresses is dialled the Happy Eyeballs way:
+addresses are interleaved by family, one attempt starts, and each further one
+starts when `connection_attempt_delay` passes or the attempt before it fails.
+The first success wins and the rest are abandoned. This is what keeps an
+unreachable IPv6 address, over QUIC above all (where nothing refuses the packet),
+from holding the dial for the whole handshake timeout. Zero starts every attempt
 at once.
 
-## TLS
+### Trust
 
-By default the client trusts the certificates in BoringSSL's default locations
-(the system CA file and directory, as OpenSSL would find them); on macOS this is
-not the Keychain. Set
-`ClientConfig::roots` to trust specific certificates instead (each entry is DER
-or PEM; one PEM bundle may hold several). `ClientConfig::tls` sets cipher
-suites, groups and the minimum version, and `ClientConfig::ech` gives the ECH
-configuration to use per host. See [TLS](tls.md).
+By default the platform trust store is used. `roots` replaces it: a client with
+`roots` set trusts exactly those certificates. To trust a private CA or a
+self-signed test certificate, give its PEM.
 
 ## Cookies and HSTS
 
-`ClientConfig::cookies` and `ClientConfig::hsts` (both on by default) keep a
-`CookieJar` in `Client::jar` and an `HSTSStore` in `Client::store`. Both live in
-memory only.
+`client.jar` and `client.store` are the live `CookieJar` and `HSTSStore` (both
+`Option<Arc<_>>`; `None` when turned off).
 
-The jar follows RFC 6265 and its current revision: `Secure` cookies are only set
-and overwritten over secure connections, `__Secure-` and `__Host-` prefixes are
-enforced, cookies are capped at 4096 octets and a lifetime of 400 days.
+- A `CookieJar` holds at most `max_cookies` (3000) cookies overall and
+  `max_cookies_per_domain` (50) per domain, evicting beyond that. Which domains a
+  cookie may be scoped to is decided by a `PublicSuffixes`: `SingleLabel` (the
+  default, which only refuses a single-label domain) or a `PublicSuffixList`
+  built from the Public Suffix List you supply. **Soyokaze does not bundle the
+  list**, so to stop cookies being set for `co.uk`-style suffixes, load one with
+  `PublicSuffixList::load(path)` (or `parse`) and hand it to
+  `client.jar`'s `set_suffixes`.
+- An `HSTSStore` remembers at most `max_hsts_entries` (4096) hosts. A policy is
+  learned only from a response received over a secure transport.
 
-### Public suffixes
+On the server side, `Response::set_cookie(&SetCookie)` and `delete_cookie` build
+`Set-Cookie` fields (a `SetCookie` carries `Domain`, `Path`, `Max-Age`, `Secure`,
+`HttpOnly` and `SameSite`), and `request.cookies()` parses the `Cookie` field.
+`ServerConfig::hsts` attaches a `Strict-Transport-Security` policy to every
+secure response.
 
-A cookie whose `Domain` is a public suffix (such as `co.uk` or `github.io`) must
-be refused. The library carries no Public Suffix List and downloads none: a
-bundled list goes stale, and which copy to trust is for you to decide. Without
-one, only a single-label domain (`Domain=com`) counts as a public suffix. Load
-a copy of the list ([public_suffix_list.dat](https://publicsuffix.org/list/public_suffix_list.dat))
-and refresh it as you see fit:
+## Driving a connection yourself
 
-- Rust: `jar.set_suffixes(Arc::new(PublicSuffixList::load(path)?))`, or
-  `CookieJar::with_suffixes`. Implement `PublicSuffixes` to use a source of
-  your own.
-- C: `soyokaze_cookiejar_set_public_suffixes(jar, text, len)`; the client's jar
-  is `soyokaze_client_jar(client)`.
-- Python: `jar.load_public_suffixes(path)` or `jar.set_public_suffixes(text)`.
-
-Cookies stored before the list was set are kept.
-
-## URLs
-
-`URL::parse` refuses anything two URL parsers might read differently; the list
-is in [Security](security.md#urls). A host outside ASCII must be given in its
-`xn--` form. Only `http`, `https`, `ws` and `wss` are accepted. The fragment is
-never sent to the server.
+`open(&url)` returns an `AnyConnection`, and `request(&mut connection, message)`
+runs one exchange on it, bypassing the pool, cookie jar and redirects. Use it
+when you need to hold one connection, send many requests on it, or inspect its
+negotiated version (`connection.version()`).

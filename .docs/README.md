@@ -1,23 +1,69 @@
-# Developer notes
+# Developer documentation
 
-Notes for people working on soyokaze itself: how it is built, and why it is the
-way it is. Documentation for people using the library is in
-[`docs/`](../docs/README.md).
+For people (and tools) who change Soyokaze. If you only want to use it, read
+[docs/](../docs/README.md).
 
-| Page | What it covers |
+These pages record how the code is arranged and *why* it is arranged that way, so a
+change can keep the reasons and not just the shape. Where a decision looked wrong
+at first sight and a rejected alternative is worth knowing, it is written down.
+
+| Page | About |
 |---|---|
-| [Architecture](architecture.md) | Layers, symmetry between versions, the C ABI and Python bindings, where tests live |
-| [Application API](api.md) | `Request`, `Response`, `Handler` and friends: why they are shaped as they are, the same in Rust and Python |
-| [Development](development.md) | Building, testing, benchmarking, fuzzing, releasing, and where documentation goes |
-| [CI](ci.md) | What the GitHub Actions workflows run, and why |
-| [Open issues](open-issues.md) | Known gaps left for later |
-| [Connection reuse and redirects](client.md) | How `Client::send` pools connections, when it retries, and how it follows redirects |
-| [Dates](dates.md) | `Civil`, `HTTPDate`, the cookie-date and `DateCache`: one calendar, and why |
-| [Streamed bodies](streaming.md) | How files and produced bodies are sent a piece at a time, `FileResponse::serve`, and what was rejected |
-| [Security decisions](security/README.md) | Why each hardening measure was made the way it was, and what was rejected |
-| [The QUIC endpoint](quic.md) | How `quiche` is driven — listener, routing, driver, Retry — why `tokio-quiche` was dropped, and what was rejected |
-| [HTTP/3 performance](performance/h3.md) | Where an HTTP/3 request's cost goes, and what was changed or left |
+| [architecture.md](architecture.md) | Layers, modules, how a request travels, concurrency model |
+| [conventions.md](conventions.md) | Rules the code follows: symmetry across versions, naming, configurability, the `ffi` and Python parity |
+| [ffi.md](ffi.md) | The C ABI and the Python binding: how they are built and what they must keep true |
+| [testing.md](testing.md) | How the test suites are organized, what a test must check, fuzzing |
+| [ci.md](ci.md) | Workflows, runner queueing, Dependabot, release process |
+| [security/](security/README.md) | Threats considered and what defends against each |
 
-Notes record decisions: what the problem was, what was done, why, and which
-alternatives were considered and rejected. When a decision changes, update the
-note rather than adding a new one that contradicts it.
+## Getting a working tree
+
+Requirements: Rust 1.88+ (edition 2024), CMake, a C/C++ toolchain, `clang` and
+`libclang` (bindgen), Go and Perl (BoringSSL's build). On macOS, `brew install cmake go`;
+on Debian/Ubuntu, `apt-get install cmake clang libclang-dev golang-go perl`.
+Python work needs [uv](https://docs.astral.sh/uv/).
+
+The first build compiles BoringSSL and takes a while; later builds do not.
+
+```bash
+cargo build                               # library (rlib, cdylib, staticlib)
+cargo test --all-features                 # Rust tests, including FFI and the deterministic fuzz pass
+cargo clippy --all-features               # CI runs this
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features   # CI fails on doc warnings
+
+cargo build --lib --all-features          # the shared library the Python tests load
+(cd python && uv run pytest)
+
+cc -std=c11 -Wall -Wextra -Iinclude tests/ffi.c -Ltarget/debug -lsoyokaze -o ffi-shared
+LD_LIBRARY_PATH=target/debug ./ffi-shared  # DYLD_LIBRARY_PATH on macOS
+```
+
+Everything `.github/workflows/test.yml` runs can be run locally; see [ci.md](ci.md).
+
+## Repository layout
+
+```
+src/            the crate (see architecture.md)
+  ffi/          the C ABI over the crate (see ffi.md)
+include/        soyokaze.h, the C declarations
+python/         the Python package (src/soyokaze), its tests, examples
+tests/          Rust integration tests; ffi.c is the C test
+benches/        the benchmark harness (benches/support) and its benchmarks
+examples/       loopback servers, the conformance/bench server and client
+fuzz/           cargo-fuzz targets and seed corpus (its own workspace)
+.github/        workflows and the scripts they use
+docs/           documentation for users
+.docs/          this directory
+```
+
+## Writing documentation
+
+- User-facing behavior goes in `docs/`, and the reasoning behind it in `.docs/`;
+  a decision that changes what a user experiences is written in both places.
+- Public Rust items carry doc comments that say what the item does, what it
+  returns and which errors it returns, and cite the RFC section where one
+  decides the behavior. Those comments are the API reference
+  (docs.rs); `docs/` links to concepts instead of repeating them.
+- Do not document implementation phases or temporary work states here. Describe the
+  code as it is.
+- A note of the form "X is easy to get wrong" is welcome; it is the most useful kind.

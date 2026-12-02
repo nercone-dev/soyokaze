@@ -1,65 +1,108 @@
-# `unsafe` in the crate
+# `unsafe`
 
-Where the crate still uses `unsafe`, and why each use is there. The crate
-forbids an `unsafe` block without a `// SAFETY:` comment
-(`#![deny(clippy::undocumented_unsafe_blocks)]` in `src/lib.rs`), so every block
-says why it is sound where it stands. This note gives the overview: what is
-left, why it could not go, and what was removed.
+`src/lib.rs` carries `#![deny(clippy::undocumented_unsafe_blocks)]`, and CI runs
+`cargo clippy --all-features`, so **every `unsafe` block must have a `// SAFETY:` comment
+saying why it is sound**. This page says where `unsafe` is allowed to appear, what it must
+look like, and what to do before adding any.
 
-## Policy
+The goal is the least `unsafe` that the job needs: the protocol code (`versions`, `codecs`,
+`websocket`, `types`, `api` apart from socket modes) contains none, and the C ABI
+(`src/ffi`) is where most of what remains lives, because crossing a C boundary cannot be
+done safely by construction.
 
-- No `unsafe` for speed. Every place that used it only to skip a check
-  (`str::from_utf8_unchecked`, `Vec::set_len` on spare capacity, raw writes
-  into a reserved buffer) was rewritten with the safe operation. The checks
-  cost little next to the I/O around them, and an `unsafe` fast path is
-  exactly where a later change turns a logic slip into memory corruption.
-- `unsafe` stays only where the operation has no safe form: a C function that
-  `boring`, `libc` or the standard library does not wrap, or the C ABI itself.
-- No public `unsafe fn` in the core. `Text::from_verified_ascii*` were the
-  last ones; a caller's mistake there was undefined behaviour, and the
-  Python bindings had to re-check every input to stay sound.
+## Before adding `unsafe`
 
-## What remains in the core (outside `src/ffi`)
+1. Is there a safe API? (`boring` has safe wrappers for most of BoringSSL; `socket2`,
+   `libc`'s safe neighbours, `std` for the rest.) Use it.
+2. Can the signature carry the guarantee instead? In `ffi`, `Option<&T>`,
+   `Option<&mut T>` and `Option<&mut MaybeUninit<T>>` make the compiler check what it
+   can; see [ffi.md](../ffi.md).
+3. If `unsafe` remains, keep the block as **small as possible** (one call, not a
+   function), put the reasoning in `SAFETY:`, and say why no safe route exists ("`boring`
+   has no safe way to ask this").
+4. A `SAFETY:` comment names the conditions that make the call sound and where they are
+   established: *which* argument, *who* promised it, *for how long* it holds. "This is
+   safe" is not a justification.
+5. Add a test that exercises the path, including the null/empty/zero case where one
+   exists.
 
-| Where | What | Why it has no safe form |
+## Outside `ffi`
+
+All of these are single calls into BoringSSL or the OS where the Rust wrapper does not
+offer the operation.
+
+| Where | What | Why it is sound |
 |---|---|---|
-| `src/tls.rs` `Security::of` | `SSL_early_data_accepted` | `boring` has no wrapper. |
-| `src/tls.rs` `TLSConfig::install_ciphers` | `SSL_CTX_set1_tls13_ciphers` | `boring` has no wrapper for choosing TLS 1.3 suites. |
-| `src/tls.rs` `TLSConfig::set_early_data` | `SSL_CTX_set_early_data_enabled` | `boring` has no wrapper. |
-| `src/tls.rs` `TicketKeys::install` | `SslContextBuilder::set_ticket_key_callback` | `boring` marks it `unsafe` because the callback must fill in the key name and IV and set up both contexts when it reports success; `TicketKeys::answer` does. The callback itself takes only safe references. |
-| `src/tls.rs` `Secret::cleanse` | `OPENSSL_cleanse` | A zeroing write the compiler may not remove has no safe form in `std`. |
-| `src/versions/quic.rs` `QUICClientTLS::context` | `SSL_CTX_get0_param` | `boring` reaches a connection's or a store's verify parameters safely, not a context's; the store's are shared with other contexts, which would all inherit the expected address. |
-| `src/versions/quic/udp.rs` (Linux only) | `setsockopt`, `getsockopt`, `sendmsg` with `UDP_SEGMENT`, `recvmsg` with `UDP_GRO` | GSO and GRO need control messages, which neither `std` nor `socket2` builds. Kept by decision: dropping GSO/GRO would cost Linux throughput. |
-| `src/api/server.rs` `PrivateDirectory` | `geteuid`, `fchmodat`, `linkat`, `unlinkat` | `std` has no calls relative to a directory descriptor, and those are what keep the socket path from being redirected through a swapped name. `geteuid` has no `std` form. |
+| `tls.rs` | `SSL_early_data_accepted` | Reads a live connection for the call; `boring` has no safe way to ask |
+| `tls.rs` | `SSL_CTX_set1_tls13_ciphers` | The two buffers are the same length and outlive the call, which copies them; the builder is a live context |
+| `tls.rs` | `SSL_CTX_set_early_data_enabled` | Sets a flag on a live context; `boring` has no safe call |
+| `tls.rs` | `SslContextBuilder::set_ticket_key_callback` | `unsafe` in `boring` because the callback must fill in the key name and IV and set up both cipher contexts whenever it reports success, which `TicketKeys::answer` does |
+| `tls.rs` | `OPENSSL_cleanse` | Writable for its whole length, which is what is passed; used so secrets are wiped in a way the compiler may not optimize out |
+| `versions/quic.rs` | `X509VerifyParamRef::from_ptr_mut(SSL_CTX_get0_param(...))` | `SSL_CTX_get0_param` returns the context's own parameters, never null, owned by the builder and borrowed only while it is. Used to set the expected IP on the *context* (every connection made from it inherits the verify parameters); setting it on the certificate store would affect every other context sharing it |
+| `versions/quic/udp.rs` | `setsockopt`, `getsockopt`, `sendmsg`, `recvmsg` with control messages | Values live for the call and their size is what is passed; zeroed `msghdr` is a valid empty one; control buffers are aligned for `cmsghdr`; address storage is handed over zeroed and its length checked. This is UDP segmentation offload and ancillary data, which `std`/`socket2` do not offer |
+| `api/server.rs` | `geteuid`, `fchmodat`, `linkat`, `unlinkat` | `geteuid` takes nothing. The rest take NUL-terminated strings that outlive the call and a descriptor held by `PrivateDirectory`. They exist so a Unix socket's mode can be set and the socket linked into place **through a descriptor, not a path**, which a swapped symlink cannot redirect |
 
-## What remains in the C ABI (`src/ffi`)
+There is no `unsafe` in `h1`, `h2`, `h3`, the codecs, the WebSocket code or the client.
 
-What crosses the C ABI is raw by nature: octets as a pointer and a length,
-arrays as a pointer and a count, handles freed or consumed (`Box::from_raw`),
-and a few handles kept as raw pointers on purpose. The rules, and why each
-exception exists, are in [`ffi.md`](ffi.md). In short:
+## `src/ffi`
 
-- Handle and out parameters are `Option<&T>`, `Option<&mut T>` and
-  `Option<&mut MaybeUninit<T>>`, which carry the same ABI as a nullable
-  pointer, so most functions are safe `extern "C" fn`s.
-- `ConnectionHandle` and `WebSocket` stay raw, because an `_interrupt` call
-  runs alongside another call on the same handle.
-- Functions with several out parameters of one type stay raw, because C may
-  pass the same pointer twice, and two `&mut` to one place are undefined
-  behaviour.
+Hundreds of blocks, in three kinds. Each has a fixed shape so a reviewer can check by
+pattern.
 
-## Removed
+### 1. Borrowing C memory
 
-- `Text`: `from_verified_ascii`, `from_verified_ascii_lowercase` and the
-  unchecked reads behind `as_str`. Every constructor now checks UTF-8, and
-  `as_str` checks inline octets (which are always valid).
-- Huffman decoding: raw writes into reserved capacity and `set_len`. The
-  decoder now pushes into the `Vec`, one code word at a time, through
-  `Codebook`.
-- base64 encoding: `String::from_utf8_unchecked`.
-- `BodyReader`: `set_len` after a `ReadBuf` over spare capacity.
-- `tls.rs`: the raw ticket key callback, `PKCS12_parse`, `X25519_keypair`,
-  `RAND_bytes`, `SSL_version` and `SSL_get_curve_id`, all replaced with the
-  `boring` wrappers that exist for them.
-- `PrivateDirectory::open`: `open` and `fstat` through `libc`, replaced with
-  `std::fs::OpenOptions` and `metadata`.
+`Slice::borrow(data, len)` and `Slice::array(data, count)` turn a pointer and a length into
+a Rust slice. `SAFETY:` is "the caller promises `data` is null or points to `len` readable
+octets that outlive this call". The *function* is `unsafe` and documents `# Safety`;
+call sites cite the contract of the `extern "C"` function they are in. `array::<T>` is for
+types every bit pattern is valid for (numbers, pointers, `#[repr(C)]` structs of them),
+**never a Rust `enum`**, which arrives as its number and is converted with `from_code`
+(an out-of-range value is then refused).
+
+### 2. Handle ownership
+
+Every handle is a `Box` turned into a raw pointer with `Owned::new`/`Box::into_raw`, and
+every `_free` turns it back with `Owned::free`. `SAFETY:` is "the caller promises the
+pointer is null or a live handle from `Box::into_raw` that nobody else owns". A call that
+is documented as *consuming* a handle frees it itself and the caller must not. `Owned<T>`
+(`unsafe impl Send for Owned<T> where T: Send`) carries a handle across a point where it
+may be dropped instead of delivered (a closure on a runtime that is shutting down), so that
+dropping it frees the handle instead of leaking it. `Buffer` is a `Vec<u8>` taken apart with
+`ManuallyDrop` and reassembled with `Vec::from_raw_parts` from the same pointer, length and
+capacity, which is why `capacity` must be returned untouched.
+
+### 3. Shared context pointers
+
+`SendPtr<T>` and `unsafe impl Send/Sync for CallbackHandler`: the only non-`Send` field is
+the C callback's `context`, which the C caller handed to a server **knowing** it is
+reached from many threads, and which the library never dereferences, only passes back.
+The header documents this obligation on `soyokaze_handler_t`.
+
+### Everything else in `ffi`
+
+- A function whose arguments are all `Option<&T>`, `Option<&mut T>`,
+  `Option<&mut MaybeUninit<T>>` or plain values is a **safe** `extern "C" fn`. The `unsafe`
+  that remains in such a function is internal and cites why.
+- Two out parameters of one C type stay raw pointers (the C caller may legitimately pass the
+  same address), and the function is `unsafe`.
+- A call that would panic across the boundary is refused instead (for example
+  `soyokaze_body_sender_send` returns `_RUNTIME` when called on a runtime thread, where
+  `blocking_send` would panic). **Never let a panic cross an `extern "C"` boundary.**
+
+## Auditing
+
+- `cargo clippy --all-features` is the gate: it fails on an undocumented block.
+- `grep -rn "unsafe" src | grep -v "^src/ffi"` is the list in the table above. It should
+  not grow without a reason written here.
+- `tests/ffi.rs` and `tests/ffi.c` drive the ABI the way C does. Run the FFI tests under a
+  sanitizer or `valgrind` when you touch ownership: a double free or a use after free in a
+  `_free` path is silent otherwise.
+- Fuzzing (`fuzz/`) runs the codecs and frame parsers, which are entirely safe Rust, so a
+  finding there is a logic bug or a panic, never memory corruption.
+
+## History
+
+An earlier revision had much more `unsafe` in the protocol and FFI layers. It was reduced
+by making signatures carry the guarantee (`Option<&T>` and friends), by taking inputs in
+before changing a handle, and by using the safe wrapper wherever one exists. Keep going in
+that direction: a new `unsafe` needs a stronger reason than a convenient one.

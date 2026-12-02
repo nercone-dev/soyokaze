@@ -1,139 +1,149 @@
 # Getting started
 
-## Requirements
+Each program below starts a server and fetches from it over loopback TCP. They
+need no network access and no certificate. The same programs are in
+[`examples/`](../examples/) and [`python/examples/`](../python/examples/), and
+each can be run as is.
 
-| | Platform | Toolchain |
-|---|---|---|
-| Rust crate | Linux, macOS (x86_64, AArch64) | Rust 1.88 or later, CMake and a C/C++ toolchain to build BoringSSL |
-| C library | Linux, macOS (x86_64, AArch64) | As for the crate, plus a C11 compiler |
-| Python package | Linux, macOS (x86_64, AArch64) | Python 3.10 or later |
-
-BoringSSL is built from source by the [`boring`](https://github.com/cloudflare/boring)
-crate. The CI installs `cmake`, `clang`, `libclang-dev`, `golang-go` and `perl`
-on Linux, and `cmake` and `go` through Homebrew on macOS; that set is known to
-work.
-
-## Installing
-
-Rust:
+## Rust
 
 ```bash
-cargo add soyokaze
+cargo add soyokaze tokio --features tokio/macros,tokio/rt-multi-thread
 ```
-
-```bash
-cargo add tokio --features macros,rt-multi-thread
-```
-
-Python:
-
-```bash
-uv add soyokaze
-```
-
-C: build the library from a checkout and link against it. `cargo build --lib`
-produces `libsoyokaze.so` (`.dylib` on macOS) and `libsoyokaze.a` under
-`target/debug` (or `target/release` with `--release`); the declarations are in
-`include/soyokaze.h`.
-
-```bash
-cargo build --release --lib
-```
-
-## A first request
-
-Rust:
 
 ```rust
+use soyokaze::{Client, PlainTextResponse, Port, Request, Response, Server};
+
+// A handler is an async function from a request to a response. The server
+// frames the response in whichever version the connection negotiated.
+async fn greet(request: Request) -> Response {
+    let name = request.path().trim_start_matches('/');
+    let name = if name.is_empty() { "World" } else { name };
+
+    PlainTextResponse::new(format!("Hello, {name}!"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), soyokaze::Error> {
-    let client = soyokaze::Client::default();
-    let mut response = client.get("https://example.com/").await?;
+    // A port of zero lets the kernel choose one.
+    let handle = Server::default().serve(greet, &[Port::TCP(0)]).await?;
+    let address = handle.address().expect("the server bound no address");
 
+    let client = Client::default();
+    let mut response = client.get(&format!("http://{address}/soyokaze")).await?;
     let text = response.text().await?;
     println!("{} {text}", response.status_code);
-    Ok(())
-}
-```
 
-Python:
-
-```python
-import asyncio
-import soyokaze
-
-async def main():
-    client = soyokaze.Client()
-    response = await client.get("https://example.com/")
-    print(response.status_code, await response.text())
-
-asyncio.run(main())
-```
-
-## A first server
-
-A handler takes a `Request` and returns a `Response`. The names are the same
-in both languages:
-
-```rust
-use soyokaze::{PlainTextResponse, Port, Request, Response, Server};
-
-async fn hello(request: Request) -> Response {
-    PlainTextResponse::new(format!("Hello from {}!", request.path()))
-}
-
-#[tokio::main]
-async fn main() -> Result<(), soyokaze::Error> {
-    let handle = Server::default().serve(hello, &[Port::TCP(8080)]).await?;
-
-    tokio::signal::ctrl_c().await.ok();
+    // Waits up to five seconds for open connections to finish.
     handle.close(Some(5.0)).await;
     Ok(())
 }
 ```
 
-(`tokio::signal` needs tokio's `signal` feature.)
+```bash
+cargo run --example loopback
+```
+
+Things to notice:
+
+- `serve` returns once the ports are bound. The server keeps running in the
+  background, and **dropping the handle does not stop it**; call
+  `ServerHandle::close`.
+- Timeouts and durations are `f64` seconds throughout. `None` (Rust) or `None`
+  (Python) means "as long as it takes" where a timeout is optional, and `0.0`
+  means "wait forever" in a `Limits` field.
+- Errors are one type, `soyokaze::Error`, graded by how much they cost; see
+  [Errors](#errors).
+
+## Python
+
+```bash
+uv add soyokaze
+```
 
 ```python
 import asyncio
-from soyokaze import PlainTextResponse, Port, Request, Response, Server
+from soyokaze import Client, PlainTextResponse, Port, Request, Response, Server
 
-async def hello(request: Request) -> Response:
-    return PlainTextResponse(f"Hello from {request.path()}!")
+async def greet(request: Request) -> Response:
+    name = request.path().lstrip("/") or "World"
+    return PlainTextResponse(f"Hello, {name}!")
 
-async def main():
-    async with await Server().serve(hello, [Port.TCP(8080)]):
-        await asyncio.Event().wait()
+async def main() -> None:
+    handle = await Server().serve(greet, [Port.TCP(0)])
+
+    response = await Client().get(f"http://127.0.0.1:{handle.port}/soyokaze")
+    print(response.status_code, await response.text())
+
+    await handle.close(5)
 
 asyncio.run(main())
 ```
 
-A handler that keeps state or speaks WebSocket implements `Handler`; see
-[Server](server.md#handlers).
+```bash
+uv run python/examples/loopback.py
+```
 
-## Examples
+Everything that waits on a peer is a coroutine; everything that only reads or
+builds what is already in hand is an ordinary call. See [Python](python.md).
 
-The examples run a server and a client in one process over loopback TCP, so
-they need no network access and no certificate.
+## C
 
-| Example | Run with |
-|---|---|
-| HTTP, Rust | `cargo run --example loopback` |
-| WebSocket, Rust | `cargo run --example websocket_loopback` |
-| HTTP, C | see the comment at the top of `examples/loopback.c` |
-| WebSocket, C | see the comment at the top of `examples/websocket_loopback.c` |
-| HTTP, Python | `uv run examples/loopback.py` in `python/` |
-| WebSocket, Python | `uv run examples/websocket_loopback.py` in `python/` |
+```bash
+cargo build --lib
+cc -std=c11 -Iinclude examples/loopback.c -Ltarget/debug -lsoyokaze -o loopback
+LD_LIBRARY_PATH=target/debug ./loopback   # DYLD_LIBRARY_PATH on macOS
+```
 
-`examples/bench_server.rs`, `examples/bench_client.rs` and
-`examples/ws_echo_server.rs` are the programs used for
-[performance and conformance runs](performance.md).
+[`examples/loopback.c`](../examples/loopback.c) is the complete program. Its
+shape: create a runtime, a server and a client; serve a handler (a struct of
+callbacks, only `on_request` required); parse a URL, open a connection, send a
+request and read the response; free every handle with the `_free` call that
+matches the call that made it. See [C](c.md).
 
-## Where to go next
+## Serving a type instead of a function
 
-- [Server](server.md) to write a real handler, serve TLS and HTTP/3, and run
-  on several cores.
-- [Client](client.md) to hold a connection open, pick versions and set
-  timeouts.
-- [Security](security.md) for what the library already refuses, and what your
-  handler still has to decide.
+A function is a handler when all it does is answer requests. To also accept
+WebSockets or hold state, implement `Handler`:
+
+```rust
+use soyokaze::{Handler, PlainTextResponse, Request, Response};
+
+struct Counter {
+    served: std::sync::atomic::AtomicU64,
+}
+
+impl Handler for Counter {
+    async fn on_request(&self, _request: Request) -> Response {
+        let n = self.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        PlainTextResponse::new(format!("request {n}"))
+    }
+}
+```
+
+A handler is used from many tasks at once, so it takes `&self` and must be
+`Send + Sync`. See [Server](server.md).
+
+## Errors
+
+`soyokaze::Error` has these variants, from cheapest to most expensive:
+
+| Variant | Meaning | Cost |
+|---|---|---|
+| `Stream` | One stream failed (for example the peer reset it) | That stream only |
+| `Closed` | The peer closed, or the connection was closed under you | The connection |
+| `Protocol` | The peer broke the protocol | The connection |
+| `Limit` | The peer went past a ceiling in [`Limits`](limits.md) | The connection |
+| `Timeout` | An operation ran past its deadline | The connection |
+| `TLS` | The handshake failed, or a TLS object could not be built | The connection |
+| `Version` | No usable HTTP version could be agreed | The connection |
+| `IO` | The transport failed | The connection |
+| `Invalid` | The caller asked for something that cannot be done | Nothing; it is a bug in the caller |
+
+`Invalid` is kept apart from `Protocol` so a mistake in your own code is never
+reported as the peer's fault. In Python each variant is an exception class under
+`soyokaze.Error`.
+
+## Next
+
+[Server](server.md), [Client](client.md), [Messages](messages.md).

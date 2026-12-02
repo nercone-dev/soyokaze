@@ -1,231 +1,132 @@
-# CI: conformance and benchmarks
+# CI and releases
 
-What the workflows under `.github/workflows/` run beyond `cargo test`, and why
-they are built the way they are.
+Everything lives in `.github/workflows/`; the helper scripts are in
+`.github/scripts/`.
 
-## Workflows
-
-| Workflow | When | What |
+| Workflow | Runs on | Purpose |
 |---|---|---|
-| `test.yml` | push to `main`, pull requests, by hand; called by `release.yml` | tests, FFI, Python, docs, `conformance.yml` and OSV-Scanner |
-| `release.yml` | a published release | `test.yml` and `bench.yml`, before anything is built or published |
-| `conformance.yml` | called by `test.yml`; by hand | h2spec, Autobahn, interoperability |
-| `bench.yml` | by hand; called by `release.yml` | `cargo bench` and load runs on six platforms |
+| `test.yml` | push to `main`, pull requests, manual, and called from `release.yml` | Tests, FFI, Python, docs build, conformance, OSV-Scanner |
+| `conformance.yml` | called from `test.yml`; manual | h2spec, Autobahn, curl and nginx interoperability |
+| `bench.yml` | manual; called from `release.yml` | Benchmarks and load comparison against nginx |
+| `release.yml` | a published GitHub release | Gate, version bump, build, package, publish |
 
-## Reusable workflows
+`test.yml` takes a `profile` input (`dev` or `release`). `release.yml` calls it with
+`release`, so **the release gate runs exactly the same checks, in the profile that is
+shipped**. `PROFILE_DIR` maps `dev` to `debug` (Cargo writes the dev profile to
+`target/debug` and others to their own name).
 
-`test.yml`, `conformance.yml` and `bench.yml` are reusable (`workflow_call`),
-and `release.yml` calls `test.yml` and `bench.yml` rather than carrying its
-own copies of their jobs. Until 2026-12 `release.yml` repeated every job of
-`test.yml`, which let the two drift apart.
+## `test.yml` jobs
 
-- `test.yml` takes a `profile` input (`dev` by default). `release.yml` passes
-  `release`, so the release gate tests the optimised build that is shipped,
-  as it did before. Steps use `--profile "$PROFILE"` and read build output
-  from `target/$PROFILE_DIR` (Cargo writes the `dev` profile to
-  `target/debug` and any other profile to its own name).
-- `cargo doc` runs with `RUSTDOCFLAGS=-D warnings` on every run, not only on
-  releases as before: a warning that would block a release is better found on
-  the pull request that adds it.
-- In a called workflow `github.workflow` is the *caller's* name, so
-  `test.yml` and `bench.yml` called from the same release run would have
-  shared their workflow-level concurrency group and cancelled each other.
-  Their groups carry `-test-` and `-bench-` to keep them apart.
-- `release.yml`'s `update` job needs both `test` and `bench`. Benchmarks have
-  no threshold, but one that panics is a regression and blocks the release;
-  the Windows jobs keep `continue-on-error` and do not.
+| Job | Matrix | What it does |
+|---|---|---|
+| `test` | linux x86_64/aarch64, macOS x86_64/aarch64 | `cargo check`, `cargo test`, `cargo clippy` (all with `--all-features`) |
+| `test-ffi` | same | Builds the library, compiles `tests/ffi.c` with `-std=c11 -Wall -Wextra` and runs it against the **shared** library, then against the **static** library (native libs found with `cargo rustc --crate-type staticlib -- --print native-static-libs`; the job fails if rustc reports none, since the link would fail obscurely) |
+| `test-python` | same | Builds the library, then `uv run pytest` in `python/` |
+| `test-doc` | Linux | `cargo doc --no-deps --all-features` with `RUSTDOCFLAGS=-D warnings` |
+| `conformance` | | Calls `conformance.yml` |
+| `osv-scanner` / `osv-scanner-pr` | | Google's OSV-Scanner (reusable workflows); the PR flavor on pull requests |
 
-## Conformance (`conformance.yml`)
-
-A reusable workflow (`workflow_call`), so the pull request checks and the
-release gate run exactly the same thing.
-
-- **h2spec** (HTTP/2, HPACK) against `examples/bench_server.rs`, over TLS and
-  over h2c. Results are read from h2spec's JUnit report by
-  `.github/scripts/ci.py h2spec`, which fails on any failure *or error* (h2spec
-  records a connection that ends early as `<error>`, not `<failure>`) not
-  allowed by name. One case is allowed, and only on h2c: the plaintext port
-  also serves HTTP/1.1, so h2spec's invalid preface, which does not begin like
-  HTTP/2's, is a malformed HTTP/1.1 request there (nginx answers the same way).
-  `bench_server`'s handler reads the whole request before it answers. Without
-  that, a stream the library hands over at HEADERS is answered at once, and
-  any h2spec case that sends a bad frame behind an unfinished request (a
-  second HEADERS, DATA after RST_STREAM, bad trailers, a wrong
-  `content-length`, a WINDOW_UPDATE overflow) races its own response: the
-  server is right to answer, but h2spec reads the response as the missing
-  error. Which cases lost the race changed from run to run (up to five a
-  run), and a loaded runner made it worse. Waiting for the request removes the
-  race instead of allowing the cases by name, which would also hide a server
-  that really stopped rejecting them.
-- **Autobahn testsuite** (WebSocket, `fuzzingclient`) against
-  `examples/ws_echo_server.rs`, in Docker with host networking, every case but
-  12.* and 13.* (permessage-deflate, which the crate does not implement).
-  `ci.py autobahn` fails unless every case ends OK or INFORMATIONAL, in
-  behaviour and in how it closed — NON-STRICT included, since the crate passes
-  strictly today and a regression to non-strict is worth knowing about.
-- **Interoperability**, on Linux x86_64 and macOS AArch64: curl against
-  soyokaze over HTTP/1.1, h2c, HTTP/2 and, where curl has it (Homebrew's on
-  macOS), HTTP/3, each checked against the certificate rather than with `-k`;
-  and soyokaze's client (`examples/bench_client.rs`) against nginx over
-  HTTP/1.1, HTTP/2 and HTTP/3. The second direction is the one that found the
-  QUIC dial stalling on an unanswered address (fixed with Happy Eyeballs), so
-  it stays.
-
-## Benchmarks (`bench.yml`)
-
-Six jobs: Linux, macOS and Windows, each on x86_64 and AArch64 (GitHub's
-`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15-intel`, `macos-latest`,
-`windows-latest`, `windows-11-arm`). Each runs:
-
-1. `cargo bench` with `SOYOKAZE_BENCH_FORMAT=json`, written to the job
-   summary (`ci.py bench`) and kept as an artifact.
-2. `examples/bench_server.rs` under load from `.github/scripts/load.sh`:
-   h2load and oha where installed (Linux, macOS), and this crate's own client
-   everywhere, including HTTP/3.
-3. On Linux and macOS, the same load against nginx on the same runner
-   (`.github/scripts/nginx.conf`), for a comparison measured the same way.
-
-Linux and macOS are the supported platforms. Windows is supported only in
-part, so its two jobs run with `continue-on-error` (the matrix's
-`experimental` flag) and are labelled "[partial support]": a Windows failure
-is reported on its job but does not fail the workflow, and the summary and
-artifact steps still run (`if: always()`) so whatever it measured is kept.
-
-Nothing here gates a merge. Shared runners vary run to run by more than the
-differences worth catching, so a fixed threshold would either never fire or
-fire at random; the numbers are for reading and for comparing over time. What
-does fail the job is a benchmark that panics: benchmarks exercise real code
-paths, and one breaking is a regression (it is how the QPACK benchmarks that
-still assumed a 4096-octet starting table were found).
-
-Measurement times are short by default (`SOYOKAZE_BENCH_TIME=0.2`,
-`LOAD_TIME=5`) to keep six jobs affordable; `workflow_dispatch` and
-`workflow_call` take longer ones (`bench_time`, `load_time`).
-
-`bench.yml` runs only by hand and from `release.yml`. Until 2026-12 it also
-ran on every push to `main` and weekly; that spent six runners (and the one
-`macos-latest`) per push on numbers that gate nothing, so it was cut back to
-the points where the numbers are read: before a release and on request.
-
-## Platform notes
-
-- **Windows** is a partial port, not a supported platform: it is built and
-  benchmarked so that it does not rot, but nothing guarantees it works, and a
-  failure there does not fail CI. It has no Unix domain sockets and no
-  `SO_REUSEPORT`. The crate builds there with `Port::UDS` refusing to open (`ErrorKind::Unsupported`),
-  `libc` only a Unix dependency, and every worker of `Server::run` sharing one
-  TCP socket. A QUIC port runs on one worker there, since QUIC connection
-  state lives on the worker that owns the socket.
-  `soyokaze_raw_socket_descriptor` returns -1, a Windows socket being a 64-bit
-  handle rather than a descriptor. BoringSSL needs CMake, Perl, LLVM (for
-  bindgen) and, on x86_64, NASM; the job installs whichever the image lacks.
-- **nginx with HTTP/3** comes from the `nginx:mainline` Docker image on Linux
-  (Ubuntu's package predates QUIC support) and from Homebrew on macOS.
-- **Tools are built from source where practical**: h2spec through
-  `go install` at a pinned tag, oha through `cargo install --locked` on Linux
-  and Homebrew on macOS, rather than downloading release binaries.
+System dependencies on Linux: `cmake clang libclang-dev golang-go perl`. On macOS:
+`cmake go` (Homebrew). BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
 
 ## macOS runner queue
 
-GitHub runs at most one `macos-latest` job at a time for this account, and a
-job that waits for that runner for more than about 30 minutes is canceled. Up
-to ten jobs asked for `macos-latest` after a release: three in `test.yml`,
-one in `conformance.yml` and one in `bench.yml` from the push of the
-`Release X.Y.Z` commit, plus five in `release.yml`. (Since 2026-12 `bench.yml`
-no longer runs on pushes, and `release.yml`'s test jobs are `test.yml`'s, but
-a release still asks for the runner from two runs at once.) So whenever the job that got the runner
-took longer than 30 minutes, the ones behind it were canceled and the run
-failed. Re-running the failed jobs by hand after the others had finished got
-it through.
+Every job that runs on the `macos-latest` runner shares one `concurrency` group,
+`runner-macos-latest`, with `queue: max`. Jobs in that group therefore **run one at a
+time and none is cancelled for a newer one**: later jobs wait in the queue (up to the
+platform's maximum) instead of replacing each other. Other runners get a group
+unique to the run and the job (`<run_id>-<job>-<index>`), so they run in parallel as
+normal.
 
-Every job that may run on `macos-latest` therefore carries a job-level
-`concurrency` block:
+Keep this pattern in any new job that can land on `macos-latest`; a job that omits it
+competes with the queued ones. The `macos-15-intel` runner is not in the group.
 
-```yaml
-concurrency:
-  group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-<job>-{1}', github.run_id, strategy.job-index) }}
-  queue: max
-```
+Workflow-level concurrency is separate: `test.yml` cancels an older run for the same
+pull request/ref (`cancel-in-progress: true`), and the group names are suffixed
+(`-test-`, `-bench-`) so that workflows called from `release.yml` do not share a group
+with their caller (`github.workflow` is the caller's name under `workflow_call`).
 
-- On `macos-latest`, every such job in the repository shares the group
-  `runner-macos-latest`. With `queue: max`, up to 100 jobs wait there in
-  order (FIFO) instead of only one, the default `queue: single`. A job waiting
-  on a concurrency group has not asked for a runner yet, so it cannot hit the
-  runner queue's time limit. Only one asks at a time, and it gets the runner
-  once the previous job is done.
-- Other matrix entries get a group of their own (run ID, job ID and matrix
-  index), which never waits. The job ID is written out because
-  `conformance.yml` runs inside the same run as its caller.
-- `queue: max` cannot be combined with `cancel-in-progress: true`, and is not
-  meant to be. The workflow-level groups in `test.yml` and `bench.yml` still
-  cancel a superseded run, and that cancels its waiting jobs along with it.
-- `matrix` is available in `jobs.<job_id>.concurrency` but not in
-  `jobs.<job_id>.if` or in workflow-level `concurrency`. That is why the
-  condition lives in the group name.
+## `conformance.yml`
 
-When adding a job that runs on `macos-latest`, give it the same block, or its
-wait for the runner can time out again.
+- **h2spec** (pinned to the commit tagged v2.6.0, installed with `go install` because its
+  `go.mod` declares no `/v2` suffix) against `examples/bench_server` over TLS (port
+  18081) and plaintext h2c (port 18080). A JUnit report is checked by
+  `ci.py h2spec`: any failure or error fails the job unless allowed by name
+  (`--allow PACKAGE::CASE`). One exception exists, `http2/3.5::Sends invalid connection
+  preface`, over h2c only; the reason is in [docs/performance.md](../docs/performance.md#accepted-exceptions).
+- **Autobahn** (the `crossbario/autobahn-testsuite` image) against
+  `examples/ws_echo_server`, with `.github/scripts/autobahn.json`. Every case except
+  `12.*` and `13.*` (permessage-deflate, not implemented). `ci.py autobahn` fails unless
+  every case for the agent ended `OK` or `INFORMATIONAL`, both in behavior and in how it
+  closed.
+- **Interop** on Linux x86_64 and macOS aarch64: curl against Soyokaze (HTTP/1.1, h2c,
+  HTTP/2, and HTTP/3 where curl supports it; Homebrew's curl does, the system one does
+  not), then Soyokaze's own client (`examples/bench_client`) against nginx over
+  HTTP/1.1, HTTP/2 and HTTP/3. nginx is `nginx:mainline` in Docker on Linux and Homebrew's
+  on macOS, configured by `.github/scripts/nginx.conf` with the same certificate the
+  example server generated.
 
-Limits:
+`ci.py` is standard-library only and Python 3.8 compatible, since it runs on whatever
+interpreter a runner has. Subcommands: `wait URL`, `h2spec REPORT [--allow ...]`,
+`autobahn INDEX AGENT`, `bench JSONL TITLE`, `load JSONL TITLE`. Run python with `-I`
+(isolated), as the workflows do.
 
-- Concurrency groups belong to one repository. Another repository of the
-  same account using `macos-latest` can still hold the runner for more than
-  30 minutes and cancel a job here.
-- `macos-15-intel` is not grouped, since its limit has not been a problem.
-  If it becomes one, add `matrix.runner == 'macos-15-intel'` the same way.
+## `bench.yml`
 
-Considered and not used:
+Linux and macOS (the supported platforms) plus Windows (x86_64 and ARM64), which is
+supported only in part: its jobs have `continue-on-error`, so a Windows failure does
+not fail the workflow, and results are still collected when it gets that far. Each job:
 
-- **Re-running failed jobs automatically** (a `workflow_run` workflow calling
-  `gh run rerun --failed`). It treats the symptom, needs `actions: write`,
-  and has to tell a queue timeout apart from a real failure.
-- **Moving all macOS work into one job.** The workflows start independently
-  (push, pull request, release, by hand), so they would still compete for the runner, and
-  the jobs would lose their separate results.
+1. installs build and load tools (`nghttp2`/`h2load`, `oha`; on Windows, whatever BoringSSL's
+   build needs: CMake, Perl, LLVM, and NASM on x86_64);
+2. `cargo bench --all-features` with `SOYOKAZE_BENCH_FORMAT=json`;
+3. builds `bench_server` and `bench_client`, starts Soyokaze and drives it with
+   `.github/scripts/load.sh`;
+4. on Linux and macOS, starts nginx and drives it the same way on the same runner;
+5. summarizes with `ci.py bench`/`ci.py load` into the job summary and uploads the JSONL.
 
-## Dependabot (`dependabot.yml`)
+Nothing gates a merge: shared runners are too noisy for a fixed threshold. A benchmark
+that **panics** (a regression in what it exercises) does fail the job. It takes six
+runners, so it is not run on every push.
 
-Version updates cover every manifest: the crate (`/`), the fuzz crate
-(`/fuzz`), the Python package (`/python`, uv) and the workflows
-(`github-actions`). Before 2026-12 only `/` was listed, so the Python lock and
-the actions went without notices.
+## Dependabot
 
-Minor and patch updates are grouped into one pull request per ecosystem, and
-major updates come one per dependency, since those are the ones that need a
-look. The reason is Dependabot's open pull request limit (5 by default): once
-five of its pull requests are open, every later job fails with "Dependabot
-cannot open any more pull requests". That error shows only under Insights →
-Dependency graph → Dependabot → Recent update jobs, not as an Actions run. It
-also means that pull requests already superseded on `main` are neither closed
-nor rebased. From 2026-10 to 2026-12 five stale pull requests (#8–#12) blocked
-every update this way.
+`.github/dependabot.yml` lists every manifest so none is left without update notices:
+the root Cargo workspace, `fuzz/`, `python/` (uv), and GitHub Actions, daily.
+`boring`, `boring-sys` and `tokio-boring` are grouped in one pull request because they
+are pinned to one exact version and only build together; other updates group by minor
+and patch.
 
-`boring`, `boring-sys` and `tokio-boring` have their own group. They are pinned
-to one exact version (`=x.y.z`) and only build together, so a pull request for
-one alone cannot resolve ("Requirements to unlock update_not_possible" in the
-job log). Do not answer their pull requests with `@dependabot ignore this major
-version`: on an `=` requirement it was recorded as ignoring the *current*
-major version (`< 5, > 4.22.0`), not the proposed one. To skip a version, add
-an `ignore` entry to `dependabot.yml` instead, where it can be read and
-reviewed.
+## Release
 
-Advisories in transitive dependencies are reported by OSV-Scanner (`test.yml`,
-and so `release.yml`) to Code Scanning, not by Dependabot alerts.
+A release is created by publishing a GitHub release with a tag `vX.Y.Z`. `release.yml`:
 
-## Considered and not done
+1. **test**: the full `test.yml` in the `release` profile (a failure stops everything);
+   **bench** runs in parallel for the record.
+2. **update** (after test): sets the version from the tag in `Cargo.toml`
+   and `python/pyproject.toml`, refreshes `Cargo.lock` and `uv.lock`, and commits
+   "Release X.Y.Z" to `main` when anything changed. The version in the repository is
+   therefore *whatever the last release said*, not a number maintained by hand.
+3. **build**: `cargo build --release --lib --all-features` per platform; verifies that the
+   shared (`.so`/`.dylib`), static (`.a`) and `rlib` libraries and the header exist.
+4. **build-python**: builds the shared library into the package and a wheel per
+   platform. Linux builds run in `manylinux_2_28` containers; macOS targets
+   deployment 10.12 (x86_64) and 11.0 (arm64). The wheel is retagged with
+   `wheel tags --platform-tag` for the platform.
+5. **package**: assembles `soyokaze-<version>-<arch>-<os>/` with `lib/`, `include/`,
+   `wheel/`, the README and the licence, and attaches `.tar.gz`, `.tar.xz`, `.zip`
+   and `.7z` to the release.
+6. **publish**: `cargo publish` to crates.io, and the wheels to PyPI through trusted
+   publishing (`environment: pypi`, `id-token: write`; no stored PyPI token).
 
-- **One workflow for conformance and benchmarks.** Conformance has a pass or
-  fail answer and belongs in every pull request; benchmarks are expensive and
-  have none. Kept apart.
-- **Benchmarks on pushes and pull requests.** Six runners per push, and
-  numbers that do not gate anything; the release run and a manual trigger
-  cover it.
-- **Autobahn on macOS.** GitHub's macOS runners have no Docker.
-- **Windows as a supported platform.** The crate's own Unix-only parts
-  (Unix sockets, the race-free socket placement in `PrivateDirectory`) have no
-  Windows counterpart yet, the FFI's descriptor accessor cannot carry a
-  Windows socket, and neither the tests nor the FFI and Python suites run
-  there. Until they do, Windows stays partial.
-- **nginx on Windows.** Its Windows build has no QUIC, and the Windows port is
-  documented by nginx as not performance-tuned, so the comparison would not
-  mean the same thing; Windows runs soyokaze's own load only.
+Secrets: `CARGO_REGISTRY_TOKEN` for crates.io. Nothing else is stored.
+
+## Things that bite
+
+- The first build compiles BoringSSL; CI uses `Swatinem/rust-cache` keyed per job.
+- `cargo doc` runs with warnings denied, so a broken intra-doc link fails CI.
+- Adding a workflow job that touches macOS: add the shared concurrency group.
+- Adding an accepted h2spec exception requires writing its reason in
+  `docs/performance.md`.
+- The release workflow pushes a commit to `main`; do not merge to `main` while a
+  release is being cut.

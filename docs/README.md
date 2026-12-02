@@ -1,31 +1,60 @@
-# soyokaze documentation
+# Soyokaze documentation
 
-soyokaze is an HTTP/1.1, HTTP/2 and HTTP/3 library written in Rust, usable from
-Rust, from C through `include/soyokaze.h`, and from Python through the
-`soyokaze` package. These pages are for people using the library. Notes for
-people working on the library itself are in [`.docs/`](../.docs/README.md).
+For people who use Soyokaze: from Rust, from C, or from Python. If you want to
+change Soyokaze itself, read [.docs/](../.docs/README.md) instead.
 
-The API reference for the Rust crate is on [docs.rs](https://docs.rs/soyokaze/);
-these pages explain how the pieces fit together and what the library does on
-its own, and leave the full list of fields and methods to the reference.
+Soyokaze is an HTTP/1.1, HTTP/2 and HTTP/3 implementation. One set of types
+(`Request`, `Response`, `Headers`, `Handler`, `Client`, `Server`) is used for
+every version, so code written once runs over all three, and the Rust crate,
+the C library and the Python package expose the same names and shape.
 
-## Pages
+## Where to start
 
-| Page | What it covers |
+| I want to... | Read |
 |---|---|
-| [Getting started](getting-started.md) | Installing, and a first server and client in Rust, C and Python |
-| [Server](server.md) | Handlers, ports, workers, admission limits, Unix sockets, shutting down |
-| [Client](client.md) | One-off requests, holding a connection, version selection, timeouts, cookies and HSTS |
-| [WebSocket](websocket.md) | Accepting and opening WebSockets, full duplex, limits, the `Origin` check |
-| [TLS](tls.md) | Certificates, TLS settings, ECH, session tickets, early data |
-| [Limits](limits.md) | The per-connection ceilings and timeouts, and their defaults |
-| [C](c.md) | Conventions of the C ABI: ownership, threads, interrupting a call |
-| [Python](python.md) | The async bindings: finding the library, handlers, cancellation |
-| [Security](security.md) | What the library refuses on its own, and what is left to your code |
-| [Performance](performance.md) | Measurements against nginx, and conformance results |
-| [Upgrading](upgrading.md) | What changed incompatibly between releases, and what to do about it |
+| Run a first server and client | [Getting started](getting-started.md) |
+| Serve requests: handlers, ports, shutdown, workers | [Server](server.md) |
+| Send requests: redirects, cookies, HSTS, connection reuse | [Client](client.md) |
+| Build requests and responses, send files and streams | [Messages](messages.md) |
+| Use WebSockets | [WebSocket](websocket.md) |
+| Serve or dial over TLS, use ECH or QUIC | [TLS and QUIC](tls.md) |
+| Tune ceilings and timeouts | [Limits](limits.md) |
+| Use the Python package | [Python](python.md) |
+| Use the C library | [C](c.md) |
+| Know what has been verified and how fast it is | [Conformance and performance](performance.md) |
+
+## What Soyokaze does
+
+- **One API for every version.** The version a connection negotiated never has
+  to be named by the code using it. A handler is called with a `Request` and
+  returns a `Response`; the connection frames it as HTTP/1.1, HTTP/2 or HTTP/3.
+- **Client and server**, WebSocket over all three versions, cookies, HSTS, and
+  zstd, Brotli, gzip and deflate content codings.
+- **Bodies are not held whole.** Files and produced bodies are sent a piece at a
+  time. `FileResponse::serve` answers `Range` and conditional requests like a
+  static file server.
+- **TLS** through BoringSSL (the `boring` crate), including Encrypted Client
+  Hello, and **QUIC** through `quiche`.
+- **Safe defaults.** Every ceiling has a default meant to be usable on a public
+  server (see [Limits](limits.md)), and the parsers are strict about what
+  request smuggling and flood attacks rely on.
 
 ## Supported platforms
 
-Linux and macOS, on x86_64 and AArch64. Windows builds are exercised in the
-benchmark workflow only and are not supported.
+Linux and macOS, on x86_64 and AArch64. Building the Rust crate or the C library
+needs Rust 1.88 or newer, CMake and a C/C++ toolchain (BoringSSL is built from
+source). The Python package needs Python 3.10 or newer and ships the compiled
+library inside its wheel.
+
+Windows is not supported; the benchmark workflow runs there on a best-effort
+basis only.
+
+## Other references
+
+- [docs.rs/soyokaze](https://docs.rs/soyokaze/) is the API reference for the
+  Rust crate. Every public item is documented there, and these pages link to
+  concepts rather than repeating it.
+- [`include/soyokaze.h`](../include/soyokaze.h) is the C header, with the calling
+  conventions at the top.
+- [`examples/`](../examples/) and [`python/examples/`](../python/examples/) hold
+  complete programs that need no network or certificate.

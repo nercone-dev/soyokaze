@@ -1,149 +1,208 @@
 # Architecture
 
-How the crate is laid out, and the rules that keep it that way. The crate-level
-documentation in `src/lib.rs` gives the same picture with links into the API.
+The crate is arranged in layers. Each layer is usable on its own, and a higher layer
+drives a lower one exactly the way an outside caller would: there is no private
+back door between layers. If a higher layer needs something the lower one does not
+offer, the lower one is extended publicly.
 
-## Layers
+```
+          api            Client, Server, Gate, Cluster, Pool
+           │
+        versions         H1Connection, H2Connection, H3Connection, negotiation, QUIC seam
+           │
+ types ─ responses ─ cookies ─ hsts ─ finalizer ─ websocket ─ tls ─ body
+           │
+   codecs / helpers      huffman, hpack, qpack, fields, compression, base64, date, ...
+```
 
-Each layer uses only the ones below it, and drives them exactly the way an
-outside caller would. Each module is a library for its own concern and nothing
-else.
+`src/ffi/` wraps all of the above as a C ABI and is described in [ffi.md](ffi.md).
 
-| Layer | Modules | Holds |
-|---|---|---|
-| Entry points | `api::client`, `api::server`, `api::gate`, `api::cluster`, `api::common` | `Client`, `Server`, `Handler`, admission control, multi-worker servers |
-| Application vocabulary | `types` (`Request`, `Response`), `responses` | What a handler and a client work with, converted to and from `Message` at the boundary; see [api.md](api.md) |
-| Connections | `versions::h1`, `versions::h2`, `versions::h3`, `versions::connection`, `versions::common`, `versions::quic`, `versions::negotiation` | One connection type per version, the traits they implement, QUIC, and turning an accepted transport into a connection |
-| Wire formats | `versions::h2::frames`, `versions::h3::frames` | Encoding and decoding frames, knowing nothing of connections |
-| Vocabulary | `types`, `body`, `tls`, `cookies`, `hsts`, `responses`, `finalizer`, `websocket`, `errors` | `Message`, `Headers`, `Version`, `Port`, `Limits`; bodies arriving from a peer; TLS contexts; one message-level concern each |
-| Codecs | `codecs::*` | Huffman, HPACK, QPACK, content codings, Base64, percent-encoding, Punycode, HTTP dates |
-| Helpers | `helpers::*` | Text, scanning, synchronisation utilities, SHA-1 |
+## `helpers` and `codecs`: nothing knows about connections
 
-`codecs` and `helpers` know nothing about connections or transports. `versions::*::frames`
-knows nothing about connections, the same way `codecs::hpack` and
-`codecs::qpack` know nothing about the frames that carry them.
-
-The module names say what each layer holds: `types` is the vocabulary every
-other layer is written in (it was `models`, a name that said nothing about
-what it held), `versions` holds one module per HTTP version (it was
-`protocol`, which collided with the WebSocket and `:protocol` senses of the
-word everywhere), and the old `helpers` was split into `codecs` — formats with
-an encoder and a decoder — and `helpers`, the small pieces that are not.
-
-## Connections and their tasks
-
-A multiplexed connection is driven by a task of its own, and what the rest of
-the crate holds is a cheap `Clone` handle (see [streaming.md](streaming.md)):
-
-- `H2Session` is the HTTP/2 protocol with no transport and nothing that
-  waits; `H2Driver` owns the transport and runs it; `H2Connection` is the
-  handle.
-- `H3Session` and `H3Worker` run inside the callbacks of the connection's
-  `QUICDriver` (see [quic.md](quic.md)); `H3Connection` is the handle.
-- `H1Connection` is driven by its caller, since HTTP/1.1 carries one exchange
-  at a time; only a body still arriving gets a task, which holds the read
-  half (`H1Input`) until the body ends.
-
-`AnyConnection::share` hands out another handle on HTTP/2 and HTTP/3, which is
-how the server answers a connection's streams concurrently and how a client
-sends several requests at once (`AnyConnection::request`).
-
-## Symmetry
-
-Pieces that come in pairs share one shape, so either can stand in for the
-other wherever the protocol allows:
-
-- **Versions.** `H1Connection`, `H2Connection` and `H3Connection` all implement
-  `versions::connection::Connection`; code written against the trait, or against
-  `AnyConnection`, works over every version. A handler receives an
-  `AnyConnection`.
-- **Transports.** `versions::quic` is QUIC's counterpart of
-  `versions::connection::Transport`, and `versions::negotiation` bridges each transport
-  into a connection the same way.
-- **Client and server, request and response, encoder and decoder** mirror each
-  other in naming and structure.
-
-Nothing keys on a version where the transport is the real question: a `Port`
-carries whichever versions run over its transport (`Port::carries`), so a new
-version that runs over QUIC or over a stream slots in without touching
-routing. Where a version must be named, it is checked explicitly and anything
-else is refused: QUIC is never assumed to mean HTTP/3.
-
-## Adding a version
-
-A version that runs over QUIC is added in `Negotiation::assemble_quic` (server)
-and `Client::dial_quic` (client), the only two places a version becomes a
-QUIC worker. One over a stream transport is added in `Client::assemble` and
-its server counterparts `Negotiation::assemble` and
-`Negotiation::assemble_plain`. The connection type implements
-`versions::connection::Connection`, and its limits type converts from `Limits`.
-
-### Why each version has its own limits type
-
-`Limits` is the one struct a caller configures; `H1Limits`, `H2Limits`,
-`H3Limits` and `WebSocketLimits` are each module's share of it, taken in one
-place, the module's `From<Limits>`. A new limit is added to `Limits` and to
-the `From` of each module that uses it, and no other. A limit every module
-uses (`read_timeout`, say) is copied into each, and that is deliberate: each
-module decides for itself which ceilings apply to it, and a module read on its
-own (`h1` as an HTTP/1.1 library) shows only the numbers it acts on.
-
-Considered and not adopted:
-
-- **Nesting the version limits inside `Limits`** (`limits.h2.max_idle_frames`).
-  The shares overlap — `max_message_size` is in four of them — so either the
-  shared ceilings move to a common sub-struct and every version takes two
-  structs, or a caller sets the same ceiling four times. Both are more to get
-  wrong than one `From` per module, and both change the Python `Limits`,
-  which mirrors the flat C `soyokaze_limits_t`.
-- **Connections taking `Limits` itself.** No mapping at all, but each
-  connection would hold the whole crate's ceilings (about twice the size of
-  the largest share), the modules would stop reading as libraries of their
-  own, and `soyokaze_h1_limits_t` and its siblings would still be needed for
-  the C ABI. `WebSocketLimits` also carries what `Limits` does not
-  (`origins`, `subprotocols`).
-- **Generating the `From` impls with a macro.** Each mapping is a list of
-  field names; a macro would save little and hide which ceilings a version
-  takes (`H2Limits::linger_timeout` comes from `Limits::h2_linger_timeout`).
-
-## The C ABI and the Python bindings
-
-`src/ffi/` wraps the crate in `extern "C"` functions prefixed `soyokaze_`,
-declared in `include/soyokaze.h`. Its modules mirror the crate's
-(`ffi::types`, `ffi::api::server`, `ffi::codecs::hpack`, ...). An
-`ffi::Runtime` turns the async surface into blocking calls.
-
-`python/src/soyokaze/` calls that ABI through `ctypes`, exactly as a C caller
-would, and mirrors the crate's modules again. `soyokaze.ffi` declares every
-symbol; `soyokaze.runtime` runs blocking calls on worker threads so the
-bindings can be async.
-
-The application types — `Headers`, `Request`, `Response` and the
-ready-made responses — are plain Python objects with the crate's names,
-fields and methods, not handles: a handler builds and reads them without a
-call into the library, and they become a native `Message` (or field section)
-only where they cross the ABI (`Message.from_request`, `Message.from_response`,
-`Headers.build`) and come back the same way (`Request.from_message`,
-`Response.from_message`, `Headers.read`). The protocol-level `Message` stays a
-handle. AI agents in particular tend to add a method to one language only:
-any change to these types is made in both, with the same name.
-
-So one feature usually touches three places: the crate, `src/ffi/` together
-with `include/soyokaze.h`, and `python/src/soyokaze/`. Keep them in step.
-
-The memory-safety rules of the ABI, and why they are what they are, are in
-`security/ffi.md`.
-
-## Tests, benchmarks and fuzzing
-
-| Directory | Contents |
+| Module | What it is |
 |---|---|
-| `tests/` | Integration tests, one file per module (`h1.rs`, `hpack.rs`, `cookies.rs`, ...); `tests/harness/` holds shared generators and the input model used by `tests/fuzz.rs` |
-| `tests/ffi.c`, `tests/ffi.rs` | The C ABI, exercised from C and from Rust |
-| `python/tests/` | The Python bindings, with pytest |
-| `benches/` | Benchmarks, with `harness = false`; `benches/support/` holds the measuring, allocation-counting and reporting code |
-| `fuzz/` | cargo-fuzz targets (`everything`, `frames`, `hpack`, `huffman`, `qpack`) and their corpora |
-| `examples/` | Loopback examples in Rust, C and Python, and the programs used for benchmark and conformance runs |
+| `helpers::text` | `Text`, the string field names and values are held in. Short strings (up to an inline limit) are held in the value and only longer ones reach the heap: a field section is mostly short strings, and allocating each costs more than the message |
+| `helpers::scan` | Word-at-a-time (SWAR, eight octets) searching and class checking over raw octets; byte loop for the tail. Assumes no encoding |
+| `helpers::sync` | `Lock` (a poisoned mutex is treated as an ordinary one), `Timeout`/`Elapsed`, drop guards |
+| `helpers::sha1` | The digest the WebSocket handshake needs |
+| `codecs::huffman` | HPACK/QPACK Huffman coding, as a general-purpose Huffman codec (not specific to either) |
+| `codecs::fields` | The shared field vocabulary (`HeaderField`, validity rules, prefixed `Integer`s, `StringLiteral`s) used by both compression formats |
+| `codecs::table` | Shared table machinery |
+| `codecs::hpack`, `codecs::qpack` | Field compression for HTTP/2 and HTTP/3. Standalone libraries; they know nothing of frames or connections |
+| `codecs::compression` | `zstd`, `br`, `gzip`, `deflate` as both token vocabulary and codec |
+| `codecs::base64`, `percent`, `punycode`, `date` | Text encodings and the HTTP date |
 
-Tests check the RFC text, not the current behaviour: a test is derived from
-the specification even when the implementation is believed to follow it.
+The reason these are standalone is the design rule in [conventions.md](conventions.md):
+no piece exists "only for internal use". HPACK and QPACK share a Huffman coder that
+is a complete Huffman library, not a private helper, so it stays usable and testable
+without either.
+
+## `types` and the message-level modules
+
+`types` is the vocabulary:
+
+- `Message` is the one type every connection sends and receives. `Request` and
+  `Response` are the application's views of it; `TryFrom<Message>` turns a
+  message into either (it fails with `Error::Invalid` when it is not one).
+- `Headers` keeps lowercase names, original order, a presence bitmask for
+  well-known names (so a lookup of an absent name skips the walk), and never folds
+  repeated fields.
+- `Body` is `Data | Text | File | Stream`; only the first two are held in memory.
+- `Limits` is the one list of ceilings; see [limits.md](../docs/limits.md).
+- `Port`, `TransportKind` and `Version` are how transports and versions relate:
+  **a port carries a version iff the transports agree** (`Port::carries`), and nothing
+  keys on a version number (see [conventions.md](conventions.md#do-not-guess-the-version)).
+
+Around it, one concern per module: `cookies`, `hsts`, `responses` (ready-made
+responses, `FileResponse::serve`, status reasons), `finalizer` (the fields an
+endpoint fills in for itself just before a message goes out: `Date`, `Server`, HSTS,
+`Host`, `Accept-Encoding`), `body` (`IncomingBody`: bodies that arrive a piece at a
+time with credit returned as they are read), `websocket`, `tls`, `errors`.
+
+## `versions`
+
+`versions::connection` defines what a connection is before any version makes it
+concrete:
+
+- `trait Connection`: send a `Message`, receive one, close; `version`, `role`, `id`,
+  `reusable`, `security`, `client`.
+- `trait Stream`: one stream within a multiplexed connection.
+- `trait Transport`: `AsyncRead + AsyncWrite + Unpin + Send`, anything a connection can
+  run over (TCP, Unix, TLS-wrapped, in-memory for tests).
+- `enum AnyConnection { H1, H2, H3 }`: the one that was actually negotiated.
+
+`H1Connection`, `H2Connection` and `H3Connection` implement it; **code is written
+against `Connection`/`AnyConnection`**, so the three are drop-in replacements for each
+other wherever the protocol does not force a difference.
+
+`versions::common` holds what every version shares: `Buffer`, `Fields` (the
+conversion between a `Message` and its fields in the version's framing, content
+length handling), `Authority` and `StreamHasher`.
+
+### HTTP/1 (`versions::h1`)
+
+One message at a time per direction: start line, field section, body framed by
+`Content-Length`, `Transfer-Encoding` or close (`BodyLength::of`). `H1Connection`
+tracks pipelined requests so a response is matched to the request's method (a
+response to `HEAD` has no body however it is labelled). Parsing is strict about what
+request smuggling is built from (see [security/http1.md](security/http1.md)).
+
+### HTTP/2 (`versions::h2`, `h2/frames.rs`)
+
+Three parts:
+
+- **`H2Session`** is the protocol and nothing else: it takes in the octets the peer
+  sent, queues the octets owed back, and holds every stream's state and every flood
+  counter. It **never waits on anything**, so nothing it does can be cut off half
+  way. This is what makes it directly testable with scripted frames.
+- **`H2Driver`** owns the transport and runs the session on a task of its own:
+  reading, writing and taking commands as each becomes possible. PING and SETTINGS
+  are answered as they arrive, whatever any stream is doing.
+- **`H2Connection`** is the cheap-to-clone handle the rest of the crate holds; every
+  clone sends and receives on the one connection, so the streams of one connection can
+  be answered at once from as many tasks.
+
+`h2/frames.rs` encodes and decodes frames and knows nothing of connections, exactly
+as `codecs::hpack` does for field compression. Flow-control windows are `i64` rather
+than `u32` because a `SETTINGS_INITIAL_WINDOW_SIZE` that shrinks mid-connection can
+leave a window legitimately negative.
+
+A message is handed over as soon as its field section has arrived; its body follows
+through an `IncomingBody`, and a stream's credit is returned only as the body is
+read, so a reader that stops reading stops the peer.
+
+### HTTP/3 and QUIC (`versions::h3`, `versions::quic`)
+
+QUIC supplies streams and flow control, so HTTP/3 keeps only frames inside a stream,
+a control stream, and QPACK on its own pair of unidirectional streams. QUIC may
+deliver streams out of order, so a field block can arrive before the QPACK insertions
+it depends on, and a stream can sit *blocked* (bounded by `qpack_block_timeout`).
+
+This is the one place the design differs from H1 and H2: the QUIC connection belongs
+to its `QUICDriver`, which owns the read loop and calls into HTTP/3 through
+`QUICApplication` callbacks, rather than HTTP/3 reading a transport of its own. The
+work is therefore split: `H3Worker` runs inside those callbacks, `H3Connection` is the
+handle callers hold (talking to the worker over channels), and `H3Session` holds the
+protocol itself, shared by both.
+
+`versions::quic` is the seam QUIC is consumed through: `QUICTransport` is the stream
+surface an established connection offers, `QUICListener`/`QUICDialer` stand up an
+endpoint, and `QUICApplication` is what an application written over QUIC implements.
+It is the transport counterpart of `Transport`, and nothing in it knows which
+application protocol runs on top. `quiche` is a state machine over buffers; everything
+around it (UDP sockets, routing each datagram to its connection by destination CID,
+timers, handshake deadline, address validation, Version Negotiation, Retry, Stateless
+Reset) is this crate's, in `quic/endpoint.rs`, `token.rs`, `reset.rs`, `initial.rs`
+and `udp.rs` (Linux UDP segmentation offload). Each connection runs in a task of its
+own, so connections spread over the runtime's threads, and the listener does nothing
+per datagram but parse a header and look up a table.
+
+### Negotiation (`versions::negotiation`)
+
+An `Incoming` is what a listener's socket hands over: a stream transport (TCP or
+Unix) or a QUIC connection. `Negotiation` settles the version and builds the
+`AnyConnection`:
+
+- by ALPN over TLS;
+- by sniffing the HTTP/2 preface on a plaintext port;
+- by ALPN again for QUIC, **verified** in `QUICApplication` once the handshake
+  completes.
+
+Every transport is bridged the same way, so the server above never cares which
+one a connection arrived over.
+
+## `api`
+
+| Module | Role |
+|---|---|
+| `api::common` | `VERSIONS`, the default offered list (`[V3_0, V2_0, V1_1]`; HTTP/1.0 is a known `Version` but is not offered by default) |
+| `api::client` | `Client`, `ClientConfig`, `ClientLimits`: dialling (Happy Eyeballs, QUIC, TLS), `send`, redirects, cookies, HSTS |
+| `api::pool` | `Pool`: idle connection reuse per origin |
+| `api::server` | `Server`, `ServerConfig`, `ServerLimits`, `Handler`, `ServerHandle`, listeners, sockets, `Shutdown` |
+| `api::gate` | `Gate`, `Permit`: admission control |
+| `api::cluster` | `Cluster`: `Server::run`'s worker threads |
+
+### Request flow on the server
+
+```
+accept (Listener) → Gate::admit (Permit held for the connection's life)
+  → Negotiation → AnyConnection → Handler::on_connection
+      → receive Message → (H2/H3: spawn a task per stream) → Exchange::answer
+          → Handler::on_request / accept_websocket + on_websocket
+          → ResponseFinalizer → AnyConnection::send
+```
+
+The `Permit` is held from the accept right through the handshake so the count stays
+honest: a connection that never finishes negotiating is exactly what a ceiling is for.
+
+### Shutdown
+
+`ServerHandle::close` flips a `watch` channel. `Shutdown::current()` is a task-local
+the default connection loop reads, so a connection waiting for its next request stops
+waiting, and one mid-exchange answers it with `Connection: close` (H1) or sends
+`GOAWAY` (H2/H3). Overriding `on_connection` must observe `Shutdown::current()` or
+shutdown will hang until the timeout aborts the task.
+
+### Workers (`Server::run`)
+
+Each worker is a thread with its own runtime and (by `SO_REUSEPORT`) its own socket.
+The `Gate` and the ticket keys are shared across workers. Where one socket must be
+shared, `RawSocket::share` duplicates the descriptor. On macOS the kernel does not
+balance reuseport sockets, which is why `reuseport = false` exists (see
+[docs/server.md](../docs/server.md#several-worker-threads)).
+
+## Cross-cutting decisions
+
+- **`Error` is graded.** `Stream` costs one stream; every other variant costs the
+  connection; `Invalid` is the caller's fault and never reported as the peer's. A
+  flood counter's failure is `Limit` and tears the connection down.
+- **Timeouts are `f64` seconds with 0 = forever.** The same representation crosses the
+  C ABI and Python unchanged.
+- **Bodies stream.** `Body::File` and `Body::Stream` are read in `stream_chunk_size`
+  pieces while sending, and a `Body` is not `Clone`.
+- **`Message` is stamped by the connection**: `security`, `client`, `connection_id`,
+  `stream_id` are set by the receiving connection, so handlers never need to ask the
+  transport.
+- **The response's version is replaced by the request's** at send time.
+- **Panics in handlers are contained to their stream** (an armed guard ends the stream
+  if the task ends without answering).

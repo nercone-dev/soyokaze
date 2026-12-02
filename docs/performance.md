@@ -1,105 +1,145 @@
-# Performance and conformance
+# Conformance and performance
 
-How soyokaze compares with nginx, and how it does on the conformance suites,
-measured on one machine. Numbers vary between machines and runs; what is worth
-keeping is the comparison, and the method, so it can be repeated.
-
-## Method
-
-- Machine: Apple M5 (10 cores), macOS, everything over loopback.
-- Servers: `examples/bench_server.rs` with 4 workers, and nginx 1.31.10 with
-  `worker_processes 4`, `reuseport`, `access_log off`, both answering every
-  request with the same 13-octet body, over the same self-signed certificate.
-- Load: h2load 1.71 (`-t 4`, 8 s) and oha 1.17 for new-connection-per-request
-  runs. Neither can drive HTTP/3 as installed, so HTTP/3, and the
-  "client" rows, use `examples/bench_client.rs` — this crate's own client,
-  the same against both servers.
-- Conformance: h2spec 2.6.0 (HTTP/2, HPACK), the Autobahn testsuite
-  `fuzzingclient` (WebSocket, all cases but 12.* and 13.*, which test
-  permessage-deflate, an extension this crate does not implement), and curl
-  8.23 for HTTP/1.1, h2c, HTTP/2 and HTTP/3 interoperability.
-
-```bash
-cargo run --release --example bench_server -- 18080 4 13 /tmp/bench
-h2load --h1 -t 4 -c 100 -D 8 http://127.0.0.1:18080/
-cargo run --release --example bench_client -- https://localhost:18081/ 3 16 8 /tmp/bench/cert.pem
-```
-
-macOS hands every connection to one of several `SO_REUSEPORT` sockets, so
-both servers ran each transport on one busy worker in these runs. On Linux the
-kernel spreads them. To spread connections over the workers on macOS, set
-`ServerConfig::reuseport` to `false` so they share one socket; in these runs
-that used every worker but cost more CPU per request, so it is not the default.
-
-## Results (requests per second)
-
-| Case | soyokaze | nginx |
-|---|---:|---:|
-| HTTP/1.1, 100 connections, keep-alive | 192k | 179k |
-| HTTP/1.1, new connection per request (50) | 36.7k | 26.9k (3% errors) |
-| h2c, 100 connections, 1 stream each | 221k | 199k |
-| h2c, 16 connections × 100 streams | 1.48M | 200k (errors) |
-| TLS HTTP/1.1, 100 connections | 162k | 163k |
-| TLS HTTP/2, 50 connections × 10 streams | 819k | 317k |
-| TLS, new connection per request (50) | 7.6k | 7.2k |
-| HTTP/3, 16 connections (this crate's client) | 72k | 105k |
-
-The HTTP/3 row was taken before the change below; on another machine, after
-it, soyokaze served 83k requests per second to nginx's 74k.
-| HTTP/2 client, 16 connections | 139k | 136k |
-| HTTP/1.1 client, 16 connections | 214k | 216k |
-
-Latency follows throughput: at 100 HTTP/1.1 connections the median was 486 µs
-against nginx's 528 µs, with the same p99 (about 1.0 ms). On h2c the median is
-lower than nginx's and the spread wider (p99 about 0.7 ms against 0.53 ms).
-
-Memory: about 33 MiB resident at idle for both; with 1000 open connections
-soyokaze grew by about 8 KiB per connection, nginx by less.
-
-### HTTP/3
-
-Both servers run QUIC on one worker at full CPU, so HTTP/3 is CPU per
-request, and most of it goes to sending and receiving datagrams. QUIC
-(quiche) acknowledges every packet at once, so each request used to cost
-two datagrams out — an acknowledgement, then the response — where nginx
-sends one. A server now holds the acknowledgement of a request for up to
-`Limits::quic_ack_hold` (1 ms) so it leaves with the response, which took
-one-worker throughput from 63k to 83k requests per second on the machine it
-was measured on, ahead of nginx's 74k there. Batching QPACK decoder feedback
-had taken it from 63k to 72k on the machine above. The details are in
-[`.docs/performance/h3.md`](../.docs/performance/h3.md).
-
-An HTTP/3 connection is wound down with GOAWAY after
-`Limits::max_requests_per_connection` (10 000) requests, since QUIC keeps a
-trace of every stream it has closed; a client then reconnects. The few failed
-requests in an HTTP/3 run are requests sent across that GOAWAY, which were
-never processed and are safe to retry.
+This page says what Soyokaze is checked against, how its speed is measured, and
+what the numbers do and do not mean. No figures are quoted here: shared CI
+runners are too noisy for a fixed threshold, so results are produced per run (see
+[Where the results are](#where-the-results-are)) rather than promised.
 
 ## Conformance
 
-| Suite | soyokaze | nginx |
+The `Conformance` workflow runs on every push to `main` and every pull request
+(through `Test`), and gates releases.
+
+| Suite | What it checks | How |
 |---|---|---|
-| h2spec, HTTP/2 over TLS | 146 / 146 | 116 / 146 |
-| h2spec, h2c on a port that also serves HTTP/1.1 | 145 / 146 | 115 / 146 |
-| Autobahn WebSocket (fuzzingclient, 301 cases) | 298 OK, 3 informational | — |
+| **h2spec** | HTTP/2 and HPACK, over TLS (ALPN `h2`) and over plaintext h2c | `examples/bench_server` against h2spec, any failure or error fails the job |
+| **Autobahn testsuite** | WebSocket (RFC 6455) | `examples/ws_echo_server` against Autobahn's fuzzing client; every case must end `OK` or `INFORMATIONAL`, in behaviour and in how it closed |
+| **curl** | HTTP/1.1, h2c, HTTP/2 and HTTP/3 against a Soyokaze server | Checks the status and the negotiated version for each; HTTP/3 only where curl was built with it |
+| **nginx** | Soyokaze's client against nginx over HTTP/1.1, HTTP/2 and HTTP/3 | Every request must succeed |
 
-The one h2c case is an invalid preface that does not start like HTTP/2, which
-a port also serving HTTP/1.1 reads, correctly, as a malformed HTTP/1.1 request
-(nginx does the same). Autobahn runs against `examples/ws_echo_server.rs`,
-which raises the message and fragment ceilings past the suite's largest
-cases (4 MiB in 65 536 fragments); with the defaults those cases are refused
-with 1009, as RFC 6455 §10.4 allows.
+Interoperability runs on Linux x86_64 and macOS AArch64. Beyond the suites, the
+test crate checks the RFCs directly (see [.docs/testing.md](../.docs/testing.md)).
 
-## In CI
+### Accepted exceptions
 
-The same checks run in GitHub Actions (details in [`.docs/ci.md`](../.docs/ci.md)):
+Every exception is deliberate and recorded by name, so any other failure fails the
+build.
 
-- `conformance.yml`, on every push and pull request and before a release:
-  h2spec over TLS and h2c, the Autobahn testsuite, and curl and nginx
-  interoperability over HTTP/1.1, h2c, HTTP/2 and HTTP/3.
-- `bench.yml`, before each release and on demand: `cargo bench` and
-  the load runs above on Linux, macOS and Windows, each on x86_64 and AArch64,
-  with nginx alongside on Linux and macOS. Results are in each job's summary
-  and in its artifacts. Windows is supported only in part (Linux and macOS
-  are the supported platforms): its jobs are marked "[partial support]", and
-  one that fails does not fail the workflow.
+- **Autobahn `12.*` and `13.*`** (permessage-deflate) are excluded: Soyokaze
+  implements no WebSocket extension. See [WebSocket](websocket.md#not-implemented).
+- **h2spec `http2/3.5` "Sends invalid connection preface" over h2c** is
+  allowed. The plaintext port serves HTTP/1.1 as well as HTTP/2 with prior
+  knowledge, so a preface that does not begin like HTTP/2's is read, correctly, as a
+  malformed HTTP/1.1 request rather than an invalid HTTP/2 preface. It is accepted
+  on that port and nowhere else: the TLS run, where ALPN has already chosen HTTP/2,
+  has no exception.
+
+### Fuzzing
+
+`fuzz/` holds cargo-fuzz targets (`huffman`, `hpack`, `qpack`, `frames`,
+`everything`) with a seed corpus of the shapes that have mattered: endless HPACK
+integers, Huffman EOS padding, QPACK blocked references, HTTP/2 padding and SETTINGS,
+a short HTTP/3 frame, a huge WebSocket length. The fuzz crate is its own workspace
+because it needs a nightly toolchain and sanitizer flags the library does not.
+`tests/fuzz.rs` runs a seeded, deterministic version of the same on stable as part
+of `cargo test` (`SOYOKAZE_FUZZ_CASES` sets the count, 2000 by default).
+
+```bash
+cargo +nightly fuzz run hpack    # from fuzz/
+```
+
+## Performance
+
+### Method
+
+`cargo bench` runs a harness in `benches/` (not Criterion). A benchmark is a group
+of cases, and each case is measured the way that answers its question:
+
+| Method | Answers |
+|---|---|
+| time | How long does one call take? |
+| throughput | How fast does it get through octets? (tells a codec that is fast because its input was short from one that is fast per octet) |
+| footprint | What does it cost the allocator: calls, and octets asked for? |
+| growth | Does it stay bounded as input grows? |
+| contention | What survives many threads (alone vs together, on every thread count)? |
+| load | What does the whole stack come to over a real socket? |
+
+| Benchmark | Covers |
+|---|---|
+| `codecs` | Huffman, HPACK, QPACK, Base64, compression, dates, percent coding, punycode |
+| `types` | `Headers`, `Message`, `URL`, cookies, HSTS, finalization, as lookups at a request's real size and as curves over growth |
+| `versions` | HTTP/1, HTTP/2, HTTP/3 framing alone; a whole request cycle over an in-memory transport; the same cycle on a connection that has already served very many (where a leak shows) |
+| `websocket` | Framing, masking, handshakes, fragmentation (a thousand pieces must not cost a thousand times the work) |
+| `security` | What a connection costs before it carries a request: reading certificates and keys, building contexts, parsing ECH configs |
+| `api` | The admission `Gate` on the shapes a flood has (one address opening everything, many addresses opening one each, a history full of departed addresses), and standing a `Cluster` up |
+| `allocations` | What a request costs the allocator (a separate binary with a counting global allocator, so counting does not bias other timings) |
+| `concurrency` | The shared parts (gate, cookie jar, HSTS store, date cache) when every worker reaches for them at once |
+| `load` | A real server on a loopback port driven by real clients: per version, per transport, connection held vs dialled per request, number of connections, depth, body size, workers, fixed offered rate |
+
+```bash
+cargo bench                                 # everything
+cargo bench --bench codecs -- hpack          # one benchmark, filtered
+SOYOKAZE_BENCH_TIME=2 cargo bench --bench versions
+```
+
+Environment variables:
+
+| Variable | Sets |
+|---|---|
+| `SOYOKAZE_BENCH_TIME` | Seconds each case is measured for |
+| `SOYOKAZE_BENCH_FORMAT` | `table` or `json` |
+| `SOYOKAZE_BENCH_ONLY` | Which groups and cases run |
+| `SOYOKAZE_BENCH_THREADS` | Thread counts a contention sweep runs at |
+| `SOYOKAZE_LOAD_TIME` | Seconds each load run lasts |
+| `SOYOKAZE_LOAD_SCALE` | Multiplier on every load run's clients |
+
+### Reading the numbers
+
+- **Load runs are on loopback**: no propagation delay, no loss, no reordering. Their
+  latencies are a floor, not a forecast.
+- **A load run is bound by syscalls and the runtime**, not by what a codec does.
+  A per-request improvement shown by `versions` or `allocations` is not expected to
+  move load numbers. Use load for comparison between versions, transports, shapes
+  of load, and revisions of the library.
+- `allocations` separates `calls` (how many times the allocator was reached, the part
+  that does not shrink when a body does) from `octets` (how much was asked for,
+  where a body's size lands).
+- Load columns: `requests` (answered requests a second, the headline), `body`
+  (response body octets a second), `p50`/`p99`/`worst` (answer time), `failed` (share
+  of offered requests that never came back).
+
+### The comparison server
+
+`examples/bench_server.rs` answers every request with the same body, on three
+ports: `PORT` (plaintext TCP, HTTP/1.1 and h2c), `PORT + 1` (TLS over TCP, HTTP/1.1
+and HTTP/2) and `PORT + 1` over UDP (QUIC, HTTP/3). It writes a self-signed
+certificate for `localhost` as `cert.pem` and `key.pem`, so another server can be
+given the same one.
+
+```bash
+cargo run --release --example bench_server -- 8080 4 13 /tmp/bench
+#                                          port workers body-bytes out-dir
+```
+
+`.github/scripts/load.sh LABEL PLAIN_PORT TLS_PORT CERT OUT` drives a running server
+with `h2load` and `oha` where installed, and always with the crate's own client
+(`examples/bench_client.rs`), so the same script gives comparable numbers on every
+platform. In CI, nginx runs under identical load on the same runner (Linux and
+macOS), configured by `.github/scripts/nginx.conf`.
+
+### Where the results are
+
+The `Bench` workflow runs by hand and on release, on Linux and macOS (x86_64 and
+AArch64) and, best-effort, on Windows. It writes results to the job summary and as
+artifacts. **Nothing in it gates a merge**; a benchmark that panics (a regression in
+what it exercises) fails its job.
+
+## Resource behavior you can rely on
+
+- A file or stream body is held to about one `stream_chunk_size` piece in memory at a
+  time, however large it is.
+- HTTP/2 and HTTP/3 return flow-control credit only as a body is read, so a slow
+  consumer slows the peer rather than growing a buffer.
+- An idle connection gives buffers above `idle_capacity` back.
+- Memory per connection is bounded by [`Limits`](limits.md), and total connections by
+  `ServerLimits`.
