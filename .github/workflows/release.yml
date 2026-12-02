@@ -26,10 +26,6 @@ jobs:
       contents: read
       security-events: write
 
-  bench:
-    name: Bench
-    uses: ./.github/workflows/bench.yml
-
   update:
     needs: [test]
     name: Update
@@ -405,3 +401,8 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
+
+  bench:
+    needs: package
+    name: Bench
+    uses: ./.github/workflows/bench.yml
