@@ -38,8 +38,8 @@ the crate holds is a cheap `Clone` handle (see [streaming.md](streaming.md)):
 - `H2Session` is the HTTP/2 protocol with no transport and nothing that
   waits; `H2Driver` owns the transport and runs it; `H2Connection` is the
   handle.
-- `H3Session` and `H3Worker` run inside the QUIC driver's callbacks;
-  `H3Connection` is the handle.
+- `H3Session` and `H3Worker` run inside the callbacks of the connection's
+  `QUICDriver` (see [quic.md](quic.md)); `H3Connection` is the handle.
 - `H1Connection` is driven by its caller, since HTTP/1.1 carries one exchange
   at a time; only a body still arriving gets a task, which holds the read
   half (`H1Input`) until the body ends.

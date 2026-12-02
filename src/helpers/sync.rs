@@ -104,3 +104,36 @@ impl Timeout {
         tokio::time::timeout(wait, operation).await.map_err(|_| Elapsed { seconds })
     }
 }
+
+/// A spawned task that is aborted when this is dropped, unless it was
+/// released first.
+///
+/// For work a future starts in a task of its own but only wants to outlive
+/// the future once it has succeeded: a connection attempt that loses a race
+/// is dropped, and the task behind it should stop with it rather than run on
+/// to its own deadline.
+#[derive(Debug)]
+pub struct AbortOnDrop<T> {
+    task: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> AbortOnDrop<T> {
+    /// Takes charge of `task`.
+    pub fn new(task: tokio::task::JoinHandle<T>) -> Self {
+        Self { task: Some(task) }
+    }
+
+    /// Lets the task run on by itself.
+    pub fn release(mut self) {
+        // Dropping a handle detaches the task rather than aborting it.
+        self.task = None;
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}

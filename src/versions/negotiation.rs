@@ -168,14 +168,14 @@ impl Negotiation {
     /// turns away, or refusing becomes the way in.
     ///
     /// A stream is refused by closing it, which is what dropping it does. A
-    /// QUIC connection cannot simply be dropped: the endpoint routes datagrams
-    /// by the connection IDs it holds for one, and gives them up only when
-    /// whatever drives that connection says so, so one that was never driven
-    /// leaves them behind for good. It is assembled and closed instead, on a
-    /// task of its own so the caller waits for none of it. Driving it far
-    /// enough to close it is the price of getting the endpoint's own state
-    /// back, and it is the smaller of the two: a refusal that leaked would
-    /// grow the endpoint by every connection it turned away.
+    /// QUIC connection could be dropped as well — an unstarted
+    /// [`QUICIncoming`] stops being routed when it is, and leaves nothing
+    /// behind in the endpoint — but its client would then hear nothing, and
+    /// wait out its whole handshake deadline before giving up. It is
+    /// assembled and closed instead, on a task of its own so the caller waits
+    /// for none of it, which tells the client at once. The handshake that
+    /// takes is the price, and admission saves the serving rather than the
+    /// handshake on a QUIC port for that reason.
     pub fn refuse(&self, incoming: Incoming) {
         let Incoming::QUIC(incoming) = incoming else {
             return;
@@ -219,9 +219,9 @@ impl Negotiation {
                 let connection = connection.with_response_finalizer(self.response_finalizer);
 
                 let application = ALPNCheckedApplication::new(self.versions.clone(), version, worker);
-                let quic = incoming.start(application);
+                incoming.start(application);
 
-                Ok(AnyConnection::H3(connection.with_guard(Arc::new(quic))))
+                Ok(AnyConnection::H3(connection))
             }
 
             Version::V1_0 | Version::V1_1 | Version::V2_0 => Err(Error::Version(format!("{version} needs a stream transport"))),

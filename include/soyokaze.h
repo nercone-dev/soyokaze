@@ -1137,7 +1137,7 @@ typedef struct {
  * soyokaze_server_limits_default() and adjust. */
 typedef struct {
     soyokaze_limits_t message;
-    uint32_t backlog;                /* the listen backlog for a TCP socket */
+    uint32_t backlog;                /* a TCP listen backlog; a QUIC port's accept queue */
     uint32_t max_connections;        /* 0 is unbounded */
     uint32_t max_connections_per_ip; /* 0 is unbounded */
     const soyokaze_rate_t *max_connection_rate; /* NULL means none */
@@ -1170,6 +1170,8 @@ typedef struct {
     double accept_backoff_initial;         /* seconds; 0 takes 0.01 */
     double accept_backoff_maximum;         /* seconds; 0 takes 1 */
     double ticket_rotation;                /* session ticket key period, seconds; 0 takes 48 hours */
+    /* Added after 0.7.0; zero keeps the default. */
+    bool disable_quic_retry;               /* true starts QUIC handshakes without a Retry first */
 } soyokaze_server_config_t;
 
 /* What a NULL config stands for; adjust it and pass it back. */

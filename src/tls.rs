@@ -568,9 +568,11 @@ impl TLSConfig {
 
     /// Builds the TLS context a QUIC server uses.
     ///
-    /// No ALPN callback is installed: `tokio-quiche` handles ALPN itself from
-    /// the list in its settings. Peer certificates are not requested, since
-    /// HTTP/3 clients do not present them.
+    /// No ALPN callback is installed: `quiche` installs its own, selecting
+    /// from the list [`QUICConfig::quiche`] gives it. Peer certificates are
+    /// not requested, since HTTP/3 clients do not present them.
+    ///
+    /// [`QUICConfig::quiche`]: crate::versions::quic::QUICConfig::quiche
     ///
     /// Early data is never enabled here, whatever [`TLSConfig::early_data`]
     /// says. A 0-RTT request can be replayed by anyone who captured it, which

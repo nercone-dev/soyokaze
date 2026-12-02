@@ -268,6 +268,7 @@ class ServerConfig(Structure):
         ("accept_backoff_initial", c_double),
         ("accept_backoff_maximum", c_double),
         ("ticket_rotation", c_double),
+        ("disable_quic_retry", c_bool),
     ]
 
 class Field(Structure):

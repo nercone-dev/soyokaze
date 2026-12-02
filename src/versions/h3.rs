@@ -10,15 +10,17 @@
 //! the QPACK insertions it depends on, so a stream can sit *blocked* until the
 //! encoder stream catches up, bounded by [`Limits::qpack_block_timeout`].
 //!
-//! The design differs from HTTP/1 and HTTP/2 in one respect: the QUIC driver
-//! drives the connection through [`QUICApplication`] callbacks rather than
-//! letting this crate own the read loop. So the work is split in two —
+//! The design differs from HTTP/1 and HTTP/2 in one respect: the QUIC
+//! connection belongs to its [`QUICDriver`], which owns the read loop and
+//! calls into HTTP/3 through [`QUICApplication`] callbacks, rather than
+//! HTTP/3 reading a transport of its own. So the work is split in two —
 //! [`H3Worker`] runs inside those callbacks, and [`H3Connection`] is the
 //! handle a caller holds, talking to the worker over channels. Everything that
 //! does not need the QUIC connection lives in [`H3Session`], which both share
 //! and which is where the protocol itself is implemented.
 //!
 //! [`qpack`]: crate::codecs::qpack
+//! [`QUICDriver`]: crate::versions::quic::QUICDriver
 
 use std::collections::VecDeque;
 
@@ -126,7 +128,7 @@ use crate::body::{BodyFeed, BodySignal};
 use crate::tls::Security;
 use crate::versions::connection::{Connection, Stream};
 use crate::versions::common::{self, Error};
-use crate::versions::quic::{QUICNegotiated, QUICApplication, QUICConnection, QUICError, QUICGuard, QUICHandshake, QUICOutcome, QUICTransport, QUICStreamID, StreamRead, StreamWrite, Varint};
+use crate::versions::quic::{QUICNegotiated, QUICApplication, QUICConnection, QUICError, QUICHandshake, QUICOutcome, QUICTransport, QUICStreamID, StreamRead, StreamWrite, Varint};
 use crate::helpers::sync::{Lock, Timeout};
 
 /// What is known about one request stream.
@@ -1406,8 +1408,6 @@ pub struct H3Connection {
     pub client: Option<std::net::SocketAddr>,
     /// The limits this connection holds itself to.
     pub limits: H3Limits,
-    /// Keeps the QUIC connection alive for as long as this handle exists.
-    pub guard: Option<std::sync::Arc<QUICGuard>>,
     /// The first request stream after every one a handle has taken; see
     /// [`H3Worker::taken`].
     pub taken: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1455,7 +1455,6 @@ impl H3Connection {
             role: session.role,
             client: session.client,
             limits: session.limits,
-            guard: None,
             taken: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             settings_local: session.settings_local,
             settings_announced: session.settings_announced.subscribe(),
@@ -1518,12 +1517,6 @@ impl H3Connection {
     /// paired with a worker fills it in for itself.
     pub fn with_security(self, security: Security) -> Self {
         *Lock::on(&self.security) = security;
-        self
-    }
-
-    /// Attaches the handle that keeps the QUIC connection alive.
-    pub fn with_guard(mut self, guard: std::sync::Arc<QUICGuard>) -> Self {
-        self.guard = Some(guard);
         self
     }
 
@@ -1723,12 +1716,6 @@ impl H3Connection {
     /// Content codings are undone whole, so a coded body still arriving is
     /// read in first.
     async fn decode(&self, message: &mut Message) -> Result<(), Error> {
-        // A body still arriving keeps the QUIC connection alive until it has
-        // been read, even once every handle on the connection has gone.
-        if let (Some(Body::Stream(stream)), Some(guard)) = (&mut message.body, &self.guard) {
-            stream.keep(crate::body::KeepAlive(guard.clone()));
-        }
-
         if self.role.is_client() && message.is_compressed() {
             message.collect_body(self.limits.max_message_body_size).await?;
             message.decompress(self.limits.max_decompressed_body_size)?;
@@ -1804,7 +1791,7 @@ impl H3Connection {
         let stream_id = opened.await.map_err(|_| Error::Closed)?;
 
         let (_, silent) = tokio::sync::mpsc::channel(1);
-        Ok(H3Stream::new(stream_id, self.raw.clone(), silent, self.guard.clone()))
+        Ok(H3Stream::new(stream_id, self.raw.clone(), silent))
     }
 
     /// Turns one stream into a plain byte stream.
@@ -1826,7 +1813,7 @@ impl H3Connection {
             tokio::sync::mpsc::error::TrySendError::Full(_) => Error::Limit("the connection's command queue is full".into()),
             tokio::sync::mpsc::error::TrySendError::Closed(_) => Error::Closed,
         })?;
-        Ok(H3Stream::new(stream_id, self.raw.clone(), reads, self.guard.clone()).with_commands(self.commands.clone()))
+        Ok(H3Stream::new(stream_id, self.raw.clone(), reads).with_commands(self.commands.clone()))
     }
 
     /// Writes QPACK encoder instructions straight onto the encoder stream.
@@ -1874,16 +1861,14 @@ pub struct H3Stream {
     pub buffer: Bytes,
     /// Whether the peer has finished sending.
     pub eof: bool,
-    /// Keeps the QUIC connection alive for as long as this stream exists.
-    pub guard: Option<std::sync::Arc<QUICGuard>>,
     /// Where a reset is sent, when the worker is still reachable.
     pub commands: Option<tokio::sync::mpsc::Sender<H3Command>>,
 }
 
 impl H3Stream {
     /// A stream over the given write and read channels.
-    pub fn new(id: StreamID, writes: tokio::sync::mpsc::Sender<RawWrite>, reads: tokio::sync::mpsc::Receiver<(Bytes, bool)>, guard: Option<std::sync::Arc<QUICGuard>>) -> Self {
-        Self { id, writes, reads, reserving: None, buffer: Bytes::new(), eof: false, guard, commands: None }
+    pub fn new(id: StreamID, writes: tokio::sync::mpsc::Sender<RawWrite>, reads: tokio::sync::mpsc::Receiver<(Bytes, bool)>) -> Self {
+        Self { id, writes, reads, reserving: None, buffer: Bytes::new(), eof: false, commands: None }
     }
 
     /// Attaches the channel a reset travels down.
@@ -1921,11 +1906,6 @@ impl H3Stream {
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(None),
             }
         }
-    }
-
-    /// The handle keeping the QUIC connection alive, if there is one.
-    pub fn guard(&self) -> Option<&std::sync::Arc<QUICGuard>> {
-        self.guard.as_ref()
     }
 }
 

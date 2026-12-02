@@ -13,6 +13,7 @@ way it is. Documentation for people using the library is in
 | [Open issues](open-issues.md) | Known gaps left for later |
 | [Streamed bodies](streaming.md) | How files and produced bodies are sent a piece at a time, `FileResponse::serve`, and what was rejected |
 | [Security decisions](security/README.md) | Why each hardening measure was made the way it was, and what was rejected |
+| [The QUIC endpoint](quic.md) | How `quiche` is driven — listener, routing, driver, Retry — why `tokio-quiche` was dropped, and what was rejected |
 | [HTTP/3 performance](performance/h3.md) | Where an HTTP/3 request's cost goes, and what was changed or left |
 
 Notes record decisions: what the problem was, what was done, why, and which

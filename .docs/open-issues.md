@@ -75,20 +75,34 @@ the server could do it for every handler by watching the request body's
 outcome, which needs the body to report its failure to the server loop as
 well as to its reader.
 
-## `tokio-quiche` brings most of the dependency tree, and four advisories
+## A QUIC listener sends no stateless resets
 
-`tokio-quiche` (used in `src/versions/quic.rs`, and re-exported as
-`QUICApplication`, `QUICConnection` and others) always depends on Cloudflare's
-`foundations` and on `quiche`'s `qlog` feature. Those alone account for about
-190 of the roughly 260 crates in the build (without `tokio-quiche` and `qlog`,
-about 70), and for every advisory OSV-Scanner reports as of 2026-12:
-`chrono` and `humantime` unmaintained (RUSTSEC-2026-0543, -0542), `yaml-rust`
-unmaintained (RUSTSEC-2024-0320), and `opentelemetry_sdk` 0.31 unbounded W3C
-Baggage allocation (GHSA-w9wp-h8wv-79jx, fixed in 0.32.1). The latest
-`foundations` (5.12.0) still requires `opentelemetry_sdk` 0.31, so no update
-on this side fixes them. The crate does not parse W3C Baggage, which is how the
-`opentelemetry_sdk` bug is reached.
+A datagram for a short-header connection ID the listener does not know is
+dropped (`QUICListener::route`), so a peer whose connection this end lost —
+after a restart, or a worker that went away — learns nothing until its own
+idle timeout. RFC 9000 §10.3 lets the endpoint answer with a stateless reset
+instead. Doing so needs reset tokens derived from the connection ID under a
+key every worker shares (so a reset can be sent for an ID another worker
+issued), and the same derivation fed to `quiche::Connection::new_scid` and
+`Config::set_stateless_reset_token`. `tokio-quiche` sent none either. See
+`quic.md`.
 
-Fixing it means driving `quiche` directly: the UDP receive/send loop,
-connection ID routing, timers and the handshake hook that `tokio-quiche` does
-now, and replacing the re-exported `tokio-quiche` types in the public API.
+## QUIC on Linux sends without GSO and receives without GRO
+
+`tokio-quiche` turned on `UDP_SEGMENT`, GRO and path MTU probing on Linux
+and sent batches of packets in one system call. The crate's own
+`QUICDriver` sends one packet per `send_to` and the listener receives one
+datagram per `recv_from`, so a busy HTTP/3 connection on Linux costs more
+system calls than it did under 0.7.0. Bringing them back needs `sendmsg` /
+`recvmsg` with control messages through `libc`, behind a platform check.
+See `quic.md`.
+
+## A client whose port changes after a Retry has to dial again
+
+Retry tokens are bound to the client's address and port (RFC 9000 §8.1.4),
+and a token that does not validate is dropped rather than answered with
+`INVALID_TOKEN` (§8.1.2 says SHOULD), because `quiche` can only send that
+close after it has started the handshake. A client whose NAT rebinds between
+the Retry and its next Initial therefore hears nothing until its handshake
+deadline. Turning `ServerConfig::quic_retry` off avoids it at the cost of
+address validation. See `quic.md`.

@@ -961,7 +961,7 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(soyokaze::ffi::websocket::WebSocketLimits, 56, 8, { max_message_size: 0, websocket_max_fragments: 8, websocket_linger_timeout: 16, read_timeout: 24, write_timeout: 32, read_chunk_size: 40, idle_capacity: 48 });
     layout!(soyokaze::ffi::api::server::HandlerCallbacks, 32, 8, { context: 0, on_request: 8, accept_websocket: 16, on_websocket: 24 });
     layout!(soyokaze::ffi::api::server::ServerLimits, 304, 8, { message: 0, backlog: 256, max_connections: 260, max_connections_per_ip: 264, max_connection_rate: 272, rate_count: 280, max_connection_history: 288, worker_stack_size: 296 });
-    layout!(soyokaze::ffi::api::server::ServerConfig, 144, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136 });
+    layout!(soyokaze::ffi::api::server::ServerConfig, 152, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136, disable_quic_retry: 144 });
     layout!(soyokaze::ffi::versions::h1::H1Limits, 120, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, inline_body_size: 48, max_concurrent_streams: 56, read_chunk_size: 64, stream_chunk_size: 72, idle_capacity: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112 });
     layout!(soyokaze::ffi::versions::h2::H2Limits, 128, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_headers_size: 24, max_header_count: 32, max_concurrent_streams: 36, max_connection_buffer_size: 40, max_premature_resets: 48, max_idle_frames: 52, output_high_water: 56, max_encoder_table_size: 64, read_chunk_size: 72, stream_chunk_size: 80, idle_capacity: 88, read_timeout: 96, write_timeout: 104, receive_timeout: 112, send_timeout: 120 });
     layout!(soyokaze::ffi::versions::h2::Header, 24, 8, { length: 0, kind: 4, flags: 8, stream_id: 16 });
@@ -2198,6 +2198,7 @@ fn newer_config_fields_read_zero_as_their_default() {
     assert_eq!(built.config.ipv6_prefix, core.ipv6_prefix);
     assert_eq!(built.config.accept_backoff, core.accept_backoff);
     assert_eq!(built.config.ticket_rotation, core.ticket_rotation);
+    assert_eq!(built.config.quic_retry, core.quic_retry, "zero must keep QUIC address validation on");
 
     let address = "127.0.0.1";
     let tuned = ServerConfig {
@@ -2206,6 +2207,7 @@ fn newer_config_fields_read_zero_as_their_default() {
         accept_backoff_initial: 0.5,
         accept_backoff_maximum: 2.0,
         ticket_rotation: 60.0,
+        disable_quic_retry: true,
         ..ServerConfig::DEFAULT
     };
     let built = unsafe { tuned.build() }.expect("a tuned config must build");
@@ -2213,6 +2215,7 @@ fn newer_config_fields_read_zero_as_their_default() {
     assert_eq!(built.config.ipv6_prefix, 48);
     assert_eq!(built.config.accept_backoff, soyokaze::api::server::AcceptBackoff { initial: 0.5, maximum: 2.0 });
     assert_eq!(built.tickets.rotation(), std::time::Duration::from_secs(60));
+    assert!(!built.config.quic_retry);
 
     let bad = "not an address";
     assert!(unsafe { ServerConfig { address: soyokaze::ffi::Slice { data: bad.as_ptr(), len: bad.len() }, ..ServerConfig::DEFAULT }.build() }.is_none());

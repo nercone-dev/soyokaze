@@ -588,20 +588,21 @@ impl Client {
                     // stream, so a client has none to allow it.
                     max_streams_bidi: Some(0),
                     enable_dgram: false,
+                    ..quic::QUICConfig::default()
                 };
-                let hook = std::sync::Arc::new(quic::QUICClientTLS {
+                let tls = quic::QUICClientTLS {
                     store: self.trust_store()?.clone(),
                     tls: self.config.tls.clone(),
                     ip: literal,
-                });
+                };
 
                 let session = H3Session::new(crate::types::Role::UserAgent, id, self.config.limits.message);
                 let (connection, worker) = H3Connection::pair(session);
                 let connection = connection.with_request_finalizer(self.request_finalizer(authority));
                 let application = ALPNCheckedApplication::new(versions.to_vec(), version, worker);
 
-                let guard = quic::QUICDialer::connect(server_name, udp, &config, hook, application).await?;
-                Ok(AnyConnection::H3(connection.with_guard(std::sync::Arc::new(guard))))
+                quic::QUICDialer::connect(server_name, udp, &config, &tls, application).await?;
+                Ok(AnyConnection::H3(connection))
             }
 
             Version::V1_0 | Version::V1_1 | Version::V2_0 => Err(Error::Version(format!("{version} needs a stream transport"))),

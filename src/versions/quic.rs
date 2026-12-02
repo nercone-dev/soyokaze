@@ -1,50 +1,121 @@
 //! The QUIC transport seam every application over QUIC shares.
 //!
-//! QUIC itself is provided by `quiche` and driven by `tokio-quiche`; what is
-//! here is the boundary this crate consumes it through, the way HTTP/1 and
-//! HTTP/2 consume a stream transport through [`Transport`]. Nothing in this
-//! module knows which application protocol runs on top: [`QUICTransport`] is
-//! the stream surface an established connection offers, [`Varint`] and
-//! [`QUICStreamID`] are RFC 9000 vocabulary, [`QUICNegotiated`] reads back what the
-//! handshake settled — including the ALPN that decides the application — and
-//! [`QUICListener`] and [`QUICDialer`] stand up an endpoint on either side.
+//! QUIC itself is provided by `quiche`, which is a state machine and nothing
+//! more: it reads and writes packets in buffers it is handed and says when it
+//! next needs a timer to fire. Everything around it — the UDP sockets,
+//! routing each datagram to its connection, the timers, the handshake
+//! deadline, address validation — is this crate's, in [`endpoint`]. What is
+//! here is the boundary an application consumes it through, the way HTTP/1
+//! and HTTP/2 consume a stream transport through [`Transport`].
 //!
-//! An application over QUIC is written against [`QUICApplication`], and reaches
-//! the connection only through [`QUICTransport`]. The `tokio-quiche` types that
-//! carry all of this are re-exported here — [`QUICApplication`],
-//! [`QUICConnection`], [`QUICHandshake`], [`QUICError`] and [`QUICOutcome`] —
-//! so nothing above this module has to name the crate underneath, and swapping
-//! it out is a change to this file alone.
+//! Nothing in this module knows which application protocol runs on top:
+//! [`QUICTransport`] is the stream surface an established connection offers,
+//! [`Varint`] and [`QUICStreamID`] are RFC 9000 vocabulary,
+//! [`QUICNegotiated`] reads back what the handshake settled — including the
+//! ALPN that decides the application — and [`QUICListener`] and
+//! [`QUICDialer`] stand up an endpoint on either side.
+//!
+//! An application over QUIC is written against [`QUICApplication`], and
+//! reaches the connection only through [`QUICTransport`]. The connection type
+//! underneath, [`QUICConnection`], is `quiche`'s own, named here so nothing
+//! above this module has to name the crate.
 //!
 //! [`Transport`]: crate::versions::connection::Transport
 
 use std::sync::Arc;
 
 use boring::ssl::SslContextBuilder;
-use tokio_quiche::quic::QuicheConnection;
-use tokio_quiche::ApplicationOverQuic;
-
-/// What an application driven on a QUIC connection has to implement.
-///
-/// The seam an application is written against, so `h3` and anything after it
-/// never names the QUIC crate itself.
-pub use tokio_quiche::ApplicationOverQuic as QUICApplication;
-/// A live QUIC connection, as the driver hands it over.
-pub use tokio_quiche::quic::QuicheConnection as QUICConnection;
-/// What the QUIC handshake reports when it completes.
-pub use tokio_quiche::quic::HandshakeInfo as QUICHandshake;
-/// The error an application hands back to the QUIC driver.
-pub use tokio_quiche::BoxError as QUICError;
-/// What an application returns to the QUIC driver.
-pub use tokio_quiche::QuicResult as QUICOutcome;
-/// The handle that keeps a QUIC connection alive.
-pub use tokio_quiche::QuicConnection as QUICGuard;
 
 use crate::types::{ALPN, Role, Version};
 use crate::versions::common::Error;
 use crate::tls::{ECHKeys, Identity, Security, TLSConfig, TicketKeys};
 use boring::x509::store::X509Store;
 use crate::helpers::sync;
+
+pub mod endpoint;
+pub mod token;
+
+pub use endpoint::{QUICDatagram, QUICDialer, QUICDriver, QUICInbound, QUICIncoming, QUICIncomingStream, QUICListener, QUICRoute, QUICRoutes, QUICWake};
+pub use token::AddressTokens;
+
+/// A live QUIC connection, as the driver hands it to an application.
+pub type QUICConnection = quiche::Connection;
+
+/// The error an application hands back to the QUIC driver.
+///
+/// The driver does nothing with it but end the connection, so it is kept as
+/// open as [`std::error::Error`] itself rather than narrowed to [`Error`]: an
+/// application is free to fail with whatever it has.
+pub type QUICError = Box<dyn std::error::Error + Send + Sync>;
+
+/// What an application returns to the QUIC driver.
+pub type QUICOutcome<T> = Result<T, QUICError>;
+
+/// What the QUIC handshake reports when it completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QUICHandshake {
+    /// When the connection's first packet arrived (a server) or was sent (a
+    /// client).
+    pub started: std::time::Instant,
+    /// How long the handshake took, from [`QUICHandshake::started`].
+    pub elapsed: std::time::Duration,
+}
+
+/// What an application driven on a QUIC connection has to implement.
+///
+/// The connection is owned by its [`QUICDriver`], which hands it to the
+/// application only for the length of each call, so an application never
+/// holds the connection itself and never touches a socket. One pass of the
+/// driver reads whatever datagrams have arrived, calls
+/// [`QUICApplication::process_reads`] if any did and then
+/// [`QUICApplication::process_writes`], sends whatever the connection has to
+/// send, and then waits for the first of a datagram, the connection's timer,
+/// or [`QUICApplication::wait_for_data`].
+///
+/// Nothing is called before the handshake completes:
+/// [`QUICApplication::on_conn_established`] comes first, once, and only then
+/// the rest.
+pub trait QUICApplication: Send + 'static {
+    /// Called once, when the handshake completes — or, were early data ever
+    /// accepted, once 0-RTT data could be read.
+    ///
+    /// # Errors
+    ///
+    /// Any failure ends the connection.
+    fn on_conn_established(&mut self, qconn: &mut QUICConnection, handshake: &QUICHandshake) -> QUICOutcome<()>;
+
+    /// Whether the application has anything to do at all.
+    ///
+    /// While this is false the driver neither calls the application nor
+    /// waits on it, and runs the connection on its own.
+    fn should_act(&self) -> bool;
+
+    /// Waits until the application has something to do.
+    ///
+    /// Dropped whenever a datagram or the connection's timer comes first, so
+    /// it has to be cancel-safe: nothing it takes may be lost by being
+    /// dropped mid-wait.
+    ///
+    /// # Errors
+    ///
+    /// Any failure ends the connection.
+    fn wait_for_data(&mut self, qconn: &mut QUICConnection) -> impl Future<Output = QUICOutcome<()>> + Send;
+
+    /// Called on every pass in which datagrams arrived.
+    ///
+    /// # Errors
+    ///
+    /// Any failure ends the connection.
+    fn process_reads(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()>;
+
+    /// Called on every pass once the handshake has completed, after
+    /// [`QUICApplication::process_reads`] and before anything is sent.
+    ///
+    /// # Errors
+    ///
+    /// Any failure ends the connection.
+    fn process_writes(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()>;
+}
 
 /// A QUIC variable-length integer.
 pub struct Varint;
@@ -248,7 +319,7 @@ pub trait QUICTransport {
     fn version(&self) -> u32;
 }
 
-impl QUICTransport for QuicheConnection {
+impl QUICTransport for QUICConnection {
     fn send(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<StreamWrite, Error> {
         match self.stream_send(stream_id, data, fin) {
             Ok(sent) => Ok(StreamWrite::Sent(sent)),
@@ -282,11 +353,11 @@ impl QUICTransport for QuicheConnection {
     }
 
     fn readable(&self) -> impl Iterator<Item = u64> {
-        QuicheConnection::readable(self)
+        quiche::Connection::readable(self)
     }
 
     fn close(&mut self, code: u64, reason: &[u8]) -> Result<(), Error> {
-        match QuicheConnection::close(self, true, code, reason) {
+        match quiche::Connection::close(self, true, code, reason) {
             Ok(()) | Err(quiche::Error::Done) => Ok(()),
             Err(err) => Err(Error::quic(err)),
         }
@@ -341,7 +412,12 @@ impl QUICNegotiated {
 /// How a QUIC endpoint is tuned, on either side.
 ///
 /// The counterpart of what a TLS acceptor or connector is built from: the
-/// versions to offer by ALPN and the transport knobs both ends share.
+/// versions to offer by ALPN and the transport knobs both ends share, and
+/// the queues a listening endpoint keeps. The transport parameters not named
+/// here keep the values of the associated constants, which are the values
+/// this crate ran with before it drove `quiche` itself; see
+/// [`QUICConfig::quiche`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct QUICConfig {
     /// The versions offered by ALPN.
     pub versions: Vec<Version>,
@@ -353,105 +429,125 @@ pub struct QUICConfig {
     /// The QUIC counterpart of [`Limits::handshake_timeout`]: without it, a
     /// peer that sends an Initial and then goes quiet holds its connection
     /// until the idle timeout, which is meant for connections that did speak.
+    /// A listener also honours its address validation tokens for this
+    /// long, or [`AddressTokens::LIFETIME`] if that is shorter or this is
+    /// zero.
     ///
     /// [`Limits::handshake_timeout`]: crate::types::Limits::handshake_timeout
     pub handshake_timeout: f64,
-    /// How many bidirectional streams the peer may open, when bounded.
+    /// How many bidirectional streams the peer may open, when bounded;
+    /// [`QUICConfig::MAX_STREAMS`] otherwise.
     pub max_streams_bidi: Option<u64>,
     /// Whether QUIC datagrams are offered.
     pub enable_dgram: bool,
+    /// How many connections a listener holds that have arrived but not yet
+    /// been accepted. One arriving past that is dropped unanswered, as a TCP
+    /// connection past a full listen backlog is.
+    pub backlog: usize,
+    /// How many datagrams may wait for one connection before more are
+    /// dropped. QUIC recovers a dropped datagram the way it recovers a lost
+    /// one, so this bounds memory, not correctness.
+    pub datagram_backlog: usize,
+    /// Whether a listener validates a client's address with a Retry (RFC 9000
+    /// §8.1.2) before it keeps any state for the connection.
+    ///
+    /// On by default. It costs every new connection one round trip, and in
+    /// exchange a spoofed source address — a flood, or a reflection aimed at
+    /// someone else — makes the listener send one small packet and hold
+    /// nothing, rather than start a handshake.
+    pub address_validation: bool,
+}
+
+impl Default for QUICConfig {
+    fn default() -> Self {
+        Self {
+            versions: vec![Version::V3_0],
+            idle_timeout: 0.0,
+            handshake_timeout: 0.0,
+            max_streams_bidi: None,
+            enable_dgram: false,
+            backlog: Self::BACKLOG,
+            datagram_backlog: Self::DATAGRAM_BACKLOG,
+            address_validation: true,
+        }
+    }
 }
 
 impl QUICConfig {
-    /// The `tokio-quiche` settings this configuration stands for.
-    pub fn settings(&self) -> tokio_quiche::settings::QuicSettings {
-        let mut settings = tokio_quiche::settings::QuicSettings::default();
-        settings.alpn = ALPN::list(&self.versions);
-        settings.max_idle_timeout = sync::Timeout::duration(self.idle_timeout);
-        settings.handshake_timeout = sync::Timeout::duration(self.handshake_timeout);
-        // 0-RTT stays off: see [`TLSConfig::quic_server`].
-        settings.enable_early_data = false;
-        settings.enable_dgram = self.enable_dgram;
+    /// In octets, the connection-level flow control credit granted at the start.
+    pub const MAX_DATA: u64 = 10_000_000;
+    /// In octets, the per-stream flow control credit granted at the start.
+    pub const MAX_STREAM_DATA: u64 = 1_000_000;
+    /// How many streams of each kind the peer may open, unless
+    /// [`QUICConfig::max_streams_bidi`] says otherwise for bidirectional ones.
+    pub const MAX_STREAMS: u64 = 100;
+    /// In octets, the largest UDP payload sent or accepted.
+    ///
+    /// Below every common path MTU once IP and UDP headers are added, so no
+    /// path MTU discovery is needed for packets to arrive whole.
+    pub const MAX_UDP_PAYLOAD: usize = 1350;
+    /// In octets, how far connection-level flow control credit may grow as
+    /// the peer's sending rate shows it is needed.
+    pub const MAX_CONNECTION_WINDOW: u64 = 24 * 1024 * 1024;
+    /// In octets, how far per-stream flow control credit may grow.
+    pub const MAX_STREAM_WINDOW: u64 = 16 * 1024 * 1024;
+    /// How many connection IDs this end keeps active towards the peer.
+    pub const ACTIVE_CONNECTION_ID_LIMIT: u64 = 2;
+    /// How many QUIC datagrams are queued each way, when datagrams are offered.
+    pub const DGRAM_QUEUE: usize = 65536;
+    /// The default for [`QUICConfig::backlog`].
+    pub const BACKLOG: usize = 1024;
+    /// The default for [`QUICConfig::datagram_backlog`].
+    pub const DATAGRAM_BACKLOG: usize = 2048;
 
-        if let Some(max) = self.max_streams_bidi {
-            settings.initial_max_streams_bidi = max;
+    /// The `quiche` configuration this stands for, over the TLS context
+    /// `tls`.
+    ///
+    /// Early data is never enabled here: see [`TLSConfig::quic_server`]. Peer
+    /// verification is whatever `tls` was built with; `quiche` leaves it
+    /// alone for a context it is handed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when `quiche` refuses the context or the ALPN
+    /// list.
+    pub fn quiche(&self, tls: SslContextBuilder) -> Result<quiche::Config, Error> {
+        let mut config = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls).map_err(Error::tls)?;
+
+        let alpn = ALPN::list(&self.versions);
+        let alpn: Vec<&[u8]> = alpn.iter().map(Vec::as_slice).collect();
+        config.set_application_protos(&alpn).map_err(Error::tls)?;
+
+        if let Some(idle) = sync::Timeout::duration(self.idle_timeout) {
+            config.set_max_idle_timeout(u64::try_from(idle.as_millis()).unwrap_or(u64::MAX));
         }
 
-        settings
+        config.set_max_recv_udp_payload_size(Self::MAX_UDP_PAYLOAD);
+        config.set_max_send_udp_payload_size(Self::MAX_UDP_PAYLOAD);
+        config.set_initial_max_data(Self::MAX_DATA);
+        config.set_initial_max_stream_data_bidi_local(Self::MAX_STREAM_DATA);
+        config.set_initial_max_stream_data_bidi_remote(Self::MAX_STREAM_DATA);
+        config.set_initial_max_stream_data_uni(Self::MAX_STREAM_DATA);
+        config.set_initial_max_streams_bidi(self.max_streams_bidi.unwrap_or(Self::MAX_STREAMS));
+        config.set_initial_max_streams_uni(Self::MAX_STREAMS);
+        config.set_max_connection_window(Self::MAX_CONNECTION_WINDOW);
+        config.set_max_stream_window(Self::MAX_STREAM_WINDOW);
+        config.set_active_connection_id_limit(Self::ACTIVE_CONNECTION_ID_LIMIT);
+        // Nothing here follows a peer to a new address on purpose, so none
+        // is invited to move.
+        config.set_disable_active_migration(true);
+        // Pacing only shapes the send time `quiche` suggests, which the
+        // driver does not honour: it sends as soon as a packet is ready.
+        config.enable_pacing(false);
+        config.enable_dgram(self.enable_dgram, Self::DGRAM_QUEUE, Self::DGRAM_QUEUE);
+
+        Ok(config)
     }
 
-    /// The certificate paths handed to `tokio-quiche`, which are never read.
-    ///
-    /// The TLS context actually used is built by the [`QUICServerTLS`] or
-    /// [`QUICClientTLS`] hook, so the paths exist only to satisfy the
-    /// signature.
-    pub fn placeholder_certificate() -> tokio_quiche::settings::TlsCertificatePaths<'static> {
-        tokio_quiche::settings::TlsCertificatePaths { cert: "", private_key: "", kind: tokio_quiche::settings::CertificateKind::X509 }
-    }
-}
-
-/// A QUIC connection that has arrived but not yet been given an application.
-pub type QUICIncoming = tokio_quiche::InitialQuicConnection<tokio::net::UdpSocket, tokio_quiche::metrics::DefaultMetrics>;
-
-/// The queue of connections a bound QUIC endpoint yields.
-pub type QUICIncomingStream = tokio::sync::mpsc::Receiver<std::io::Result<QUICIncoming>>;
-
-/// The server side of a QUIC endpoint.
-pub struct QUICListener;
-
-impl QUICListener {
-    /// Binds a QUIC endpoint over an already-bound UDP socket.
-    ///
-    /// `tokio-quiche` owns the socket from here on and demultiplexes
-    /// datagrams into connections, so what comes back is a queue of
-    /// connections rather than a socket to accept on, alongside the address
-    /// the socket is bound to.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::IO`] when the socket cannot be read or the endpoint
-    /// cannot be stood up, and [`Error::Closed`] when no listener comes back.
-    pub fn bind(udp: std::net::UdpSocket, config: &QUICConfig, hook: Arc<dyn tokio_quiche::quic::ConnectionHook + Send + Sync>) -> Result<(QUICIncomingStream, std::net::SocketAddr), Error> {
-        let address = udp.local_addr()?;
-
-        let hooks = tokio_quiche::settings::Hooks { connection_hook: Some(hook) };
-        let params = tokio_quiche::ConnectionParams::new_server(config.settings(), QUICConfig::placeholder_certificate(), hooks);
-
-        let listeners = tokio_quiche::listen([udp], params, tokio_quiche::metrics::DefaultMetrics).map_err(Error::IO)?;
-        let incoming = listeners.into_iter().next().ok_or(Error::Closed)?.into_inner();
-
-        Ok((incoming, address))
-    }
-}
-
-/// The client side of a QUIC endpoint.
-pub struct QUICDialer;
-
-impl QUICDialer {
-    /// Dials a QUIC connection over an already-connected UDP socket and
-    /// drives `application` on it.
-    ///
-    /// `server_name` is sent as SNI and the certificate is checked against
-    /// it. Pass `None` when the host is an IP literal: RFC 6066 §3 forbids an
-    /// address in SNI, and the address is then verified through
-    /// [`QUICClientTLS::ip`] instead.
-    ///
-    /// The returned handle keeps the connection alive; the application runs
-    /// inside `tokio-quiche`'s worker until the connection ends.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::IO`] when the socket cannot be adopted and
-    /// [`Error::TLS`] when the QUIC handshake fails.
-    pub async fn connect(server_name: Option<&str>, udp: tokio::net::UdpSocket, config: &QUICConfig, hook: Arc<dyn tokio_quiche::quic::ConnectionHook + Send + Sync>, application: impl ApplicationOverQuic) -> Result<tokio_quiche::QuicConnection, Error> {
-        let socket: tokio_quiche::socket::Socket<Arc<tokio::net::UdpSocket>, Arc<tokio::net::UdpSocket>> = udp.try_into().map_err(Error::IO)?;
-
-        let hooks = tokio_quiche::settings::Hooks { connection_hook: Some(hook) };
-        let params = tokio_quiche::ConnectionParams::new_client(config.settings(), Some(QUICConfig::placeholder_certificate()), hooks);
-
-        tokio_quiche::quic::connect_with_config(socket, server_name, &params, application)
-            .await
-            .map_err(|err| Error::TLS(err.to_string()))
+    /// When a handshake that started at `started` has to have completed, or
+    /// `None` when [`QUICConfig::handshake_timeout`] asks for no deadline.
+    pub fn handshake_deadline(&self, started: std::time::Instant) -> Option<std::time::Instant> {
+        sync::Timeout::duration(self.handshake_timeout).and_then(|timeout| started.checked_add(timeout))
     }
 }
 
@@ -463,21 +559,22 @@ pub struct QUICServerTLS {
     pub ech: Option<ECHKeys>,
     /// The TLS details the context is built with.
     pub tls: TLSConfig,
-    /// The session ticket keys every context this hook builds shares.
+    /// The session ticket keys every context this builds shares.
     ///
-    /// The hook runs once per endpoint, so a server with one endpoint per
-    /// worker builds one context per worker; handing each the same keys is
-    /// what lets a ticket one worker issued resume on another.
+    /// A context is built once per listener, so a server with one listener
+    /// per worker builds one context per worker; handing each the same keys
+    /// is what lets a ticket one worker issued resume on another.
     pub tickets: Option<Arc<TicketKeys>>,
 }
 
-impl tokio_quiche::quic::ConnectionHook for QUICServerTLS {
-    /// Builds the context, ignoring the certificate paths in the settings.
+impl QUICServerTLS {
+    /// Builds the context.
     ///
-    /// A failure returns `None`, which `tokio-quiche` turns into a failed
-    /// connection.
-    fn create_custom_ssl_context_builder(&self, _settings: tokio_quiche::settings::TlsCertificatePaths<'_>) -> Option<SslContextBuilder> {
-        self.tls.quic_server(&self.identity, self.ech.as_ref(), self.tickets.as_ref()).ok()
+    /// # Errors
+    ///
+    /// As [`TLSConfig::quic_server`].
+    pub fn context(&self) -> Result<SslContextBuilder, Error> {
+        self.tls.quic_server(&self.identity, self.ech.as_ref(), self.tickets.as_ref())
     }
 }
 
@@ -500,13 +597,15 @@ pub struct QUICClientTLS {
     pub ip: Option<std::net::IpAddr>,
 }
 
-impl tokio_quiche::quic::ConnectionHook for QUICClientTLS {
-    /// Builds the context, ignoring the certificate paths in the settings.
+impl QUICClientTLS {
+    /// Builds the context.
     ///
-    /// A failure returns `None`, which `tokio-quiche` turns into a failed
-    /// connection.
-    fn create_custom_ssl_context_builder(&self, _settings: tokio_quiche::settings::TlsCertificatePaths<'_>) -> Option<SslContextBuilder> {
-        let builder = self.tls.quic_client(&self.store).ok()?;
+    /// # Errors
+    ///
+    /// As [`TLSConfig::quic_client`], and [`Error::TLS`] when the expected
+    /// address cannot be set.
+    pub fn context(&self) -> Result<SslContextBuilder, Error> {
+        let builder = self.tls.quic_client(&self.store)?;
 
         if let Some(ip) = self.ip {
             use foreign_types::ForeignTypeRef;
@@ -514,9 +613,9 @@ impl tokio_quiche::quic::ConnectionHook for QUICClientTLS {
             // Every connection made from this context inherits its verify
             // parameters, the expected address among them.
             let param = unsafe { boring::x509::verify::X509VerifyParamRef::from_ptr_mut(boring_sys::SSL_CTX_get0_param(builder.as_ptr())) };
-            param.set_ip(ip).ok()?;
+            param.set_ip(ip).map_err(Error::tls)?;
         }
 
-        Some(builder)
+        Ok(builder)
     }
 }

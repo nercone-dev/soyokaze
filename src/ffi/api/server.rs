@@ -340,7 +340,8 @@ pub struct ServerLimits {
     /// The limits each connection holds itself to.
     pub message: Limits,
 
-    /// The listen backlog for a TCP socket.
+    /// The listen backlog for a TCP socket, and the number of connections a
+    /// QUIC port holds before they are accepted.
     pub backlog: u32,
     /// The number of connections that may be open at once. Zero is unbounded.
     pub max_connections: u32,
@@ -476,6 +477,15 @@ pub struct ServerConfig {
     /// In seconds, how long a session ticket key seals new tickets before the
     /// next takes over. Zero or below takes the default, 48 hours.
     pub ticket_rotation: f64,
+    /// Whether a QUIC port starts handshakes without first validating the
+    /// client's address with a Retry. False, the default, validates; see
+    /// [`ServerConfig::quic_retry`].
+    ///
+    /// Named for turning it off so that zero keeps the default, as every
+    /// field added after the first release does.
+    ///
+    /// [`ServerConfig::quic_retry`]: crate::api::server::ServerConfig::quic_retry
+    pub disable_quic_retry: bool,
 }
 
 impl ServerConfig {
@@ -497,6 +507,7 @@ impl ServerConfig {
         accept_backoff_initial: 0.0,
         accept_backoff_maximum: 0.0,
         ticket_rotation: 0.0,
+        disable_quic_retry: false,
     };
 
     /// The [`Server`] this configures.
@@ -510,7 +521,7 @@ impl ServerConfig {
     /// number of readable elements, themselves valid; `identity` and `ech`
     /// must be handles that have not been freed.
     pub unsafe fn build(&self) -> Option<Server> {
-        let mut config = crate::api::server::ServerConfig { reuseport: self.reuseport, uds_mode: self.uds_mode, ..Default::default() };
+        let mut config = crate::api::server::ServerConfig { reuseport: self.reuseport, uds_mode: self.uds_mode, quic_retry: !self.disable_quic_retry, ..Default::default() };
 
         let versions = unsafe { Version::parse_all(self.versions, self.version_count) }?;
         if !versions.is_empty() {

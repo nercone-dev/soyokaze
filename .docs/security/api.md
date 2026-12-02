@@ -99,9 +99,10 @@ waiting, as before; pass a timeout unless every handler looks at it.
 
 Each BoringSSL context seals session tickets with keys of its own. A server
 that builds one context per worker — which every QUIC port does, because
-`tokio-quiche` calls `ConnectionHook::create_custom_ssl_context_builder` once
-per `listen`, i.e. per worker endpoint — therefore cannot resume a client that
-`SO_REUSEPORT` sends to another worker.
+`QUICListener::new` builds one `quiche::Config` (and with it one context) per
+listener, i.e. per worker endpoint — therefore cannot resume a client that
+`SO_REUSEPORT` sends to another worker. (This was `tokio-quiche`'s
+`ConnectionHook` until the crate stopped using it; see `../quic.md`.)
 
 `Server::run` already builds the TCP acceptor once per port and shares it
 (`Server::acceptor`, `Server::attach_with`). For everything else there is now
@@ -181,8 +182,8 @@ can never report `early_data`: the QUIC stack does not hand out its TLS
 session. Accepted 0-RTT requests would therefore look like ordinary requests to
 a handler, and every replay would look legitimate (RFC 8470, RFC 9114 §10.9).
 `TLSConfig::quic_server` and `quic_client` now turn early data off after
-applying the rest of the configuration, and `QUICConfig::settings` keeps
-`tokio-quiche`'s `enable_early_data` false. It can be re-enabled once the
+applying the rest of the configuration, and `QUICConfig::quiche` never calls
+`quiche::Config::enable_early_data`. It can be re-enabled once the
 HTTP/3 layer can stamp `Security::early_data` from the connection.
 
 Honouring `TLSConfig::early_data` for QUIC "only when the caller asked" was
@@ -191,8 +192,10 @@ themselves, which is the defect.
 
 ## QUIC client: ECH, IP literals, fallback, deadlines (client.rs, quic.rs)
 
-- **ECH.** BoringSSL takes an ECH config list per `SSL`, and `tokio-quiche`
-  only lets us build the `SSL_CTX`. With no way to pass ECH in, a QUIC dial to
+- **ECH.** BoringSSL takes an ECH config list per `SSL`, and `quiche` creates
+  the `SSL` inside `quiche::connect` from the `SSL_CTX` it is given, with no
+  way to reach it before the ClientHello is written. (Under `tokio-quiche` the
+  hook likewise built only the `SSL_CTX`.) With no way to pass ECH in, a QUIC dial to
   a host with an ECH configuration now fails with `Error::TLS` instead of
   silently sending the real name in the clear. Falling back to TCP+TLS (which
   can carry ECH) was considered, but silently changing the transport is its
@@ -204,12 +207,14 @@ themselves, which is the defect.
   made from it inherits. A certificate without that IP SAN is refused.
 - **Address fallback.** `connect_quic` tries every resolved address in turn
   (`Client::dial_quic`), returning the last failure if none works.
-- **Handshake deadline.** `QUICConfig::handshake_timeout` feeds
-  `tokio-quiche`'s `handshake_timeout`, on both sides, from
-  `Limits::handshake_timeout`. Without it a peer that sent an Initial and went
-  quiet held its connection until the idle timeout. `Negotiation::accept` for
-  QUIC is synchronous (the handshake runs inside the driver), so this is the
-  deadline that bounds it.
+- **Handshake deadline.** `QUICConfig::handshake_timeout` is enforced by the
+  `QUICDriver`, on both sides, from `Limits::handshake_timeout`, measured from
+  the connection's first packet (`QUICConfig::handshake_deadline`). Without it
+  a peer that sent an Initial and went quiet held its connection until the
+  idle timeout. `Negotiation::accept` for QUIC is synchronous (the handshake
+  runs inside the driver), so this is the deadline that bounds it. A server
+  connection that times out is closed with `APPLICATION_ERROR`; a dial fails
+  with `Error::Timeout`.
 - **Bidirectional streams.** The client now advertises
   `initial_max_streams_bidi = 0`: RFC 9114 §6.1 forbids a server from opening
   bidirectional streams, so there is nothing to allow.
@@ -234,9 +239,10 @@ themselves, which is the defect.
   race, since a blackholed address stalls TCP too; the TLS handshake then runs
   on the winner only. The race polls boxed futures in a `poll_fn` rather than
   spawning, because the attempts borrow the client; no `futures` dependency
-  was added for `FuturesUnordered`. A dropped QUIC attempt may leave
-  `tokio-quiche`'s connection worker running until its own handshake timeout;
-  it holds a UDP socket and nothing else. Not done: RFC 8305 §3's
+  was added for `FuturesUnordered`. A dropped QUIC attempt stops at once:
+  `QUICDialer::connect` holds its driver task in `AbortOnDrop` until the
+  handshake completes (under `tokio-quiche` it ran on until its own handshake
+  timeout). Not done: RFC 8305 §3's
   wait-for-AAAA resolution delay (tokio's `lookup_host` resolves both families
   in one call) and §4's history-based ordering.
 

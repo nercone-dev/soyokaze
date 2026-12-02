@@ -734,12 +734,11 @@ fn negotiating_is_given_less_patience_than_reading() {
 
 /// Admission must reach a QUIC port too.
 ///
-/// What refusing costs there is not what it costs a stream: a QUIC endpoint
-/// routes datagrams by the connection IDs it holds for a connection, and gives
-/// them up only when whatever drives that connection says so, so a refusal
-/// that dropped one undriven would leave those IDs behind for good. That is
-/// why [`Negotiation::refuse`] closes a QUIC connection rather than dropping
-/// it, and why this checks the ceiling reaches a QUIC port at all.
+/// What refusing costs there is not what it costs a stream: a QUIC connection
+/// dropped unstarted tells its client nothing, so it would wait out its whole
+/// handshake deadline. That is why [`Negotiation::refuse`] starts and closes a
+/// QUIC connection rather than dropping it, and why this checks the ceiling
+/// reaches a QUIC port at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quic_connection_over_the_ceiling_is_refused() {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("no certificate was issued");

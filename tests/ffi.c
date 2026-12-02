@@ -268,7 +268,7 @@ OFFSET(soyokaze_server_limits_t, max_connection_rate, 272);
 OFFSET(soyokaze_server_limits_t, rate_count, 280);
 OFFSET(soyokaze_server_limits_t, max_connection_history, 288);
 OFFSET(soyokaze_server_limits_t, worker_stack_size, 296);
-LAYOUT(soyokaze_server_config_t, 144, 8);
+LAYOUT(soyokaze_server_config_t, 152, 8);
 OFFSET(soyokaze_server_config_t, versions, 0);
 OFFSET(soyokaze_server_config_t, version_count, 8);
 OFFSET(soyokaze_server_config_t, limits, 16);
@@ -285,6 +285,7 @@ OFFSET(soyokaze_server_config_t, ipv6_prefix, 112);
 OFFSET(soyokaze_server_config_t, accept_backoff_initial, 120);
 OFFSET(soyokaze_server_config_t, accept_backoff_maximum, 128);
 OFFSET(soyokaze_server_config_t, ticket_rotation, 136);
+OFFSET(soyokaze_server_config_t, disable_quic_retry, 144);
 LAYOUT(soyokaze_h1_limits_t, 120, 8);
 OFFSET(soyokaze_h1_limits_t, max_message_size, 0);
 OFFSET(soyokaze_h1_limits_t, max_message_body_size, 8);
@@ -521,7 +522,7 @@ static void check_server_config(void) {
     /* The fields added later take their defaults at zero, and the _default()
      * calls hand out what NULL stands for. */
     soyokaze_server_config_t defaults = soyokaze_server_config_default();
-    assert(defaults.uds_mode == 0660 && defaults.reuseport);
+    assert(defaults.uds_mode == 0660 && defaults.reuseport && !defaults.disable_quic_retry);
     defaults.address = (soyokaze_slice_t){(const uint8_t *)"127.0.0.1", 9};
     defaults.ipv6_prefix = 56;
     defaults.ticket_rotation = 3600.0;

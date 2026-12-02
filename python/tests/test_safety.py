@@ -316,6 +316,8 @@ def test_new_configuration_fields_reach_the_library() -> None:
     assert struct.ipv6_prefix == 48
     assert (struct.accept_backoff_initial, struct.accept_backoff_maximum) == (0.5, 2.0)
     assert struct.ticket_rotation == 60.0
+    assert not struct.disable_quic_retry, "QUIC address validation is on unless asked off"
+    assert ServerConfig(quic_retry=False).build().disable_quic_retry
     Server(ServerConfig(address="127.0.0.1"))
 
     with pytest.raises(InvalidError):

@@ -110,7 +110,11 @@ class ServerConfig:
     ``(initial, maximum)`` pause in seconds after an accept fails for want of
     a resource (``(0.01, 1.0)`` by default). ``ticket_rotation`` is how long,
     in seconds, one session ticket key seals new tickets (48 hours by
-    default); every worker of the server shares the keys.
+    default); every worker of the server shares the keys. ``quic_retry``
+    says whether a QUIC port validates each client's address with a Retry
+    before it starts a handshake (on by default): it costs every new QUIC
+    connection a round trip, and saves the server a handshake for every
+    datagram from a spoofed address.
 
     :class:`Identity`: soyokaze.tls.Identity
     :class:`TLSConfig`: soyokaze.tls.TLSConfig
@@ -118,7 +122,7 @@ class ServerConfig:
     :class:`HSTSPolicy`: soyokaze.hsts.HSTSPolicy
     """
 
-    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ServerLimits] = None, identity: Optional[Identity] = None, certificate: Optional[Union[str, bytes]] = None, key: Optional[Union[str, bytes]] = None, tls: Optional[TLSConfig] = None, ech: Optional[ECHKeys] = None, hsts: Optional[HSTSPolicy] = None, reuseport: bool = True, uds_mode: int = 0o660, address: Optional[str] = None, ipv6_prefix: Optional[int] = None, accept_backoff: Optional[Tuple[float, float]] = None, ticket_rotation: Optional[float] = None) -> None:
+    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ServerLimits] = None, identity: Optional[Identity] = None, certificate: Optional[Union[str, bytes]] = None, key: Optional[Union[str, bytes]] = None, tls: Optional[TLSConfig] = None, ech: Optional[ECHKeys] = None, hsts: Optional[HSTSPolicy] = None, reuseport: bool = True, uds_mode: int = 0o660, address: Optional[str] = None, ipv6_prefix: Optional[int] = None, accept_backoff: Optional[Tuple[float, float]] = None, ticket_rotation: Optional[float] = None, quic_retry: bool = True) -> None:
         self.versions: Optional[Sequence[Union[Version, int]]] = versions
         self.limits: Optional[ServerLimits] = limits
         self.identity: Optional[Identity] = identity
@@ -133,6 +137,7 @@ class ServerConfig:
         self.ipv6_prefix: Optional[int] = ipv6_prefix
         self.accept_backoff: Optional[Tuple[float, float]] = accept_backoff
         self.ticket_rotation: Optional[float] = ticket_rotation
+        self.quic_retry: bool = quic_retry
 
     def build(self) -> ffi.ServerConfig:
         """The ``soyokaze_server_config_t`` this stands for.
@@ -159,6 +164,8 @@ class ServerConfig:
 
         if self.ticket_rotation is not None:
             struct.ticket_rotation = self.ticket_rotation
+
+        struct.disable_quic_retry = not self.quic_retry
 
         if self.versions is not None:
             versions = (ctypes.c_int32 * len(self.versions))(*[int(Version(version)) for version in self.versions])

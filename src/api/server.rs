@@ -42,7 +42,7 @@ use crate::versions::common::Error;
 use crate::api::cluster::Cluster;
 use crate::api::gate::{Gate, Permit};
 use crate::versions::negotiation::{Incoming, Negotiation};
-use crate::versions::quic::{self, QUICIncoming};
+use crate::versions::quic::{self, QUICIncomingStream};
 use crate::tls::{Identity, TicketKeys};
 use crate::helpers::sync;
 
@@ -140,6 +140,19 @@ pub struct ServerConfig {
     ///
     /// Read once, by [`Server::new`].
     pub ticket_rotation: f64,
+
+    /// Whether a QUIC port validates each client's address with a Retry
+    /// before it starts a handshake (RFC 9000 §8.1.2).
+    ///
+    /// On by default. Every new QUIC connection then costs one more round
+    /// trip, and in exchange a flood from spoofed addresses — or a
+    /// reflection aimed at someone else — costs the server one small packet
+    /// per datagram and no state, rather than a handshake each. Turn it off
+    /// where clients are known to come from addresses that cannot be
+    /// spoofed, to save that round trip; see [`QUICConfig::address_validation`].
+    ///
+    /// [`QUICConfig::address_validation`]: quic::QUICConfig::address_validation
+    pub quic_retry: bool,
 }
 
 impl Default for ServerConfig {
@@ -157,6 +170,7 @@ impl Default for ServerConfig {
             ipv6_prefix: Gate::IPV6_PREFIX,
             accept_backoff: AcceptBackoff::default(),
             ticket_rotation: TicketKeys::ROTATION,
+            quic_retry: true,
         }
     }
 }
@@ -539,15 +553,18 @@ impl Server {
                     handshake_timeout: self.config.limits.message.handshake_timeout,
                     max_streams_bidi: Some(self.config.limits.message.max_concurrent_streams as u64),
                     enable_dgram: false,
+                    backlog: usize::try_from(self.config.limits.backlog).unwrap_or(usize::MAX),
+                    address_validation: self.config.quic_retry,
+                    ..quic::QUICConfig::default()
                 };
-                let hook = std::sync::Arc::new(quic::QUICServerTLS {
+                let tls = quic::QUICServerTLS {
                     identity: identity.clone(),
                     ech: self.config.ech.clone(),
                     tls: self.config.tls.clone(),
                     tickets: Some(self.tickets.clone()),
-                });
+                };
 
-                let (incoming, address) = quic::QUICListener::bind(udp, &config, hook)?;
+                let (incoming, address) = quic::QUICListener::bind(udp, &config, &tls)?;
                 Socket::QUIC { incoming: tokio::sync::Mutex::new(incoming), address }
             }
         };
@@ -815,16 +832,19 @@ pub enum Socket {
     TCP(TcpListener),
     /// A QUIC endpoint.
     ///
-    /// `tokio-quiche` owns the UDP socket and demultiplexes datagrams into
-    /// connections, so what arrives here is a queue of connections rather than
-    /// a socket to accept on.
+    /// The [`QUICListener`] owns the UDP socket and routes datagrams to
+    /// connections, so what arrives here is a queue of connections rather
+    /// than a socket to accept on.
+    ///
+    /// [`QUICListener`]: quic::QUICListener
     QUIC {
-        /// Connections `tokio-quiche` has routed an Initial packet to.
+        /// Connections whose client's first Initial (after a Retry, when
+        /// [`ServerConfig::quic_retry`] asks for one) has arrived.
         ///
-        /// Their handshakes run once each is driven, not before it arrives
-        /// here, which is why one that is turned away still has to be driven
-        /// far enough to close.
-        incoming: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<std::io::Result<QUICIncoming>>>,
+        /// Their handshakes run once each is started, not before it arrives
+        /// here, which is why one that is turned away has to be started far
+        /// enough to close for its client to hear of it.
+        incoming: tokio::sync::Mutex<QUICIncomingStream>,
         /// The address the UDP socket is bound to.
         address: std::net::SocketAddr,
     },
@@ -855,7 +875,7 @@ impl Socket {
     pub async fn accept(&self) -> Result<Incoming, Error> {
         match self {
             Self::QUIC { incoming, .. } => {
-                let incoming = incoming.lock().await.recv().await.ok_or(Error::Closed)?.map_err(Error::IO)?;
+                let incoming = incoming.lock().await.recv().await.ok_or(Error::Closed)?;
                 Ok(Incoming::QUIC(incoming))
             }
 
@@ -1071,7 +1091,11 @@ pub struct ServerLimits {
     /// The limits each connection holds itself to.
     pub message: Limits,
 
-    /// The listen backlog for a TCP socket.
+    /// The listen backlog for a TCP socket, and for a QUIC port the number
+    /// of connections that may have arrived and wait to be accepted (see
+    /// [`QUICConfig::backlog`]).
+    ///
+    /// [`QUICConfig::backlog`]: quic::QUICConfig::backlog
     pub backlog: u32,
     /// The number of connections that may be open at once. Zero is unbounded.
     ///

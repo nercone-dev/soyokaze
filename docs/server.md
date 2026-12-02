@@ -305,6 +305,25 @@ let server = Server::new(config);
 let handle = server.serve(handler, &[Port::TCP(443), Port::QUIC(443)]).await?;
 ```
 
+### QUIC ports
+
+A QUIC port answers a new client with a Retry before it starts a handshake
+(RFC 9000 §8.1): the client repeats its first packet with a token that proves
+it can receive at the address it claims. This costs every new HTTP/3
+connection one extra round trip, and in exchange a flood of packets with
+forged source addresses — including one meant to make the server send
+traffic at someone else — gets one small packet each and no handshake.
+`ServerConfig::quic_retry` (default `true`; C `disable_quic_retry`, Python
+`ServerConfig(quic_retry=...)`) turns this off where clients' addresses
+cannot be forged, to save the round trip. Tokens are valid for
+`Limits::handshake_timeout`.
+
+Connections that have arrived but not yet been accepted wait in a queue of
+`ServerLimits::backlog` (1024 by default), the same limit a TCP port passes to
+`listen`; past it, new connections are dropped unanswered. Datagrams for one
+connection that is not keeping up are dropped past 2048, and QUIC recovers
+them as it would lost packets.
+
 ### Unix sockets
 
 A Unix socket is bound with mode `ServerConfig::uds_mode`, `0o660` by default:

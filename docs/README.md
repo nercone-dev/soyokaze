@@ -23,6 +23,7 @@ its own, and leave the full list of fields and methods to the reference.
 | [Python](python.md) | The async bindings: finding the library, handlers, cancellation |
 | [Security](security.md) | What the library refuses on its own, and what is left to your code |
 | [Performance](performance.md) | Measurements against nginx, and conformance results |
+| [Upgrading](upgrading.md) | What changed incompatibly between releases, and what to do about it |
 
 ## Supported platforms
 
