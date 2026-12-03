@@ -96,7 +96,9 @@ and patch.
 ## Release
 
 A release starts when a `vX.Y.Z` tag is pushed or a GitHub release with such a tag is
-published. `release.yml`:
+published. Publishing a release with a new tag sends both events; `plan` runs first and
+skips the tests and the release for the push (the release is already published) and for a
+prerelease, so only one run does the work. `release.yml`:
 
 1. **test**: the full `test.yml` in the `release` profile (a failure stops everything).
 2. **version**: sets the version from the tag in `Cargo.toml` and
