@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "soyokaze"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "boring",
  "boring-sys",
