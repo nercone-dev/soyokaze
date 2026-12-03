@@ -963,9 +963,10 @@ mod stateless_resets {
 
         assert!(one.issued(&id) && one.issued(&again));
         assert!(!other.issued(&id), "another key does not recognise it");
-        assert_ne!(id[..12], again[..12], "IDs are random");
-        assert_ne!(id[12..], again[12..], "and share no fixed octets an observer could link");
-        assert!(!one.issued(&[0u8; 16]) && !one.issued(&id[..15]));
+        let random = StatelessResets::ID_LEN - StatelessResets::ID_MAC_LEN;
+        assert_ne!(id[..random], again[..random], "IDs are random");
+        assert_ne!(id[random..], again[random..], "and share no fixed octets an observer could link");
+        assert!(!one.issued(&[0u8; StatelessResets::ID_LEN]) && !one.issued(&id[..StatelessResets::ID_LEN - 1]));
 
         let mut altered = id;
         altered[0] ^= 1;
@@ -2085,4 +2086,52 @@ fn a_retired_connection_id_is_remembered_and_removed_ones_are_not() {
     assert!(routes.retired(b"retired"));
     assert!(!routes.retired(b"removed"), "a connection that ended is not remembered: resetting it is what resets are for");
     assert!(soyokaze::versions::quic::QUICRoutes::RETIRED_FOR < std::time::Duration::from_secs(60));
+}
+
+/// RFC 9000 §7.3: after a Retry the server states the connection ID the
+/// client first addressed (up to 20 octets, §17.2: at least 8 for an Initial)
+/// and the one it sent the Retry from, beside its own transport parameters.
+/// `quiche` encodes them into a buffer of fixed size, so a configuration
+/// that sets too much makes a server unable to accept the connection of a
+/// client that is asked to retry, whatever its other parameters are.
+#[test]
+fn a_server_accepts_a_retried_connection_for_every_original_connection_id_length() {
+    let certificate = certificate();
+    let tls = QUICServerTLS {
+        identity: Identity::new(vec![certificate.der], certificate.key),
+        ech: None,
+        tls: soyokaze::tls::TLSConfig::default(),
+        tickets: None,
+        client_auth: None,
+        identities: None,
+    };
+
+    // What `Server` configures, with the largest values it can be given.
+    let limits = Limits::default();
+    let settings = QUICConfig {
+        max_streams_bidi: Some(u64::from(u32::MAX)),
+        idle_timeout: 3600.0,
+        dgram_queue: limits.max_queued_datagrams as usize,
+        ..QUICConfig::default()
+    };
+    let resets = soyokaze::versions::quic::StatelessResets::new().expect("no reset key");
+
+    let peer: std::net::SocketAddr = "192.0.2.1:4433".parse().unwrap();
+    let local: std::net::SocketAddr = "192.0.2.2:443".parse().unwrap();
+
+    for len in 8..=20 {
+        let mut config = settings.quiche(tls.context().expect("no TLS context")).expect("no quiche configuration");
+        let scid = resets.issue().expect("no connection ID");
+        config.set_stateless_reset_token(Some(resets.token(&scid).expect("no token")));
+        let retry_scid = resets.issue().expect("no connection ID");
+
+        let original = vec![0xa5; len];
+        let ids = quiche::RetryConnectionIds {
+            original_destination_cid: &quiche::ConnectionId::from_ref(&original),
+            retry_source_cid: &quiche::ConnectionId::from_ref(&retry_scid),
+        };
+        let accepted: Result<quiche::Connection, quiche::Error> = quiche::accept_with_retry(&quiche::ConnectionId::from_ref(&scid), ids, local, peer, &mut config);
+
+        assert!(accepted.is_ok(), "a Retry'd connection whose original destination ID is {len} octets was refused: {:?}", accepted.err());
+    }
 }

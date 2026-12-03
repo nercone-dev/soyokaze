@@ -910,3 +910,36 @@ crate names `AtomicU64`. Checked with `cargo check --lib --no-default-features`
 code (`tls`, `http3`, `zstd`) need a C cross compiler for the target. Rejected: the
 `portable-atomic` crate (a dependency for one type whose operations are all
 `Relaxed` counts).
+
+## The 128-octet transport parameter budget
+
+`quiche` encodes this end's QUIC transport parameters into a fixed 128-octet buffer,
+and a configuration that does not fit makes `quiche::accept_with_retry` fail with
+`BufferTooShort`: the server drops the connection without a word and the client
+times out. It shows only for a client that is asked to retry (every client, with
+`quic_retry` on, which is the default), and only when the client's first destination
+ID is long (curl's ngtcp2 sends 18 octets, `quiche` up to 20), so a short-ID client
+in a test passes while curl does not. A server that has sent a Retry states, besides
+its own parameters, the client's first destination ID (up to 20 octets, RFC 9000
+§7.3), its own source ID and the Retry's source ID.
+
+Enabling QUIC datagrams (RFC 9297, `max_datagram_frame_size`, 6 octets) spent the
+last of the margin, and HTTP/3 stopped working against any such client; found
+as a timeout of curl's HTTP/3 check on macOS (Linux CI's curl has no HTTP/3 and skips
+it). The budget is now kept by two things, both pinned by
+`a_server_accepts_a_retried_connection_for_every_original_connection_id_length`
+(`tests/quic.rs`), which tries every legal first-ID length with the largest values a
+`Server` can configure:
+
+- Connection IDs this crate issues are 12 octets (8 random, 4 MAC;
+  `StatelessResets::ID_LEN`, shared with `QUICRoutes::ID_LEN`), down from 16: two
+  fewer octets each for the two IDs a retrying server states. Rejected: dropping
+  the MAC (the ID is how a stateless reset is told to be ours), and giving up
+  datagrams by default (CONNECT-UDP would then need a server-wide switch).
+- The initial bidirectional stream credit is held to 16383
+  (`QUICConfig::MAX_STREAMS_INITIAL`), what a two-octet integer carries; more is
+  granted as streams close.
+
+Anything added to the parameters (a new `set_*` on the `quiche` configuration) must
+be checked against that test; the next one to overflow it is a build that fails, not a
+handshake that hangs.

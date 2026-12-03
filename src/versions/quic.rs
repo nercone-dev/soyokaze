@@ -573,6 +573,15 @@ impl QUICConfig {
     /// How many streams of each kind the peer may open, unless
     /// [`QUICConfig::max_streams_bidi`] says otherwise for bidirectional ones.
     pub const MAX_STREAMS: u64 = 100;
+    /// The most bidirectional streams [`QUICConfig::max_streams_bidi`] grants
+    /// at the start; more is granted as streams close.
+    ///
+    /// `quiche` encodes this end's transport parameters into 128 octets, and
+    /// a server that sent a Retry also states two connection IDs and the
+    /// client's first destination ID, up to 20 octets, there. Held to what a
+    /// two-octet integer carries, the parameters fit for every client; a larger
+    /// number would spend octets the budget does not have.
+    pub const MAX_STREAMS_INITIAL: u64 = 16383;
     /// In octets, the largest UDP payload sent or accepted.
     ///
     /// Below every common path MTU once IP and UDP headers are added, so no
@@ -628,7 +637,7 @@ impl QUICConfig {
         config.set_initial_max_stream_data_bidi_local(Self::MAX_STREAM_DATA);
         config.set_initial_max_stream_data_bidi_remote(Self::MAX_STREAM_DATA);
         config.set_initial_max_stream_data_uni(Self::MAX_STREAM_DATA);
-        config.set_initial_max_streams_bidi(self.max_streams_bidi.unwrap_or(Self::MAX_STREAMS));
+        config.set_initial_max_streams_bidi(self.max_streams_bidi.unwrap_or(Self::MAX_STREAMS).min(Self::MAX_STREAMS_INITIAL));
         config.set_initial_max_streams_uni(Self::MAX_STREAMS);
         config.set_max_connection_window(Self::MAX_CONNECTION_WINDOW);
         config.set_max_stream_window(Self::MAX_STREAM_WINDOW);

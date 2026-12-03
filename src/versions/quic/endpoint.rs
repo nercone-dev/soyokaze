@@ -65,9 +65,13 @@ impl QUICRoutes {
     /// In octets, the length of every connection ID this crate issues.
     ///
     /// Fixed, because a short header does not say how long its connection ID
-    /// is: the listener has to know. 16 random octets leave nothing for a
-    /// peer to guess.
-    pub const ID_LEN: usize = 16;
+    /// is: the listener has to know. It is [`StatelessResets::ID_LEN`]: 8
+    /// random octets and a 4-octet MAC leave nothing for a peer to guess, and
+    /// every octet fewer is two fewer in the transport parameters of a server
+    /// that sent a Retry (its own and the Retry's source connection ID),
+    /// which `quiche` encodes into a buffer of 128 octets; see
+    /// [`QUICConfig::MAX_STREAMS_INITIAL`].
+    pub const ID_LEN: usize = StatelessResets::ID_LEN;
 
     /// A fresh random connection ID.
     ///

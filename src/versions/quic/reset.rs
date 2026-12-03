@@ -66,7 +66,7 @@ impl StatelessResets {
     /// What the HMAC input for a connection ID's MAC begins with.
     pub const ID_LABEL: &'static [u8] = b"soyokaze connection id";
     /// In octets, the connection IDs [`StatelessResets::issue`] makes.
-    pub const ID_LEN: usize = 16;
+    pub const ID_LEN: usize = 12;
     /// In octets, the MAC that ends each of them.
     pub const ID_MAC_LEN: usize = 4;
 
