@@ -1,8 +1,9 @@
 name: Test
 
-# Tests, FFI, Python, docs, conformance.yml and OSV-Scanner. Runs on pushes
-# to main and on pull requests, and is called from release.yml with
-# profile: release, so the release gate runs exactly the same checks.
+# Tests, FFI, Python, docs and OSV-Scanner through nercone-dev/workflows, and
+# conformance.yml. Runs on pushes to main and on pull requests, and is called
+# from release.yml with profile: release, so the release gate runs exactly the
+# same checks. See .docs/ci.md.
 
 on:
   push:
@@ -25,233 +26,27 @@ concurrency:
   group: ${{ github.workflow }}-test-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-  PROFILE: ${{ inputs.profile || 'dev' }}
-  # Cargo writes the dev profile to target/debug and any other to its name.
-  PROFILE_DIR: ${{ (inputs.profile || 'dev') == 'dev' && 'debug' || inputs.profile }}
-
 jobs:
   test:
-    name: Test (${{ matrix.arch }}-${{ matrix.os }})
-    runs-on: ${{ matrix.runner }}
-    # See .docs/ci.md, "macOS runner queue".
-    concurrency:
-      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-test-{1}', github.run_id, strategy.job-index) }}
-      queue: max
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            arch: x86_64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: linux
-            arch: aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos
-            arch: x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: macos
-            arch: aarch64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev golang-go perl
-
-      - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake go
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: test-${{ matrix.arch }}-${{ matrix.os }}
-
-      - name: Run cargo check
-        run: cargo check --profile "$PROFILE" --all-features
-
-      - name: Run cargo test
-        run: cargo test --profile "$PROFILE" --all-features
-
-      - name: Run cargo clippy
-        run: cargo clippy --profile "$PROFILE" --all-features
-
-  test-ffi:
-    name: Test FFI (${{ matrix.arch }}-${{ matrix.os }})
-    runs-on: ${{ matrix.runner }}
-    # See .docs/ci.md, "macOS runner queue".
-    concurrency:
-      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-test-ffi-{1}', github.run_id, strategy.job-index) }}
-      queue: max
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            arch: x86_64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: linux
-            arch: aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos
-            arch: x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: macos
-            arch: aarch64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev golang-go perl
-
-      - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake go
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: test-ffi-${{ matrix.arch }}-${{ matrix.os }}
-
-      - name: Build FFI
-        run: cargo build --profile "$PROFILE" --lib --all-features
-
-      - name: Check FFI
-        env:
-          CARGO_TERM_COLOR: never
-        run: |
-          cc -std=c11 -Wall -Wextra -Iinclude tests/ffi.c -Ltarget/$PROFILE_DIR -lsoyokaze -o ffi-shared
-
-          case "${{ matrix.os }}" in
-            linux) LD_LIBRARY_PATH=target/$PROFILE_DIR ./ffi-shared ;;
-            macos) DYLD_LIBRARY_PATH=target/$PROFILE_DIR ./ffi-shared ;;
-          esac
-
-          libs=$(cargo rustc --profile "$PROFILE" --lib --all-features --crate-type staticlib -- --print native-static-libs 2>&1 | sed -n 's/^note: native-static-libs: //p' | tail -n1)
-          if [ -z "$libs" ]; then
-            echo "::error::rustc reported no native static libs; the link would fail obscurely"
-            exit 1
-          fi
-          echo "native static libs: $libs"
-
-          cc -std=c11 -Wall -Wextra -Iinclude tests/ffi.c target/$PROFILE_DIR/libsoyokaze.a $libs -o ffi-static
-          ./ffi-static
-
-  test-python:
-    name: Test Python Binding (${{ matrix.arch }}-${{ matrix.os }})
-    runs-on: ${{ matrix.runner }}
-    # See .docs/ci.md, "macOS runner queue".
-    concurrency:
-      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-test-python-{1}', github.run_id, strategy.job-index) }}
-      queue: max
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            arch: x86_64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: linux
-            arch: aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos
-            arch: x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: macos
-            arch: aarch64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev golang-go perl
-
-      - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake go
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: test-python-${{ matrix.arch }}-${{ matrix.os }}
-
-      - name: Build FFI
-        run: cargo build --profile "$PROFILE" --lib --all-features
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
-
-      - name: Run pytest
-        working-directory: python
-        run: uv run pytest
-
-  test-doc:
-    name: Test Docs
-    runs-on: ubuntu-latest
-
-    env:
-      RUSTDOCFLAGS: -D warnings
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev golang-go perl
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: test-doc
-
-      - name: Build Docs
-        run: cargo doc --profile "$PROFILE" --no-deps --all-features
+    name: Test
+    uses: nercone-dev/workflows/.github/workflows/test.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      # BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
+      apt-packages: cmake clang libclang-dev golang-go perl
+      brew-packages: cmake go
+      rust-profile: ${{ inputs.profile || 'dev' }}
+      test-rust: true
+      # The sources are not formatted with cargo fmt yet.
+      rust-fmt: false
+      test-rustdoc: true
+      test-ffi: true
+      ffi-library: soyokaze
+      test-python: true
+      python-directory: ports/python
+      python-native: true
+      test-osv: true
 
   conformance:
     name: Conformance
     uses: ./.github/workflows/conformance.yml
-
-  osv-scanner:
-    name: OSV-Scanner
-    if: ${{ github.event_name != 'pull_request' }}
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@v2.7.1"
-    permissions:
-      actions: read
-      contents: read
-      security-events: write
-
-  osv-scanner-pr:
-    name: OSV-Scanner (Pull Request)
-    if: ${{ github.event_name == 'pull_request' }}
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@v2.7.1"
-    permissions:
-      actions: read
-      contents: read
-      security-events: write

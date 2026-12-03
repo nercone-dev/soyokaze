@@ -38,7 +38,7 @@ cc -std=c11 -Wall -Wextra -Iinclude tests/ffi.c -Ltarget/debug -lsoyokaze -o ffi
 LD_LIBRARY_PATH=target/debug ./ffi-shared  # DYLD_LIBRARY_PATH on macOS
 ```
 
-Everything `.github/workflows/test.yml` runs can be run locally; see [ci.md](ci.md).
+Everything CI runs (`.github/workflows/test.yml`) can be run locally; see [ci.md](ci.md).
 
 ## Repository layout
 
@@ -46,12 +46,12 @@ Everything `.github/workflows/test.yml` runs can be run locally; see [ci.md](ci.
 src/            the crate (see architecture.md)
   ffi/          the C ABI over the crate (see ffi.md)
 include/        soyokaze.h, the C declarations
-python/         the Python package (src/soyokaze), its tests, examples
+ports/python/   the Python package (src/soyokaze), its tests, examples
 tests/          Rust integration tests; ffi.c is the C test
 benches/        the benchmark harness (benches/support) and its benchmarks
 examples/       loopback servers, the conformance/bench server and client
 fuzz/           cargo-fuzz targets and seed corpus (its own workspace)
-.github/        workflows and the scripts they use
+.github/        workflows (callers of nercone-dev/workflows) and their scripts
 docs/           documentation for users
 .docs/          this directory
 ```

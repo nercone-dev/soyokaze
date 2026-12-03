@@ -56,5 +56,5 @@ basis only.
   concepts rather than repeating it.
 - [`include/soyokaze.h`](../include/soyokaze.h) is the C header, with the calling
   conventions at the top.
-- [`examples/`](../examples/) and [`python/examples/`](../python/examples/) hold
+- [`examples/`](../examples/) and [`ports/python/examples/`](../ports/python/examples/) hold
   complete programs that need no network or certificate.

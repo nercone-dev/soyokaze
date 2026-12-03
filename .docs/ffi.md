@@ -105,7 +105,7 @@ is accepted).
 
 ## The Python binding
 
-`python/src/soyokaze/` mirrors the crate's modules (`api/`, `codecs/`, `versions/`,
+`ports/python/src/soyokaze/` mirrors the crate's modules (`api/`, `codecs/`, `versions/`,
 `cookies.py`, `tls.py`, ...), with `ffi.py` as the single place the ABI is declared
 (mirroring `soyokaze.h`) and `library` as the loaded library.
 
@@ -139,7 +139,7 @@ is accepted).
 
 ### Keeping Python equal to Rust
 
-`python/tests/test_rust_parity.py` takes the crate's API as the specification: each
+`ports/python/tests/test_rust_parity.py` takes the crate's API as the specification: each
 test states what the crate's signature or doc promises (required arguments,
 conversions, error rendering, defaults) and checks the Python counterpart. Defaults
 come from the library's `_default()` calls rather than being re-typed in Python, so a
@@ -167,7 +167,7 @@ Anything else that differs is a bug in the binding; fix the binding.
    crate denies `clippy::undocumented_unsafe_blocks`).
 2. Declare it in `include/soyokaze.h` in the matching section, with its ownership
    rules in a comment (who frees what, what is borrowed from what).
-3. Declare it in `python/src/soyokaze/ffi.py` and wrap it in the matching module.
+3. Declare it in `ports/python/src/soyokaze/ffi.py` and wrap it in the matching module.
 4. Add it to `tests/ffi.rs` (declared as C sees it, raw pointers throughout) and, if it
    changes a convention, `tests/ffi.c`.
 5. If it adds a field to a configuration struct: append at the end, make zero mean the

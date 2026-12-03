@@ -442,7 +442,8 @@ class Library:
         package = pathlib.Path(__file__).resolve().parent
         candidates = [package / name]
 
-        for target in (package.parent.parent, package.parent.parent.parent):
+        # ports/python (a target directory of its own) and the repository root.
+        for target in (package.parents[1], package.parents[3]):
             for profile in ("release", "debug"):
                 candidates.append(target / "target" / profile / name)
 

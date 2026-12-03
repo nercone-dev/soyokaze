@@ -1,6 +1,12 @@
 name: Release
 
+# Runs for a vX.Y.Z tag that is pushed or a release that is published: the
+# tests of test.yml in the release profile, then nercone-dev/workflows'
+# release (version, build, package, publish, bench). See .docs/ci.md.
+
 on:
+  push:
+    tags: ["v*"]
   release:
     types: [published]
 
@@ -8,12 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.release.tag_name }}
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || github.ref_name }}
   cancel-in-progress: false
-
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
 
 jobs:
   test:
@@ -21,388 +23,58 @@ jobs:
     uses: ./.github/workflows/test.yml
     with:
       profile: release
-    permissions:
-      actions: read
-      contents: read
-      security-events: write
 
-  update:
-    needs: [test]
-    name: Update
-    runs-on: ubuntu-latest
+  release:
+    name: Release
+    needs: test
     permissions:
       contents: write
-
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: main
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
-
-      - name: Update version in Cargo.toml and pyproject.toml
-        run: |
-          TAG="${{ github.event.release.tag_name }}"
-          VERSION="${TAG#v}"
-
-          sed -i "s/^version = .*/version = \"${VERSION}\"/" Cargo.toml
-          cargo update --workspace
-
-          cd python
-          sed -i "s/^version = .*/version = \"${VERSION}\"/" pyproject.toml
-          uv lock
-
-          echo "Soyokaze ${VERSION}"
-
-      - name: Commit and push version update
-        run: |
-          TAG="${{ github.event.release.tag_name }}"
-          VERSION="${TAG#v}"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          git add Cargo.toml Cargo.lock python/pyproject.toml python/uv.lock
-
-          if git diff --cached --quiet; then
-            echo "No changes; skipping commit."
-          else
-            git commit -m "Release ${VERSION}"
-            git push origin main
-          fi
-
-          echo "Almost ready for releasing [Soyokaze ${VERSION}]. Good luck!"
-
-  build:
-    name: Build (${{ matrix.arch }}-${{ matrix.os }})
-    needs: update
-    runs-on: ${{ matrix.runner }}
-    # See .docs/ci.md, "macOS runner queue".
-    concurrency:
-      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-build-{1}', github.run_id, strategy.job-index) }}
-      queue: max
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            arch: x86_64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: linux
-            arch: aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos
-            arch: x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: macos
-            arch: aarch64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: main
-
-      - name: Install system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev golang-go perl
-
-      - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake go
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: build-${{ matrix.arch }}-${{ matrix.os }}
-
-      - name: Build Library
-        run: cargo build --release --lib --all-features
-
-      - name: Collect the library
-        run: |
-          mkdir -p staging/lib staging/include
-
-          cp target/release/libsoyokaze.* staging/lib/
-          cp include/soyokaze.h staging/include/
-
-          case "${{ matrix.os }}" in
-            linux) shared=libsoyokaze.so ;;
-            macos) shared=libsoyokaze.dylib ;;
-          esac
-          for required in "lib/$shared" lib/libsoyokaze.a lib/libsoyokaze.rlib include/soyokaze.h; do
-            if [ ! -f "staging/$required" ]; then
-              echo "::error::$required is missing from the library"
-              exit 1
-            fi
-          done
-
-          find staging -type f | sort
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: library-${{ matrix.target }}
-          path: staging
-          if-no-files-found: error
-
-  build-python:
-    name: Build Python Binding (${{ matrix.arch }}-${{ matrix.os }})
-    needs: update
-    runs-on: ${{ matrix.runner }}
-    # See .docs/ci.md, "macOS runner queue".
-    concurrency:
-      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-build-python-{1}', github.run_id, strategy.job-index) }}
-      queue: max
-    container: ${{ matrix.container }}
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            arch: x86_64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            container: quay.io/pypa/manylinux_2_28_x86_64
-            wheel_tag: manylinux_2_28_x86_64
-          - os: linux
-            arch: aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            container: quay.io/pypa/manylinux_2_28_aarch64
-            wheel_tag: manylinux_2_28_aarch64
-          - os: macos
-            arch: x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            deployment_target: "10.12"
-            wheel_tag: macosx_10_12_x86_64
-          - os: macos
-            arch: aarch64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-            deployment_target: "11.0"
-            wheel_tag: macosx_11_0_arm64
-
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: main
-
-      - name: Install system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          dnf install -y 'dnf-command(config-manager)'
-          dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
-          dnf install -y cmake clang clang-devel golang perl curl git gh
-
-      - name: Mark the workspace as a safe directory
-        if: runner.os == 'Linux'
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake go
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: build-python-${{ matrix.arch }}-${{ matrix.os }}
-
-      - name: Build the shared library
-        run: cargo build --release --lib --all-features
-        env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
-
-      - name: Copy the shared library into the package (Linux)
-        if: runner.os == 'Linux'
-        run: cp target/release/libsoyokaze.so python/src/soyokaze/
-
-      - name: Copy the shared library into the package (macOS)
-        if: runner.os == 'macOS'
-        run: cp target/release/libsoyokaze.dylib python/src/soyokaze/
-
-      - name: Make a CPython interpreter available
-        if: runner.os == 'Linux'
-        run: echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
-
-      - name: Build the wheel
-        working-directory: python
-        run: uv build --wheel
-
-      - name: Tag the wheel for this platform
-        working-directory: python
-        run: uvx --from wheel wheel tags --platform-tag ${{ matrix.wheel_tag }} --remove dist/*.whl
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: python-wheel-${{ matrix.target }}
-          path: python/dist/*.whl
-          if-no-files-found: error
-
-  package:
-    name: Package (${{ matrix.arch }}-${{ matrix.os }})
-    needs: [build, build-python]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            arch: x86_64
-            target: x86_64-unknown-linux-gnu
-            shared: libsoyokaze.so
-          - os: linux
-            arch: aarch64
-            target: aarch64-unknown-linux-gnu
-            shared: libsoyokaze.so
-          - os: macos
-            arch: x86_64
-            target: x86_64-apple-darwin
-            shared: libsoyokaze.dylib
-          - os: macos
-            arch: aarch64
-            target: aarch64-apple-darwin
-            shared: libsoyokaze.dylib
-
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: main
-
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y p7zip-full xz-utils zip
-
-      - name: Download the built library
-        uses: actions/download-artifact@v8
-        with:
-          name: library-${{ matrix.target }}
-          path: library
-
-      - name: Download the built wheel
-        uses: actions/download-artifact@v8
-        with:
-          name: python-wheel-${{ matrix.target }}
-          path: wheel
-
-      - name: Assemble
-        run: |
-          TAG="${{ github.event.release.tag_name }}"
-          VERSION="${TAG#v}"
-
-          name="soyokaze-${VERSION}-${{ matrix.arch }}-${{ matrix.os }}"
-          mkdir -p "staging/$name/lib" "staging/$name/include" "staging/$name/wheel"
-
-          cp library/lib/libsoyokaze.* "staging/$name/lib/"
-          cp library/include/soyokaze.h "staging/$name/include/"
-          cp wheel/*.whl "staging/$name/wheel/"
-          cp README.md "staging/$name/"
-          cp LICENSE "staging/$name/LICENSE.md"
-
-          for required in "lib/${{ matrix.shared }}" lib/libsoyokaze.a lib/libsoyokaze.rlib include/soyokaze.h README.md LICENSE.md; do
-            if [ ! -f "staging/$name/$required" ]; then
-              echo "::error::$required is missing from the archive"
-              exit 1
-            fi
-          done
-
-          if [ -z "$(ls -A "staging/$name/wheel")" ]; then
-            echo "::error::wheel/ is missing from the archive"
-            exit 1
-          fi
-
-          find "staging/$name" -type f | sort
-
-          echo "NAME=$name" >> "$GITHUB_ENV"
-
-      - name: Archive
-        working-directory: staging
-        run: |
-          tar -czf "../$NAME.tar.gz" "$NAME"
-          tar -cJf "../$NAME.tar.xz" "$NAME"
-          zip -qr "../$NAME.zip" "$NAME"
-          7z a -bso0 "../$NAME.7z" "$NAME"
-
-      - name: Upload the archives
-        uses: actions/upload-artifact@v7
-        with:
-          name: package-${{ matrix.target }}
-          path: |
-            ${{ env.NAME }}.tar.gz
-            ${{ env.NAME }}.tar.xz
-            ${{ env.NAME }}.zip
-            ${{ env.NAME }}.7z
-          if-no-files-found: error
-
-      - name: Attach to the release
-        run: gh release upload "$TAG" "$NAME.tar.gz" "$NAME.tar.xz" "$NAME.zip" "$NAME.7z" --clobber
-        env:
-          TAG: ${{ github.event.release.tag_name }}
-          GH_TOKEN: ${{ github.token }}
-
-  publish:
-    name: Publish
-    needs: [build, build-python]
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: main
-
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev golang-go perl
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: publish
-
-      - name: Publish to crates.io
-        run: cargo publish
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-
-  publish-python:
-    name: Publish Python Binding
-    needs: [build, build-python]
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
-
-    steps:
-      - name: Download the built wheels
-        uses: actions/download-artifact@v8
-        with:
-          pattern: python-wheel-*
-          path: dist
-          merge-multiple: true
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist
-
-  bench:
-    needs: package
-    name: Bench
-    uses: ./.github/workflows/bench.yml
+    uses: nercone-dev/workflows/.github/workflows/release.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      apt-packages: cmake clang libclang-dev golang-go perl
+      dnf-packages: cmake clang clang-devel golang perl
+      brew-packages: cmake go
+      # Only the Windows benchmarks use these (BoringSSL's build needs them).
+      choco-packages: cmake strawberryperl llvm nasm
+
+      version: true
+      version-files: Cargo.toml ports/python/pyproject.toml
+
+      build-rust: true
+      rust-build-args: --lib
+      rust-artifacts: >-
+        target/release/libsoyokaze.@(so|dylib)
+        target/release/libsoyokaze.a
+        target/release/libsoyokaze.rlib
+      build-rustdoc: true
+      publish-rust: true
+
+      build-python: true
+      python-directory: ports/python
+      python-native-library: target/release/libsoyokaze.@(so|dylib)
+      python-native-destination: src/soyokaze
+      publish-python: true
+
+      package: true
+      package-layout: |
+        lib/ rust/libsoyokaze.@(so|dylib)
+        lib/ rust/libsoyokaze.a
+        lib/ rust/libsoyokaze.rlib
+        include/ repo/include/soyokaze.h
+        wheel/ python/*.whl
+        README.md repo/README.md
+        LICENSE.md repo/LICENSE
+
+      bench: true
+      bench-rust: true
+      bench-experimental-platforms: windows-x86_64 windows-aarch64
+      bench-env: |
+        SOYOKAZE_BENCH_FORMAT=json
+        SOYOKAZE_BENCH_TIME=0.2
+        SOYOKAZE_LOAD_TIME=1
+        LOAD_TIME=5
+      bench-script: .github/scripts/bench.sh
+    secrets:
+      CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
+      PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}

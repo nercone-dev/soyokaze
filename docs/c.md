@@ -16,7 +16,7 @@ LD_LIBRARY_PATH=target/release ./my        # DYLD_LIBRARY_PATH on macOS
 ```
 
 For static linking, ask rustc which native libraries the static library needs and
-pass them to the linker (as `.github/workflows/test.yml` does):
+pass them to the linker (as the `test-ffi` job of CI does):
 
 ```bash
 cargo rustc --release --lib --crate-type staticlib -- --print native-static-libs

@@ -203,9 +203,9 @@ and write `soyokaze.TimeoutError` where both are in play.
 The package mirrors the crate's modules, so `soyokaze.codecs.hpack`,
 `soyokaze.versions.h2`, `soyokaze.cookies`, `soyokaze.tls`, and so on, hold the
 same standalone pieces as `soyokaze::codecs::hpack` etc. `soyokaze.version` is
-the library's version. Every test in `python/tests/test_rust_parity.py` pins a
+the library's version. Every test in `ports/python/tests/test_rust_parity.py` pins a
 Python name to what the crate's signature or documentation promises, so a
 drifted default is caught.
 
-Examples to run: [`python/examples/loopback.py`](../python/examples/loopback.py),
-[`python/examples/websocket_loopback.py`](../python/examples/websocket_loopback.py).
+Examples to run: [`ports/python/examples/loopback.py`](../ports/python/examples/loopback.py),
+[`ports/python/examples/websocket_loopback.py`](../ports/python/examples/websocket_loopback.py).

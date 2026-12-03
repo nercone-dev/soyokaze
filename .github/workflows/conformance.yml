@@ -25,6 +25,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          # A tag by name: the release moves its tag onto the version commit,
+          # and checkout fails on a tag that has moved since the run started.
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || '' }}
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev golang-go perl
@@ -80,6 +84,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          # A tag by name: the release moves its tag onto the version commit,
+          # and checkout fails on a tag that has moved since the run started.
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || '' }}
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev golang-go perl
@@ -146,6 +154,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          # A tag by name: the release moves its tag onto the version commit,
+          # and checkout fails on a tag that has moved since the run started.
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || '' }}
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'

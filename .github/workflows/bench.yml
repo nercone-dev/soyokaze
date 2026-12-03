@@ -1,19 +1,11 @@
 name: Bench
 
-# Benchmarks on Linux and macOS, the supported platforms, and on Windows,
-# which is supported only in part (its jobs may fail without failing the
-# workflow): the harness in benches/ (timings,
-# allocations, growth, contention, load), and examples/bench_server.rs under
-# load. On Linux and macOS the same load also runs against nginx, for a
-# comparison measured the same way on the same runner. Results land in the
-# job summary and as artifacts; nothing here gates a merge, since shared
-# runners are too noisy for a fixed threshold, but a benchmark that panics
-# (a regression in what it exercises) fails the job.
-#
-# docs/performance.md describes the method and what the numbers mean.
-
-# Runs by hand and from release.yml; not on pushes or pull requests, since
-# it takes six runners and its numbers gate nothing.
+# Benchmarks through nercone-dev/workflows: benches/ with cargo bench, then
+# .github/scripts/bench.sh (examples/bench_server under load, and nginx for a
+# comparison on the same runner). Windows is supported only in part, so its
+# jobs may fail without failing the workflow. Runs by hand and from
+# release.yml; not on pushes or pull requests, since it takes six runners and
+# its numbers gate nothing. docs/performance.md describes the method.
 
 on:
   workflow_dispatch:
@@ -24,182 +16,29 @@ on:
       load_time:
         description: Seconds each load run lasts
         default: "5"
-  workflow_call:
-    inputs:
-      bench_time:
-        description: Seconds each benchmark case is measured for
-        type: string
-        default: "0.2"
-      load_time:
-        description: Seconds each load run lasts
-        type: string
-        default: "5"
 
 permissions:
   contents: read
 
-# github.workflow is the caller's name when this runs from workflow_call;
-# "-bench-" keeps this group apart from the caller's and from test.yml's.
 concurrency:
   group: ${{ github.workflow }}-bench-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-  SOYOKAZE_BENCH_FORMAT: json
-  SOYOKAZE_BENCH_TIME: ${{ inputs.bench_time || '0.2' }}
-  SOYOKAZE_LOAD_TIME: "1"
-  LOAD_TIME: ${{ inputs.load_time || '5' }}
-
 jobs:
   bench:
-    name: Bench (${{ matrix.arch }}-${{ matrix.os }})${{ matrix.experimental && ' [partial support]' || '' }}
-    runs-on: ${{ matrix.runner }}
-    # See .docs/ci.md, "macOS runner queue".
-    concurrency:
-      group: ${{ matrix.runner == 'macos-latest' && 'runner-macos-latest' || format('{0}-bench-{1}', github.run_id, strategy.job-index) }}
-      queue: max
-    timeout-minutes: 90
-    # Windows is supported only in part (Linux and macOS are the supported
-    # platforms), so a Windows job that fails does not fail the workflow; its
-    # results are still collected when it gets that far.
-    continue-on-error: ${{ matrix.experimental }}
-    defaults:
-      run:
-        shell: bash
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            arch: x86_64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            experimental: false
-          - os: linux
-            arch: aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            experimental: false
-          - os: macos
-            arch: x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            experimental: false
-          - os: macos
-            arch: aarch64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-            experimental: false
-          - os: windows
-            arch: x86_64
-            runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            experimental: true
-          - os: windows
-            arch: aarch64
-            runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            experimental: true
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev golang-go perl nghttp2-client
-
-      - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake go nghttp2 oha nginx
-
-      # BoringSSL needs CMake, Perl, LLVM (clang for bindgen) and, for its
-      # x86_64 assembly, NASM. The x86_64 image has most of these already;
-      # whatever is missing is installed, so both images are handled alike.
-      - name: Install system dependencies (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $missing = @()
-          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { $missing += 'cmake' }
-          if (-not (Get-Command perl -ErrorAction SilentlyContinue)) { $missing += 'strawberryperl' }
-          if (-not (Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) { $missing += 'llvm' }
-          if ('${{ matrix.arch }}' -eq 'x86_64' -and -not (Get-Command nasm -ErrorAction SilentlyContinue)) { $missing += 'nasm' }
-          if ($missing.Count -gt 0) { choco install -y --no-progress @missing }
-
-          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
-          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          "C:\Program Files\CMake\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          "PYTHON=python" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: bench-${{ matrix.arch }}-${{ matrix.os }}
-
-      # Built from crates.io source rather than downloaded as a binary.
-      - name: Install oha (Linux)
-        if: runner.os == 'Linux'
-        run: cargo install oha --locked --version "^1"
-
-      - name: Run the benchmarks
-        run: |
-          cargo bench --all-features > "bench-${{ matrix.target }}.jsonl"
-          "${PYTHON:-python3}" -I .github/scripts/ci.py bench "bench-${{ matrix.target }}.jsonl" "Benchmarks (${{ matrix.arch }}-${{ matrix.os }})" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Build the example server and client
-        run: cargo build --release --example bench_server --example bench_client
-
-      - name: Start soyokaze
-        run: |
-          mkdir -p "$RUNNER_TEMP/bench"
-          (while true; do sleep 3600; done) 2>/dev/null | target/release/examples/bench_server 18080 4 13 "$RUNNER_TEMP/bench" > "$RUNNER_TEMP/bench/server.log" 2>&1 &
-          "${PYTHON:-python3}" -I .github/scripts/ci.py wait http://127.0.0.1:18080/
-
-      - name: Load soyokaze
-        run: .github/scripts/load.sh soyokaze 18080 18081 "$RUNNER_TEMP/bench/cert.pem" "load-${{ matrix.target }}.jsonl"
-
-      - name: Start nginx (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p "$RUNNER_TEMP/nginx"
-          sed -e "s|@CERTS@|/certs|g" -e "s|@PREFIX@|/tmp|g" .github/scripts/nginx.conf > "$RUNNER_TEMP/nginx/nginx.conf"
-          docker run -d --name nginx --network host \
-            -v "$RUNNER_TEMP/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
-            -v "$RUNNER_TEMP/bench:/certs:ro" \
-            nginx:mainline
-          python3 -I .github/scripts/ci.py wait http://127.0.0.1:28080/
-
-      - name: Start nginx (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "$RUNNER_TEMP/nginx"
-          sed -e "s|@CERTS@|$RUNNER_TEMP/bench|g" -e "s|@PREFIX@|$RUNNER_TEMP/nginx|g" .github/scripts/nginx.conf > "$RUNNER_TEMP/nginx/nginx.conf"
-          nginx -g "daemon off;" -c "$RUNNER_TEMP/nginx/nginx.conf" -p "$RUNNER_TEMP/nginx" &
-          python3 -I .github/scripts/ci.py wait http://127.0.0.1:28080/
-
-      - name: Load nginx
-        if: runner.os != 'Windows'
-        run: .github/scripts/load.sh nginx 28080 28081 "$RUNNER_TEMP/bench/cert.pem" "load-${{ matrix.target }}.jsonl"
-
-      - name: Summarize the load runs
-        if: always()
-        run: |
-          if [ -f "load-${{ matrix.target }}.jsonl" ]; then
-            "${PYTHON:-python3}" -I .github/scripts/ci.py load "load-${{ matrix.target }}.jsonl" "Load (${{ matrix.arch }}-${{ matrix.os }})" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Upload the results
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: bench-${{ matrix.target }}
-          path: |
-            bench-${{ matrix.target }}.jsonl
-            load-${{ matrix.target }}.jsonl
-            ${{ runner.temp }}/bench/server.log
-          if-no-files-found: ignore
+    name: Bench
+    uses: nercone-dev/workflows/.github/workflows/bench.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      experimental-platforms: windows-x86_64 windows-aarch64
+      # What BoringSSL's build needs. bench.sh installs the load tools.
+      apt-packages: cmake clang libclang-dev golang-go perl
+      brew-packages: cmake go
+      choco-packages: cmake strawberryperl llvm nasm
+      bench-rust: true
+      bench-env: |
+        SOYOKAZE_BENCH_FORMAT=json
+        SOYOKAZE_BENCH_TIME=${{ inputs.bench_time }}
+        SOYOKAZE_LOAD_TIME=1
+        LOAD_TIME=${{ inputs.load_time }}
+      bench-script: .github/scripts/bench.sh

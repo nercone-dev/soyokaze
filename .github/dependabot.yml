@@ -26,7 +26,7 @@ updates:
         update-types: ["minor", "patch"]
 
   - package-ecosystem: "uv"
-    directory: "/python"
+    directory: "/ports/python"
     schedule:
       interval: "daily"
     groups:

@@ -2,7 +2,7 @@
 
 Each program below starts a server and fetches from it over loopback TCP. They
 need no network access and no certificate. The same programs are in
-[`examples/`](../examples/) and [`python/examples/`](../python/examples/), and
+[`examples/`](../examples/) and [`ports/python/examples/`](../ports/python/examples/), and
 each can be run as is.
 
 ## Rust
@@ -81,7 +81,7 @@ asyncio.run(main())
 ```
 
 ```bash
-uv run python/examples/loopback.py
+uv run ports/python/examples/loopback.py
 ```
 
 Everything that waits on a peer is a coroutine; everything that only reads or

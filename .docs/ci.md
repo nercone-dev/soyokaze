@@ -1,50 +1,44 @@
 # CI and releases
 
-Everything lives in `.github/workflows/`; the helper scripts are in
-`.github/scripts/`.
+The workflows in `.github/workflows/` are thin callers of the shared workflows of
+[nercone-dev/workflows](https://github.com/nercone-dev/workflows) (`test.yml`,
+`release.yml`, `bench.yml`, always the latest `main`), plus `conformance.yml`, which is
+particular to this crate. The helper scripts are in `.github/scripts/`. What each shared
+job does, and every input, is in that repository's `docs/`; this file records how this
+crate uses them.
 
 | Workflow | Runs on | Purpose |
 |---|---|---|
-| `test.yml` | push to `main`, pull requests, manual, and called from `release.yml` | Tests, FFI, Python, docs build, conformance, OSV-Scanner |
+| `test.yml` | push to `main`, pull requests, manual, and called from `release.yml` | Shared `test.yml` (Rust, rustdoc, FFI, Python, OSV-Scanner) and `conformance.yml` |
 | `conformance.yml` | called from `test.yml`; manual | h2spec, Autobahn, curl and nginx interoperability |
-| `bench.yml` | manual; called from `release.yml` | Benchmarks and load comparison against nginx |
-| `release.yml` | a published GitHub release | Gate, version bump, build, package, publish |
+| `bench.yml` | manual | Shared `bench.yml`: `cargo bench`, then `.github/scripts/bench.sh` |
+| `release.yml` | a pushed `vX.Y.Z` tag, or a published GitHub release | `test.yml` in the release profile, then the shared `release.yml` |
 
 `test.yml` takes a `profile` input (`dev` or `release`). `release.yml` calls it with
 `release`, so **the release gate runs exactly the same checks, in the profile that is
-shipped**. `PROFILE_DIR` maps `dev` to `debug` (Cargo writes the dev profile to
-`target/debug` and others to their own name).
+shipped**.
 
-## `test.yml` jobs
+## `test.yml`
 
-| Job | Matrix | What it does |
-|---|---|---|
-| `test` | linux x86_64/aarch64, macOS x86_64/aarch64 | `cargo check`, `cargo test`, `cargo clippy` (all with `--all-features`) |
-| `test-ffi` | same | Builds the library, compiles `tests/ffi.c` with `-std=c11 -Wall -Wextra` and runs it against the **shared** library, then against the **static** library (native libs found with `cargo rustc --crate-type staticlib -- --print native-static-libs`; the job fails if rustc reports none, since the link would fail obscurely) |
-| `test-python` | same | Builds the library, then `uv run pytest` in `python/` |
-| `test-doc` | Linux | `cargo doc --no-deps --all-features` with `RUSTDOCFLAGS=-D warnings` |
-| `conformance` | | Calls `conformance.yml` |
-| `osv-scanner` / `osv-scanner-pr` | | Google's OSV-Scanner (reusable workflows); the PR flavor on pull requests |
+All jobs run on linux x86_64/aarch64 and macOS x86_64/aarch64 unless noted.
+
+| Shared job | What it does here |
+|---|---|
+| `test-rust` | `cargo clippy --workspace --all-targets --locked --all-features -- -D warnings` and `cargo test --workspace --locked --all-features`. `cargo fmt --check` is off (`rust-fmt: false`): the sources are not formatted with `cargo fmt` yet. |
+| `test-rustdoc` | `cargo doc --workspace --no-deps --all-features` with `RUSTDOCFLAGS=-D warnings` (Linux x86_64) |
+| `test-ffi` | Builds the library, compiles `tests/ffi.c` with `-std=c11 -Wall -Wextra` and runs it against the **shared** library, then against the **static** library (native libs found with `cargo rustc --crate-type staticlib -- --print native-static-libs`; the job fails if rustc reports none, since the link would fail obscurely) |
+| `test-python` | Builds the library (`python-native: true`), then in `ports/python/`: `uv lock --check`, `uv build`, `uv run pytest` (Python 3.14) |
+| `test-osv` | OSV-Scanner over the repository |
 
 System dependencies on Linux: `cmake clang libclang-dev golang-go perl`. On macOS:
 `cmake go` (Homebrew). BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
 
-## macOS runner queue
-
-Every job that runs on the `macos-latest` runner shares one `concurrency` group,
-`runner-macos-latest`, with `queue: max`. Jobs in that group therefore **run one at a
-time and none is cancelled for a newer one**: later jobs wait in the queue (up to the
-platform's maximum) instead of replacing each other. Other runners get a group
-unique to the run and the job (`<run_id>-<job>-<index>`), so they run in parallel as
-normal.
-
-Keep this pattern in any new job that can land on `macos-latest`; a job that omits it
-competes with the queued ones. The `macos-15-intel` runner is not in the group.
-
-Workflow-level concurrency is separate: `test.yml` cancels an older run for the same
-pull request/ref (`cancel-in-progress: true`), and the group names are suffixed
-(`-test-`, `-bench-`) so that workflows called from `release.yml` do not share a group
-with their caller (`github.workflow` is the caller's name under `workflow_call`).
+The macOS runner queue (every job on `macos-latest` runs one at a time, queued rather
+than cancelled) is part of the shared workflows; see nercone-dev/workflows,
+`.docs/design.md`. `test.yml` itself cancels an older run for the same pull request or
+ref (`cancel-in-progress: true`); its group name is suffixed with `-test-` so that it
+does not share a group with `release.yml`, which calls it (`github.workflow` is the
+caller's name under `workflow_call`).
 
 ## `conformance.yml`
 
@@ -74,59 +68,71 @@ interpreter a runner has. Subcommands: `wait URL`, `h2spec REPORT [--allow ...]`
 ## `bench.yml`
 
 Linux and macOS (the supported platforms) plus Windows (x86_64 and ARM64), which is
-supported only in part: its jobs have `continue-on-error`, so a Windows failure does
-not fail the workflow, and results are still collected when it gets that far. Each job:
+supported only in part: its jobs may fail without failing the workflow
+(`experimental-platforms`), and results are still collected when they get that far. The
+shared `bench-rust` job installs BoringSSL's build tools (on Windows: CMake, Perl, LLVM,
+NASM), runs `cargo bench --locked --all-features` with `SOYOKAZE_BENCH_FORMAT=json`, and
+then runs `.github/scripts/bench.sh`, which:
 
-1. installs build and load tools (`nghttp2`/`h2load`, `oha`; on Windows, whatever BoringSSL's
-   build needs: CMake, Perl, LLVM, and NASM on x86_64);
-2. `cargo bench --all-features` with `SOYOKAZE_BENCH_FORMAT=json`;
+1. summarizes the benchmarks with `ci.py bench` into the job summary;
+2. installs the load tools (`nghttp2`/`h2load`, `oha`; nginx on macOS);
 3. builds `bench_server` and `bench_client`, starts Soyokaze and drives it with
    `.github/scripts/load.sh`;
 4. on Linux and macOS, starts nginx and drives it the same way on the same runner;
-5. summarizes with `ci.py bench`/`ci.py load` into the job summary and uploads the JSONL.
+5. summarizes with `ci.py load`; the JSONL files and the server log are uploaded.
 
 Nothing gates a merge: shared runners are too noisy for a fixed threshold. A benchmark
 that **panics** (a regression in what it exercises) does fail the job. It takes six
-runners, so it is not run on every push.
+runners, so it is not run on every push; it runs by hand and at the end of a release.
 
 ## Dependabot
 
 `.github/dependabot.yml` lists every manifest so none is left without update notices:
-the root Cargo workspace, `fuzz/`, `python/` (uv), and GitHub Actions, daily.
+the root Cargo workspace, `fuzz/`, `ports/python/` (uv), and GitHub Actions, daily.
 `boring`, `boring-sys` and `tokio-boring` are grouped in one pull request because they
 are pinned to one exact version and only build together; other updates group by minor
 and patch.
 
 ## Release
 
-A release is created by publishing a GitHub release with a tag `vX.Y.Z`. `release.yml`:
+A release starts when a `vX.Y.Z` tag is pushed or a GitHub release with such a tag is
+published. `release.yml`:
 
-1. **test**: the full `test.yml` in the `release` profile (a failure stops everything);
-   **bench** runs in parallel for the record.
-2. **update** (after test): sets the version from the tag in `Cargo.toml`
-   and `python/pyproject.toml`, refreshes `Cargo.lock` and `uv.lock`, and commits
-   "Release X.Y.Z" to `main` when anything changed. The version in the repository is
-   therefore *whatever the last release said*, not a number maintained by hand.
-3. **build**: `cargo build --release --lib --all-features` per platform; verifies that the
-   shared (`.so`/`.dylib`), static (`.a`) and `rlib` libraries and the header exist.
-4. **build-python**: builds the shared library into the package and a wheel per
+1. **test**: the full `test.yml` in the `release` profile (a failure stops everything).
+2. **version**: sets the version from the tag in `Cargo.toml` and
+   `ports/python/pyproject.toml`, refreshes `Cargo.lock` and `uv.lock`, commits
+   "Release vX.Y.Z" to `main` when anything changed and moves the tag onto that commit.
+   The tag must be at the tip of `main`. The version in the repository is therefore
+   *whatever the last release said*, not a number maintained by hand.
+3. **build-rust**: `cargo build --release --lib --all-features` per platform; each of the
+   shared (`.so`/`.dylib`), static (`.a`) and `rlib` libraries must exist.
+4. **build-rustdoc**: `cargo doc`, attached as `soyokaze-<version>-rustdoc` archives.
+5. **build-python**: builds the shared library into the package and a wheel per
    platform. Linux builds run in `manylinux_2_28` containers; macOS targets
    deployment 10.12 (x86_64) and 11.0 (arm64). The wheel is retagged with
    `wheel tags --platform-tag` for the platform.
-5. **package**: assembles `soyokaze-<version>-<arch>-<os>/` with `lib/`, `include/`,
+6. **package**: assembles `soyokaze-<version>-<arch>-<os>/` with `lib/`, `include/`,
    `wheel/`, the README and the licence, and attaches `.tar.gz`, `.tar.xz`, `.zip`
-   and `.7z` to the release.
-6. **publish**: `cargo publish` to crates.io, and the wheels to PyPI through trusted
-   publishing (`environment: pypi`, `id-token: write`; no stored PyPI token).
+   and `.7z` and `SHA256SUMS` to the release (created when the run is for a pushed tag).
+7. **publish-rust** and **publish-python**: `cargo publish` to crates.io and the wheels
+   to PyPI with API tokens. A version that is already published is skipped, so a
+   second run for the same release does no harm.
+8. **bench**: `bench.yml`'s jobs, for the record.
 
-Secrets: `CARGO_REGISTRY_TOKEN` for crates.io. Nothing else is stored.
+Secrets: `CRATES_IO_API_TOKEN` (crates.io) and `PYPI_API_TOKEN` (PyPI). PyPI's trusted
+publishing does not support publishing from a reusable workflow, so both registries are
+published to with API tokens.
 
 ## Things that bite
 
 - The first build compiles BoringSSL; CI uses `Swatinem/rust-cache` keyed per job.
-- `cargo doc` runs with warnings denied, so a broken intra-doc link fails CI.
-- Adding a workflow job that touches macOS: add the shared concurrency group.
+- `cargo doc` and `cargo clippy` run with warnings denied, so a broken intra-doc link
+  or a new lint fails CI.
+- A job added to `conformance.yml` that touches macOS: add the shared concurrency group
+  (`runner-macos-latest`, `queue: max`).
 - Adding an accepted h2spec exception requires writing its reason in
   `docs/performance.md`.
 - The release workflow pushes a commit to `main`; do not merge to `main` while a
   release is being cut.
+- `ports/python/src/soyokaze/ffi.py` looks for the library in `ports/python/target`
+  and the root `target`; moving the package again means changing that lookup.
