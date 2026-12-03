@@ -174,8 +174,12 @@ impl Pool {
                 }
             }
 
+            // Only what comes off a shelf was counted in `count`; a shared
+            // connection, closed above, was not.
+            let mut taken = 0;
             if let Some(shelf) = shelves.origins.get_mut(origin) {
                 while let Some(mut idle) = shelf.pop_back() {
+                    taken += 1;
                     if self.fresh(&idle, now) && idle.connection.quiet() {
                         found = Some(idle.connection);
                         break;
@@ -184,7 +188,6 @@ impl Pool {
                 }
             }
 
-            let taken = stale.len() + usize::from(found.is_some());
             shelves.count -= taken;
             if shelves.origins.get(origin).is_some_and(VecDeque::is_empty) {
                 shelves.origins.remove(origin);
