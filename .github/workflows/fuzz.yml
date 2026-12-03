@@ -30,4 +30,4 @@ jobs:
     with:
       # BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
       apt-packages: cmake clang libclang-dev golang-go perl
-      fuzz-seconds: ${{ inputs.seconds || 120 }}
+      fuzz-seconds: ${{ inputs.seconds || '120' }}
