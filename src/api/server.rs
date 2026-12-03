@@ -818,15 +818,35 @@ impl RawSocket {
     /// This is the fallback when `SO_REUSEPORT` is off, or for a Unix socket,
     /// which cannot be bound twice.
     ///
+    /// The duplicate is made non-blocking here rather than left to follow the
+    /// original: a Unix descriptor shares its flags with the one it was
+    /// duplicated from, but a Windows socket duplicated with
+    /// `WSADuplicateSocket` starts out blocking. A runtime that adopts a
+    /// blocking listener has its thread stopped inside `accept`, where neither
+    /// a timer nor a shutdown can reach it.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::IO`] when the descriptor cannot be duplicated.
+    /// Returns [`Error::IO`] when the descriptor cannot be duplicated or made
+    /// non-blocking.
     pub fn share(&self) -> Result<Self, Error> {
         Ok(match self {
             #[cfg(unix)]
-            Self::UDS(listener) => Self::UDS(listener.try_clone()?),
-            Self::TCP(listener) => Self::TCP(listener.try_clone()?),
-            Self::QUIC(socket) => Self::QUIC(socket.try_clone()?),
+            Self::UDS(listener) => {
+                let shared = listener.try_clone()?;
+                shared.set_nonblocking(true)?;
+                Self::UDS(shared)
+            }
+            Self::TCP(listener) => {
+                let shared = listener.try_clone()?;
+                shared.set_nonblocking(true)?;
+                Self::TCP(shared)
+            }
+            Self::QUIC(socket) => {
+                let shared = socket.try_clone()?;
+                shared.set_nonblocking(true)?;
+                Self::QUIC(shared)
+            }
         })
     }
 }
@@ -1773,7 +1793,10 @@ impl Server {
     /// kernel spreads connections between them, which avoids the single accept
     /// loop that one shared listener would make. Where that is not possible —
     /// a Unix socket, or reuseport turned off — the descriptor is duplicated
-    /// and the workers accept from the one socket.
+    /// and the workers accept from the one socket. Windows has no
+    /// `SO_REUSEPORT`, and workers sharing one socket there intermittently get
+    /// stuck in `accept`, so on Windows `workers` is ignored and the cluster
+    /// is one worker ([`Cluster::workers`] says how many there are).
     ///
     /// Every port is opened before any thread starts, and this waits for all
     /// the workers to report ready, so a bind failure surfaces here rather
@@ -1801,6 +1824,15 @@ impl Server {
             let reason = "a QUIC port needs reuseport, which this platform may not have, to run on more than one worker";
             return Err(Error::IO(std::io::Error::other(reason)));
         }
+
+        // Several workers accepting from one duplicated listener stop
+        // intermittently on Windows: a worker is left blocked inside `accept`
+        // on a socket that is non-blocking, where neither its timers nor a
+        // shutdown reach it, so `Cluster::close` never returns. The chance
+        // grows with the number of workers (see .docs/architecture.md), and
+        // Windows has no SO_REUSEPORT to give each worker a socket of its own,
+        // so there a cluster is one worker.
+        let workers = if cfg!(windows) { 1 } else { workers };
 
         let handler = Arc::new(handler);
         let gate = self.config.gate();

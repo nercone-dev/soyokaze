@@ -191,6 +191,28 @@ shared, `RawSocket::share` duplicates the descriptor. On macOS the kernel does n
 balance reuseport sockets, which is why `reuseport = false` exists (see
 [docs/server.md](../docs/server.md#several-worker-threads)).
 
+**Windows runs one worker.** Windows has no `SO_REUSEPORT`, so the workers would share
+one duplicated listener, and that hangs. Found through the benchmark (the Windows
+x86_64 job of the 0.8.0 release ran into its 90 minute timeout in `benches/load.rs`):
+with the debugger attached, a worker thread sat in `ws2_32!accept`, which blocked the
+thread that also drives its runtime, so no timer and no shutdown ran and
+`Cluster::close` never returned. What was tried, in order:
+
+- `RawSocket::share` sets the duplicate non-blocking, because a socket duplicated with
+  `WSADuplicateSocket` starts out blocking and tokio's `from_std` does not change that.
+  This was a real bug and is kept, but the hang remained, less often.
+- Closing a duplicate while other workers run does not flip the others to blocking:
+  holding every duplicate until all workers had ended gave the same rate of hangs.
+- A standalone program (tokio and socket2 only, no soyokaze) with 40 rounds per worker
+  count, 64 clients opening and dropping connections, then stopping the workers:
+  1 worker never got stuck, 2 workers 2 rounds, 4 workers 6 rounds, 8 workers did not
+  finish. It is therefore Windows's accept on a shared listener (mio on Windows
+  included), not anything in this crate.
+- Not done: one accepting thread that hands each connection to the workers. It would
+  keep the cores busy on Windows but is a second accept path to maintain for a
+  platform that is best-effort; the priority order (safety before speed) picked the
+  single worker. The QUIC port already needed one worker there.
+
 ## Cross-cutting decisions
 
 - **`Error` is graded.** `Stream` costs one stream; every other variant costs the

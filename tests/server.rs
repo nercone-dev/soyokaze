@@ -82,6 +82,7 @@ fn reuseport_is_the_default() {
 }
 
 #[test]
+#[cfg(unix)]
 fn workers_share_one_reused_port() {
     let recorder = Recorder::new();
     let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
@@ -98,6 +99,7 @@ fn workers_share_one_reused_port() {
 }
 
 #[test]
+#[cfg(unix)]
 fn workers_share_one_descriptor_without_reuseport() {
     let recorder = Recorder::new();
     let server = Server::new(ServerConfig {
@@ -114,6 +116,36 @@ fn workers_share_one_descriptor_without_reuseport() {
     cluster.close(Some(5.0));
 
     assert!(recorder.threads() >= 1);
+}
+
+/// Workers sharing one listener stop intermittently on Windows, which has no
+/// SO_REUSEPORT to give each its own, so there a cluster is one worker.
+#[test]
+#[cfg(windows)]
+fn a_cluster_on_windows_is_one_worker() {
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let cluster = server.run(Recorder::new(), &[Port::TCP(0)], 4).expect("the cluster did not start");
+
+    assert_eq!(cluster.workers(), 1);
+    cluster.close(Some(5.0));
+}
+
+#[test]
+fn a_shared_listener_does_not_block_in_accept() {
+    // A runtime adopts a listener as it is, so a duplicate that blocks in
+    // accept stops the worker thread where no timer or shutdown reaches it.
+    // Windows duplicates a socket as a blocking one.
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], reuseport: false, ..ServerConfig::default() });
+
+    let original = server.open_with(&Port::TCP(0), false).expect("no socket was opened");
+    let shared = original.share().expect("the socket was not duplicated");
+
+    for socket in [original, shared] {
+        let soyokaze::RawSocket::TCP(listener) = socket else { panic!("a TCP port gave another kind of socket") };
+        let error = listener.accept().expect_err("nothing connected, yet accept returned");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
 }
 
 #[test]

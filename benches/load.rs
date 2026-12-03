@@ -164,12 +164,14 @@ fn bodies() {
 fn workers() {
     let mut group = Group::new("server workers under load");
 
-    for workers in [1usize, 2, 4, soyokaze::Cluster::cores()] {
+    let counts: Vec<usize> = if cfg!(windows) { vec![1] } else { vec![1, 2, 4, soyokaze::Cluster::cores()] };
+
+    for &workers in &counts {
         let name = format!("http/1.1 on {}", Figure::many(workers, "worker"));
         group.load(Workload { workers, ..Workload::new(name, Version::V1_1) });
     }
 
-    for workers in [1usize, 2, 4, soyokaze::Cluster::cores()] {
+    for &workers in &counts {
         let name = format!("http/2 on {}", Figure::many(workers, "worker"));
         group.load(Workload { workers, depth: DEPTH, connections: MULTIPLEXED, ..Workload::new(name, Version::V2_0) });
     }

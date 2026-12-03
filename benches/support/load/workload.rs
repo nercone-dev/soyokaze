@@ -101,13 +101,10 @@ impl Workload {
 
     /// A plaintext keep-alive run of this version, one client per core.
     ///
-    /// The server runs on one worker per core, except for a QUIC run where
-    /// SO_REUSEPORT is missing (Windows): there a QUIC port runs on one.
+    /// The server runs on one worker per core, except where SO_REUSEPORT is
+    /// missing (Windows): there a cluster is one worker, whatever it is asked.
     pub fn new(name: impl Into<String>, version: Version) -> Self {
-        let workers = match version.transport() {
-            soyokaze::TransportKind::QUIC if !cfg!(unix) => 1,
-            _ => soyokaze::Cluster::cores(),
-        };
+        let workers = if cfg!(windows) { 1 } else { soyokaze::Cluster::cores() };
 
         Self {
             name: name.into(),

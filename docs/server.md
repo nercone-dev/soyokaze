@@ -140,6 +140,10 @@ bind failure surfaces from `run` and not in a thread nobody watches.
 - Where reuseport cannot apply (a Unix socket, or reuseport off), the descriptor
   is duplicated and the workers accept from the one socket. A QUIC port with
   several workers needs reuseport.
+- **On Windows `run` starts one worker, whatever `workers` asks for.** Windows has no
+  `SO_REUSEPORT`, and workers that accept from one shared socket there get stuck in
+  `accept` now and then, which leaves `Cluster::close` waiting for ever. `Cluster::workers()`
+  returns the number actually started.
 - A socket that is the only one on its port (`bind`, `serve`, or `run` with one
   worker) never uses `SO_REUSEPORT`, whatever the configuration says. On Linux
   it would let any other process of the same user bind the same port and take a

@@ -10,6 +10,7 @@ import os
 import pathlib
 import socket
 import stat
+import sys
 import tempfile
 
 import pytest
@@ -170,7 +171,8 @@ async def test_a_pinned_version_and_ceilinged_limits_still_serve():
 async def test_the_cluster_spreads_the_same_server_across_workers():
     server = Server()
     async with await server.run(echo, [Port.TCP(0)], workers=2) as cluster:
-        assert cluster.workers() == 2
+        # Windows has no SO_REUSEPORT, so a cluster there is one worker.
+        assert cluster.workers() == (1 if sys.platform == "win32" else 2)
         assert cluster.port != 0
 
         response = await Client().get(f"http://127.0.0.1:{cluster.port}/clustered")

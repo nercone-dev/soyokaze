@@ -2159,7 +2159,8 @@ fn a_cluster_answers_and_reports_its_workers() {
         soyokaze_server_run(server, &handler(echo, None, &seen as *const _ as *mut c_void), &port, 1, 2, &mut cluster, ptr::null_mut())
     };
     assert_eq!(status, Status::Ok, "the cluster did not start");
-    assert_eq!(unsafe { soyokaze_cluster_workers(cluster) }, 2);
+    // Windows has no SO_REUSEPORT, so a cluster there is one worker.
+    assert_eq!(unsafe { soyokaze_cluster_workers(cluster) }, if cfg!(windows) { 1 } else { 2 });
 
     let bound = unsafe { soyokaze_cluster_port(cluster) };
     assert_ne!(bound, 0);
