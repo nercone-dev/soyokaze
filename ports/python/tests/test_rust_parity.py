@@ -177,6 +177,15 @@ def test_the_runtime_status_is_the_c_abis_own():
     assert str(errors.RuntimeError("no runtime")) == "runtime unavailable: no runtime"
     assert isinstance(errors.RuntimeError("x"), builtins.RuntimeError)
 
+def test_the_panic_status_is_the_c_abis_own():
+    """``SOYOKAZE_STATUS_PANIC`` has no crate variant either; it reads as its
+    status, and is a library error rather than the builtin ``RuntimeError``."""
+    assert errors.PanicError.status == errors.Status.PANIC
+    assert int(errors.Status.PANIC) == 11
+    assert errors.Status.PANIC.message() == "the library panicked"
+    assert str(errors.PanicError("boom")) == "the library panicked: boom"
+    assert isinstance(errors.PanicError("x"), soyokaze.Error)
+
 def test_an_elapsed_deadline_is_one_of_soyokazes_timeouts():
     """``Elapsed`` renders as ``nothing arrived within {seconds}s`` and
     converts into ``Error::Timeout`` and nothing else."""
@@ -386,7 +395,8 @@ def test_dates_live_in_codecs_date_as_in_the_crate():
     assert not any(hasattr(DateCache, name) for name in ("civil_from_days", "shared", "http_date"))
 
 # ``X::new(content)``: the content (and the media type, for TextResponse) and
-# nothing else positional; ``headers=`` is the one keyword Python adds.
+# nothing else positional; ``status_code=`` and ``headers=`` are the keywords
+# Python adds, standing for ``with_status_code`` and ``headers.set``.
 READY_MADE_NEW = [
     (TextResponse.__init__, ["self", "content_type", "content"]),
     (PlainTextResponse.__init__, ["self", "content"]),
@@ -405,7 +415,12 @@ def test_a_ready_made_response_takes_what_its_new_takes(function: Callable[..., 
 
     assert [parameter.name for parameter in positional] == names
     assert all(parameter.default is inspect.Parameter.empty for parameter in positional)
-    assert keywords == ["headers"]
+    assert keywords == ["status_code", "headers"]
+
+    # The status ``X::new`` gives: 200 OK, and 307 for a redirect, which
+    # keeps the method (RFC 9110 §15.4.8).
+    status_code = inspect.signature(function).parameters["status_code"].default
+    assert status_code == (307 if function is RedirectResponse.__init__ else 200)
 
 @pytest.mark.parametrize("function, names", REQUIRED, ids=[function.__qualname__ for function, names in REQUIRED])
 def test_what_the_crate_requires_has_no_default_here(function: Callable[..., Any], names: List[str]):
@@ -418,7 +433,7 @@ def test_what_the_crate_requires_has_no_default_here(function: Callable[..., Any
 def test_required_arguments_still_produce_the_specified_values():
     assert h1.Persistence.keep_alive(None, Version.V1_1), "RFC 9112 §9.3: HTTP/1.1 persists by default"
     assert not h1.Persistence.keep_alive(None, Version.V1_0), "RFC 9112 §9.3: HTTP/1.0 does not"
-    assert h1.Field.encode("x-a", "b", soyokaze.HeaderCase.LOWER) == "x-a: b\r\n"
+    assert h1.Field.encode("x-a", "b", soyokaze.HeaderCase.LOWER) == b"x-a: b\r\n"
     assert fields.Integer.encode(10, 5, 0) == bytes([0b000_01010]), "RFC 7541 §C.1.1"
     assert fields.Integer.encode(10, 5, 0b111_00000) == bytes([0b111_01010]), "flags fill the bits above the prefix"
 
@@ -612,3 +627,133 @@ async def test_a_server_needs_a_port() -> None:
         await soyokaze.Server().serve(lambda request: Response(204), [])
     with pytest.raises(soyokaze.InvalidError):
         await soyokaze.Server().run(lambda request: Response(204), [], 1)
+
+# ---------------------------------------------------------------- exports
+
+# Names the crate re-exports at its root that the package does not, each with
+# why. Everything else the crate's root names, the package's root names too.
+NOT_EXPORTED = {
+    "BodyReader": "an AsyncRead adapter; Python reads a body with chunk() or async iteration",
+    "ConnectionID": "a newtype over octets; Python passes bytes",
+    "StreamID": "a newtype over a number; Python passes int",
+    "Piece": "a streamed body's item; Python streams bytes",
+    "PublicSuffixList": "the cookie jar's suffix rules are reached through CookieJar here",
+    "PublicSuffixes": "as PublicSuffixList",
+    "SingleLabel": "as PublicSuffixList",
+    "ByteRange": "ByteRanges.parse_set reads a Range field; FileResponse.serve answers it",
+    "EntityTag": "as ByteRange",
+    "RequestBuilder": "the verbs take headers=, params=, timeout= and total_timeout= as keywords",
+    "RequestOptions": "send() takes timeout= and total_timeout= as keywords",
+    "SystemResolver": "the platform's resolver is what ClientConfig(resolver=None) takes",
+    "PoolLimits": "ClientConfig takes the pool_idle_* fields flat",
+    "AcceptBackoff": "ServerConfig takes accept_backoff as an (initial, maximum) pair",
+    "ECHStatus": "Security reports ECH as its own fields",
+    "WebSocketMessage": "WebSocketConnection.read() hands back str or bytes",
+    "Interim": "a handler sends an interim response with Request.send_interim",
+    "InterimReceiver": "the server's end of Interim, which the library holds",
+    "ByteRangesBody": "the multipart/byteranges body FileResponse.serve builds and sends itself",
+    "Observation": "the per-connection state the server keeps; ServerConfig(observer=) is the hook",
+    "Observer": "ServerConfig(observer=) takes any function of a ServerEvent",
+    "IdentityStore": "the server's replaceable identities, which Server.reload replaces",
+    "NamedIdentity": "ServerConfig(server_names=) and Server.reload take (name, Identity) pairs",
+    "ForwardedNode": "ForwardedElement carries each node as the text it was sent as",
+    "IPNetwork": "TrustedProxies takes its networks as text",
+}
+
+def crate_root_names() -> List[str]:
+    """Every name ``src/lib.rs`` re-exports with a root ``pub use``."""
+    import pathlib
+    import re
+
+    lib = pathlib.Path(__file__).resolve().parents[3] / "src" / "lib.rs"
+    names: List[str] = []
+    for line in lib.read_text().splitlines():
+        match = re.match(r"pub use [\w:]+::(?:\{(.*)\}|(\w+));", line)
+        if match:
+            listed = match.group(1) if match.group(1) is not None else match.group(2)
+            names.extend(name.strip() for name in listed.split(",") if name.strip())
+    return names
+
+def test_the_package_root_names_what_the_crate_root_names():
+    names = crate_root_names()
+    assert "Client" in names and "Shutdown" in names, "the crate's root re-exports were read"
+
+    missing = [name for name in names if name not in NOT_EXPORTED and not hasattr(soyokaze, name)]
+    assert missing == [], f"re-exported by the crate but not by the package: {missing}"
+
+    stale = [name for name in NOT_EXPORTED if name not in names or hasattr(soyokaze, name)]
+    assert stale == [], f"listed as not exported, but the crate does not name them or the package does: {stale}"
+
+# ------------------------------------------------------------- zero rule
+
+def test_a_c_number_keeps_the_crates_zero():
+    """A zero here is the crate's zero (no bound, at once); the ABI's own zero
+    takes the default, so the crate's zero crosses as a negative number and
+    comes back as zero (``ffi::Double``)."""
+    limits = Limits(read_timeout=0, handshake_timeout=2.5)
+    struct = limits.build()
+    assert struct.read_timeout < 0
+    assert struct.handshake_timeout == 2.5
+    assert Limits.taken(struct).read_timeout == 0
+    assert Limits.taken(struct).handshake_timeout == 2.5
+
+    config = soyokaze.ClientConfig(request_timeout=0, total_timeout=0, connection_attempt_delay=0, pool_idle_timeout=0).build()
+    assert config.request_timeout < 0 and config.total_timeout < 0
+    assert config.connection_attempt_delay < 0 and config.pool_idle_timeout < 0
+
+    untouched = soyokaze.ClientConfig().build()
+    assert untouched.request_timeout == 300.0, "a field left alone takes the crate's default"
+    assert untouched.total_timeout == 0.0, "the C zero: the default, which is no total bound"
+
+    server = soyokaze.ServerConfig(shutdown_timeout=0, accept_backoff=(0, 0)).build()
+    assert server.shutdown_timeout < 0
+    assert server.accept_backoff_initial < 0 and server.accept_backoff_maximum < 0
+    assert soyokaze.ServerConfig(shutdown_timeout=5).build().shutdown_timeout == 5
+
+def test_an_optional_timeout_crosses_as_none_zero_or_itself():
+    """``Option<f64>``: ``None`` is the C zero (the configured value), the
+    crate's zero is negative (no bound), and anything else is itself."""
+    assert soyokaze.ffi.Double.optional(None) == 0.0
+    assert soyokaze.ffi.Double.optional(0) < 0
+    assert soyokaze.ffi.Double.optional(2.5) == 2.5
+
+# ----------------------------------------------------------------- tokens
+
+def test_a_member_equals_and_hashes_as_the_text_it_is_written_as():
+    assert Method.POST == "POST" and Method.POST != "post", "RFC 9110 §9.1: a method is case-sensitive"
+    assert Version.V1_1 == "HTTP/1.1"
+    assert soyokaze.Compression.GZIP == "gzip"
+    assert soyokaze.SameSite.LAX == "Lax"
+    assert "GET" in {Method.GET} and Method.GET in {"GET"}
+    assert {Method.GET: 1}["GET"] == 1
+    assert str(Method.POST) == "POST" and int(Method.POST) == 2
+    assert Method.GET != Version.V1_0, "members of different enumerations differ"
+    assert Method.GET != 0, "equality agrees with the hash, so a member is not its number"
+    assert Request("GET", "/").method == "GET"
+
+# ---------------------------------------------------------- constructors
+
+@pytest.mark.parametrize("build", [
+    lambda: Response("hi"),
+    lambda: Response(True),
+    lambda: Response(200, body={"a": 1}),
+    lambda: Response(200, headers={"a": 1}),
+    lambda: Response(200, version="HTTP/1.1"),
+    lambda: Request(0.5, "/"),
+    lambda: Request("GET", b"/"),
+    lambda: Request("GET", "/", body=[1, 2]),
+    lambda: Request("GET", "/").with_params([("q", 1)]),
+    lambda: PlainTextResponse(b"bytes"),
+    lambda: PlainTextResponse("x", status_code="404"),
+    lambda: RedirectResponse(None),
+    lambda: soyokaze.Headers("a: b"),
+])
+def test_a_constructor_refuses_an_argument_of_the_wrong_type(build: Callable[[], Any]):
+    with pytest.raises(TypeError):
+        build()
+
+def test_a_ready_made_response_takes_its_status_code():
+    assert JSONResponse({"error": "not found"}, status_code=404).status_code == 404
+    assert PlainTextResponse("x", status_code=201, headers={"x-a": "b"}).headers.get("x-a") == "b"
+    assert RedirectResponse("/new").status_code == 307
+    assert RedirectResponse("/new", status_code=308).status_code == 308

@@ -1,9 +1,11 @@
 //! Locking and deadlines.
 //!
 //! [`Lock`] treats a poisoned mutex as an ordinary one, and [`Timeout`] runs an
-//! operation under a deadline, reporting [`Elapsed`] when it passes.
+//! operation under a deadline, reporting [`Elapsed`] when it passes. [`Pace`]
+//! holds a transfer to a minimum rate over the time spent waiting on it.
 //! [`AbortOnDrop`] and [`SendOnDrop`] undo a step when the future that took it
-//! is dropped. Nothing
+//! is dropped. [`Counter`] is a shared 64-bit count that works on targets
+//! without 64-bit atomics. Nothing
 //! here knows what the deadline was for: a caller that wants its own error
 //! converts, as [`Error`] does.
 //!
@@ -107,6 +109,88 @@ impl Timeout {
     }
 }
 
+/// A minimum transfer rate, held over the time spent waiting for the transfer.
+///
+/// A transfer is allowed `grace` to begin with, and one more second for every
+/// `rate` octets that have moved; it is overdue once the time spent waiting
+/// exceeds that allowance. Only waiting counts: time the transfer spends
+/// stopped by whoever is on this end — a reader that has not asked for more —
+/// is not charged to the other.
+///
+/// This is the rule of Apache's `mod_reqtimeout` (`body=20,MinRate=500`): a
+/// peer that keeps a transfer going by sending one octet just before each
+/// read would time out never ends under a per-read deadline, and a deadline
+/// on the whole transfer would cut off a large one sent at a good rate. A
+/// floor on the rate catches the first and lets the second through.
+///
+/// It only does the accounting, against instants it is handed, so it can be
+/// tested without a clock and used wherever a timer is at hand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pace {
+    /// Octets per second the transfer must keep up, once its grace is spent.
+    rate: u64,
+    /// What the transfer is allowed before it has moved anything.
+    grace: Duration,
+    /// Time spent waiting, not counting the wait under way.
+    waited: Duration,
+    /// When the wait under way began, if one is.
+    since: Option<std::time::Instant>,
+    /// Octets moved so far.
+    moved: u64,
+}
+
+impl Pace {
+    /// A floor of `rate` octets per second after `grace` seconds, or `None`
+    /// when `rate` is zero, which asks for no floor.
+    ///
+    /// A `grace` that [`Timeout::duration`] rejects allows nothing to begin
+    /// with: the rate holds from the start.
+    pub fn new(rate: u64, grace: f64) -> Option<Self> {
+        (rate > 0).then(|| Self { rate, grace: Timeout::duration(grace).unwrap_or(Duration::ZERO), waited: Duration::ZERO, since: None, moved: 0 })
+    }
+
+    /// The floor, in octets per second.
+    pub fn rate(&self) -> u64 {
+        self.rate
+    }
+
+    /// Octets moved so far.
+    pub fn moved(&self) -> u64 {
+        self.moved
+    }
+
+    /// How long the transfer may spend waiting in all, for what it has moved.
+    pub fn allowance(&self) -> Duration {
+        let earned = Duration::try_from_secs_f64(self.moved as f64 / self.rate as f64).unwrap_or(Duration::MAX);
+        self.grace.saturating_add(earned)
+    }
+
+    /// Notes that the transfer is waiting from `now`, if it was not already,
+    /// and returns when the wait becomes overdue.
+    ///
+    /// `None` when the deadline is too far off to name, which is as good as
+    /// none.
+    pub fn wait(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let since = *self.since.get_or_insert(now);
+        since.checked_add(self.allowance().saturating_sub(self.waited))
+    }
+
+    /// Notes that `octets` arrived at `now`, ending any wait under way.
+    pub fn arrived(&mut self, octets: u64, now: std::time::Instant) {
+        if let Some(since) = self.since.take() {
+            self.waited = self.waited.saturating_add(now.saturating_duration_since(since));
+        }
+
+        self.moved = self.moved.saturating_add(octets);
+    }
+
+    /// Whether the transfer, waiting at `now`, has used up its allowance.
+    pub fn overdue(&self, now: std::time::Instant) -> bool {
+        let waiting = self.since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        self.waited.saturating_add(waiting) > self.allowance()
+    }
+}
+
 /// A spawned task that is aborted when this is dropped, unless it was
 /// released first.
 ///
@@ -194,5 +278,106 @@ impl<T: Send + 'static, M> Drop for SendOnDrop<T, M> {
                 let _ = sender.send(message).await;
             });
         }
+    }
+}
+
+/// A 64-bit count shared between threads.
+///
+/// Every operation is atomic on its own and orders nothing else: what it
+/// guards is a number (octets released, the highest stream taken), never
+/// other memory, which is what [`Ordering::Relaxed`] promises on a target
+/// with 64-bit atomics.
+///
+/// Where the target has them (`cfg(target_has_atomic = "64")`: x86_64,
+/// AArch64, and most 64-bit targets) this is an [`AtomicU64`]. Where it does
+/// not (32-bit MIPS and PowerPC, among others) `AtomicU64` does not exist at
+/// all, and the count is kept behind a [`Mutex`] instead; the operations mean
+/// the same, they only cost a lock.
+///
+/// [`Ordering::Relaxed`]: std::sync::atomic::Ordering::Relaxed
+/// [`AtomicU64`]: std::sync::atomic::AtomicU64
+#[derive(Debug, Default)]
+pub struct Counter {
+    #[cfg(target_has_atomic = "64")]
+    value: std::sync::atomic::AtomicU64,
+    #[cfg(not(target_has_atomic = "64"))]
+    value: Mutex<u64>,
+}
+
+impl Counter {
+    /// A count starting at `value`.
+    pub fn new(value: u64) -> Self {
+        #[cfg(target_has_atomic = "64")]
+        let value = std::sync::atomic::AtomicU64::new(value);
+        #[cfg(not(target_has_atomic = "64"))]
+        let value = Mutex::new(value);
+        Self { value }
+    }
+
+    /// The current count.
+    pub fn load(&self) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        return self.value.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(target_has_atomic = "64"))]
+        return *Lock::on(&self.value);
+    }
+
+    /// Adds `amount`, wrapping on overflow as [`AtomicU64::fetch_add`] does,
+    /// and returns the count before.
+    ///
+    /// [`AtomicU64::fetch_add`]: std::sync::atomic::AtomicU64::fetch_add
+    pub fn add(&self, amount: u64) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        return self.value.fetch_add(amount, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let mut value = Lock::on(&self.value);
+            let before = *value;
+            *value = before.wrapping_add(amount);
+            before
+        }
+    }
+
+    /// Takes `amount` off, stopping at zero, and returns the count before.
+    pub fn sub(&self, amount: u64) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        {
+            let mut current = self.value.load(std::sync::atomic::Ordering::Relaxed);
+            loop {
+                match self.value.compare_exchange_weak(current, current.saturating_sub(amount), std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
+                    Ok(before) => return before,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let mut value = Lock::on(&self.value);
+            let before = *value;
+            *value = before.saturating_sub(amount);
+            before
+        }
+    }
+
+    /// Raises the count to `value` if it is lower, and returns the count
+    /// before.
+    pub fn raise(&self, value: u64) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        return self.value.fetch_max(value, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let mut current = Lock::on(&self.value);
+            let before = *current;
+            *current = before.max(value);
+            before
+        }
+    }
+
+    /// Sets the count to `value` and returns the count before.
+    pub fn swap(&self, value: u64) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        return self.value.swap(value, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(target_has_atomic = "64"))]
+        return std::mem::replace(&mut *Lock::on(&self.value), value);
     }
 }

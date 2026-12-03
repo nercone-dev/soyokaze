@@ -13,7 +13,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::errors::Error;
 use crate::types::{ConnectionID, Message, Role, StreamID, Version};
 use crate::tls::Security;
-use crate::versions::{h1::H1Connection, h2::H2Connection, h3::H3Connection};
+use crate::versions::{h1::H1Connection, h2::H2Connection};
+#[cfg(feature = "http3")]
+use crate::versions::h3::H3Connection;
 
 /// What every HTTP connection can do, whichever version it speaks.
 ///
@@ -124,10 +126,27 @@ pub enum AnyConnection {
     /// An HTTP/2 connection.
     H2(H2Connection),
     /// An HTTP/3 connection.
+    #[cfg(feature = "http3")]
     H3(H3Connection),
 }
 
 impl AnyConnection {
+    /// Sends `response` as the answer to `request`: in this connection's
+    /// version, and on the request's stream, which is how HTTP/2 and HTTP/3
+    /// match a response to its request. What a server that drives a
+    /// connection itself (`Handler::on_connection`) answers each request
+    /// with.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send`].
+    pub async fn respond(&mut self, request: &Message, response: impl Into<Message>) -> Result<(), Error> {
+        let mut response = response.into();
+        response.version = self.version();
+        response.stream_id = request.stream_id;
+        self.send(response).await
+    }
+
     /// Whether a connection that has sat unused is still fit to carry a
     /// request: [`H1Connection::quiet`] for HTTP/1.x, which has to look at
     /// the transport to know, and [`Connection::reusable`] for HTTP/2 and
@@ -138,6 +157,7 @@ impl AnyConnection {
         match self {
             Self::H1(connection) => connection.quiet(),
             Self::H2(connection) => connection.reusable(),
+            #[cfg(feature = "http3")]
             Self::H3(connection) => connection.reusable(),
         }
     }
@@ -189,6 +209,7 @@ impl AnyConnection {
                 Ok((transport, Some(buffer)))
             }
             Self::H2(connection) => Ok((Box::new(connection.tunnel(stream_id?, inbound)), None)),
+            #[cfg(feature = "http3")]
             Self::H3(connection) => Ok((Box::new(connection.tunnel(stream_id?)?), None)),
         }
     }
@@ -203,7 +224,20 @@ impl AnyConnection {
         match self {
             Self::H1(_) => None,
             Self::H2(connection) => Some(Self::H2(connection.clone())),
+            #[cfg(feature = "http3")]
             Self::H3(connection) => Some(Self::H3(connection.clone())),
+        }
+    }
+
+    /// Whether `other` is a handle on the same connection as this one, as
+    /// [`AnyConnection::share`] makes them.
+    ///
+    /// Answered for HTTP/2 only; HTTP/1.x has no second handle, and an
+    /// HTTP/3 handle is never taken for another's, so `false` there.
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::H2(one), Self::H2(other)) => one.same(other),
+            _ => false,
         }
     }
 
@@ -217,6 +251,7 @@ impl AnyConnection {
         match self {
             Self::H1(_) => None,
             Self::H2(connection) => Some(StreamGuard::H2(connection.abandon(stream_id))),
+            #[cfg(feature = "http3")]
             Self::H3(connection) => Some(StreamGuard::H3(connection.abandon(stream_id))),
         }
     }
@@ -227,7 +262,11 @@ impl AnyConnection {
     /// own and only what arrives on that stream answers it, so several
     /// requests can be in flight on one connection from as many tasks.
     /// Informational (1xx) responses are read past, but no more than
-    /// `max_interim` of them.
+    /// `max_interim` of them over HTTP/1.x (HTTP/2 and HTTP/3 charge each
+    /// to the connection's idle budget instead); the first
+    /// [`Message::MAX_INFORMATIONAL`] are handed back with the final one, as
+    /// [`Message::informational`], so a `103 Early Hints` reaches the
+    /// caller.
     ///
     /// # Errors
     ///
@@ -239,6 +278,7 @@ impl AnyConnection {
     pub async fn request(&mut self, request: Message, max_interim: u32) -> Result<Message, Error> {
         match self {
             Self::H2(connection) => return connection.request(request).await,
+            #[cfg(feature = "http3")]
             Self::H3(connection) => return connection.request(request).await,
             Self::H1(_) => {}
         }
@@ -247,6 +287,7 @@ impl AnyConnection {
         self.send(request).await?;
 
         let mut interim: u32 = 0;
+        let mut informational = Vec::new();
 
         loop {
             let received = match self.receive().await {
@@ -257,16 +298,45 @@ impl AnyConnection {
 
             let ours = received.filter(|response| stream.is_none() || response.stream_id.is_none() || response.stream_id == stream);
 
-            if let Some(response) = ours
-                && !response.is_informational()
-            {
-                return Ok(response);
+            match ours {
+                Some(mut response) if !response.is_informational() => {
+                    response.informational = informational;
+                    return Ok(response);
+                }
+                Some(response) if informational.len() < Message::MAX_INFORMATIONAL => informational.push(response),
+                Some(_) | None => {}
             }
 
             interim += 1;
             if interim > max_interim {
                 return Err(Error::Limit(format!("the server sent more than {max_interim} interim responses without a final one")));
             }
+        }
+    }
+
+    /// Changes where a stream stands in line (RFC 9218).
+    ///
+    /// On a client this tells the server, in a PRIORITY_UPDATE frame, the
+    /// new priority for the response on `stream_id` — the
+    /// [`Message::stream_id`] of a request sent or of its response, while
+    /// the body is still arriving. On a server it reorders the response on
+    /// `stream_id` itself (RFC 9218 §8). Returns whether anything changed or
+    /// was sent: not for a stream that has finished, nor for an HTTP/2
+    /// server that did not take up the scheme (§2.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Version`] for HTTP/1.x, which carries one response
+    /// at a time and has nothing to reorder, and otherwise as
+    /// [`H2Connection::prioritize`] and [`H3Connection::prioritize`].
+    ///
+    /// [`Message::stream_id`]: crate::types::Message::stream_id
+    pub async fn prioritize(&self, stream_id: StreamID, priority: crate::priority::Priority) -> Result<bool, Error> {
+        match self {
+            Self::H1(_) => Err(Error::Version("HTTP/1.x has no streams to prioritize".into())),
+            Self::H2(connection) => connection.prioritize(stream_id, priority).await,
+            #[cfg(feature = "http3")]
+            Self::H3(connection) => connection.prioritize(stream_id, priority).await,
         }
     }
 
@@ -299,6 +369,7 @@ impl AnyConnection {
                 let settings = crate::helpers::sync::Timeout::within(within, connection.settings_remote()).await??;
                 if settings.enable_connect_protocol { Ok(()) } else { Err(refused()) }
             }
+            #[cfg(feature = "http3")]
             Self::H3(connection) => {
                 let settings = crate::helpers::sync::Timeout::within(within, connection.settings_remote()).await??;
                 if settings.enable_connect_protocol { Ok(()) } else { Err(refused()) }
@@ -316,6 +387,7 @@ impl AnyConnection {
         match self {
             Self::H1(connection) => Self::H1(connection.with_security(security)),
             Self::H2(connection) => Self::H2(connection.with_security(security)),
+            #[cfg(feature = "http3")]
             Self::H3(connection) => Self::H3(connection),
         }
     }
@@ -345,6 +417,7 @@ macro_rules! forward {
                 match self {
                     Self::H1(connection) => connection.$name(),
                     Self::H2(connection) => connection.$name(),
+                    #[cfg(feature = "http3")]
                     Self::H3(connection) => connection.$name(),
                 }
             }
@@ -354,6 +427,7 @@ macro_rules! forward {
                 match self {
                     Self::H1(connection) => connection.$sent($($arg),*).await,
                     Self::H2(connection) => connection.$sent($($arg),*).await,
+                    #[cfg(feature = "http3")]
                     Self::H3(connection) => connection.$sent($($arg),*).await,
                 }
             }
@@ -367,6 +441,7 @@ pub enum StreamGuard {
     /// An HTTP/2 stream.
     H2(crate::helpers::sync::SendOnDrop<crate::versions::h2::Command, StreamID>),
     /// An HTTP/3 stream.
+    #[cfg(feature = "http3")]
     H3(crate::helpers::sync::SendOnDrop<crate::versions::h3::H3Command, (StreamID, u64)>),
 }
 
@@ -375,6 +450,7 @@ impl StreamGuard {
     pub fn disarm(&mut self) {
         match self {
             Self::H2(guard) => guard.disarm(),
+            #[cfg(feature = "http3")]
             Self::H3(guard) => guard.disarm(),
         }
     }

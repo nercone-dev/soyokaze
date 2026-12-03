@@ -769,3 +769,110 @@ mod decoding {
         assert_eq!(Compression::Zstd.decode(&body, ROOMY).as_deref(), Ok(&b"first second"[..]));
     }
 }
+
+/// What [`EncoderSettings`] promises: every setting in a codec's range, and
+/// every one brought into it, produces a body the coding's own format
+/// describes (RFC 8878, RFC 7932, RFC 1952, RFC 1950).
+mod settings {
+    use super::*;
+    use soyokaze::codecs::compression::{Encoder, EncoderSettings};
+
+    fn extremes() -> Vec<EncoderSettings> {
+        let edge = |zstd_level, brotli_quality, brotli_window, deflate_level| EncoderSettings { zstd_level, brotli_quality, brotli_window, deflate_level };
+
+        vec![
+            EncoderSettings::default(),
+            EncoderSettings::compact(),
+            edge(EncoderSettings::ZSTD_LEVEL_MIN, 0, EncoderSettings::BROTLI_WINDOW_MIN, 0),
+            edge(EncoderSettings::ZSTD_LEVEL_MAX, EncoderSettings::BROTLI_QUALITY_MAX, EncoderSettings::BROTLI_WINDOW_MAX, EncoderSettings::DEFLATE_LEVEL_MAX),
+            // Past every range, which is brought into it rather than refused.
+            edge(i32::MAX, u32::MAX, u32::MAX, u32::MAX),
+            edge(i32::MIN, 0, 0, 0),
+        ]
+    }
+
+    #[test]
+    fn every_setting_round_trips_whole_and_streamed() {
+        let body = noise(48 * 1024);
+
+        for settings in extremes() {
+            for &coding in Compression::CODINGS {
+                let whole = coding.encode_with(&body, &settings).unwrap_or_else(|error| panic!("{coding} {settings:?}: {error}"));
+                assert_eq!(coding.decode(&whole, ROOMY).as_deref(), Ok(&body[..]), "{coding} {settings:?} whole");
+
+                let mut encoder = Encoder::with_settings(coding, &settings).expect("the encoder did not start");
+                let mut streamed = Vec::new();
+                for piece in body.chunks(5000) {
+                    encoder.write(piece, &mut streamed).expect("a piece did not encode");
+                }
+                encoder.finish(&mut streamed).expect("the body did not end");
+                assert_eq!(coding.decode(&streamed, ROOMY).as_deref(), Ok(&body[..]), "{coding} {settings:?} streamed");
+            }
+        }
+    }
+
+    /// RFC 9659 §3: a `zstd` content coding uses a window of at most 8 MiB,
+    /// and a recipient may refuse a larger one, as this crate's decoder does.
+    /// The highest level the settings reach, and any level past it, stays
+    /// within that bound even when the body's size is not known.
+    #[test]
+    fn no_zstd_level_writes_a_window_past_eight_mebibytes() {
+        for zstd_level in [EncoderSettings::ZSTD_LEVEL_MAX, 22, i32::MAX] {
+            let settings = EncoderSettings { zstd_level, ..EncoderSettings::default() };
+            let mut encoder = Encoder::with_settings(Compression::Zstd, &settings).expect("the encoder did not start");
+            let mut coded = Vec::new();
+            encoder.write(&noise(4096), &mut coded).expect("the body did not encode");
+            encoder.finish(&mut coded).expect("the body did not end");
+
+            assert!(Compression::Zstd.decode(&coded, ROOMY).is_ok(), "level {zstd_level} wrote a window an RFC 9659 decoder refuses");
+        }
+    }
+
+    /// RFC 7932 §9.1: a window of `2^w` octets holds `2^w - 16` of them, for
+    /// `w` from 10 to 24. The window chosen for a body of known size holds the
+    /// whole body unless the configured window is smaller, and is never
+    /// outside the range.
+    #[test]
+    fn the_brotli_window_holds_a_known_body_within_the_range() {
+        for brotli_quality in 0..=EncoderSettings::BROTLI_QUALITY_MAX {
+            for configured in [0, 10, 16, 18, 22, 24, 30] {
+                let settings = EncoderSettings { brotli_quality, brotli_window: configured, ..EncoderSettings::default() };
+                let ceiling = configured.clamp(EncoderSettings::BROTLI_WINDOW_MIN, EncoderSettings::BROTLI_WINDOW_MAX);
+                let floor = if (5..=9).contains(&brotli_quality) { EncoderSettings::BROTLI_WINDOW_HASHED.min(ceiling) } else { EncoderSettings::BROTLI_WINDOW_MIN };
+
+                assert_eq!(settings.brotli_window_for(None), ceiling);
+
+                for size in [0usize, 1, 1008, 1009, 4096, 65_520, 65_521, 1 << 20, usize::MAX] {
+                    let window = settings.brotli_window_for(Some(size));
+
+                    assert!((floor..=ceiling).contains(&window), "{size} octets at quality {brotli_quality} under {configured}: {window}");
+                    assert!(window == ceiling || (1usize << window) - 16 >= size, "{size} octets do not fit a window of 2^{window}");
+                    assert!(window == floor || (1usize << (window - 1)) - 16 < size, "{size} octets were given a window larger than they need");
+                }
+            }
+        }
+    }
+
+    /// RFC 1951 §3.2.4: level 0 stores the body in uncompressed blocks, so
+    /// what comes out is never smaller than what went in.
+    #[test]
+    fn deflate_level_zero_stores_the_body() {
+        let body = vec![b'a'; 4096];
+        let settings = EncoderSettings { deflate_level: 0, ..EncoderSettings::default() };
+
+        for coding in [Compression::Gzip, Compression::Deflate] {
+            let stored = coding.encode_with(&body, &settings).expect("the body did not encode");
+            assert!(stored.len() > body.len(), "{coding} at level 0 compressed");
+            assert_eq!(coding.decode(&stored, ROOMY).as_deref(), Ok(&body[..]));
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_what_encode_uses() {
+        let body = noise(16 * 1024);
+
+        for &coding in Compression::CODINGS {
+            assert_eq!(coding.encode(&body), coding.encode_with(&body, &EncoderSettings::default()), "{coding}");
+        }
+    }
+}

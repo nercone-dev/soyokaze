@@ -1204,3 +1204,55 @@ fn an_entry_larger_than_the_table_is_refused_without_evicting() {
     assert_eq!(table.inserted_count(), 1);
     assert_eq!(table.get(0), Some(&field("a", "1")));
 }
+
+/// RFC 9204 §4.5 and §4.3 carry any octets in a value, whether in a field
+/// line or an insertion, and RFC 9110 §5.5 has a recipient treat obs-text as
+/// opaque: values come back as the octets they went in as, and two that differ
+/// are never taken for one another.
+#[test]
+fn obs_text_values_round_trip_and_stay_apart() {
+    let long: Vec<u8> = (0x80..=0xffu8).collect();
+    let fields = vec![
+        HeaderField::new("x-latin", &b"caf\xe9"[..]),
+        HeaderField::new("x-utf8", "caf\u{e9}"),
+        HeaderField::new("x-a", &b"\xff"[..]),
+        HeaderField::new("x-a", &b"\xfe"[..]),
+        HeaderField::new("x-long", long),
+    ];
+
+    let (mut encoder, mut decoder) = paired();
+
+    for stream_id in [0u64, 4] {
+        let (block, stream) = section(&mut encoder, stream_id, &fields);
+        exchange(&mut encoder, &mut decoder, &stream);
+
+        let (decoded, _) = decoder.decode(stream_id, &block).expect("the section did not decode");
+        assert_eq!(decoded, fields, "stream {stream_id}: a value changed on the way through");
+    }
+
+    assert_eq!(decoder.dynamic_table().size(), encoder.dynamic_table().size(), "the two tables charged different sizes");
+}
+
+#[test]
+fn an_insertion_whose_name_is_not_utf_8_is_refused() {
+    let mut decoder = Decoder::new();
+    decoder.set_max_capacity(4096);
+    decoder.on_encoder_instruction(EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }).expect("the capacity was refused");
+
+    let insertion = EncoderInstruction::InsertWithLiteralName { name: b"x-\xff".to_vec(), value: b"v".to_vec() };
+    assert_eq!(decoder.on_encoder_instruction(insertion), Err(Error::InvalidName));
+}
+
+#[test]
+fn an_insertion_keeps_an_obs_text_value_as_sent() {
+    let mut decoder = Decoder::new();
+    decoder.set_max_capacity(4096);
+    decoder.on_encoder_instruction(EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }).expect("the capacity was refused");
+
+    let insertion = EncoderInstruction::InsertWithLiteralName { name: b"x-v".to_vec(), value: b"\xff\xfe".to_vec() };
+    decoder.on_encoder_instruction(insertion).expect("an obs-text value was refused");
+
+    let entry = decoder.dynamic_table().get(0).expect("nothing was inserted");
+    assert_eq!(entry.value.as_bytes(), b"\xff\xfe");
+    assert_eq!(decoder.dynamic_table().size(), 3 + 2 + 32, "RFC 9204 §3.2.1: the size is the octets plus 32");
+}

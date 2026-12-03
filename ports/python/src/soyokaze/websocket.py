@@ -240,6 +240,7 @@ class WebSocketConnection:
         self.settled_id: bytes = library.soyokaze_websocket_id(pointer).take()
         self.settled_limits: "WebSocketLimits" = WebSocketLimits.taken(library.soyokaze_websocket_limits(pointer))
         self.known_closing: bool = library.soyokaze_websocket_closing(pointer)
+        self.settled_subprotocol: Optional[str] = library.soyokaze_websocket_subprotocol(pointer).text()
 
     def __del__(self) -> None:
         native = getattr(self, "native", None)
@@ -266,6 +267,11 @@ class WebSocketConnection:
     def role(self) -> Role:
         """Which end of the connection this is, which decides masking."""
         return self.settled_role
+
+    @property
+    def subprotocol(self) -> Optional[str]:
+        """The subprotocol the server chose from those the client offered, or ``None``."""
+        return self.settled_subprotocol
 
     def closing(self) -> bool:
         """Whether the closing handshake has begun, as of the last call that finished."""
@@ -439,7 +445,8 @@ class WebSocketConnection:
             return
 
         try:
-            ticket = self.sending.reserve(True)
+            # An exclusive reservation always hands back a ticket.
+            ticket = cast(int, self.sending.reserve(True))
             try:
                 with self.sending.turn(ticket):
                     pointer = self.native.current()
@@ -610,7 +617,7 @@ class Handshake:
         """
         # The C call reads both from a message, so one is built to carry them.
         message = Message.request(Method.GET, "/", Version.V1_1)
-        for name, value in headers:
+        for name, value in headers.iter_bytes():
             message.append_header(name, value)
         message.secure = secure
         return library.soyokaze_websocket_same_origin(message.handle)

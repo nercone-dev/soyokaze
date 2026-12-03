@@ -29,23 +29,35 @@ Fetch::
         print(response.status_code, await response.text())
 """
 
-from typing import Optional
+from typing import Optional, TypeAlias
 
-from . import api, codecs, cookies, errors, ffi, finalizer, helpers, hsts, responses, runtime, tls, types, versions, websocket
-from .api.client import Client, ClientConfig, ClientLimits, Connection
+from . import altsvc, api, auth, codecs, connectudp, cookies, errors, ffi, finalizer, forwarded, helpers, hsts, multipart, priority, proxy, proxyprotocol, responses, runtime, sse, tls, types, versions, websocket
+from .api.client import Client, ClientConfig, ClientLimits, Connection, Redirect, RedirectPolicy, Resolver, RetryPolicy, Tunnel
 from .api.cluster import Cluster
 from .api.common import VERSIONS
 from .api.gate import Gate, Permit
-from .api.server import FunctionHandler, Handler, RawSocket, Server, ServerConfig, ServerHandle, ServerLimits
+from .api.server import EventKind, FunctionHandler, Handler, RawSocket, Server, ServerConfig, ServerEvent, ServerHandle, ServerLimits, Shutdown
+from .forwarded import Forwarded, ForwardedClient, ForwardedElement, TrustedProxies
+from .priority import Priority
+from .connectudp import Capsule, CapsuleProtocol, UDPForwarder, UDPProxyPolicy, UDPProxyRequest, UDPProxySession, UDPTarget, UDPTemplate
+from .multipart import Form, FormField, MultipartEvent, MultipartLimits, MultipartParser
+from .proxyprotocol import ProxyHeader, ProxyProtocol
 from .errors import ClosedError, Error, InvalidError, IOError, LimitError, ProtocolError, StreamError, TimeoutError, TLSError, VersionError
 from .finalizer import DateCache, RequestFinalizer, ResponseFinalizer
 from .codecs.compression import Compression
-from .cookies import Cookie, CookieJar, CookieLimits, SameSite, SetCookie, StoredCookie
+from .helpers.octets import Octets
+from .helpers.text import Text, Token
+from .cookies import BundledSuffixes, Cookie, CookieJar, CookieLimits, SameSite, SetCookie, StoredCookie
 from .hsts import HSTSLimits, HSTSPolicy, HSTSStore
 from .types import ALPN, Body, BodyKind, BodySender, BodyStream, NativeBody, HeaderCase, Headers, Limits, Message, Method, Port, PortKind, Request, Response, Role, TransportKind, URL, Version
-from .responses import FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status, TextResponse
+from .responses import ByteRanges, FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status, TextResponse
 from .runtime import Runtime, Threads, offload, resolved
 from .tls import ECHConfig, ECHConfigList, ECHKeys, Format, Identity, Security, TLSCipher, TLSConfig, TLSGroup, TLSVersion
 from .websocket import CloseCode, Connect, Frame, FrameHead, Handshake, Opcode, Upgrade, WebSocketConnection, WebSocketLimits
+
+AnyConnection: TypeAlias = Connection
+"""The crate's ``AnyConnection``: a connection of whichever version was
+negotiated, which is what :class:`Connection` already is here. Both names
+are the crate's, so both are here."""
 
 version: Optional[str] = ffi.Library.version()

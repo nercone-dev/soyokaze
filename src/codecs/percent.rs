@@ -119,6 +119,49 @@ impl Form {
             .join("&")
     }
 
+    /// `target` — a URL or a request target — with `pairs` added to the end
+    /// of its query, written as [`Form::build`] writes them.
+    ///
+    /// The pairs already in the query are kept, and so is a fragment, which
+    /// stays after the query (RFC 3986 §3). A target without a query is given
+    /// one; with no pairs the target comes back as it was.
+    ///
+    /// ```
+    /// use soyokaze::codecs::percent::Form;
+    ///
+    /// assert_eq!(Form::extend("/search", &[("q", "a b")]), "/search?q=a+b");
+    /// assert_eq!(Form::extend("/search?page=2#top", &[("q", "x&y")]), "/search?page=2&q=x%26y#top");
+    /// ```
+    pub fn extend<N: AsRef<str>, V: AsRef<str>>(target: &str, pairs: &[(N, V)]) -> String {
+        if pairs.is_empty() {
+            return target.to_owned();
+        }
+
+        let (before, fragment) = match target.split_once('#') {
+            Some((before, fragment)) => (before, Some(fragment)),
+            None => (target, None),
+        };
+
+        let built = Self::build(pairs);
+        let mut out = String::with_capacity(target.len() + built.len() + 2);
+        out.push_str(before);
+
+        match before.split_once('?') {
+            None => out.push('?'),
+            Some((_, "")) => {}
+            Some((_, query)) if query.ends_with('&') => {}
+            Some(_) => out.push('&'),
+        }
+
+        out.push_str(&built);
+        if let Some(fragment) = fragment {
+            out.push('#');
+            out.push_str(fragment);
+        }
+
+        out
+    }
+
     /// One name or value, with `+` read as a space and then percent-decoded.
     pub fn decode_part(part: &str) -> String {
         let spaced = part.replace('+', " ");

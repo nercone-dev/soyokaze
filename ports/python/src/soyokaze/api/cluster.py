@@ -10,10 +10,14 @@ import itertools
 import threading
 
 from types import TracebackType
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Type
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple, Type
 
+from .. import ffi
 from ..ffi import library
 from ..runtime import Handle
+
+if TYPE_CHECKING:
+    from .server import Shutdown
 
 class Retained:
     """One server's callbacks, and the native count of those still running.
@@ -187,13 +191,23 @@ class Cluster:
         """How many worker threads are running."""
         return library.soyokaze_cluster_workers(self.handle)
 
+    def signal(self) -> "Shutdown":
+        """The signal every worker gives its connections when the cluster
+        starts closing; see :meth:`ServerHandle.signal
+        <soyokaze.api.server.ServerHandle.signal>`."""
+        # Imported here: the server module imports this one.
+        from .server import Shutdown
+
+        return Shutdown(library.soyokaze_cluster_signal(self.handle))
+
     async def close(self, timeout: Optional[float]) -> None:
         """Stops every worker and waits for the threads to finish.
 
         ``timeout`` is passed to each worker's :meth:`ServerHandle.close
         <soyokaze.api.server.ServerHandle.close>`, bounding how long it waits
-        for its connections; ``None`` waits as long as it takes. Leaving an
-        ``async with`` block closes with ``None``.
+        for its connections: ``None`` takes the server's ``shutdown_timeout``
+        (30 seconds by default), and zero waits as long as it takes. Leaving
+        an ``async with`` block closes with ``None``.
 
         The wait is made on a worker thread, so the event loop keeps running
         and a coroutine handler still in flight can finish.
@@ -214,7 +228,7 @@ class Cluster:
         once the close has wholly returned.
         """
         try:
-            library.soyokaze_cluster_close(handle, -1.0 if timeout is None else timeout)
+            library.soyokaze_cluster_close(handle, ffi.Double.optional(timeout))
         finally:
             Callbacks.retire(token)
 

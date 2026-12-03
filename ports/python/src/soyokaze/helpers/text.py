@@ -1,10 +1,12 @@
-"""The compact string the crate holds field names and values in.
+"""The compact string the crate holds field names and other text in.
 
 :class:`Text` stores a short string inside itself and a long one behind a
 pointer, as the crate's ``helpers::text`` does. Text goes in as ``str`` or
 ``bytes`` everywhere else in these bindings, so a caller rarely needs one; the
 crate's own surface is written in terms of it, so it is here whole.
 """
+
+import enum
 
 from typing import Optional, Union
 
@@ -109,3 +111,43 @@ class Text:
 
     def __repr__(self) -> str:
         return f"Text({self.as_str()!r})"
+
+class Token(enum.IntEnum):
+    """An enumeration whose members are numbered for the C ABI and written
+    as text on the wire: :class:`Method <soyokaze.types.Method>`,
+    :class:`Version <soyokaze.types.Version>`,
+    :class:`Compression <soyokaze.codecs.compression.Compression>` and
+    :class:`SameSite <soyokaze.cookies.SameSite>`.
+
+    A member equals the text it is written as (:meth:`as_str`), exactly as
+    written — ``Method.GET == "GET"``, ``Version.V1_1 == "HTTP/1.1"`` — and
+    hashes as that text, so a member and its text find each other in a set or
+    a dictionary. It no longer equals its number: equality has to agree with
+    the hash, and a member cannot hash as its text and its number at once.
+    The number is still what ``int()`` gives and what the C ABI is passed.
+    Reading text that may be cased differently is what ``parse`` is for.
+    """
+
+    def as_str(self) -> str:
+        """How the member is written out."""
+        raise NotImplementedError(f"{type(self).__name__} must say how its members are written")
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, str):
+            return self.as_str() == other
+        if isinstance(other, Token):
+            return type(self) is type(other) and int(self) == int(other)
+        if isinstance(other, int):
+            # Not its number: see the class's own documentation.
+            return False
+        return NotImplemented
+
+    def __ne__(self, other: object) -> bool:
+        equal = self.__eq__(other)
+        return equal if equal is NotImplemented else not equal
+
+    def __hash__(self) -> int:
+        return hash(self.as_str())
+
+    def __str__(self) -> str:
+        return self.as_str()

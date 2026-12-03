@@ -43,7 +43,7 @@ import contextlib
 import inspect
 import threading
 
-from typing import Any, Callable, ClassVar, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar
+from typing import Any, Callable, ClassVar, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar, cast
 
 from .errors import InvalidError, RuntimeError
 from .ffi import library
@@ -324,7 +324,7 @@ class Handle:
         waited.add_done_callback(Handle.retrieved)
 
         try:
-            return await asyncio.shield(waited)
+            return cast(T, await asyncio.shield(waited))
         except asyncio.CancelledError:
             with state:
                 if progress[0] == "queued":

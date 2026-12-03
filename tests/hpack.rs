@@ -461,15 +461,15 @@ fn a_size_update_too_large_for_the_address_space_is_refused() {
 }
 
 #[test]
-fn a_literal_decodes_to_text_whatever_its_octets() {
-    // Huffman and raw, ASCII and not: the decoded text is what the octets
-    // say, with an invalid UTF-8 sequence replaced rather than trusted.
+fn a_literal_value_decodes_to_its_octets_whatever_they_are() {
+    // RFC 7541 §5.2 carries any octets, and RFC 9110 §5.5 has obs-text kept
+    // as opaque: UTF-8 or not, the value is the octets that were sent.
     let mut decoder = Decoder::new();
     let mut block = vec![0x00, 0x01, b'a', 0x02, 0xc3, 0xa9];
     block.extend_from_slice(&[0x00, 0x01, b'b', 0x01, 0xff]);
 
     let decoded = decoder.decode(&block).expect("the block did not decode");
-    assert_eq!(decoded, vec![field("a", "é"), field("b", "\u{fffd}")]);
+    assert_eq!(decoded, vec![field("a", "é"), HeaderField::new("b", &b"\xff"[..])]);
 }
 
 /// RFC 7541 §4.4: an entry larger than the table empties it and is not an
@@ -482,4 +482,40 @@ fn an_entry_larger_than_the_table_empties_it() {
     table.insert(field("too-long", "for this table"));
     assert!(table.is_empty());
     assert_eq!(table.size(), 0);
+}
+
+/// RFC 7541 §5.2 carries any octets in a value, and RFC 9110 §5.5 has a
+/// recipient treat obs-text as opaque: every value decodes to the octets it
+/// was encoded from, through a literal, the dynamic table and Huffman alike,
+/// and two values that differ are never taken for one another.
+#[test]
+fn obs_text_values_round_trip_and_stay_apart() {
+    let long: Vec<u8> = (0x80..=0xffu8).collect();
+    let fields = vec![
+        HeaderField::new("x-latin", &b"caf\xe9"[..]),
+        HeaderField::new("x-utf8", "caf\u{e9}"),
+        HeaderField::new("x-a", &b"\xff"[..]),
+        HeaderField::new("x-a", &b"\xfe"[..]),
+        HeaderField::new("x-long", long),
+    ];
+
+    let mut encoder = Encoder::new();
+    let mut decoder = Decoder::new();
+
+    for round in 0..2 {
+        let block = encoder.encode(&fields);
+        assert_eq!(decoder.decode(&block), Ok(fields.clone()), "round {round}: a value changed on the way through");
+    }
+
+    // The second round came from the dynamic table: each entry still holds
+    // its own octets, so its size is what the encoder charged for it.
+    assert_eq!(decoder.dynamic_table().size(), encoder.dynamic_table().size());
+}
+
+#[test]
+fn a_literal_name_that_is_not_utf_8_is_refused() {
+    // Literal Header Field with Incremental Indexing, New Name (RFC 7541 §6.2.1).
+    let block = [0x40, 0x03, b'x', b'-', 0xff, 0x01, b'v'];
+
+    assert_eq!(Decoder::new().decode(&block), Err(Error::InvalidName));
 }

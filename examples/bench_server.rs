@@ -7,6 +7,10 @@
 //! - `PORT + 1`: TLS over TCP, HTTP/1.1 and HTTP/2 by ALPN.
 //! - `PORT + 1` over UDP: QUIC, HTTP/3.
 //!
+//! It binds `::`, every interface over IPv4 and IPv6, so that tools dialling
+//! `localhost` reach it whichever family the name resolves to first; run it
+//! where the network is trusted, as CI is.
+//!
 //! The certificate is self-signed for `localhost` and written to `cert.pem`
 //! and `key.pem` in the output directory, so another server (nginx, for a
 //! comparison) can be given the same one.
@@ -82,10 +86,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load tools dial from one loopback address, and the runs measure
     // throughput, not admission: the connection ceilings are off.
     let unbounded = soyokaze::ServerLimits { max_connections: 0, max_connections_per_ip: 0, ..soyokaze::ServerLimits::default() };
-    let plain = Server::new(ServerConfig { limits: unbounded.clone(), ..ServerConfig::default() });
+    // The tools dial `localhost`, which may resolve to ::1 before 127.0.0.1,
+    // and not every one of them falls back; `::` with IPV6_V6ONLY cleared
+    // answers both. The default (127.0.0.1) would refuse ::1.
+    let address = std::net::IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED);
+    let plain = Server::new(ServerConfig { limits: unbounded.clone(), address, ..ServerConfig::default() });
     let secure = Server::new(ServerConfig {
         identity: Some(Identity::new(vec![issued.cert.pem().into_bytes()], issued.signing_key.serialize_pem().into_bytes())),
         limits: unbounded,
+        address,
         ..ServerConfig::default()
     });
 

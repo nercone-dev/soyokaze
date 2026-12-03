@@ -73,8 +73,10 @@ int main(void) {
     soyokaze_server_handle_t *handle = NULL;
     soyokaze_error_t *error = NULL;
 
-    /* The C form of a Rust Handler: only on_request is needed. */
-    soyokaze_handler_t handler = {NULL, greet, NULL, NULL};
+    /* The C form of a Rust Handler: start from the defaults, which accept no
+     * WebSocket, and set on_request, the one callback needed. */
+    soyokaze_handler_t handler = soyokaze_handler_default();
+    handler.on_request = greet;
 
     if (soyokaze_server_serve(runtime, server, &handler, &port, 1, &handle, &error) != SOYOKAZE_OK) {
         return fail("serve", error);

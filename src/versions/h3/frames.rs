@@ -66,6 +66,8 @@ impl Code {
     pub const QPACK_ENCODER_STREAM_ERROR: u64 = 0x0201;
     /// The decoder stream is unusable.
     pub const QPACK_DECODER_STREAM_ERROR: u64 = 0x0202;
+    /// An HTTP Datagram was malformed (RFC 9297 §2.1).
+    pub const DATAGRAM_ERROR: u64 = 0x33;
 
     /// The code to close a connection with over `error`, when nothing more
     /// specific was recorded for it.
@@ -141,6 +143,10 @@ pub enum FrameType {
     GoAway,
     /// `MAX_PUSH_ID`: how far push identifiers may go.
     MaxPushID,
+    /// `PRIORITY_UPDATE` for a request stream (RFC 9218 §7.2).
+    PriorityUpdateRequest,
+    /// `PRIORITY_UPDATE` for a push stream (RFC 9218 §7.2).
+    PriorityUpdatePush,
 }
 
 impl FrameType {
@@ -161,6 +167,8 @@ impl FrameType {
             Self::PushPromise => 0x05,
             Self::GoAway => 0x07,
             Self::MaxPushID => 0x0d,
+            Self::PriorityUpdateRequest => 0xf0700,
+            Self::PriorityUpdatePush => 0xf0701,
         }
     }
 
@@ -178,6 +186,8 @@ impl FrameType {
             0x05 => Some(Self::PushPromise),
             0x07 => Some(Self::GoAway),
             0x0d => Some(Self::MaxPushID),
+            0xf0700 => Some(Self::PriorityUpdateRequest),
+            0xf0701 => Some(Self::PriorityUpdatePush),
             _ => None,
         }
     }
@@ -216,6 +226,17 @@ pub enum Frame {
     MaxPushID {
         /// The new ceiling.
         push_id: u64,
+    },
+    /// A client's new priority for one response, on its control stream (RFC
+    /// 9218 §7.2).
+    PriorityUpdate {
+        /// Whether `id` is a push identifier rather than a request stream.
+        push: bool,
+        /// The request stream or push being reprioritised.
+        id: u64,
+        /// The Priority Field Value, written as the `Priority` header field
+        /// is; see [`crate::priority::Priority::parse`].
+        value: Bytes,
     },
 }
 
@@ -278,6 +299,8 @@ impl Frame {
             Self::PushPromise { .. } => FrameType::PushPromise,
             Self::GoAway { .. } => FrameType::GoAway,
             Self::MaxPushID { .. } => FrameType::MaxPushID,
+            Self::PriorityUpdate { push: false, .. } => FrameType::PriorityUpdateRequest,
+            Self::PriorityUpdate { push: true, .. } => FrameType::PriorityUpdatePush,
         }
     }
 
@@ -301,6 +324,11 @@ impl Frame {
                 Varint::encode(out, *push_id);
                 out.extend_from_slice(block);
             }
+
+            Self::PriorityUpdate { id, value, .. } => {
+                Varint::encode(out, *id);
+                out.extend_from_slice(value);
+            }
         }
     }
 
@@ -321,6 +349,8 @@ impl Frame {
             }
 
             Self::PushPromise { push_id, block } => Varint::len(*push_id) + block.len(),
+
+            Self::PriorityUpdate { id, value, .. } => Varint::len(*id) + value.len(),
         }
     }
 
@@ -406,8 +436,9 @@ impl Frame {
     ///
     /// Returns a [`FrameError`] of `FRAME_ERROR` when a payload that must be
     /// a single variable-length integer is not, when SETTINGS ends inside a
-    /// parameter, or when PUSH_PROMISE carries no push identifier (RFC 9114
-    /// §7.1), and one of `SETTINGS_ERROR` when SETTINGS repeats a parameter
+    /// parameter, when PUSH_PROMISE carries no push identifier (RFC 9114
+    /// §7.1), or when PRIORITY_UPDATE carries no prioritized element (RFC
+    /// 9218 §7.2), and one of `SETTINGS_ERROR` when SETTINGS repeats a parameter
     /// (§7.2.4).
     pub fn build(kind: FrameType, payload: &[u8], shared: Option<&Bytes>) -> Result<Self, FrameError> {
         let borrow = |slice: &[u8]| match shared {
@@ -461,6 +492,15 @@ impl Frame {
                 }
 
                 Ok(Self::PushPromise { push_id, block: borrow(&payload[consumed..]) })
+            }
+
+            FrameType::PriorityUpdateRequest | FrameType::PriorityUpdatePush => {
+                let (consumed, id) = Varint::decode(payload);
+                if consumed == 0 {
+                    return Err(FrameError::new(Code::FRAME_ERROR, "PRIORITY_UPDATE has no prioritized element"));
+                }
+
+                Ok(Self::PriorityUpdate { push: kind == FrameType::PriorityUpdatePush, id, value: borrow(&payload[consumed..]) })
             }
         }
     }
@@ -766,6 +806,8 @@ pub struct Settings {
     pub max_field_section_size: Option<u64>,
     /// Whether extended CONNECT, and so WebSocket, is allowed.
     pub enable_connect_protocol: bool,
+    /// Whether HTTP Datagrams may be sent (RFC 9297 §2.1.1).
+    pub h3_datagram: bool,
 }
 
 impl Settings {
@@ -777,6 +819,9 @@ impl Settings {
     pub const QPACK_BLOCKED_STREAMS: u64 = 0x07;
     /// `SETTINGS_ENABLE_CONNECT_PROTOCOL`: whether extended CONNECT is allowed.
     pub const ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
+    /// `SETTINGS_H3_DATAGRAM`: whether HTTP Datagrams may be sent (RFC 9297
+    /// §2.1.1).
+    pub const H3_DATAGRAM: u64 = 0x33;
 
     /// Settings reserved so that an HTTP/2 setting cannot be mistaken for
     /// one, from HTTP/2's identifiers.
@@ -788,6 +833,7 @@ impl Settings {
             (Settings::QPACK_MAX_TABLE_CAPACITY, self.qpack_max_table_capacity),
             (Settings::QPACK_BLOCKED_STREAMS, self.qpack_blocked_streams),
             (Settings::ENABLE_CONNECT_PROTOCOL, u64::from(self.enable_connect_protocol)),
+            (Settings::H3_DATAGRAM, u64::from(self.h3_datagram)),
         ];
 
         if let Some(size) = self.max_field_section_size {
@@ -810,6 +856,7 @@ impl Settings {
             qpack_blocked_streams: 0,
             max_field_section_size: None,
             enable_connect_protocol: false,
+            h3_datagram: false,
         }
     }
 
@@ -850,6 +897,14 @@ impl Settings {
                 self.enable_connect_protocol = value == 1;
             }
 
+            Settings::H3_DATAGRAM => {
+                // RFC 9297 §2.1.1: anything but 0 or 1 is H3_SETTINGS_ERROR.
+                if value > 1 {
+                    return Err(FrameError::new(Code::SETTINGS_ERROR, "SETTINGS_H3_DATAGRAM is not a flag"));
+                }
+                self.h3_datagram = value == 1;
+            }
+
             _ => {}
         }
 
@@ -864,6 +919,7 @@ impl Default for Settings {
             qpack_blocked_streams: qpack::Decoder::DEFAULT_MAX_BLOCKED_STREAMS as u64,
             max_field_section_size: None,
             enable_connect_protocol: true,
+            h3_datagram: true,
         }
     }
 }

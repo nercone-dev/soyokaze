@@ -36,7 +36,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -99,6 +99,18 @@ pub struct H2Limits {
     /// In bytes, how much payload buys back one frame of the idle budget
     /// ([`H2Limits::max_idle_frames`]). Zero is read as one octet.
     pub progress_octets: u64,
+    /// Octets per second a body being received must keep up while its reader waits (0 sets no floor).
+    pub min_body_rate: u64,
+    /// In seconds, how long a body's reader may wait before [`H2Limits::min_body_rate`] applies.
+    pub body_rate_grace: f64,
+    /// How a body this connection codes is encoded; see [`Limits::encoder`].
+    pub encoder: EncoderSettings,
+    /// In seconds, how long the connection may go without hearing from the peer before it sends a PING (0 sends none).
+    pub keepalive_interval: f64,
+    /// In seconds, how long a keepalive PING waits for anything from the peer before the connection is closed (0 waits forever).
+    pub keepalive_timeout: f64,
+    /// One frame in this many goes to the stream that has waited longest, whatever its priority (0 leaves the order to priority alone); see [`Limits::h2_fair_share`].
+    pub fair_share: u32,
 }
 
 impl Default for H2Limits {
@@ -131,6 +143,12 @@ impl From<Limits> for H2Limits {
             send_timeout: limits.send_timeout,
             linger_timeout: limits.h2_linger_timeout,
             progress_octets: limits.h2_progress_octets,
+            min_body_rate: limits.min_body_rate,
+            body_rate_grace: limits.body_rate_grace,
+            encoder: limits.encoder(),
+            keepalive_interval: limits.keepalive_interval,
+            keepalive_timeout: limits.keepalive_timeout,
+            fair_share: limits.h2_fair_share,
         }
     }
 }
@@ -140,14 +158,15 @@ pub mod frames;
 pub use frames::{Code, Flag, Frame, FrameHeader, FrameType, Settings, PREFACE};
 
 use crate::body::{BodyFeed, BodySignal, IncomingBody};
-use crate::codecs::compression::Compression;
+use crate::codecs::compression::{Compression, EncoderSettings};
 use crate::codecs::fields::HeaderField;
 use crate::codecs::hpack::{Decoder as HPACKDecoder, Encoder as HPACKEncoder};
+use crate::priority::Priority;
 use crate::types::{Body, BodyStream, ConnectionID, Limits, Message, Method, Piece, Role, StreamID, Version};
 use crate::tls::Security;
 use crate::versions::connection::Connection;
 use crate::versions::common::{self, Buffer, Error};
-use crate::helpers::sync;
+use crate::helpers::sync::{self, Pace};
 
 /// Where a stream is in its lifetime.
 ///
@@ -199,14 +218,14 @@ impl StreamState {
 
 /// What the connection hands to whoever receives on it.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 pub enum Delivery {
     /// A message whose field section has arrived; its body, if it has one
     /// still arriving, follows through the [`IncomingBody`] it carries.
     ///
-    /// Left unboxed for the reason [`H3Event`](crate::versions::h3::H3Event)
-    /// gives: boxing would cost an allocation per message received.
-    Message(Message),
+    /// Boxed for the reason [`H3Event`](crate::versions::h3::H3Event) gives:
+    /// the channel these go through sets aside room for 32 of them as soon
+    /// as it is made, which unboxed is ten kilobytes on every connection.
+    Message(Box<Message>),
     /// Something the receiver was waiting for will not come: one stream it
     /// opened failed ([`Error::Stream`]), or the whole connection did.
     Failed(Error),
@@ -260,10 +279,26 @@ pub enum Command {
         /// The RFC 9113 §7 error code.
         code: u32,
     },
+    /// Changes where a stream stands in line; see [`H2Session::prioritize`].
+    Prioritize {
+        /// The stream.
+        stream_id: StreamID,
+        /// Its new priority.
+        priority: Priority,
+        /// Whether anything changed or was sent.
+        reply: oneshot::Sender<Result<bool, Error>>,
+    },
     /// Reports the connection's state.
     Status {
         /// Where the answer goes.
         reply: oneshot::Sender<H2Status>,
+    },
+    /// Reports the peer's settings once its first SETTINGS frame has been
+    /// applied, waiting for it if it has not.
+    Settings {
+        /// Where the answer goes; dropped unanswered if the connection
+        /// shuts first.
+        reply: oneshot::Sender<Settings>,
     },
     /// Sends GOAWAY and shuts the connection down.
     Close {
@@ -292,6 +327,10 @@ pub struct Head {
     pub open: bool,
     /// Where a client wants the response to this request.
     pub responder: Option<Responder>,
+    /// Whether the stream this opens was reserved with
+    /// [`H2Connection::reserve`], which the driver lets go of once the
+    /// stream counts among the open ones.
+    pub reserved: bool,
     /// Answered once the section, and whatever `data` and `trailers` came
     /// with it, has been framed.
     pub reply: Reply,
@@ -367,12 +406,21 @@ pub struct H2Stream {
     feed: Option<BodyFeed>,
 
     responder: Option<Responder>,
+    /// The informational responses that arrived for a responder's request,
+    /// handed over with the final one as [`Message::informational`].
+    informational: Vec<Message>,
     outgoing: VecDeque<Outgoing>,
 
     /// The peer is to be asked to stop sending once this end's side is done:
     /// the reader let go of a request body the response did not need (RFC
     /// 9113 §8.1).
     stop_after_response: bool,
+
+    /// Where the response on this stream stands in line (RFC 9218).
+    priority: Priority,
+    /// Whether a PRIORITY_UPDATE has set `priority`, which then outranks
+    /// the request's `Priority` field (RFC 9218 §7).
+    reprioritized: bool,
 }
 
 impl H2Stream {
@@ -394,9 +442,17 @@ impl H2Stream {
             early: BytesMut::new(),
             feed: None,
             responder: None,
+            informational: Vec::new(),
             outgoing: VecDeque::new(),
             stop_after_response: false,
+            priority: Priority::DEFAULT,
+            reprioritized: false,
         }
+    }
+
+    /// Where the response on this stream stands in line (RFC 9218).
+    pub fn priority(&self) -> Priority {
+        self.priority
     }
 
     /// The stream's identifier.
@@ -489,9 +545,6 @@ pub struct H2Session {
 
     settings_local: Settings,
     settings_remote: Settings,
-    /// The peer's settings once each SETTINGS frame of its has been applied,
-    /// for a handle that has to wait for them (RFC 8441 §3).
-    announced: tokio::sync::watch::Sender<Option<Settings>>,
     preface_received: bool,
     settings_received: bool,
 
@@ -524,6 +577,18 @@ pub struct H2Session {
 
     signal: Arc<BodySignal>,
     marked: Vec<StreamID>,
+    /// How many keepalive PINGs have been sent; see [`H2Session::ping`].
+    pings_sent: u64,
+
+    /// Whether the peer's first SETTINGS frame has been applied, after which
+    /// `SETTINGS_NO_RFC7540_PRIORITIES` may not change (RFC 9218 §2.1).
+    settings_applied: bool,
+    /// The latest PRIORITY_UPDATE for each stream the peer has yet to open
+    /// (RFC 9218 §7), at most as many as it may open.
+    early_priorities: Vec<(StreamID, Priority)>,
+    /// Frames sent since the stream that waited longest last had a turn;
+    /// see [`H2Limits::fair_share`].
+    turns: u32,
 }
 
 impl H2Session {
@@ -573,7 +638,6 @@ impl H2Session {
             hpack_decoder,
             settings_local,
             settings_remote: Settings::peer(),
-            announced: tokio::sync::watch::Sender::new(None),
             preface_received: role.is_client(),
             settings_received: false,
             receive_window: Settings::DEFAULT_INITIAL_WINDOW_SIZE as i64,
@@ -598,6 +662,10 @@ impl H2Session {
             idle_checked: std::time::Instant::now(),
             signal,
             marked: Vec::new(),
+            pings_sent: 0,
+            settings_applied: false,
+            early_priorities: Vec::new(),
+            turns: 0,
         };
 
         if role.is_client() {
@@ -694,6 +762,11 @@ impl H2Session {
         }
     }
 
+    /// How many streams are open, in any state short of closed.
+    pub fn open_streams(&self) -> usize {
+        self.streams.len()
+    }
+
     /// Whether the connection should stop waiting for input it is owed: a
     /// body is still arriving, a send is waiting on credit only the peer can
     /// give, or the peer has not yet opened with its SETTINGS.
@@ -725,6 +798,15 @@ impl H2Session {
     /// stream is left that anyone could still use.
     pub fn finished(&self) -> bool {
         (self.goaway_sent || (self.role.is_client() && self.goaway.is_some())) && self.streams.is_empty()
+    }
+
+    /// Queues a PING (RFC 9113 §6.7) the peer has to acknowledge, which is
+    /// how a quiet connection asks whether its peer is still there. Its
+    /// payload is a count of the PINGs sent, which nothing reads back: any
+    /// input from the peer answers the question.
+    pub fn ping(&mut self) {
+        self.pings_sent = self.pings_sent.wrapping_add(1);
+        self.queue(&Frame::Ping { ack: false, payload: self.pings_sent.to_be_bytes() });
     }
 
     /// Adds a frame to the output.
@@ -855,6 +937,11 @@ impl H2Session {
             }
 
             Frame::PushPromise { .. } => Err(Error::Protocol("PUSH_PROMISE arrived with push disabled".into())),
+
+            Frame::PriorityUpdate { prioritized, value } => {
+                self.idle()?;
+                self.priority_update(prioritized, &value)
+            }
 
             Frame::Headers { stream_id, end_stream, end_headers, dependency, block } => {
                 self.begin_stream(stream_id)?;
@@ -1022,6 +1109,14 @@ impl H2Session {
                 return Err(Error::Protocol("a server may not enable push".into()));
             }
 
+            // RFC 9218 §2.1: the setting belongs in the first SETTINGS frame,
+            // and a change afterwards MAY be treated as PROTOCOL_ERROR. It is
+            // here, since the peer's choice of scheme has already shaped what
+            // this end sent.
+            if id == Settings::NO_RFC7540_PRIORITIES && self.settings_applied && value <= 1 && (value == 1) != self.settings_remote.no_rfc7540_priorities {
+                return Err(Error::Protocol("SETTINGS_NO_RFC7540_PRIORITIES changed after the first SETTINGS".into()));
+            }
+
             match self.settings_remote.apply(id, value) {
                 Ok(moved) => change += moved,
                 Err(error) if id == Settings::INITIAL_WINDOW_SIZE => return Err(self.fault(Code::FLOW_CONTROL_ERROR, error)),
@@ -1055,15 +1150,122 @@ impl H2Session {
         }
 
         self.queue(&Frame::Settings { ack: true, params: Vec::new() });
-        self.announced.send_replace(Some(self.settings_remote));
+        self.settings_applied = true;
         self.wake_senders();
         Ok(())
     }
 
-    /// A watch on the peer's settings, `None` until its first SETTINGS frame
-    /// has been applied.
-    pub fn announced(&self) -> tokio::sync::watch::Receiver<Option<Settings>> {
-        self.announced.subscribe()
+    /// Takes in a PRIORITY_UPDATE (RFC 9218 §7.1).
+    ///
+    /// The update applies to the stream at once when it is open, waits for
+    /// it when the peer has yet to open it (§7: the latest one only), and is
+    /// discarded when the stream has closed. A value that does not parse
+    /// leaves the defaults, as for the `Priority` field: §7 lets a receiver
+    /// treat it as a connection error, and ignoring a hint is the gentler
+    /// choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when a client receives one, when it names
+    /// stream zero or a push stream (push is never enabled, so every push
+    /// stream is idle), and when it would leave more streams prioritised
+    /// while idle, plus open, than this end allows to be open (§7.1).
+    pub fn priority_update(&mut self, prioritized: StreamID, value: &[u8]) -> Result<(), Error> {
+        if self.role.is_client() {
+            return Err(Error::Protocol("a server sent PRIORITY_UPDATE".into()));
+        }
+
+        if prioritized == StreamID(0) {
+            return Err(Error::Protocol("PRIORITY_UPDATE names stream 0".into()));
+        }
+
+        if self.ours(prioritized) {
+            return Err(Error::Protocol(format!("PRIORITY_UPDATE names push stream {}, which is idle", prioritized.0)));
+        }
+
+        let priority = Priority::parse(value);
+
+        if let Some(stream) = self.streams.get_mut(&prioritized) {
+            stream.priority = priority;
+            stream.reprioritized = true;
+            return Ok(());
+        }
+
+        if !self.idle_stream(prioritized) {
+            return Ok(());
+        }
+
+        if let Some(entry) = self.early_priorities.iter_mut().find(|(stream_id, _)| *stream_id == prioritized) {
+            entry.1 = priority;
+            return Ok(());
+        }
+
+        let ceiling = self.settings_local.max_concurrent_streams.map_or(usize::MAX, |max| max as usize);
+        if self.early_priorities.len() + self.streams.len() >= ceiling {
+            return Err(Error::Protocol("PRIORITY_UPDATE left more streams prioritised or open than SETTINGS_MAX_CONCURRENT_STREAMS".into()));
+        }
+
+        self.early_priorities.push((prioritized, priority));
+        Ok(())
+    }
+
+    /// Changes where a stream stands in line.
+    ///
+    /// On a server, this reorders the response on the stream, as a handler
+    /// overriding the client's signal does (RFC 9218 §8); it is applied at
+    /// once. On a client, this sends a PRIORITY_UPDATE for its own request
+    /// (RFC 9218 §7.1), unless the server's SETTINGS did not set
+    /// `SETTINGS_NO_RFC7540_PRIORITIES` to 1, in which case §2.1 asks that
+    /// none be sent.
+    ///
+    /// Returns whether anything changed or was sent: `false` for a stream
+    /// that has closed, or a server that does not take updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] for a client naming a stream that is not
+    /// its own to open.
+    pub fn prioritize(&mut self, stream_id: StreamID, priority: Priority) -> Result<bool, Error> {
+        let priority = Priority::new(priority.urgency, priority.incremental);
+
+        if self.role.is_server() {
+            return Ok(match self.streams.get_mut(&stream_id) {
+                Some(stream) => {
+                    stream.priority = priority;
+                    true
+                }
+                None => false,
+            });
+        }
+
+        if stream_id == StreamID(0) || !self.ours(stream_id) || stream_id.0 > u64::from(Frame::LOW_31_BITS) {
+            return Err(Error::Invalid(format!("stream {} is not this client's", stream_id.0)));
+        }
+
+        if self.settings_received && !self.settings_remote.no_rfc7540_priorities {
+            return Ok(false);
+        }
+
+        // RFC 9218 §7.1: an update is for a stream the response may still
+        // arrive on, or one about to be opened.
+        let open = self.streams.get(&stream_id).is_some_and(|stream| stream.state.receivable());
+        if !open && stream_id.0 < self.next_stream_id {
+            return Ok(false);
+        }
+
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            stream.priority = priority;
+        }
+
+        self.queue(&Frame::PriorityUpdate { prioritized: stream_id, value: Bytes::from(priority.to_field()) });
+        Ok(true)
+    }
+
+    /// The peer's settings, `None` until its first SETTINGS frame has been
+    /// applied: what a handle has to wait for before it may send what a
+    /// setting permits (RFC 8441 §3).
+    pub fn settings_announced(&self) -> Option<Settings> {
+        self.settings_received.then_some(self.settings_remote)
     }
 
     /// Adds flow control credit from a WINDOW_UPDATE.
@@ -1316,7 +1518,18 @@ impl H2Session {
 
         let receive_window = self.settings_local.initial_window_size as i64;
         let send_window = self.settings_remote.initial_window_size as i64;
-        self.streams.insert(stream_id, H2Stream::new(stream_id, receive_window, send_window));
+        let mut stream = H2Stream::new(stream_id, receive_window, send_window);
+
+        // An update that came first stands (RFC 9218 §7). Those for streams
+        // the peer has now skipped will never apply: those streams are
+        // closed (RFC 9113 §5.1.1).
+        if let Some(index) = self.early_priorities.iter().position(|(waiting, _)| *waiting == stream_id) {
+            stream.priority = self.early_priorities.swap_remove(index).1;
+            stream.reprioritized = true;
+        }
+        self.early_priorities.retain(|(waiting, _)| waiting.0 > stream_id.0);
+
+        self.streams.insert(stream_id, stream);
 
         Ok(())
     }
@@ -1438,7 +1651,11 @@ impl H2Session {
             self.idle()?;
 
             if shown {
-                self.deliveries.push_back(Delivery::Message(message));
+                self.deliveries.push_back(Delivery::Message(Box::new(message)));
+            } else if let Some(stream) = self.streams.get_mut(&stream_id)
+                && stream.informational.len() < Message::MAX_INFORMATIONAL
+            {
+                stream.informational.push(message);
             }
 
             return Ok(());
@@ -1447,6 +1664,10 @@ impl H2Session {
         if message.is_request() {
             stream.method = message.method;
             stream.accepted = message.accepted();
+
+            if !stream.reprioritized {
+                stream.priority = Priority::of(&message.headers);
+            }
         }
 
         // RFC 9113 §8.1.1: DATA must add up to `Content-Length`. A response
@@ -1564,7 +1785,12 @@ impl H2Session {
             let mut inline = 0;
 
             if stream.state.receivable() {
-                let (feed, body) = BodyFeed::channel(stream_id, signal, stream.expected);
+                let (feed, mut body) = BodyFeed::channel(stream_id, signal, stream.expected);
+                // A tunnel's octets come when the peer has something to say,
+                // which no rate describes.
+                if !stream.tunnel {
+                    body.pace(Pace::new(self.limits.min_body_rate, self.limits.body_rate_grace));
+                }
                 feed.push(early);
                 stream.feed = Some(feed);
                 message.body = Some(Body::Stream(BodyStream::incoming(body)));
@@ -1573,9 +1799,11 @@ impl H2Session {
                 message.body = Some(Body::Data(early));
             }
 
-            match self.streams.get_mut(&stream_id).and_then(|stream| stream.responder.take()) {
-                // Whoever waits on its own stream takes the message at once.
-                Some(responder) => {
+            match self.streams.get_mut(&stream_id).and_then(|stream| stream.responder.take().map(|responder| (responder, std::mem::take(&mut stream.informational)))) {
+                // Whoever waits on its own stream takes the message at once,
+                // with the interim responses that came before it.
+                Some((responder, informational)) => {
+                    message.informational = informational;
                     self.held = self.held.saturating_sub(inline);
                     let _ = responder.send(Ok(message));
                 }
@@ -1583,7 +1811,7 @@ impl H2Session {
                 // takes the message (see `H2Session::release`); otherwise a
                 // receiver that stalls would let every stream fill to
                 // `max_message_body_size` past `max_connection_buffer_size`.
-                None => self.deliveries.push_back(Delivery::Message(message)),
+                None => self.deliveries.push_back(Delivery::Message(Box::new(message))),
             }
 
             self.retire(stream_id);
@@ -1675,7 +1903,7 @@ impl H2Session {
     /// Takes on a [`Command::Head`]: writes the field section, and queues the
     /// body octets and trailer section that came with it.
     pub fn head(&mut self, head: Head) {
-        let Head { stream_id, method, fields, data, trailers, streamed, open, responder, reply } = head;
+        let Head { stream_id, method, fields, data, trailers, streamed, open, responder, reply, reserved: _ } = head;
 
         let stream_id = match self.open_for(stream_id) {
             Ok(stream_id) => stream_id,
@@ -1699,6 +1927,16 @@ impl H2Session {
 
         if responder.is_some() {
             stream.responder = responder;
+        }
+
+        // RFC 9218 §8: a server's own `Priority` field overrides the
+        // parameters it names, and keeps the client's for the rest.
+        if self.role.is_server() {
+            let mut lines = fields.iter().filter(|field| field.name == "priority").peekable();
+            if lines.peek().is_some() {
+                let joined = lines.map(|field| field.value.as_bytes()).collect::<Vec<_>>().join(&b", "[..]);
+                stream.priority = stream.priority.merged(&joined);
+            }
         }
 
         let data = data.filter(|data| !data.is_empty());
@@ -1823,12 +2061,16 @@ impl H2Session {
     /// [`Limits::output_high_water`] allow.
     ///
     /// Streams take turns a frame at a time, so one large body cannot hold
-    /// back every other stream on the connection.
+    /// back every other stream on the connection. A server picks whose turn
+    /// it is by priority (RFC 9218 §10): the most urgent first, a response
+    /// that is not incremental whole before the next, incremental ones and
+    /// tunnels in turn, and every [`H2Limits::fair_share`]th frame to the
+    /// stream that has waited longest.
     pub fn send_queued(&mut self) {
         let max_frame_size = self.settings_remote.max_frame_size.max(1) as usize;
 
         while !self.output_full() {
-            let Some(stream_id) = self.sending.pop_front() else {
+            let Some(stream_id) = self.next_sender() else {
                 break;
             };
 
@@ -1884,6 +2126,49 @@ impl H2Session {
                 self.sending.push_back(stream_id);
             }
         }
+    }
+
+    /// Takes the stream whose turn it is to send off the line (RFC 9218 §10).
+    ///
+    /// A client sends its requests in turn. A server serves the most urgent
+    /// streams first: among those, a stream that is not incremental goes
+    /// before one that is, lowest identifier first, so a response the
+    /// client can use only whole arrives as soon as it can; incremental
+    /// ones, tunnels among them (§11), share by taking turns. Every
+    /// [`H2Limits::fair_share`]th frame goes to the stream that has waited
+    /// longest instead, whatever its urgency, so a steady supply of urgent
+    /// responses cannot starve the rest (§10).
+    fn next_sender(&mut self) -> Option<StreamID> {
+        if self.role.is_client() || self.sending.len() < 2 {
+            return self.sending.pop_front();
+        }
+
+        let fair_share = self.limits.fair_share;
+        if fair_share > 0 {
+            self.turns += 1;
+            if self.turns >= fair_share {
+                self.turns = 0;
+                return self.sending.pop_front();
+            }
+        }
+
+        // (urgency, whether incremental, identifier for a stream that is
+        // not), compared as a tuple: the smallest goes first, and incremental
+        // streams compare equal, so the first in line among them wins.
+        let mut best: Option<(usize, (u8, bool, u64))> = None;
+        for (index, stream_id) in self.sending.iter().enumerate() {
+            let Some(stream) = self.streams.get(stream_id) else {
+                return self.sending.remove(index);
+            };
+
+            let incremental = stream.priority.incremental || stream.tunnel;
+            let rank = (stream.priority.urgency, incremental, if incremental { 0 } else { stream_id.0 });
+            if best.is_none_or(|(_, held)| rank < held) {
+                best = Some((index, rank));
+            }
+        }
+
+        self.sending.remove(best?.0)
     }
 
     /// Takes a fully framed item off a stream's queue, answers its sender,
@@ -2355,6 +2640,11 @@ pub struct H2Driver<R, W> {
     events: mpsc::UnboundedSender<Delivery>,
     signal: Arc<BodySignal>,
     shared: Arc<Shared>,
+    /// Handles waiting for the peer's first SETTINGS frame.
+    announcing: Vec<oneshot::Sender<Settings>>,
+    /// Reserved streams taken on since `open` was last published, let go
+    /// of once it has been.
+    unreserved: u64,
 }
 
 /// What woke an [`H2Driver`].
@@ -2365,6 +2655,7 @@ enum Event {
     Marked,
     ReadTimeout,
     WriteTimeout,
+    Keepalive,
 }
 
 /// What the handles of one connection share with its driver.
@@ -2374,9 +2665,18 @@ struct Shared {
     reusable: AtomicBool,
     /// Octets of bodies handed over whole that a receiver has since taken,
     /// for the driver to pass to [`H2Session::release`].
-    released: AtomicU64,
+    released: crate::helpers::sync::Counter,
     /// The highest stream the peer opened whose message a receiver took.
-    taken: AtomicU64,
+    taken: crate::helpers::sync::Counter,
+    /// How many streams the session holds open, as of the driver's last
+    /// pass: [`H2Session::open_streams`].
+    open: crate::helpers::sync::Counter,
+    /// How many streams this end may open at once, as of the driver's last
+    /// pass: [`H2Session::local_stream_ceiling`].
+    ceiling: crate::helpers::sync::Counter,
+    /// Streams handles have reserved ([`H2Connection::reserve`]) that are
+    /// not yet counted in `open`.
+    reserved: crate::helpers::sync::Counter,
 }
 
 impl<R, W> H2Driver<R, W>
@@ -2404,7 +2704,10 @@ where
 
                 if queued {
                     self.shutdown().await;
-                    self.linger().await;
+                    // Boxed: lingering reads into room of its own, which in
+                    // line would be carried by every connection's task for
+                    // its whole life to serve the rare one that fails.
+                    Box::pin(self.linger()).await;
                 }
             }
         }
@@ -2420,9 +2723,15 @@ where
 
         let read_deadline = tokio::time::sleep(std::time::Duration::ZERO);
         let write_deadline = tokio::time::sleep(std::time::Duration::ZERO);
-        tokio::pin!(read_deadline, write_deadline);
+        // Runs from the last input heard: past the interval a PING goes out,
+        // and past the timeout after that the peer is taken to be gone. Any
+        // input at all puts it back to the interval.
+        let keepalive_interval = sync::Timeout::duration(limits.keepalive_interval);
+        let keepalive = tokio::time::sleep(keepalive_interval.unwrap_or(std::time::Duration::ZERO));
+        tokio::pin!(read_deadline, write_deadline, keepalive);
         let mut read_armed = false;
         let mut write_armed = false;
+        let mut pinged = false;
 
         loop {
             self.session.process()?;
@@ -2432,7 +2741,15 @@ where
                 let _ = events.send(delivery);
             });
 
-            self.session.release(self.shared.released.swap(0, Ordering::Relaxed));
+            self.session.release(self.shared.released.swap(0));
+
+            if !self.announcing.is_empty()
+                && let Some(settings) = self.session.settings_announced()
+            {
+                for reply in self.announcing.drain(..) {
+                    let _ = reply.send(settings);
+                }
+            }
 
             while let Ok(command) = self.commands.try_recv() {
                 if let Some(reply) = self.apply(command) {
@@ -2446,6 +2763,12 @@ where
             if self.session.role().is_client() && self.session.goaway().is_some() {
                 self.shared.reusable.store(false, Ordering::Relaxed);
             }
+
+            self.shared.open.swap(self.session.open_streams() as u64);
+            self.shared.ceiling.swap(self.session.local_stream_ceiling() as u64);
+            // Only now that `open` counts them: a reader adding the two never
+            // sees a reserved stream in neither.
+            self.shared.reserved.sub(std::mem::take(&mut self.unreserved));
 
             let output = !self.session.output().is_empty();
 
@@ -2500,6 +2823,7 @@ where
                     () = self.signal.marked() => Event::Marked,
                     () = &mut read_deadline, if read_armed => Event::ReadTimeout,
                     () = &mut write_deadline, if write_armed => Event::WriteTimeout,
+                    () = &mut keepalive, if keepalive_interval.is_some() => Event::Keepalive,
                 }
             };
 
@@ -2526,6 +2850,11 @@ where
                 Event::Read(read) => {
                     read_armed = false;
 
+                    if let Some(interval) = keepalive_interval {
+                        keepalive.as_mut().reset(tokio::time::Instant::now() + interval);
+                        pinged = false;
+                    }
+
                     if !read? {
                         // The peer closed its side. What already arrived is
                         // acted on first; past that there is nothing more to
@@ -2550,7 +2879,7 @@ where
                 // so the connection goes away once its streams are done.
                 Event::Command(None) => {
                     self.commands.close();
-                    self.session.taken(self.shared.taken.load(Ordering::Relaxed));
+                    self.session.taken(self.shared.taken.load());
                     self.session.go_away();
                 }
 
@@ -2562,6 +2891,20 @@ where
 
                 Event::WriteTimeout => {
                     return Err(Error::Timeout(format!("the peer took no output within {} seconds", limits.write_timeout)));
+                }
+
+                Event::Keepalive if pinged => {
+                    return Err(Error::Timeout(format!("the peer did not answer a keepalive PING within {} seconds", limits.keepalive_timeout)));
+                }
+
+                Event::Keepalive => {
+                    self.session.ping();
+                    pinged = true;
+                    match sync::Timeout::duration(limits.keepalive_timeout) {
+                        Some(wait) => keepalive.as_mut().reset(tokio::time::Instant::now() + wait),
+                        // Waits as long as it takes: only input sets it again.
+                        None => keepalive.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)),
+                    }
                 }
             }
         }
@@ -2581,13 +2924,16 @@ where
     fn apply(&mut self, command: Command) -> Option<oneshot::Sender<()>> {
         // What receivers have taken so far, so a GOAWAY this command sends
         // names everything they took.
-        self.session.taken(self.shared.taken.load(Ordering::Relaxed));
+        self.session.taken(self.shared.taken.load());
 
         match command {
             Command::Describe { stream_id, reply } => {
                 let _ = reply.send(self.session.describe(stream_id));
             }
-            Command::Head(head) => self.session.head(*head),
+            Command::Head(head) => {
+                self.unreserved += u64::from(head.reserved);
+                self.session.head(*head);
+            }
             Command::Data { stream_id, data, end_stream, reply } => self.session.data(stream_id, data, end_stream, reply),
             Command::Trailers { stream_id, fields, reply } => self.session.trailers(stream_id, fields, reply),
             Command::Reset { stream_id, code } => {
@@ -2595,9 +2941,18 @@ where
                     self.session.reset(stream_id, code);
                 }
             }
+            Command::Prioritize { stream_id, priority, reply } => {
+                let _ = reply.send(self.session.prioritize(stream_id, priority));
+            }
             Command::Status { reply } => {
                 let _ = reply.send(self.session.status());
             }
+            Command::Settings { reply } => match self.session.settings_announced() {
+                Some(settings) => {
+                    let _ = reply.send(settings);
+                }
+                None => self.announcing.push(reply),
+            },
             Command::Close { reply } => {
                 self.session.go_away();
                 return Some(reply);
@@ -2665,7 +3020,6 @@ where
 #[derive(Clone)]
 pub struct H2Connection {
     commands: mpsc::Sender<Command>,
-    announced: tokio::sync::watch::Receiver<Option<Settings>>,
     events: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Delivery>>>,
     shared: Arc<Shared>,
     signal: Arc<BodySignal>,
@@ -2676,6 +3030,18 @@ pub struct H2Connection {
     request_finalizer: crate::finalizer::RequestFinalizer,
     response_finalizer: crate::finalizer::ResponseFinalizer,
     security: Security,
+    /// Set while this handle holds a reserved stream
+    /// ([`H2Connection::reserve`]) it has not opened yet.
+    reservation: Arc<AtomicBool>,
+}
+
+impl Drop for H2Connection {
+    /// Gives back a reserved stream the handle never opened.
+    fn drop(&mut self) {
+        if self.reservation.swap(false, Ordering::Relaxed) {
+            self.shared.reserved.sub(1);
+        }
+    }
 }
 
 impl H2Connection {
@@ -2701,19 +3067,18 @@ impl H2Connection {
         let limits = limits.into();
         let signal = BodySignal::new();
         let session = H2Session::new(role, limits, buffer, signal.clone());
-        let announced = session.announced();
 
         let (commands, receiver) = mpsc::channel(limits.command_backlog.max(1) as usize);
         let (events, deliveries) = mpsc::unbounded_channel();
-        let shared = Arc::new(Shared { reusable: AtomicBool::new(true), released: AtomicU64::new(0), taken: AtomicU64::new(0) });
+        let ceiling = u64::from(limits.max_concurrent_streams);
+        let shared = Arc::new(Shared { reusable: AtomicBool::new(true), released: crate::helpers::sync::Counter::new(0), taken: crate::helpers::sync::Counter::new(0), open: crate::helpers::sync::Counter::new(0), ceiling: crate::helpers::sync::Counter::new(ceiling), reserved: crate::helpers::sync::Counter::new(0) });
 
         let (reader, writer) = tokio::io::split(transport);
-        let driver = H2Driver { session, reader, writer, commands: receiver, events, signal: signal.clone(), shared: shared.clone() };
+        let driver = H2Driver { session, reader, writer, commands: receiver, events, signal: signal.clone(), shared: shared.clone(), announcing: Vec::new(), unreserved: 0 };
         tokio::spawn(driver.run());
 
         Self {
             commands,
-            announced,
             events: Arc::new(tokio::sync::Mutex::new(deliveries)),
             shared,
             signal,
@@ -2724,6 +3089,7 @@ impl H2Connection {
             request_finalizer: crate::finalizer::RequestFinalizer::default(),
             response_finalizer: crate::finalizer::ResponseFinalizer::new(None),
             security: Security::default(),
+            reservation: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2773,9 +3139,58 @@ impl H2Connection {
     /// Returns [`Error::Closed`] when the connection shuts before the peer's
     /// SETTINGS arrived.
     pub async fn settings_remote(&self) -> Result<Settings, Error> {
-        let mut announced = self.announced.clone();
-        let settings = announced.wait_for(Option::is_some).await.map_err(|_| Error::Closed)?;
-        (*settings).ok_or(Error::Closed)
+        let (reply, answer) = oneshot::channel();
+        self.command(Command::Settings { reply }).await?;
+        answer.await.map_err(|_| Error::Closed)
+    }
+
+    /// How many streams the connection holds open, as the driver last
+    /// counted them: requests waiting on a response, and responses whose
+    /// body is still arriving.
+    ///
+    /// Read without waiting on the driver, so it may trail a stream opened
+    /// or closed a moment ago; [`H2Connection::status`] asks the driver.
+    pub fn open_streams(&self) -> usize {
+        usize::try_from(self.shared.open.load()).unwrap_or(usize::MAX)
+    }
+
+    /// How many streams this end may have open at once: the peer's
+    /// `SETTINGS_MAX_CONCURRENT_STREAMS` (RFC 9113 §6.5.2) once it has
+    /// arrived, [`Limits::max_concurrent_streams`] before. Read as
+    /// [`H2Connection::open_streams`] is.
+    pub fn stream_ceiling(&self) -> usize {
+        usize::try_from(self.shared.ceiling.load()).unwrap_or(usize::MAX)
+    }
+
+    /// Whether `other` is a handle on the same connection as this one —
+    /// one made from it by `clone`, or the one it was made from.
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// A handle on this connection holding a stream reserved for the next
+    /// request it sends, or `None` when the open and reserved streams
+    /// already reach [`H2Connection::stream_ceiling`] or the connection
+    /// takes no new streams.
+    ///
+    /// This is how several tasks share one connection without opening more
+    /// streams than the peer allows (RFC 9113 §5.1.2): each takes a
+    /// reservation before it sends, and the reservation turns into an open
+    /// stream as the request goes out, or is given back when the handle is
+    /// dropped unused. A stream counts once, as reserved or as open, never
+    /// both and never neither. Reservations taken from separate threads at
+    /// once may overshoot the ceiling by the few that race; the stream
+    /// opened past it then fails locally rather than reaching the peer.
+    pub fn reserve(&self) -> Option<Self> {
+        let taken = self.open_streams().saturating_add(usize::try_from(self.shared.reserved.load()).unwrap_or(usize::MAX));
+        if !Connection::reusable(self) || taken >= self.stream_ceiling() {
+            return None;
+        }
+
+        self.shared.reserved.add(1);
+        let mut handle = self.clone();
+        handle.reservation = Arc::new(AtomicBool::new(true));
+        Some(handle)
     }
 
     /// A snapshot of the connection's state.
@@ -2787,6 +3202,22 @@ impl H2Connection {
         let (reply, answer) = oneshot::channel();
         self.command(Command::Status { reply }).await?;
         answer.await.map_err(|_| Error::Closed)
+    }
+
+    /// Changes where a stream stands in line (RFC 9218).
+    ///
+    /// A client sends a PRIORITY_UPDATE for one of its requests; a server
+    /// reorders its response on the stream. Returns whether anything changed
+    /// or was sent, as [`H2Session::prioritize`] says.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] once the connection has shut, and
+    /// [`Error::Invalid`] as [`H2Session::prioritize`] does.
+    pub async fn prioritize(&self, stream_id: StreamID, priority: Priority) -> Result<bool, Error> {
+        let (reply, answer) = oneshot::channel();
+        self.command(Command::Prioritize { stream_id, priority, reply }).await?;
+        answer.await.map_err(|_| Error::Closed)?
     }
 
     /// Abandons one stream with an RFC 9113 §7 error code.
@@ -2811,7 +3242,8 @@ impl H2Connection {
         let delivery = self.events.lock().await.recv().await;
 
         match delivery {
-            Some(Delivery::Message(mut message)) => {
+            Some(Delivery::Message(message)) => {
+                let mut message = *message;
                 self.release(&message);
                 self.stamp(&mut message)?;
                 Ok(message)
@@ -2897,7 +3329,7 @@ impl H2Connection {
     /// [`Message::stamp`] and [`Message::decode_received`], the two steps
     /// every message this connection hands over takes.
     fn stamp(&self, message: &mut Message) -> Result<(), Error> {
-        message.stamp(self.id.clone(), self.client, self.security);
+        message.stamp(self.id.clone(), self.client, self.security.clone());
         message.decode_received(self.role, self.limits.max_decompressed_body_size, self.limits.stream_chunk_size)
     }
 
@@ -2905,7 +3337,7 @@ impl H2Connection {
     /// so it stops counting against [`Limits::max_connection_buffer_size`].
     fn release(&self, message: &Message) {
         if let Some(stream_id) = message.stream_id {
-            self.shared.taken.fetch_max(stream_id.0, Ordering::Relaxed);
+            self.shared.taken.raise(stream_id.0);
         }
 
         let Some(Body::Data(data)) = &message.body else {
@@ -2916,7 +3348,7 @@ impl H2Connection {
             return;
         }
 
-        self.shared.released.fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.shared.released.add(data.len() as u64);
 
         // Only to wake the driver; the stream need not still be open.
         if let Some(stream_id) = message.stream_id {
@@ -2958,7 +3390,7 @@ impl H2Connection {
         };
 
         message.open_body().await?;
-        message.compress(if message.is_response() { described.accepted } else { None })?;
+        message.compress_with(if message.is_response() { described.accepted } else { None }, &self.limits.encoder)?;
 
         // A message that ends at its field section carries neither DATA nor a
         // trailer section, whatever the caller attached — RFC 9112 §6.3 for
@@ -2988,6 +3420,7 @@ impl H2Connection {
             streamed,
             open,
             responder,
+            reserved: message.stream_id.is_none() && self.reservation.swap(false, Ordering::Relaxed),
             reply: oneshot::channel().0,
         };
 
@@ -3071,7 +3504,7 @@ impl Connection for H2Connection {
     }
 
     fn security(&self) -> Security {
-        self.security
+        self.security.clone()
     }
 
     fn client(&self) -> Option<std::net::SocketAddr> {

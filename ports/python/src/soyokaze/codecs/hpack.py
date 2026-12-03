@@ -39,7 +39,7 @@ class StaticTable:
         name = library.soyokaze_hpack_static_name(index).text()
         if name is None:
             return None
-        return HeaderField(name, library.soyokaze_hpack_static_value(index).text() or "")
+        return HeaderField(name, library.soyokaze_hpack_static_value(index).bytes() or b"")
 
     @classmethod
     def index(cls) -> StaticIndex:
@@ -91,7 +91,7 @@ class DynamicTable:
         name = library.soyokaze_hpack_table_name(self.handle, index).text()
         if name is None:
             return None
-        return HeaderField(name, library.soyokaze_hpack_table_value(self.handle, index).text() or "")
+        return HeaderField(name, library.soyokaze_hpack_table_value(self.handle, index).bytes() or b"")
 
     def find(self, field: HeaderField) -> Optional[Tuple[int, bool]]:
         """Looks a field up, returning ``(index, exact)`` or ``None``."""
@@ -221,7 +221,7 @@ class Decoder:
         name, value = ffi.Slice(), ffi.Slice()
         if not library.soyokaze_hpack_decoder_resolve(self.handle, index, ctypes.byref(name), ctypes.byref(value)):
             raise ProtocolError(f"hpack: index {index} is out of range")
-        return HeaderField(name.text() or "", value.text() or "")
+        return HeaderField(name.text() or "", value.bytes() or b"")
 
     def decode(self, block: Union[str, bytes]) -> List[HeaderField]:
         """Decodes one block, each field marked ``never_indexed`` when it

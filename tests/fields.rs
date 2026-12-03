@@ -842,6 +842,48 @@ fn a_field_value_carries_no_control_octet_and_no_surrounding_space() {
 }
 
 #[test]
+fn a_field_value_may_carry_obs_text_whether_or_not_it_is_utf_8() {
+    // RFC 9110 §5.5: field-vchar = VCHAR / obs-text, obs-text = %x80-FF.
+    for value in [&b"caf\xe9"[..], b"\x80", b"\xff", b"a\xfe\xffb", b"caf\xc3\xa9"] {
+        assert!(HeaderField::is_value(value), "RFC 9110 5.5: {value:02x?} is a field value");
+    }
+
+    // CR, LF and NUL are never allowed, with obs-text around them or not.
+    for value in [&b"\xff\r\n\xff"[..], b"\xff\r", b"\n\xff", b"\xff\x00"] {
+        assert!(!HeaderField::is_value(value), "RFC 9110 5.5: {value:02x?} is not a field value");
+    }
+}
+
+#[test]
+fn a_string_literal_value_decodes_to_the_octets_that_were_sent() {
+    // RFC 7541 §5.2: a string literal is any octets, Huffman coded or not;
+    // every octet value has a code (§B), so obs-text survives either way.
+    let every: Vec<u8> = (0..=255u8).collect();
+
+    for value in [&b"caf\xe9"[..], b"\xff", b"\xfe", &every] {
+        for huffman in [false, true] {
+            let mut out = Vec::new();
+            StringLiteral::encode(&mut out, value, 7, 0x00, huffman);
+
+            let (consumed, decoded) = StringLiteral::decode_octets(&out, 7).expect("a literal did not decode");
+            assert_eq!(consumed, out.len());
+            assert_eq!(decoded.as_bytes(), value, "huffman {huffman}: the octets changed");
+        }
+    }
+}
+
+#[test]
+fn a_string_literal_name_that_is_not_utf_8_is_refused_rather_than_altered() {
+    // A name is a token (RFC 9110 §5.1); octets that are not even UTF-8 are
+    // refused, since replacing them would change the size a table charges.
+    let mut out = Vec::new();
+    StringLiteral::encode(&mut out, b"x-\xff", 7, 0x00, false);
+
+    assert_eq!(StringLiteral::decode_text(&out, 7).map(|(_, text)| text), Err(Error::Name));
+    assert_eq!(StringLiteral::decode_octets(&out, 7).map(|(_, octets)| octets.into_vec()), Ok(b"x-\xff".to_vec()));
+}
+
+#[test]
 fn a_string_literal_leaves_room_for_its_huffman_mark() {
     let max = StringLiteral::MAX_PREFIX_BITS;
     assert_eq!(max, 7, "the mark sits just above the prefix, so eight bits would push it out of the octet");
@@ -960,7 +1002,7 @@ fn the_static_index_finds_every_entry_it_was_built_from() {
             assert_eq!(exact, Some(base + offset), "{:?}: {:?} does not resolve to its own index", entry.name, entry.value);
         }
 
-        assert_eq!(index.lookup("x-not-in-any-static-table", "?"), (None, None));
+        assert_eq!(index.lookup("x-not-in-any-static-table", b"?"), (None, None));
     }
 }
 

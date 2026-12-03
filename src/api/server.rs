@@ -26,7 +26,7 @@
 //! comes back once the pressure lifts instead of being gone for good. Only an
 //! endpoint that has itself shut down ends the loop.
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -35,13 +35,16 @@ use tokio::net::TcpListener;
 use tokio::net::UnixListener;
 
 use crate::api::common::VERSIONS;
-use crate::types::{ConnectionID, Limits, Message, Port, Request, Response, Version};
+use crate::types::{Body, ConnectionID, Limits, Message, Port, Request, Response, Version};
 use crate::websocket::{Answer, CloseCode, Handshake, WebSocketConnection, WebSocketLimits};
+use crate::connectudp::{ConnectUDP, UDPProxyRequest, UDPTemplate};
 use crate::versions::connection::{AnyConnection, Connection};
 use crate::versions::common::Error;
 use crate::api::cluster::Cluster;
 use crate::api::gate::{Gate, Permit};
+use crate::api::observer::{EventKind, Observation, Observer};
 use crate::versions::negotiation::{Incoming, Negotiation};
+#[cfg(feature = "http3")]
 use crate::versions::quic::{self, QUICIncomingStream};
 use crate::tls::{Identity, TicketKeys};
 use crate::helpers::sync;
@@ -50,7 +53,8 @@ use crate::helpers::sync;
 ///
 /// Every field has a working default: every supported version offered, at
 /// most 4096 connections open and 256 from one address ([`ServerLimits`]),
-/// every interface bound, `SO_REUSEPORT` allowed where
+/// the IPv4 loopback address bound, so nothing beyond this machine reaches
+/// the server until [`ServerConfig::address`] says so, `SO_REUSEPORT` allowed where
 /// several workers share a port, a Unix socket only its owner and group may
 /// connect to, and no identity, which leaves a TCP port in plaintext and a
 /// QUIC port unservable.
@@ -73,6 +77,30 @@ pub struct ServerConfig {
     /// or SEC1. A PKCS#12 archive goes through [`Identity::from_pkcs12`].
     pub identity: Option<Identity>,
 
+    /// Identities served for particular server names (SNI, RFC 6066 §3),
+    /// exactly or by `*.` wildcard; see [`NamedIdentity`]. A client whose
+    /// name matches none of them is served [`ServerConfig::identity`], and
+    /// refused when there is none.
+    ///
+    /// Either this or [`ServerConfig::identity`] makes a TCP port TLS.
+    /// Replace both while the server runs with [`Server::reload`].
+    ///
+    /// [`NamedIdentity`]: crate::tls::NamedIdentity
+    pub server_names: Vec<crate::tls::NamedIdentity>,
+
+    /// The PROXY protocol header every stream connection is read with before
+    /// anything else, and whom it is believed from; see [`ProxyProtocol`].
+    /// `None`, the default, reads none: a connection that begins with one is
+    /// then an HTTP request that fails to parse.
+    ///
+    /// [`ProxyProtocol`]: crate::proxyprotocol::ProxyProtocol
+    pub proxy_protocol: Option<crate::proxyprotocol::ProxyProtocol>,
+
+    /// What is told of connections and exchanges as they open and close;
+    /// see [`Observer`]. `None`, the default, tells nothing and costs
+    /// nothing.
+    pub observer: Option<Arc<dyn Observer>>,
+
     /// The TLS details every context is built with: cipher suites, groups,
     /// signature algorithms, suite preference, session tickets, early data
     /// and certificate compression.
@@ -80,6 +108,15 @@ pub struct ServerConfig {
 
     /// The keys to offer Encrypted Client Hello with.
     pub ech: Option<crate::tls::ECHKeys>,
+
+    /// Whether clients are asked for a certificate (mutual TLS), and what
+    /// it must chain to; see [`ClientAuth`]. `None`, the default, asks for
+    /// none. Applies to TLS over TCP and to QUIC alike; a handler reads the
+    /// certificate a client presented from
+    /// [`Security::peer_certificate`](crate::tls::Security::peer_certificate).
+    ///
+    /// [`ClientAuth`]: crate::tls::ClientAuth
+    pub client_auth: Option<crate::tls::ClientAuth>,
 
     /// The HSTS policy to attach to every secure response.
     pub hsts: Option<crate::hsts::HSTSPolicy>,
@@ -120,11 +157,14 @@ pub struct ServerConfig {
 
     /// The address TCP and QUIC ports are bound to.
     ///
-    /// The IPv6 unspecified address by default, which with `IPV6_V6ONLY`
-    /// cleared — as it is here, explicitly, rather than left to the system's
-    /// default — accepts IPv4 as well on every interface. Name an address to
-    /// serve on one interface only: `127.0.0.1` or `::1` for loopback, or an
-    /// IPv4 unspecified address for IPv4 alone.
+    /// [`ServerConfig::ADDRESS`], `127.0.0.1`, by default: a server reachable
+    /// from this machine only, so starting one to try something out never
+    /// exposes it to the network by accident. To serve other machines, name
+    /// the address to serve on: `::` serves every interface, IPv4 as well as
+    /// IPv6 (`IPV6_V6ONLY` is cleared on it, explicitly, rather than left to
+    /// the system's default); `0.0.0.0` serves every interface over IPv4
+    /// alone; and one interface's address serves that interface. `::1` is the
+    /// IPv6 loopback address, which takes no IPv4.
     pub address: IpAddr,
 
     /// How many leading bits of an IPv6 address name one peer for the
@@ -154,6 +194,20 @@ pub struct ServerConfig {
     ///
     /// [`QUICConfig::address_validation`]: quic::QUICConfig::address_validation
     pub quic_retry: bool,
+
+    /// In seconds, how long [`ServerHandle::close`] given `None` lets
+    /// connections finish once it has told them the server is closing,
+    /// before it aborts those still running. [`ServerConfig::SHUTDOWN_TIMEOUT`]
+    /// (30 s) by default; zero waits as long as they take.
+    ///
+    /// The default handler finishes the exchange in progress and closes, and
+    /// a WebSocket is closed with `1001 Going Away`, so a connection that
+    /// heeds the signal is gone well within this. What the bound is for is
+    /// the one that does not: a [`Handler::on_connection`] of its own that
+    /// never looks at [`Shutdown`], or an exchange that never ends. Without
+    /// a bound, one idle keep-alive connection held by such a handler keeps
+    /// the close waiting for as long as the peer cares to keep it open.
+    pub shutdown_timeout: f64,
 }
 
 impl Default for ServerConfig {
@@ -162,24 +216,52 @@ impl Default for ServerConfig {
             versions: VERSIONS.to_vec(),
             limits: ServerLimits::default(),
             identity: None,
+            server_names: Vec::new(),
+            proxy_protocol: None,
+            observer: None,
             tls: crate::tls::TLSConfig::default(),
             ech: None,
+            client_auth: None,
             hsts: None,
             reuseport: true,
             uds_mode: Self::UDS_MODE,
-            address: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            address: Self::ADDRESS,
             ipv6_prefix: Gate::IPV6_PREFIX,
             accept_backoff: AcceptBackoff::default(),
             ticket_rotation: TicketKeys::ROTATION,
             quic_retry: true,
+            shutdown_timeout: Self::SHUTDOWN_TIMEOUT,
         }
     }
 }
 
 impl ServerConfig {
+    /// A configuration for small memory: [`ServerConfig::default`] with
+    /// [`ServerLimits::compact`].
+    pub fn compact() -> Self {
+        Self { limits: ServerLimits::compact(), ..Self::default() }
+    }
+
     /// The default for [`ServerConfig::uds_mode`]: read and write for the
     /// owner and the owner's group.
     pub const UDS_MODE: u32 = 0o660;
+
+    /// The default for [`ServerConfig::shutdown_timeout`], in seconds.
+    ///
+    /// 30 s is Kubernetes' default `terminationGracePeriodSeconds`: how long
+    /// a pod is given between being asked to stop and being killed, so
+    /// waiting longer than this rarely buys anything where servers are
+    /// deployed.
+    pub const SHUTDOWN_TIMEOUT: f64 = 30.0;
+
+    /// The default for [`ServerConfig::address`]: the IPv4 loopback address.
+    ///
+    /// Loopback, as uvicorn, Flask and Rails default to, so that a server
+    /// started without naming an address answers this machine only. IPv4
+    /// rather than `::1` because `localhost` resolves to `127.0.0.1` on
+    /// every system, while some resolve it to IPv4 alone; a client that
+    /// tries `::1` first falls back to it (RFC 8305).
+    pub const ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     /// The admission [`Gate`] this configuration describes.
     ///
@@ -292,6 +374,12 @@ pub struct Server {
     ///
     /// [`TLSConfig::early_data`]: crate::tls::TLSConfig::early_data
     pub tickets: Arc<TicketKeys>,
+    /// The identities every TLS and QUIC context this server builds chooses
+    /// from, filled from [`ServerConfig::identity`] and
+    /// [`ServerConfig::server_names`] when the first is built, and replaced
+    /// by [`Server::reload`]. Clones share it, so a reload reaches every
+    /// worker.
+    pub identities: Arc<crate::tls::IdentityStore>,
 }
 
 impl Default for Server {
@@ -300,13 +388,264 @@ impl Default for Server {
     }
 }
 
+/// # Serving
+///
+/// What most programs need: [`Server::serve`] binds the ports and runs on the
+/// current runtime, [`Server::run`] spreads the work over worker threads, and
+/// the [`ServerHandle`] or [`Cluster`] they hand back closes the server again.
 impl Server {
     /// A server with this configuration, and session ticket keys of its own.
     pub fn new(config: ServerConfig) -> Self {
         let tickets = TicketKeys::new(config.ticket_rotation);
-        Self { config, tickets }
+        Self { config, tickets, identities: crate::tls::IdentityStore::new() }
     }
 
+    /// Replaces the identities this server presents while it runs.
+    ///
+    /// Handshakes that start afterwards, over TCP and QUIC alike and on
+    /// every worker, are served the new identities; connections already
+    /// established keep the ones they were given. `identity` and
+    /// `server_names` take the places of [`ServerConfig::identity`] and
+    /// [`ServerConfig::server_names`], and are checked as those are (see
+    /// [`IdentityStore::replace`]) before anything is replaced.
+    ///
+    /// A ticket issued under one certificate is not resumed under another,
+    /// so clients of a name whose certificate changed make a full
+    /// handshake once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] for a server configured without TLS — one
+    /// without an identity cannot gain one, since its ports were bound in
+    /// plaintext — and as [`IdentityStore::replace`] otherwise. On error,
+    /// the identities served are left as they were.
+    ///
+    /// [`IdentityStore::replace`]: crate::tls::IdentityStore::replace
+    pub fn reload(&self, identity: Option<Identity>, server_names: Vec<crate::tls::NamedIdentity>) -> Result<(), Error> {
+        if !self.secure() {
+            return Err(Error::Invalid("a server configured without TLS has no identity to replace".into()));
+        }
+        self.identities.replace(identity.as_ref(), &server_names, &self.config.tls, self.config.client_auth.as_ref())
+    }
+
+    /// Whether this server is configured to serve TLS: whether it has an
+    /// identity, for any name.
+    pub fn secure(&self) -> bool {
+        self.config.identity.is_some() || !self.config.server_names.is_empty()
+    }
+
+    /// Fills [`Server::identities`] from the configuration, unless it is
+    /// already filled.
+    #[cfg(feature = "tls")]
+    fn load_identities(&self) -> Result<(), Error> {
+        self.identities.load(self.config.identity.as_ref(), &self.config.server_names, &self.config.tls, self.config.client_auth.as_ref())
+    }
+
+    /// Binds every port and starts serving on the current runtime.
+    ///
+    /// Returns as soon as the ports are bound; the accept loops keep running
+    /// in the background. Use [`Server::run`] to spread the work
+    /// across threads instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `ports` is empty, since a server that
+    /// listens nowhere can never be reached, and otherwise as
+    /// [`Server::bind`]. Ports bound before the failure are closed when the
+    /// error unwinds.
+    pub async fn serve<H: Handler>(&self, handler: H, ports: &[Port]) -> Result<ServerHandle, Error> {
+        Self::require_ports(ports)?;
+        let gate = self.config.gate();
+
+        let mut listeners = Vec::with_capacity(ports.len());
+        for port in ports {
+            listeners.push(self.bind(port.clone()).await?);
+        }
+
+        Ok(self.launch(Arc::new(handler), listeners, gate))
+    }
+
+    /// Runs the server across several threads, each with its own runtime.
+    ///
+    /// Under `SO_REUSEPORT` each worker binds the port independently and the
+    /// kernel spreads connections between them, which avoids the single accept
+    /// loop that one shared listener would make. Where that is not possible —
+    /// a Unix socket, or reuseport turned off — the descriptor is duplicated
+    /// and the workers accept from the one socket. Windows has no
+    /// `SO_REUSEPORT`, and workers sharing one socket there intermittently get
+    /// stuck in `accept`, so on Windows `workers` is ignored and the cluster
+    /// is one worker ([`Cluster::workers`] says how many there are).
+    ///
+    /// Every port is opened before any thread starts, and this waits for all
+    /// the workers to report ready, so a bind failure surfaces here rather
+    /// than in a thread nobody is watching.
+    ///
+    /// The admission [`Gate`] is shared, so its limits apply to the cluster as
+    /// a whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `ports` is empty, [`Error::IO`] when a
+    /// QUIC port is asked for more than one worker without reuseport, when a socket cannot be opened, or when a
+    /// thread or runtime cannot be created, [`Error::Closed`] when a worker
+    /// dies before reporting, and otherwise as [`Server::attach`], whose
+    /// failure on any worker is returned here. On failure every thread
+    /// already started is wound down first.
+    pub fn run<H: Handler>(&self, handler: H, ports: &[Port], workers: usize) -> Result<Cluster, Error> {
+        Self::require_ports(ports)?;
+        let workers = workers.max(1);
+
+        if !cfg!(feature = "http3") && ports.iter().any(|port| matches!(port, Port::QUIC(_))) {
+            return Err(Error::without("http3", "a QUIC port"));
+        }
+
+        // A QUIC connection lives on the worker holding its state, so the
+        // workers cannot share one UDP socket; each needs its own, which only
+        // SO_REUSEPORT allows, and Windows has none.
+        if workers > 1 && !(self.config.reuseport && cfg!(unix)) && ports.iter().any(|port| matches!(port, Port::QUIC(_))) {
+            let reason = "a QUIC port needs reuseport, which this platform may not have, to run on more than one worker";
+            return Err(Error::IO(std::io::Error::other(reason)));
+        }
+
+        // Several workers accepting from one duplicated listener stop
+        // intermittently on Windows: a worker is left blocked inside `accept`
+        // on a socket that is non-blocking, where neither its timers nor a
+        // shutdown reach it, so `Cluster::close` never returns. The chance
+        // grows with the number of workers (see .docs/architecture.md), and
+        // Windows has no SO_REUSEPORT to give each worker a socket of its own,
+        // so there a cluster is one worker.
+        let workers = if cfg!(windows) { 1 } else { workers };
+
+        let handler = Arc::new(handler);
+        let gate = self.config.gate();
+        let reuseport = self.config.reuseport && workers > 1;
+
+        let mut targets = Vec::with_capacity(ports.len());
+        let mut acceptors = Vec::with_capacity(ports.len());
+        let mut queues: Vec<Vec<RawSocket>> = Vec::with_capacity(ports.len());
+        let mut addresses = Vec::new();
+
+        for port in ports {
+            let opened = self.open_with(port, reuseport)?;
+            let address = opened.address().ok();
+
+            let target = match (port, address) {
+                (Port::TCP(_), Some(address)) => Port::TCP(address.port()),
+                (Port::QUIC(_), Some(address)) => Port::QUIC(address.port()),
+                _ => port.clone(),
+            };
+
+            addresses.extend(address);
+
+            // Without SO_REUSEPORT (Windows) every worker shares one socket.
+            let independent = reuseport && cfg!(unix) && !matches!(target, Port::UDS(_));
+
+            let mut queue = Vec::with_capacity(workers);
+            queue.push(opened);
+
+            while queue.len() < workers {
+                queue.push(if independent { self.open_with(&target, true)? } else { queue[0].share()? });
+            }
+
+            acceptors.push(self.acceptor(&target)?);
+            targets.push(target);
+            queues.push(queue);
+        }
+
+        let (shutdown, receiver) = tokio::sync::watch::channel(None::<f64>);
+        let (ready, started) = std::sync::mpsc::channel();
+
+        let mut threads = Vec::with_capacity(workers);
+        let mut failure = None;
+
+        for index in 0..workers {
+            let sockets: Vec<RawSocket> = queues.iter_mut().filter_map(Vec::pop).collect();
+            let targets = targets.clone();
+            let acceptors = acceptors.clone();
+
+            let server = self.clone();
+            let handler = handler.clone();
+            let gate = gate.clone();
+            let mut receiver = receiver.clone();
+            let ready = ready.clone();
+
+            let worker = move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let _ = ready.send(Err(Error::IO(error)));
+                        return;
+                    }
+                };
+
+                runtime.block_on(async move {
+                    let mut listeners = Vec::with_capacity(targets.len());
+
+                    for ((target, socket), acceptor) in targets.iter().zip(sockets).zip(acceptors) {
+                        match server.attach_with(target, socket, acceptor).await {
+                            Ok(listener) => listeners.push(listener),
+                            Err(error) => {
+                                let _ = ready.send(Err(error));
+                                return;
+                            }
+                        }
+                    }
+
+                    let handle = server.launch(handler, listeners, gate);
+                    if ready.send(Ok(())).is_err() {
+                        return;
+                    }
+                    drop(ready);
+
+                    // The cluster dropped without a close leaves the worker
+                    // running, as it promises; only a close winds it down.
+                    if receiver.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    let timeout = *receiver.borrow_and_update();
+
+                    handle.close(timeout).await;
+                });
+            };
+
+            match std::thread::Builder::new().name(format!("soyokaze-{index}")).stack_size(self.config.limits.worker_stack_size).spawn(worker) {
+                Ok(thread) => threads.push(thread),
+                Err(error) => {
+                    failure = Some(Error::IO(error));
+                    break;
+                }
+            }
+        }
+
+        drop(ready);
+
+        for _ in 0..threads.len() {
+            match started.recv() {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => failure = failure.or(Some(error)),
+                Err(_) => failure = failure.or(Some(Error::Closed)),
+            }
+        }
+
+        if let Some(error) = failure {
+            let _ = shutdown.send(None);
+            for thread in threads {
+                let _ = thread.join();
+            }
+            return Err(error);
+        }
+
+        Ok(Cluster::new(shutdown, threads, addresses))
+    }
+}
+
+/// # Building blocks
+///
+/// The steps serving is made of, each usable on its own: opening and binding
+/// sockets, building listeners and TLS acceptors over them, and starting accept
+/// loops. A program that binds a socket before dropping privileges, or hands
+/// one to another process, starts here.
+impl Server {
     /// Opens a port and makes a listener over it.
     ///
     /// # Errors
@@ -520,12 +859,19 @@ impl Server {
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when the context cannot be built.
-    pub fn acceptor(&self, target: &Port) -> Result<Option<Arc<boring::ssl::SslAcceptor>>, Error> {
-        match (&self.config.identity, target) {
-            (Some(identity), Port::TCP(_)) => {
+    /// Without the `tls` feature, an identity on a TCP port is
+    /// [`Error::Invalid`]: the port would otherwise be served in plaintext
+    /// while its configuration asks for TLS.
+    pub fn acceptor(&self, target: &Port) -> Result<Option<Arc<crate::tls::Acceptor>>, Error> {
+        match (self.secure(), target) {
+            #[cfg(feature = "tls")]
+            (true, Port::TCP(_)) => {
+                self.load_identities()?;
                 let versions = target.offers(&self.config.versions);
-                Ok(Some(Arc::new(self.config.tls.server(identity, &versions, self.config.ech.as_ref(), Some(&self.tickets))?)))
+                Ok(Some(Arc::new(self.config.tls.server_selecting(&self.identities, &versions, self.config.ech.as_ref(), Some(&self.tickets), self.config.client_auth.as_ref())?)))
             }
+            #[cfg(not(feature = "tls"))]
+            (true, Port::TCP(_)) => Err(Error::without("tls", "a TCP port with an identity")),
             _ => Ok(None),
         }
     }
@@ -535,7 +881,7 @@ impl Server {
     /// # Errors
     ///
     /// As [`Server::attach`].
-    pub async fn attach_with(&self, target: &Port, socket: RawSocket, acceptor: Option<Arc<boring::ssl::SslAcceptor>>) -> Result<Listener, Error> {
+    pub async fn attach_with(&self, target: &Port, socket: RawSocket, acceptor: Option<Arc<crate::tls::Acceptor>>) -> Result<Listener, Error> {
         let versions = target.offers(&self.config.versions);
         if versions.is_empty() {
             return Err(Error::Version(format!("no configured version runs over {:?}", target.transport())));
@@ -547,19 +893,28 @@ impl Server {
 
             RawSocket::TCP(listener) => Socket::TCP(TcpListener::from_std(listener)?),
 
+            #[cfg(not(feature = "http3"))]
+            RawSocket::QUIC(_) => return Err(Error::without("http3", "a QUIC port")),
+
+            #[cfg(feature = "http3")]
             RawSocket::QUIC(udp) => {
                 let identity = self
                     .config
                     .identity
                     .as_ref()
+                    .or_else(|| self.config.server_names.first().map(|named| &named.identity))
                     .ok_or_else(|| Error::TLS("a QUIC port needs a certificate and a key".into()))?;
+                self.load_identities()?;
 
                 let config = quic::QUICConfig {
                     versions: versions.clone(),
                     idle_timeout: self.config.limits.message.read_timeout,
                     handshake_timeout: self.config.limits.message.handshake_timeout,
                     max_streams_bidi: Some(self.config.limits.message.max_concurrent_streams as u64),
-                    enable_dgram: false,
+                    // RFC 9297 §2.1.1: SETTINGS_H3_DATAGRAM is advertised,
+                    // so the QUIC transport parameter must be too.
+                    enable_dgram: true,
+                    dgram_queue: self.config.limits.message.max_queued_datagrams as usize,
                     backlog: usize::try_from(self.config.limits.backlog).unwrap_or(usize::MAX),
                     address_validation: self.config.quic_retry,
                     ack_hold: self.config.limits.message.quic_ack_hold,
@@ -570,6 +925,8 @@ impl Server {
                     ech: self.config.ech.clone(),
                     tls: self.config.tls.clone(),
                     tickets: Some(self.tickets.clone()),
+                    client_auth: self.config.client_auth.clone(),
+                    identities: Some(self.identities.clone()),
                 };
 
                 let (incoming, address) = quic::QUICListener::bind(udp, &config, &tls)?;
@@ -583,7 +940,13 @@ impl Server {
         };
 
         let response_finalizer = crate::finalizer::ResponseFinalizer::new(self.config.hsts);
-        let negotiation = Negotiation { versions, limits: self.config.limits.message, acceptor, response_finalizer };
+        // A PROXY header precedes a stream; a QUIC port has none to read.
+        #[cfg(feature = "http3")]
+        let stream = !matches!(socket, Socket::QUIC { .. });
+        #[cfg(not(feature = "http3"))]
+        let stream = true;
+        let proxy_protocol = self.config.proxy_protocol.clone().filter(|_| stream);
+        let negotiation = Negotiation { versions, limits: self.config.limits.message, acceptor, response_finalizer, proxy_protocol };
         let (negotiating, negotiated) = tokio::sync::mpsc::channel(negotiation.limits.max_pending_handshakes.max(1) as usize);
 
         let gate = self.config.gate();
@@ -599,6 +962,92 @@ impl Server {
             pause: None,
             resume: None,
         })
+    }
+
+    /// Refuses an empty list of ports: a server that listens nowhere can
+    /// never be reached, so asking for one is a mistake rather than a wish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `ports` is empty.
+    pub fn require_ports(ports: &[Port]) -> Result<(), Error> {
+        match ports.is_empty() {
+            true => Err(Error::Invalid("a server needs at least one port to listen on".into())),
+            false => Ok(()),
+        }
+    }
+
+    /// Starts an accept loop for each listener.
+    ///
+    /// Every listener is put behind the one `gate`, so the limits are the
+    /// server's rather than each port's. Admission happens inside the listener,
+    /// the moment a connection is accepted and before it negotiates; what
+    /// arrives here is already admitted, and carries the permit its slot is
+    /// held by. The permit is held for as long as the connection runs.
+    ///
+    /// A loop ends only when [`ServerHandle::close`] is called or its endpoint
+    /// shuts down; dropping the handle leaves it running.
+    pub fn launch<H: Handler>(&self, handler: Arc<H>, listeners: Vec<Listener>, gate: Arc<Gate>) -> ServerHandle {
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let tasks = Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new()));
+
+        let mut accept_loops = Vec::new();
+        let mut addresses = Vec::new();
+
+        for listener in listeners {
+            if let Ok(address) = listener.address() {
+                addresses.push(address);
+            }
+
+            let mut listener = listener.with_gate(gate.clone());
+
+            let handler = handler.clone();
+            let tasks = tasks.clone();
+            let mut receiver = receiver.clone();
+            let observer = self.config.observer.clone();
+
+            accept_loops.push(tokio::spawn(async move {
+                // Cleared once the handle is dropped without a close: the
+                // server keeps running, as the handle promises, and nothing
+                // is left to tell it otherwise.
+                let mut watching = true;
+
+                loop {
+                    tokio::select! {
+                        changed = receiver.changed(), if watching => match changed {
+                            Ok(()) if *receiver.borrow_and_update() => break,
+                            Ok(()) => continue,
+                            Err(_) => watching = false,
+                        },
+
+                        result = listener.accept() => {
+                            let Ok(Admitted { connection, permit }) = result else {
+                                break;
+                            };
+
+                            let handler = handler.clone();
+                            let observer = observer.clone();
+                            let mut set = tasks.lock().await;
+
+                            while set.try_join_next().is_some() {}
+
+                            set.spawn(Shutdown::new(receiver.clone()).scope(async move {
+                                match observer {
+                                    Some(observer) => {
+                                        let (id, client, version) = (connection.id(), connection.client(), connection.version());
+                                        Observation::watch(observer, id, client, version, handler.on_connection(connection)).await;
+                                    }
+                                    None => handler.on_connection(connection).await,
+                                }
+                                drop(permit);
+                            }));
+                        }
+                    }
+                }
+            }));
+        }
+
+        ServerHandle { shutdown, shutdown_timeout: self.config.shutdown_timeout, tasks, accept_loops, addresses }
     }
 }
 
@@ -651,7 +1100,7 @@ impl PrivateDirectory {
         let mut attempts = 0;
         let path = loop {
             let mut random = [0u8; 6];
-            boring::rand::rand_bytes(&mut random).map_err(Error::tls)?;
+            crate::helpers::random::Random::fill(&mut random)?;
             let name: String = random.iter().map(|octet| format!("{octet:02x}")).collect();
             let candidate = parent.join(format!(".uds-{name}"));
 
@@ -865,6 +1314,7 @@ pub enum Socket {
     /// than a socket to accept on.
     ///
     /// [`QUICListener`]: quic::QUICListener
+    #[cfg(feature = "http3")]
     QUIC {
         /// Connections whose client's first Initial (after a Retry, when
         /// [`ServerConfig::quic_retry`] asks for one) has arrived.
@@ -888,6 +1338,7 @@ impl Socket {
     pub fn address(&self) -> Result<SocketAddr, Error> {
         match self {
             Self::TCP(listener) => Ok(listener.local_addr()?),
+            #[cfg(feature = "http3")]
             Self::QUIC { address, .. } => Ok(*address),
             #[cfg(unix)]
             Self::UDS(_) => Err(Error::IO(std::io::Error::other("a unix socket has no address"))),
@@ -902,6 +1353,7 @@ impl Socket {
     /// [`Error::IO`] when accepting fails.
     pub async fn accept(&self) -> Result<Incoming, Error> {
         match self {
+            #[cfg(feature = "http3")]
             Self::QUIC { incoming, .. } => {
                 let incoming = incoming.lock().await.recv().await.ok_or(Error::Closed)?;
                 Ok(Incoming::QUIC(incoming))
@@ -1195,6 +1647,31 @@ impl ServerLimits {
     pub fn gate(&self) -> Arc<Gate> {
         Gate::new(self.max_connections, self.max_connections_per_ip, self.max_connection_rate.clone(), self.max_connection_history)
     }
+
+    /// Server limits for small memory: [`Limits::compact`] for each
+    /// connection, and a server that holds fewer of them.
+    ///
+    /// | Field | Default | Compact | Why |
+    /// |---|---|---|---|
+    /// | [`message`](ServerLimits::message) | [`Limits::default`] | [`Limits::compact`] | see there |
+    /// | [`backlog`](ServerLimits::backlog) | 1024 | 128 | Linux's `somaxconn` before 5.4; each queued connection holds kernel memory until accepted |
+    /// | [`max_connections`](ServerLimits::max_connections) | 4096 | 1024 | what bounds the server's memory in the end: each connection costs at least its idle state |
+    /// | [`max_connections_per_ip`](ServerLimits::max_connections_per_ip) | 256 | 64 | a sixteenth of the ceiling, as in the default |
+    /// | [`max_connection_history`](ServerLimits::max_connection_history) | 1024 | 256 | addresses remembered for rate limits |
+    ///
+    /// [`ServerLimits::worker_stack_size`] stays at 8 MiB: a smaller stack
+    /// would overflow on handlers that nest futures deeply, and the size is
+    /// address space reserved, of which only what is touched takes memory.
+    pub fn compact() -> Self {
+        Self {
+            message: Limits::compact(),
+            backlog: 128,
+            max_connections: 1024,
+            max_connections_per_ip: 64,
+            max_connection_history: 256,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for ServerLimits {
@@ -1317,6 +1794,47 @@ pub trait Handler: Send + Sync + 'static {
         WebSocketLimits::default()
     }
 
+    /// Whether to take on this request to proxy UDP (RFC 9298).
+    ///
+    /// Asked of every request that asks for one ([`Request::is_udp_proxy`]);
+    /// an accepted one goes to [`Handler::on_udp_proxy`], and a refused one
+    /// to [`Handler::on_request`], like any other `CONNECT`. `false` by
+    /// default, so a server proxies nothing unless its handler says so.
+    fn accept_udp_proxy(&self, request: &Request) -> impl std::future::Future<Output = bool> + Send {
+        let _ = request;
+        std::future::ready(false)
+    }
+
+    /// The URI template a request to proxy UDP is read against (RFC 9298
+    /// §2); [`UDPTemplate::default`] unless overridden. A request whose path
+    /// does not fit it is answered `400`.
+    fn udp_proxy_template(&self) -> UDPTemplate {
+        UDPTemplate::default()
+    }
+
+    /// The ceilings an accepted UDP proxying tunnel holds itself to:
+    /// [`Limits::max_datagram_size`], [`Limits::max_queued_datagrams`] and
+    /// [`Limits::max_capsule_size`]. Override this to pass on what
+    /// [`ServerConfig::limits`] was configured with.
+    fn udp_proxy_limits(&self) -> Limits {
+        Limits::default()
+    }
+
+    /// Answers one request to proxy UDP that [`Handler::accept_udp_proxy`]
+    /// took on, with its target already read against
+    /// [`Handler::udp_proxy_template`].
+    ///
+    /// The handler accepts it ([`UDPProxyRequest::accept`]) and relays the
+    /// session's payloads however it likes, or refuses it
+    /// ([`UDPProxyRequest::refuse`]); [`crate::connectudp::UDPForwarder::serve`]
+    /// does both for a relay to the target itself, within a policy. The
+    /// default refuses with `501`.
+    fn on_udp_proxy(&self, proxy: UDPProxyRequest) -> impl std::future::Future<Output = ()> + Send {
+        async move {
+            let _ = proxy.refuse(501).await;
+        }
+    }
+
     /// Runs one connection to completion.
     ///
     /// The default reads requests in a loop and hands each to
@@ -1340,60 +1858,62 @@ pub trait Handler: Send + Sync + 'static {
     /// exchange answers it, over HTTP/1.x with `Connection: close`, and then
     /// closes — which for HTTP/2 sends `GOAWAY`.
     ///
-    /// Override this only to drive the connection directly. An override must
-    /// send each response with the request's [`Message::stream_id`], or
-    /// HTTP/2 and HTTP/3 will not match the two up, and learns of the server
-    /// closing through [`Shutdown::current`].
+    /// Override this only to drive the connection directly. An override
+    /// answers each request with [`AnyConnection::respond`], which frames the
+    /// response in the connection's version and sends it on the request's
+    /// stream — without the stream, HTTP/2 and HTTP/3 cannot match the two
+    /// up. It learns of the server closing through [`Shutdown::current`];
+    /// [`Shutdown::receive`] is a receive that gives up once it has:
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use soyokaze::{AnyConnection, Connection, Handler, PlainTextResponse, Request, Response, Shutdown};
+    ///
+    /// struct Raw;
+    ///
+    /// impl Handler for Raw {
+    ///     async fn on_request(&self, _request: Request) -> Response {
+    ///         PlainTextResponse::new("raw")
+    ///     }
+    ///
+    ///     async fn on_connection(self: Arc<Self>, connection: AnyConnection) {
+    ///         let mut connection = connection;
+    ///         let mut shutdown = Shutdown::current();
+    ///
+    ///         while let Some(Ok(request)) = Shutdown::receive(&mut shutdown, &mut connection).await {
+    ///             if connection.respond(&request, PlainTextResponse::new("raw")).await.is_err() || !connection.reusable() {
+    ///                 break;
+    ///             }
+    ///         }
+    ///
+    ///         connection.close().await;
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// An override that never looks at the signal still cannot keep the
+    /// server from closing: [`ServerHandle::close`] aborts whatever is still
+    /// running once its timeout passes.
     fn on_connection(self: Arc<Self>, connection: AnyConnection) -> impl std::future::Future<Output = ()> + Send {
-        async move {
-            let mut connection = connection;
-            let mut shutdown = Shutdown::current();
-            let mut streams = tokio::task::JoinSet::new();
+        Exchange::run(self, connection)
+    }
+}
 
-            loop {
-                while streams.try_join_next().is_some() {}
+/// How a response's body octets are counted for an observer.
+enum Sent {
+    /// Known before it is sent.
+    Held(u64),
+    /// Counted as it is read out.
+    Counted(Arc<std::sync::atomic::AtomicU64>),
+}
 
-                let message = match Shutdown::receive(&mut shutdown, &mut connection).await {
-                    Some(Ok(message)) => message,
-                    // One stream failed or was reset by the peer; the
-                    // connection and its other streams carry on.
-                    Some(Err(Error::Stream { .. })) => continue,
-                    Some(Err(_)) | None => break,
-                };
-
-                if let Some(shared) = connection.share() {
-                    // A task that ends without answering — a handler that
-                    // panicked — still ends its stream.
-                    let guard = message.stream_id.and_then(|stream_id| shared.guard(stream_id));
-                    let handler = self.clone();
-                    let signal = shutdown.clone();
-                    let exchange = async move {
-                        let mut guard = guard;
-                        Exchange::answer(handler, shared, message, signal).await;
-                        if let Some(guard) = &mut guard {
-                            guard.disarm();
-                        }
-                    };
-                    match shutdown.clone() {
-                        Some(signal) => streams.spawn(signal.scope(exchange)),
-                        None => streams.spawn(exchange),
-                    };
-                    continue;
-                }
-
-                match Exchange::answer(self.clone(), connection, message, shutdown.clone()).await {
-                    Exchange::Continue(kept) if kept.reusable() => connection = kept,
-                    Exchange::Continue(kept) | Exchange::Stop(Some(kept)) => {
-                        connection = kept;
-                        break;
-                    }
-                    Exchange::Stop(None) => return,
-                }
-            }
-
-            while streams.join_next().await.is_some() {}
-            connection.close().await;
-        }
+impl Sent {
+    fn measured(&self) -> Option<u64> {
+        let octets = match self {
+            Self::Held(octets) => *octets,
+            Self::Counted(tally) => tally.load(std::sync::atomic::Ordering::Relaxed),
+        };
+        (octets > 0).then_some(octets)
     }
 }
 
@@ -1408,6 +1928,70 @@ pub enum Exchange {
 }
 
 impl Exchange {
+    /// Runs one connection the way the default [`Handler::on_connection`]
+    /// does; see there. What an override that only sometimes drives the
+    /// connection itself falls back on.
+    pub async fn run<H: Handler + ?Sized>(handler: Arc<H>, connection: AnyConnection) {
+        let mut connection = connection;
+        let mut shutdown = Shutdown::current();
+        let observation = Observation::current();
+        let mut streams = tokio::task::JoinSet::new();
+
+        loop {
+            while streams.try_join_next().is_some() {}
+
+            let message = match Shutdown::receive(&mut shutdown, &mut connection).await {
+                Some(Ok(message)) => message,
+                // One stream failed or was reset by the peer; the
+                // connection and its other streams carry on.
+                Some(Err(Error::Stream { .. })) => continue,
+                Some(Err(_)) | None => break,
+            };
+
+            if let Some(shared) = connection.share() {
+                // A task that ends without answering — a handler that
+                // panicked — still ends its stream.
+                let guard = message.stream_id.and_then(|stream_id| shared.guard(stream_id));
+                let handler = handler.clone();
+                let signal = shutdown.clone();
+                let observation = observation.clone();
+                let exchange = async move {
+                    let mut guard = guard;
+                    Observation::scope(observation, Exchange::answer(handler, shared, message, signal)).await;
+                    if let Some(guard) = &mut guard {
+                        guard.disarm();
+                    }
+                };
+                // Boxed before it is spawned: tokio moves a task's
+                // future by value when it is spawned, and overwrites the
+                // task's whole stage when it finishes, so a task the size
+                // of an exchange costs several copies of that size on
+                // every stream. A box is a pointer to move.
+                match shutdown.clone() {
+                    Some(signal) => streams.spawn(Box::pin(signal.scope(exchange))),
+                    None => streams.spawn(Box::pin(exchange)),
+                };
+                continue;
+            }
+
+            // Boxed: a whole exchange (the handler's future, a send, a
+            // WebSocket) is several times the size of a receive, and held
+            // in line it would be carried by every connection for as
+            // long as it sits idle between requests.
+            match Box::pin(Exchange::answer(handler.clone(), connection, message, shutdown.clone())).await {
+                Exchange::Continue(kept) if kept.reusable() => connection = kept,
+                Exchange::Continue(kept) | Exchange::Stop(Some(kept)) => {
+                    connection = kept;
+                    break;
+                }
+                Exchange::Stop(None) => return,
+            }
+        }
+
+        while streams.join_next().await.is_some() {}
+        connection.close().await;
+    }
+
     /// Answers one request on `connection`: runs a WebSocket the handler
     /// accepts, and otherwise sends what [`Handler::on_request`] answers.
     ///
@@ -1419,15 +2003,14 @@ impl Exchange {
     ///
     /// A message that is not a request — one with no method or no target —
     /// is answered with `400 Bad Request` and stops the connection.
-    pub async fn answer<H: Handler + ?Sized>(handler: Arc<H>, connection: AnyConnection, message: Message, shutdown: Option<Shutdown>) -> Self {
-        let mut connection = connection;
+    pub async fn answer<H: Handler + ?Sized>(handler: Arc<H>, mut connection: AnyConnection, message: Message, shutdown: Option<Shutdown>) -> Self {
         let stream_id = message.stream_id;
 
         // A message that is not a request — no method, or no target — is a
         // client error the server cannot process (RFC 9110 §15.5.1). It is
         // answered, and the connection closed: what came with it, and after
         // it, cannot be trusted to be framed as it seems.
-        let request = match Request::try_from(message) {
+        let mut request = match Request::try_from(message) {
             Ok(request) => request,
             Err(_) => {
                 let mut response = Message::response(400, connection.version());
@@ -1443,42 +2026,83 @@ impl Exchange {
             }
         };
 
-        if request.is_websocket() && handler.accept_websocket(&request).await {
-            let mut message = Message::from(request);
-            message.stream_id = stream_id;
+        // Only read when the server has an observer: without one, no clock
+        // is read and nothing is counted.
+        let observation = Observation::current();
+        let target = observation.as_ref().map(|_| request.target.clone());
+        let began = observation.as_ref().map(|observation| {
+            let mut event = observation.event(EventKind::RequestStarted);
+            event.stream_id = stream_id;
+            event.method = Some(request.method);
+            event.target.clone_from(&target);
+            observation.emit(event);
+            std::time::Instant::now()
+        });
 
-            return match Handshake::answer(connection, &mut message, handler.websocket_limits()).await {
-                Answer::Accepted(socket) => {
-                    // Kept so the socket can still be closed once the handler
-                    // has let go of it: RFC 6455 §7.1.1 ends a connection
-                    // with the closing handshake, not by the transport just
-                    // vanishing. The reader went with the handler, so the
-                    // peer's answering close is not waited for.
-                    let writer = socket.writer().clone();
-                    // The message came from a request, and the handshake
-                    // takes only its body, so it is one still; were it not,
-                    // the socket is closed as a failure (RFC 6455 §7.4.1,
-                    // 1011) rather than as though the handler had finished.
-                    let code = match Request::try_from(message) {
-                        Ok(request) => {
-                            handler.on_websocket(socket, request).await;
-                            CloseCode::Normal
-                        }
-                        Err(_) => CloseCode::InternalError,
-                    };
-                    let _ = writer.send_close(code, "").await;
-                    writer.shutdown().await;
-                    Self::Stop(None)
-                }
-                Answer::Refused(kept) => Self::Continue(kept),
-                Answer::Failed => Self::Stop(None),
-            };
+        let method = request.method;
+        if request.is_websocket() && handler.accept_websocket(&request).await {
+            // Boxed: a WebSocket's handshake and run are the largest thing an
+            // exchange can hold, and the rarest; in line, every exchange (and
+            // on HTTP/2 and HTTP/3 every stream's task) would be sized for it.
+            let exchange = Box::pin(Self::websocket(handler, connection, request, stream_id, shutdown)).await;
+            if let (Some(observation), Some(began)) = (&observation, began) {
+                let mut event = observation.event(EventKind::RequestFinished);
+                event.stream_id = stream_id;
+                event.method = Some(method);
+                event.target = target;
+                event.duration = began.elapsed().as_secs_f64();
+                observation.emit(event);
+            }
+            return exchange;
         }
 
-        let connect = request.method == crate::types::Method::CONNECT;
-        let mut response = Message::from(handler.on_request(request).await);
+        if request.is_udp_proxy() && handler.accept_udp_proxy(&request).await {
+            let exchange = Box::pin(Self::udp_proxy(handler, connection, request, stream_id)).await;
+            if let (Some(observation), Some(began)) = (&observation, began) {
+                let mut event = observation.event(EventKind::RequestFinished);
+                event.stream_id = stream_id;
+                event.method = Some(method);
+                event.target = target;
+                event.duration = began.elapsed().as_secs_f64();
+                observation.emit(event);
+            }
+            return exchange;
+        }
 
-        if connect && matches!(response.status_code, Some(200..=299)) {
+        let progress = match &mut request.body {
+            Some(Body::Stream(stream)) => stream.progress(),
+            _ => None,
+        };
+        let held = match &request.body {
+            Some(Body::Data(data)) => data.len() as u64,
+            Some(Body::Text(text)) => text.len() as u64,
+            _ => 0,
+        };
+        let expecting = progress.as_ref().filter(|_| crate::versions::h1::Expectation::requested(Some(&request.headers), request.version));
+
+        // RFC 9110 §15.2: no 1xx goes to an HTTP/1.0 client, which has no
+        // way to tell one from the final response.
+        let interims = match request.version {
+            Version::V1_1 | Version::V2_0 | Version::V3_0 => {
+                let (interim, receiver) = crate::types::Interim::channel();
+                request.interim = Some(interim);
+                Some(receiver)
+            }
+            Version::V1_0 => None,
+        };
+
+        let answering = handler.on_request(request);
+        let answer = match &interims {
+            Some(interims) => Self::relay(&mut connection, stream_id, answering, interims, expecting).await,
+            None => answering.await,
+        };
+        // Gone before the final response is sent, so an interim sent too
+        // late fails rather than following it.
+        drop(interims);
+
+        let mut response = Message::from(answer);
+
+        if method == crate::types::Method::CONNECT && matches!(response.status_code, Some(200..=299)) {
             response = Message::from(Response::new(501));
         }
 
@@ -1487,7 +2111,37 @@ impl Exchange {
 
         let closing = Shutdown::conclude(shutdown.as_ref(), &mut response);
 
-        match connection.send(response).await {
+        let mut measured = None;
+        let sent = match &observation {
+            Some(_) => match Self::measure(&mut response, method).await {
+                Ok(measure) => {
+                    measured = Some(measure);
+                    connection.send(response).await
+                }
+                Err(error) => Err(error),
+            },
+            None => connection.send(response).await,
+        };
+
+        if let (Some(observation), Some(began)) = (&observation, began) {
+            let mut event = observation.event(EventKind::RequestFinished);
+            event.stream_id = stream_id;
+            event.method = Some(method);
+            event.target = target;
+            event.request_bytes = progress.as_ref().map_or(held, crate::body::BodyProgress::received);
+            event.duration = began.elapsed().as_secs_f64();
+            match (&sent, measured) {
+                (Ok(()), Some((status_code, bytes))) => {
+                    event.status_code = status_code;
+                    event.response_bytes = bytes.measured();
+                }
+                (Err(error), _) => event.error = Some(error.to_string()),
+                (Ok(()), None) => {}
+            }
+            observation.emit(event);
+        }
+
+        match sent {
             Ok(()) => {}
             // One stream's response was cut off — the peer stopped it, or
             // its body could not be read — and the stream was reset; the
@@ -1501,6 +2155,136 @@ impl Exchange {
         }
 
         Self::Continue(connection)
+    }
+
+    /// Waits for the handler's answer, meanwhile sending on `connection` the
+    /// informational responses it sends through `interims`, and
+    /// `100 Continue` the first time it reads a body it was `expecting` to
+    /// be asked for, unless it sent one itself.
+    ///
+    /// A `100 Continue` that cannot be sent is not reported: the client goes
+    /// on to send the body once its own wait runs out (RFC 9110 §10.1.1), and
+    /// a connection that has failed fails the read that asked for it.
+    pub async fn relay<F: std::future::Future<Output = Response>>(connection: &mut AnyConnection, stream_id: Option<crate::types::StreamID>, answering: F, interims: &crate::types::InterimReceiver, expecting: Option<&crate::body::BodyProgress>) -> Response {
+        let mut answering = std::pin::pin!(answering);
+        let mut expecting = expecting;
+
+        loop {
+            tokio::select! {
+                biased;
+
+                response = &mut answering => return response,
+
+                (mut message, reply) = interims.receive() => {
+                    let continuing = message.status_code == Some(crate::versions::h1::Expectation::STATUS);
+                    let sent = match continuing && interims.mark_continued() {
+                        true => Ok(()),
+                        false => {
+                            message.version = connection.version();
+                            message.stream_id = stream_id;
+                            connection.send(message).await
+                        }
+                    };
+                    let _ = reply.send(sent);
+                }
+
+                () = async { if let Some(progress) = expecting { progress.wait_demand().await } }, if expecting.is_some() => {
+                    expecting = None;
+                    if !interims.mark_continued() {
+                        let mut message = Message::response(crate::versions::h1::Expectation::STATUS, connection.version());
+                        message.stream_id = stream_id;
+                        let _ = connection.send(message).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The final status `response` carries, and how its body's octets are
+    /// to be counted as it is sent; for an observer.
+    ///
+    /// A file is opened here, so that it can be measured; the error opening
+    /// it fails the send exactly as it would have.
+    async fn measure(response: &mut Message, method: crate::types::Method) -> Result<(Option<u16>, Sent), Error> {
+        response.open_body().await?;
+
+        let bodyless = method == crate::types::Method::HEAD || matches!(response.status_code, Some(204 | 304));
+        let sent = match &mut response.body {
+            _ if bodyless => Sent::Held(0),
+            Some(Body::Data(data)) => Sent::Held(data.len() as u64),
+            Some(Body::Text(text)) => Sent::Held(text.len() as u64),
+            Some(Body::Stream(stream)) => Sent::Counted(stream.tally()),
+            Some(Body::File(_)) | None => Sent::Held(0),
+        };
+
+        Ok((response.status_code, sent))
+    }
+
+    /// Answers a request to proxy UDP that the handler took on: reads its
+    /// target against [`Handler::udp_proxy_template`], answering `400` when
+    /// it does not fit, and hands it to [`Handler::on_udp_proxy`].
+    pub async fn udp_proxy<H: Handler + ?Sized>(handler: Arc<H>, connection: AnyConnection, request: Request, stream_id: Option<crate::types::StreamID>) -> Self {
+        let mut message = Message::from(request);
+        message.stream_id = stream_id;
+
+        match ConnectUDP::verify_request(&message, &handler.udp_proxy_template()) {
+            Ok(target) => {
+                handler.on_udp_proxy(UDPProxyRequest::new(connection, message, target, handler.udp_proxy_limits())).await;
+                Self::Stop(None)
+            }
+            Err(_) => {
+                let mut connection = connection;
+                let mut response = Message::response(400, connection.version());
+                response.stream_id = stream_id;
+                // An HTTP/1.1 client may already be sending what it meant
+                // for the tunnel, so the connection carries nothing more.
+                let closing = connection.version().major() == 1;
+                if closing {
+                    response.headers.set("connection", "close");
+                }
+                match connection.send(response).await {
+                    Ok(()) if !closing => Self::Continue(connection),
+                    Ok(()) => Self::Stop(Some(connection)),
+                    Err(_) => Self::Stop(None),
+                }
+            }
+        }
+    }
+
+    /// Answers a WebSocket upgrade the handler accepted: the handshake, then
+    /// [`Handler::on_websocket`] until it returns, then the closing
+    /// handshake.
+    ///
+    /// The socket is closed with `1001 Going Away` when the server starts
+    /// closing first (see [`Shutdown::run_websocket`]). A refused handshake
+    /// leaves the connection to carry on; an accepted one takes it over.
+    pub async fn websocket<H: Handler + ?Sized>(handler: Arc<H>, connection: AnyConnection, request: Request, stream_id: Option<crate::types::StreamID>, shutdown: Option<Shutdown>) -> Self {
+        let mut message = Message::from(request);
+        message.stream_id = stream_id;
+
+        match Handshake::answer(connection, &mut message, handler.websocket_limits()).await {
+            Answer::Accepted(socket) => {
+                // Kept so the socket can still be closed once the handler
+                // has let go of it: RFC 6455 §7.1.1 ends a connection with
+                // the closing handshake, not by the transport just
+                // vanishing. The reader went with the handler, so the peer's
+                // answering close is not waited for.
+                let writer = socket.writer().clone();
+                // The message came from a request, and the handshake takes
+                // only its body, so it is one still; were it not, the socket
+                // is closed as a failure (RFC 6455 §7.4.1, 1011) rather than
+                // as though the handler had finished.
+                let code = match Request::try_from(message) {
+                    Ok(request) => Shutdown::run_websocket(handler.on_websocket(socket, request), shutdown, &writer).await,
+                    Err(_) => CloseCode::InternalError,
+                };
+                let _ = writer.send_close(code, "").await;
+                writer.shutdown().await;
+                Self::Stop(None)
+            }
+            Answer::Refused(kept) => Self::Continue(kept),
+            Answer::Failed => Self::Stop(None),
+        }
     }
 }
 
@@ -1603,6 +2387,36 @@ impl Shutdown {
         }
     }
 
+    /// Runs a WebSocket handler, closing the socket with `1001 Going Away`
+    /// once the server starts closing, and returns the code to close it with
+    /// once the handler is done.
+    ///
+    /// RFC 6455 §7.4.1 names 1001 for "a server going down". The close goes
+    /// out through `writer`, so the handler's next read returns the peer's
+    /// answer and a handler that reads until the socket ends returns of
+    /// itself; the handler is then waited for, not abandoned. One that never
+    /// returns is left to [`ServerHandle::close`]'s timeout.
+    pub async fn run_websocket<T, F>(running: F, shutdown: Option<Self>, writer: &crate::websocket::WebSocketWriter<T>) -> CloseCode
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        F: std::future::Future<Output = ()>,
+    {
+        let mut running = std::pin::pin!(running);
+        let Some(mut shutdown) = shutdown else {
+            running.await;
+            return CloseCode::Normal;
+        };
+
+        tokio::select! {
+            () = &mut running => CloseCode::Normal,
+            () = shutdown.wait() => {
+                let _ = writer.send_close(CloseCode::GoingAway, "").await;
+                running.await;
+                CloseCode::GoingAway
+            }
+        }
+    }
+
     /// Readies the last response of a connection the server is closing, and
     /// says whether it is the last.
     ///
@@ -1630,6 +2444,9 @@ impl Shutdown {
 pub struct ServerHandle {
     /// Tells the accept loops to stop.
     pub shutdown: tokio::sync::watch::Sender<bool>,
+    /// What [`ServerHandle::close`] given `None` waits for, from
+    /// [`ServerConfig::shutdown_timeout`].
+    pub shutdown_timeout: f64,
     /// The tasks running connections.
     pub tasks: Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
     /// One accept loop per bound port.
@@ -1650,18 +2467,29 @@ impl ServerHandle {
         &self.addresses
     }
 
+    /// The signal this server gives its connections when it starts closing,
+    /// for work the server does not run itself — a task a handler spawned, or
+    /// a callback across the C ABI — to watch.
+    pub fn signal(&self) -> Shutdown {
+        Shutdown::new(self.shutdown.subscribe())
+    }
+
     /// Stops accepting and waits for connections to finish.
     ///
     /// Every port stops accepting at once, every handshake still under way is
     /// abandoned, and every connection is given the [`Shutdown`] signal, on
     /// which the default handler finishes the exchange in progress and
-    /// closes. `timeout` bounds the wait for connections already handed to
-    /// the handler; those still running when it passes are aborted. `None`
-    /// waits as long as it takes — which with a handler that ignores
-    /// [`Shutdown`] lasts as long as its peers keep their connections open,
-    /// so pass a timeout unless every handler is known to finish.
+    /// closes, and every WebSocket is closed with `1001 Going Away`.
+    ///
+    /// `timeout`, in seconds, bounds the wait for connections already handed
+    /// to the handler; those still running when it passes are aborted.
+    /// `None` takes [`ServerConfig::shutdown_timeout`] (30 s by default), and
+    /// zero, as with every timeout in the crate, waits as long as it takes —
+    /// which with a handler that ignores [`Shutdown`] lasts as long as its
+    /// peers keep their connections open.
     pub async fn close(self, timeout: Option<f64>) {
-        let _ = self.shutdown.send(true);
+        let timeout = timeout.unwrap_or(self.shutdown_timeout);
+        self.shutdown.send_replace(true);
         for accept_loop in self.accept_loops {
             let _ = accept_loop.await;
         }
@@ -1671,7 +2499,7 @@ impl ServerHandle {
             while tasks.join_next().await.is_some() {}
         };
 
-        match timeout.and_then(sync::Timeout::duration) {
+        match sync::Timeout::duration(timeout) {
             Some(wait) => {
                 if tokio::time::timeout(wait, drain).await.is_err() {
                     tasks.abort_all();
@@ -1680,280 +2508,6 @@ impl ServerHandle {
             }
             None => drain.await,
         }
-    }
-}
-
-impl Server {
-    /// Refuses an empty list of ports: a server that listens nowhere can
-    /// never be reached, so asking for one is a mistake rather than a wish.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Invalid`] when `ports` is empty.
-    pub fn require_ports(ports: &[Port]) -> Result<(), Error> {
-        match ports.is_empty() {
-            true => Err(Error::Invalid("a server needs at least one port to listen on".into())),
-            false => Ok(()),
-        }
-    }
-
-    /// Binds every port and starts serving on the current runtime.
-    ///
-    /// Returns as soon as the ports are bound; the accept loops keep running
-    /// in the background. Use [`Server::run`] to spread the work
-    /// across threads instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Invalid`] when `ports` is empty, since a server that
-    /// listens nowhere can never be reached, and otherwise as
-    /// [`Server::bind`]. Ports bound before the failure are closed when the
-    /// error unwinds.
-    pub async fn serve<H: Handler>(&self, handler: H, ports: &[Port]) -> Result<ServerHandle, Error> {
-        Self::require_ports(ports)?;
-        let gate = self.config.gate();
-
-        let mut listeners = Vec::with_capacity(ports.len());
-        for port in ports {
-            listeners.push(self.bind(port.clone()).await?);
-        }
-
-        Ok(self.launch(Arc::new(handler), listeners, gate))
-    }
-
-    /// Starts an accept loop for each listener.
-    ///
-    /// Every listener is put behind the one `gate`, so the limits are the
-    /// server's rather than each port's. Admission happens inside the listener,
-    /// the moment a connection is accepted and before it negotiates; what
-    /// arrives here is already admitted, and carries the permit its slot is
-    /// held by. The permit is held for as long as the connection runs.
-    ///
-    /// A loop ends only when [`ServerHandle::close`] is called or its endpoint
-    /// shuts down; dropping the handle leaves it running.
-    pub fn launch<H: Handler>(&self, handler: Arc<H>, listeners: Vec<Listener>, gate: Arc<Gate>) -> ServerHandle {
-        let (shutdown, receiver) = tokio::sync::watch::channel(false);
-        let tasks = Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new()));
-
-        let mut accept_loops = Vec::new();
-        let mut addresses = Vec::new();
-
-        for listener in listeners {
-            if let Ok(address) = listener.address() {
-                addresses.push(address);
-            }
-
-            let mut listener = listener.with_gate(gate.clone());
-
-            let handler = handler.clone();
-            let tasks = tasks.clone();
-            let mut receiver = receiver.clone();
-
-            accept_loops.push(tokio::spawn(async move {
-                // Cleared once the handle is dropped without a close: the
-                // server keeps running, as the handle promises, and nothing
-                // is left to tell it otherwise.
-                let mut watching = true;
-
-                loop {
-                    tokio::select! {
-                        changed = receiver.changed(), if watching => match changed {
-                            Ok(()) if *receiver.borrow_and_update() => break,
-                            Ok(()) => continue,
-                            Err(_) => watching = false,
-                        },
-
-                        result = listener.accept() => {
-                            let Ok(Admitted { connection, permit }) = result else {
-                                break;
-                            };
-
-                            let handler = handler.clone();
-                            let mut set = tasks.lock().await;
-
-                            while set.try_join_next().is_some() {}
-
-                            set.spawn(Shutdown::new(receiver.clone()).scope(async move {
-                                handler.on_connection(connection).await;
-                                drop(permit);
-                            }));
-                        }
-                    }
-                }
-            }));
-        }
-
-        ServerHandle { shutdown, tasks, accept_loops, addresses }
-    }
-
-
-    /// Runs the server across several threads, each with its own runtime.
-    ///
-    /// Under `SO_REUSEPORT` each worker binds the port independently and the
-    /// kernel spreads connections between them, which avoids the single accept
-    /// loop that one shared listener would make. Where that is not possible —
-    /// a Unix socket, or reuseport turned off — the descriptor is duplicated
-    /// and the workers accept from the one socket. Windows has no
-    /// `SO_REUSEPORT`, and workers sharing one socket there intermittently get
-    /// stuck in `accept`, so on Windows `workers` is ignored and the cluster
-    /// is one worker ([`Cluster::workers`] says how many there are).
-    ///
-    /// Every port is opened before any thread starts, and this waits for all
-    /// the workers to report ready, so a bind failure surfaces here rather
-    /// than in a thread nobody is watching.
-    ///
-    /// The admission [`Gate`] is shared, so its limits apply to the cluster as
-    /// a whole.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Invalid`] when `ports` is empty, [`Error::IO`] when a
-    /// QUIC port is asked for more than one worker without reuseport, when a socket cannot be opened, or when a
-    /// thread or runtime cannot be created, [`Error::Closed`] when a worker
-    /// dies before reporting, and otherwise as [`Server::attach`], whose
-    /// failure on any worker is returned here. On failure every thread
-    /// already started is wound down first.
-    pub fn run<H: Handler>(&self, handler: H, ports: &[Port], workers: usize) -> Result<Cluster, Error> {
-        Self::require_ports(ports)?;
-        let workers = workers.max(1);
-
-        // A QUIC connection lives on the worker holding its state, so the
-        // workers cannot share one UDP socket; each needs its own, which only
-        // SO_REUSEPORT allows, and Windows has none.
-        if workers > 1 && !(self.config.reuseport && cfg!(unix)) && ports.iter().any(|port| matches!(port, Port::QUIC(_))) {
-            let reason = "a QUIC port needs reuseport, which this platform may not have, to run on more than one worker";
-            return Err(Error::IO(std::io::Error::other(reason)));
-        }
-
-        // Several workers accepting from one duplicated listener stop
-        // intermittently on Windows: a worker is left blocked inside `accept`
-        // on a socket that is non-blocking, where neither its timers nor a
-        // shutdown reach it, so `Cluster::close` never returns. The chance
-        // grows with the number of workers (see .docs/architecture.md), and
-        // Windows has no SO_REUSEPORT to give each worker a socket of its own,
-        // so there a cluster is one worker.
-        let workers = if cfg!(windows) { 1 } else { workers };
-
-        let handler = Arc::new(handler);
-        let gate = self.config.gate();
-        let reuseport = self.config.reuseport && workers > 1;
-
-        let mut targets = Vec::with_capacity(ports.len());
-        let mut acceptors = Vec::with_capacity(ports.len());
-        let mut queues: Vec<Vec<RawSocket>> = Vec::with_capacity(ports.len());
-        let mut addresses = Vec::new();
-
-        for port in ports {
-            let opened = self.open_with(port, reuseport)?;
-            let address = opened.address().ok();
-
-            let target = match (port, address) {
-                (Port::TCP(_), Some(address)) => Port::TCP(address.port()),
-                (Port::QUIC(_), Some(address)) => Port::QUIC(address.port()),
-                _ => port.clone(),
-            };
-
-            addresses.extend(address);
-
-            // Without SO_REUSEPORT (Windows) every worker shares one socket.
-            let independent = reuseport && cfg!(unix) && !matches!(target, Port::UDS(_));
-
-            let mut queue = Vec::with_capacity(workers);
-            queue.push(opened);
-
-            while queue.len() < workers {
-                queue.push(if independent { self.open_with(&target, true)? } else { queue[0].share()? });
-            }
-
-            acceptors.push(self.acceptor(&target)?);
-            targets.push(target);
-            queues.push(queue);
-        }
-
-        let (shutdown, receiver) = tokio::sync::watch::channel(None::<f64>);
-        let (ready, started) = std::sync::mpsc::channel();
-
-        let mut threads = Vec::with_capacity(workers);
-        let mut failure = None;
-
-        for index in 0..workers {
-            let sockets: Vec<RawSocket> = queues.iter_mut().filter_map(Vec::pop).collect();
-            let targets = targets.clone();
-            let acceptors = acceptors.clone();
-
-            let server = self.clone();
-            let handler = handler.clone();
-            let gate = gate.clone();
-            let mut receiver = receiver.clone();
-            let ready = ready.clone();
-
-            let worker = move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        let _ = ready.send(Err(Error::IO(error)));
-                        return;
-                    }
-                };
-
-                runtime.block_on(async move {
-                    let mut listeners = Vec::with_capacity(targets.len());
-
-                    for ((target, socket), acceptor) in targets.iter().zip(sockets).zip(acceptors) {
-                        match server.attach_with(target, socket, acceptor).await {
-                            Ok(listener) => listeners.push(listener),
-                            Err(error) => {
-                                let _ = ready.send(Err(error));
-                                return;
-                            }
-                        }
-                    }
-
-                    let handle = server.launch(handler, listeners, gate);
-                    if ready.send(Ok(())).is_err() {
-                        return;
-                    }
-                    drop(ready);
-
-                    // The cluster dropped without a close leaves the worker
-                    // running, as it promises; only a close winds it down.
-                    if receiver.changed().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                    let timeout = *receiver.borrow_and_update();
-
-                    handle.close(timeout).await;
-                });
-            };
-
-            match std::thread::Builder::new().name(format!("soyokaze-{index}")).stack_size(self.config.limits.worker_stack_size).spawn(worker) {
-                Ok(thread) => threads.push(thread),
-                Err(error) => {
-                    failure = Some(Error::IO(error));
-                    break;
-                }
-            }
-        }
-
-        drop(ready);
-
-        for _ in 0..threads.len() {
-            match started.recv() {
-                Ok(Ok(())) => continue,
-                Ok(Err(error)) => failure = failure.or(Some(error)),
-                Err(_) => failure = failure.or(Some(Error::Closed)),
-            }
-        }
-
-        if let Some(error) = failure {
-            let _ = shutdown.send(None);
-            for thread in threads {
-                let _ = thread.join();
-            }
-            return Err(error);
-        }
-
-        Ok(Cluster::new(shutdown, threads, addresses))
     }
 }
 

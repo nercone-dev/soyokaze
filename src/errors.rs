@@ -53,6 +53,16 @@ impl Error {
         Self::TLS(error.to_string())
     }
 
+    /// An [`Error::Invalid`] for asking for `what` from a build that left
+    /// out `feature`, the Cargo feature that carries it.
+    ///
+    /// Asking for something the build cannot do is a configuration mistake,
+    /// not a failure of the peer or the network, so it is reported the way
+    /// any other configuration this crate cannot act on is.
+    pub fn without(feature: &str, what: &str) -> Self {
+        Self::Invalid(format!("{what} needs the `{feature}` feature, which this build left out"))
+    }
+
     /// Wraps a failure from the QUIC layer as an [`Error::IO`].
     pub fn quic(error: impl fmt::Display) -> Self {
         Self::IO(std::io::Error::other(error.to_string()))
@@ -112,6 +122,7 @@ impl From<compression::Error> for Error {
 
         match err {
             compression::Error::TooLarge(_) => Self::Limit(reason),
+            compression::Error::Unavailable(_) => Self::Invalid(reason),
             compression::Error::Settled | compression::Error::Coding(_) => Self::Protocol(reason),
         }
     }

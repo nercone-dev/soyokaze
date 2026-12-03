@@ -602,12 +602,18 @@ fn copy_writes_exactly_the_source_at_every_length_and_offset() {
 }
 
 #[test]
-fn a_field_value_carrying_obs_text_still_parses() {
-    let block = b"x-note: caf\xc3\xa9\r\nx-broken: caf\xe9\r\n";
+fn a_field_value_carrying_obs_text_is_kept_as_its_octets() {
+    // RFC 9110 §5.5: field-vchar includes obs-text (%x80-FF), which a
+    // recipient SHOULD treat as opaque data. Neither value is altered, and
+    // the one that is not UTF-8 has no string view rather than a replaced one.
+    let block = b"x-note: caf\xc3\xa9\r\nx-latin: caf\xe9\r\n";
     let headers = h1::Field::parse_block(block, 100).expect("obs-text is allowed in a field value");
 
-    assert_eq!(headers.get("x-note"), Some("café"), "valid UTF-8 obs-text was not kept");
-    assert_eq!(headers.get("x-broken"), Some("caf\u{fffd}"), "invalid UTF-8 obs-text was not replaced");
+    assert_eq!(headers.get_bytes("x-note"), Some(&b"caf\xc3\xa9"[..]));
+    assert_eq!(headers.get("x-note"), Some("café"), "a UTF-8 value reads as its string");
+    assert_eq!(headers.get_bytes("x-latin"), Some(&b"caf\xe9"[..]), "obs-text that is not UTF-8 was altered");
+    assert_eq!(headers.get("x-latin"), None, "octets that are not UTF-8 have no string view");
+    assert!(headers.contains("x-latin"), "a value without a string view is still there");
 }
 
 #[test]
@@ -1031,4 +1037,113 @@ async fn a_send_on_drop_sends_its_message_unless_disarmed() {
     drop(SendOnDrop::new(sender.clone(), 6, |message: u32| message * 10));
     assert_eq!(receiver.recv().await, Some(5));
     assert_eq!(receiver.recv().await, Some(60));
+}
+
+/// A pace of zero octets a second is no floor at all.
+#[test]
+fn a_pace_of_zero_is_no_floor() {
+    assert!(soyokaze::helpers::sync::Pace::new(0, 20.0).is_none());
+}
+
+/// Before anything moves, the transfer may wait out its grace and no
+/// longer; every octet that arrives earns another 1/rate seconds.
+#[test]
+fn a_pace_allows_its_grace_and_then_earns_time_by_the_octet() {
+    use soyokaze::helpers::sync::Pace;
+
+    let start = Instant::now();
+    let mut pace = Pace::new(100, 2.0).expect("a positive rate makes a floor");
+    assert_eq!(pace.allowance(), Duration::from_secs(2));
+
+    let deadline = pace.wait(start).expect("the deadline is near enough to name");
+    assert_eq!(deadline, start + Duration::from_secs(2));
+    assert!(!pace.overdue(start + Duration::from_millis(1999)));
+    assert!(pace.overdue(start + Duration::from_millis(2001)));
+
+    // 100 octets after one second of waiting: one more second is earned,
+    // and the second already spent stays spent.
+    pace.arrived(100, start + Duration::from_secs(1));
+    assert_eq!(pace.moved(), 100);
+    assert_eq!(pace.allowance(), Duration::from_secs(3));
+
+    // Time between waits (the reader busy elsewhere) is not counted.
+    let later = start + Duration::from_secs(60);
+    let deadline = pace.wait(later).expect("the deadline is near enough to name");
+    assert_eq!(deadline, later + Duration::from_secs(2));
+    assert!(!pace.overdue(later + Duration::from_millis(1999)));
+    assert!(pace.overdue(later + Duration::from_millis(2001)));
+}
+
+/// A grace that is not a usable duration allows nothing: the rate holds
+/// from the first wait.
+#[test]
+fn a_pace_with_no_usable_grace_holds_from_the_start() {
+    use soyokaze::helpers::sync::Pace;
+
+    for grace in [0.0, -1.0, f64::NAN] {
+        let start = Instant::now();
+        let mut pace = Pace::new(10, grace).expect("a positive rate makes a floor");
+        pace.wait(start);
+        assert!(pace.overdue(start + Duration::from_millis(1)), "grace {grace}");
+    }
+}
+
+#[test]
+fn octets_hold_any_octets_exactly_across_the_inline_boundary() {
+    use soyokaze::helpers::octets::{Octets, INLINE};
+
+    for length in [0, 1, INLINE - 1, INLINE, INLINE + 1, 4 * INLINE] {
+        // Every octet value, 0x80 to 0xFF included, cycled to the length.
+        let source: Vec<u8> = (0..length).map(|index| (index * 37 + 0x80) as u8).collect();
+        let octets = Octets::from_slice(&source);
+
+        assert_eq!(octets.as_bytes(), source, "{length} octets did not come back as they went in");
+        assert_eq!(octets.len(), length);
+        assert_eq!(octets.is_inline(), length <= INLINE);
+        assert_eq!(Octets::from_vec(source.clone()), octets, "a copy and a moved vector must hold the same octets");
+        assert_eq!(octets.clone().into_vec(), source);
+    }
+}
+
+#[test]
+fn octets_have_a_string_view_only_when_they_are_utf_8() {
+    use soyokaze::helpers::octets::Octets;
+
+    assert_eq!(Octets::from("caf\u{e9}").to_str(), Some("caf\u{e9}"));
+    assert_eq!(Octets::from(&b"caf\xe9"[..]).to_str(), None, "ISO-8859-1 octets are not UTF-8 and are not replaced");
+    assert_eq!(Octets::from(&b"\xff"[..]).to_str(), None);
+}
+
+#[test]
+fn octets_that_differ_stay_different() {
+    use soyokaze::helpers::octets::{Octets, INLINE};
+
+    // Each pair was one value once both were read as UTF-8 with replacement.
+    let pairs: [(&[u8], &[u8]); 3] = [(b"\xff", b"\xfe"), (b"caf\xe9", b"caf\xc3\xa9"), (b"\x80\x81", b"\xef\xbf\xbd")];
+
+    for (left, right) in pairs {
+        assert_ne!(Octets::from(left), Octets::from(right), "{left:02x?} and {right:02x?} compared equal");
+        assert_ne!(format!("{:?}", Octets::from(left)), format!("{:?}", Octets::from(right)), "{left:02x?} and {right:02x?} debug the same");
+    }
+
+    let long = |last: u8| {
+        let mut octets = vec![b'a'; INLINE * 2];
+        octets.push(last);
+        Octets::from_vec(octets)
+    };
+    assert_ne!(long(0xff), long(0xfe), "two heap values differing in their last octet compared equal");
+}
+
+#[test]
+fn text_takes_utf_8_octets_without_copying_and_hands_back_the_rest() {
+    use soyokaze::helpers::octets::{Octets, INLINE};
+    use soyokaze::helpers::text::Text;
+
+    let long = Octets::from("x".repeat(INLINE * 2));
+    let text = Text::from_octets(long.clone()).expect("UTF-8 octets are text");
+    assert_eq!(text.as_str(), "x".repeat(INLINE * 2));
+    assert_eq!(text.as_octets(), &long);
+
+    let refused = Text::from_octets(Octets::from(&b"caf\xe9"[..])).expect_err("ISO-8859-1 octets are not text");
+    assert_eq!(refused.as_bytes(), b"caf\xe9", "the octets were not handed back as they were");
 }

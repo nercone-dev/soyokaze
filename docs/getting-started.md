@@ -11,6 +11,28 @@ each can be run as is.
 cargo add soyokaze tokio --features tokio/macros,tokio/rt-multi-thread
 ```
 
+Everything is built by default. To leave out what a program does not use, turn the
+default features off and name the ones it needs:
+
+| Feature | Brings |
+|---|---|
+| `tls` | TLS (BoringSSL): TLS ports, `https` URLs |
+| `http3` | HTTP/3 over QUIC (quiche); turns on `tls` |
+| `gzip`, `deflate`, `brotli`, `zstd` | Each content coding |
+| `full` | All of the above |
+| `ffi` | The C ABI the C and Python bindings use; turns on `full` |
+
+```bash
+cargo add soyokaze --no-default-features --features gzip   # HTTP/1.1 and h2c, plaintext, gzip
+```
+
+With no features at all, the crate serves and fetches HTTP/1.1 and HTTP/2 in
+plaintext and needs no C compiler. Asking for something a build left out — an
+identity, a QUIC port, an `https` URL, a coding — fails with `Error::Invalid`
+naming the feature; nothing is ever served or sent in a weaker form instead. A
+coding left out is not offered in `Accept-Encoding` and is never chosen
+automatically.
+
 ```rust
 use soyokaze::{Client, PlainTextResponse, Port, Request, Response, Server};
 
@@ -49,11 +71,49 @@ Things to notice:
 - `serve` returns once the ports are bound. The server keeps running in the
   background, and **dropping the handle does not stop it**; call
   `ServerHandle::close`.
-- Timeouts and durations are `f64` seconds throughout. `None` (Rust) or `None`
-  (Python) means "as long as it takes" where a timeout is optional, and `0.0`
-  means "wait forever" in a `Limits` field.
+- A server binds `127.0.0.1` unless `ServerConfig::address` says otherwise, so
+  it answers this machine only. Set it to `::` (every interface, IPv4 and
+  IPv6) or `0.0.0.0` to serve the network.
+- Timeouts and durations are `f64` seconds throughout, and `0.0` means "no
+  bound" wherever it appears, a `Limits` field included. Where a timeout is
+  an `Option` (Rust) or `Optional` (Python), `None` takes the configured
+  value: `close(None)` waits up to the server's `shutdown_timeout`, 30 seconds
+  by default, and `close(Some(0.0))` as long as it takes. C has no `None`, so
+  there a zero takes the default and a negative number means "no bound"; see
+  [C](c.md#zero-and-negative-numbers).
 - Errors are one type, `soyokaze::Error`, graded by how much they cost; see
   [Errors](#errors).
+
+### Without async
+
+A program that does not use `async` can use `soyokaze::blocking`. It has the
+same client and server, and each call waits for its answer. It needs no
+feature and no Tokio setup of your own:
+
+```rust
+use soyokaze::blocking::{Client, Server};
+use soyokaze::{PlainTextResponse, Port};
+
+fn main() -> Result<(), soyokaze::Error> {
+    let server = Server::default();
+    let handle = server.serve(|_request| PlainTextResponse::new("Hello!"), &[Port::TCP(0)])?;
+    let address = handle.address().expect("the server bound no address");
+
+    let text = Client::default().get(&format!("http://{address}/")).send()?.text()?;
+    println!("{text}");
+
+    handle.close(Some(5.0))?;
+    Ok(())
+}
+```
+
+A blocking call made from a task of an async runtime returns
+`Error::Invalid` instead of stalling the runtime (from `spawn_blocking` it
+is allowed). See [Client](client.md#blocking-api).
+
+```bash
+cargo run --example blocking_loopback
+```
 
 ## Python
 
@@ -75,7 +135,7 @@ async def main() -> None:
     response = await Client().get(f"http://127.0.0.1:{handle.port}/soyokaze")
     print(response.status_code, await response.text())
 
-    await handle.close(5)
+    await handle.close(5.0)
 
 asyncio.run(main())
 ```
@@ -96,10 +156,11 @@ LD_LIBRARY_PATH=target/debug ./loopback   # DYLD_LIBRARY_PATH on macOS
 ```
 
 [`examples/loopback.c`](../examples/loopback.c) is the complete program. Its
-shape: create a runtime, a server and a client; serve a handler (a struct of
-callbacks, only `on_request` required); parse a URL, open a connection, send a
-request and read the response; free every handle with the `_free` call that
-matches the call that made it. See [C](c.md).
+shape: create a runtime, a server and a client; serve a handler (start from
+`soyokaze_handler_default()` and set `on_request`, the one callback required);
+parse a URL, open a connection, send a request and read the response;
+free every handle with the `_free` call that matches the call that made it.
+See [C](c.md).
 
 ## Serving a type instead of a function
 

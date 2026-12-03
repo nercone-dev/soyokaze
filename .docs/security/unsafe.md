@@ -28,8 +28,8 @@ done safely by construction.
 
 ## Outside `ffi`
 
-All of these are single calls into BoringSSL or the OS where the Rust wrapper does not
-offer the operation.
+All of these but `helpers/text.rs` are single calls into BoringSSL or the OS where the
+Rust wrapper does not offer the operation.
 
 | Where | What | Why it is sound |
 |---|---|---|
@@ -38,8 +38,13 @@ offer the operation.
 | `tls.rs` | `SSL_CTX_set_early_data_enabled` | Sets a flag on a live context; `boring` has no safe call |
 | `tls.rs` | `SslContextBuilder::set_ticket_key_callback` | `unsafe` in `boring` because the callback must fill in the key name and IV and set up both cipher contexts whenever it reports success, which `TicketKeys::answer` does |
 | `tls.rs` | `OPENSSL_cleanse` | Writable for its whole length, which is what is passed; used so secrets are wiped in a way the compiler may not optimize out |
+| `tls.rs` | `write_volatile` in `Secret::cleanse`, without the `tls` feature | Each write goes through a unique reference into the slice, so it is valid, aligned and writable for one `u8`; volatile so the wipe is not optimized out where `OPENSSL_cleanse` is not built |
+| `helpers/random.rs` | `getentropy`, without the `tls` feature | The pointer and length are those of a live, writable slice of at most 256 octets, the most `getentropy` accepts per call; on platforms without it, `/dev/urandom` is read through `std` instead |
+| `helpers/text.rs` | `str::from_utf8_unchecked` in `Text::as_str` | Every constructor of a `Text` takes a `&str`, checks its octets, or produces UTF-8, and the one change made afterwards (`make_ascii_lowercase`) keeps them UTF-8; the field is private. A debug build still checks. Checking on every read cost about 5% of an h2c request, since every field name is read through here |
 | `versions/quic.rs` | `X509VerifyParamRef::from_ptr_mut(SSL_CTX_get0_param(...))` | `SSL_CTX_get0_param` returns the context's own parameters, never null, owned by the builder and borrowed only while it is. Used to set the expected IP on the *context* (every connection made from it inherits the verify parameters); setting it on the certificate store would affect every other context sharing it |
 | `versions/quic/udp.rs` | `setsockopt`, `getsockopt`, `sendmsg`, `recvmsg` with control messages | Values live for the call and their size is what is passed; zeroed `msghdr` is a valid empty one; control buffers are aligned for `cmsghdr`; address storage is handed over zeroed and its length checked. This is UDP segmentation offload and ancillary data, which `std`/`socket2` do not offer |
+| `connectudp.rs` | `setsockopt` in `UDPForwarder::unfragmented` | The descriptor is the socket's own and stays open for the call (it is borrowed from a live `UdpSocket`); the value is an `i32` on the stack and its size is what is passed. It sets Don't Fragment (RFC 9298 §3.1), which socket2 0.6 has no setter for |
+| `api/client.rs` | `SslRef::set_session` in `connect_stream_tls` | `SSL_set_session` needs a session made by the same context. Every session in `Client::sessions` was handed over by the new-session callback that `Client::connector` installs on the one context the client dials TCP with, and `config` comes from that context; the proxy connector installs no callback, so its sessions never enter the cache |
 | `api/server.rs` | `geteuid`, `fchmodat`, `linkat`, `unlinkat` | `geteuid` takes nothing. The rest take NUL-terminated strings that outlive the call and a descriptor held by `PrivateDirectory`. They exist so a Unix socket's mode can be set and the socket linked into place **through a descriptor, not a path**, which a swapped symlink cannot redirect |
 
 There is no `unsafe` in `h1`, `h2`, `h3`, the codecs, the WebSocket code or the client.
@@ -73,10 +78,11 @@ capacity, which is why `capacity` must be returned untouched.
 
 ### 3. Shared context pointers
 
-`SendPtr<T>` and `unsafe impl Send/Sync for CallbackHandler`: the only non-`Send` field is
-the C callback's `context`, which the C caller handed to a server **knowing** it is
-reached from many threads, and which the library never dereferences, only passes back.
-The header documents this obligation on `soyokaze_handler_t`.
+`SendPtr<T>`, `unsafe impl Send/Sync for CallbackHandler` and for `api::client::Context`:
+the only non-`Send` field is the C callback's `context`, which the C caller handed to a
+server or client **knowing** it is reached from many threads, and which the library never
+dereferences, only passes back. The header documents this obligation on
+`soyokaze_handler_t`, `soyokaze_resolve_t` and `soyokaze_redirect_policy_t`.
 
 ### Everything else in `ffi`
 

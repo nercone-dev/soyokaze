@@ -11,9 +11,10 @@ use std::str::FromStr;
 use bytes::Bytes;
 
 use crate::errors::Error;
-use crate::codecs::compression::Compression;
+use crate::codecs::compression::{Compression, EncoderSettings};
 use crate::codecs::fields::HeaderField;
 use crate::helpers::scan;
+use crate::helpers::octets::Octets;
 use crate::helpers::text::Text;
 use crate::tls::Security;
 use crate::versions::common::Authority;
@@ -226,6 +227,35 @@ impl URL {
             Ok(port) if port != 0 => Ok(Some(port)),
             _ => Err(Error::Invalid(format!("port {digits:?} is out of range"))),
         }
+    }
+
+    /// The path a request target names, without its query or fragment.
+    ///
+    /// For an origin-form target (`/a/b?c`) this is `/a/b`; for an absolute
+    /// URL it is the path after the authority, or `/` when there is none
+    /// (RFC 9110 §4.2.3); a `*` target answers `*`; and an authority-form
+    /// target (a `CONNECT`) has no path and answers the empty string. Nothing
+    /// is percent-decoded, since `%2F` and `/` mean different things in a
+    /// path.
+    pub fn target_path(target: &str) -> &str {
+        let target = target.split_once('#').map_or(target, |(before, _)| before);
+        let target = target.split_once('?').map_or(target, |(before, _)| before);
+
+        if target.starts_with('/') || target == "*" {
+            return target;
+        }
+
+        match target.split_once("://") {
+            Some((_, rest)) => rest.find('/').map_or("/", |start| &rest[start..]),
+            None => "",
+        }
+    }
+
+    /// The query a request target carries, without its `?` or any fragment,
+    /// if there is one.
+    pub fn target_query(target: &str) -> Option<&str> {
+        let target = target.split_once('#').map_or(target, |(before, _)| before);
+        target.split_once('?').map(|(_, query)| query)
     }
 
     /// Whether the scheme asks for TLS.
@@ -907,6 +937,9 @@ impl Body {
     ///
     /// Hands the body back unchanged when it is a [`Body::File`] or a
     /// [`Body::Stream`], so the caller can decide how to read it.
+    // The body handed back is the one given, moved rather than copied;
+    // boxing it to shrink the error would allocate on every call.
+    #[allow(clippy::result_large_err)]
     pub fn into_inline(self) -> Result<Bytes, Self> {
         match self {
             Self::Data(data) => Ok(data),
@@ -966,7 +999,12 @@ pub struct BodyStream {
     source: std::sync::Mutex<Source>,
     length: Option<u64>,
     coding: Option<Compression>,
+    /// How [`BodyStream::coding`] is encoded.
+    encoder: EncoderSettings,
     steady: bool,
+    /// Where the octets read are counted, when someone asked; see
+    /// [`BodyStream::tally`].
+    tally: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// Where a [`BodyStream`]'s octets come from.
@@ -993,7 +1031,7 @@ impl BodyStream {
     /// A stream reading `reader` to its end, which is `length` octets long if
     /// that is known.
     pub fn new(reader: impl tokio::io::AsyncRead + Send + 'static, length: Option<u64>) -> Self {
-        Self { source: std::sync::Mutex::new(Source::Reader(Box::pin(reader))), length, coding: None, steady: false }
+        Self { source: std::sync::Mutex::new(Source::Reader(Box::pin(reader))), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None }
     }
 
     /// A stream fed through a channel, and the [`BodySender`] that feeds it.
@@ -1014,7 +1052,7 @@ impl BodyStream {
         let aborted = std::sync::Arc::new(std::sync::OnceLock::new());
         let budget = std::sync::Arc::new(std::sync::Mutex::new(SendBudget::new(length)));
         let source = Source::Channel(receiver, std::sync::Arc::clone(&aborted), std::sync::Arc::clone(&budget));
-        let stream = Self { source: std::sync::Mutex::new(source), length, coding: None, steady: false };
+        let stream = Self { source: std::sync::Mutex::new(source), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None };
         (BodySender { sender, aborted, budget }, stream)
     }
 
@@ -1025,7 +1063,18 @@ impl BodyStream {
     /// while the body is still arriving.
     pub fn incoming(body: crate::body::IncomingBody) -> Self {
         let length = body.length();
-        Self { source: std::sync::Mutex::new(Source::Incoming(body)), length, coding: None, steady: false }
+        Self { source: std::sync::Mutex::new(Source::Incoming(body)), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None }
+    }
+
+    /// Holds a body arriving from a peer to a deadline; see
+    /// [`IncomingBody::deadline`]. Any other source is left alone.
+    ///
+    /// [`IncomingBody::deadline`]: crate::body::IncomingBody::deadline
+    pub fn deadline(&mut self, at: Option<std::time::Instant>) {
+        let source = self.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Source::Incoming(body) = source {
+            body.deadline(at);
+        }
     }
 
     /// Keeps `keep_alive` alive for as long as a body arriving from a peer is
@@ -1057,8 +1106,27 @@ impl BodyStream {
         Ok(true)
     }
 
+    /// A counter of the octets read from this stream, coded as they are
+    /// sent, made the first time this is asked for and shared by every later
+    /// call. A stream nobody asked counts nothing.
+    pub fn tally(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.tally.get_or_insert_with(Default::default).clone()
+    }
+
+    /// What the reader of the body arriving from a peer has done with it,
+    /// when that is where this stream reads from; see
+    /// [`BodyProgress`](crate::body::BodyProgress).
+    pub fn progress(&mut self) -> Option<crate::body::BodyProgress> {
+        match self.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            Source::Incoming(body) => Some(body.progress()),
+            _ => None,
+        }
+    }
+
     /// The body arriving from a peer, when that is where this stream reads
     /// from: what reads it piece by piece and then finds its trailer section.
+    // As `Body::into_inline`: the stream handed back is the one given.
+    #[allow(clippy::result_large_err)]
     pub fn into_incoming(self) -> Result<crate::body::IncomingBody, Self> {
         let source = self.source.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         match source {
@@ -1174,6 +1242,17 @@ impl BodyStream {
     /// coding and leaves the stream uncoded.
     pub fn set_coding(&mut self, coding: Option<Compression>) {
         self.coding = coding.filter(|coding| *coding != Compression::Auto);
+    }
+
+    /// How the octets are encoded when [`BodyStream::coding`] names a
+    /// coding; [`EncoderSettings::default`] until set.
+    pub fn encoder(&self) -> EncoderSettings {
+        self.encoder
+    }
+
+    /// Sets how the octets are encoded.
+    pub fn set_encoder(&mut self, encoder: EncoderSettings) {
+        self.encoder = encoder;
     }
 
     /// Reads the whole stream into memory, coded if it is to be.
@@ -1338,6 +1417,7 @@ pub struct BodyReader {
     chunk_size: usize,
     buffer: bytes::BytesMut,
     ended: bool,
+    tally: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl BodyReader {
@@ -1349,12 +1429,12 @@ impl BodyReader {
     ///
     /// # Errors
     ///
-    /// As [`Encoder::new`](crate::codecs::compression::Encoder::new).
+    /// As [`Encoder::with_settings`](crate::codecs::compression::Encoder::with_settings).
     pub fn new(stream: BodyStream, chunk_size: usize) -> Result<Self, Error> {
-        let encoder = stream.coding.map(crate::codecs::compression::Encoder::new).transpose()?;
+        let encoder = stream.coding.map(|coding| crate::codecs::compression::Encoder::with_settings(coding, &stream.encoder)).transpose()?;
         let source = stream.source.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        Ok(Self { source, remaining: stream.length, encoder, unflushed: false, steady: stream.steady, chunk_size: chunk_size.max(1), buffer: bytes::BytesMut::new(), ended: false })
+        Ok(Self { source, remaining: stream.length, encoder, unflushed: false, steady: stream.steady, chunk_size: chunk_size.max(1), buffer: bytes::BytesMut::new(), ended: false, tally: stream.tally })
     }
 
     /// Whether the octets are being coded on the way.
@@ -1455,6 +1535,15 @@ impl BodyReader {
     /// A channel's [`BodySender`] is refused anything past the length, and
     /// a body arriving from a peer is bounded by the peer's own framing.
     pub async fn next(&mut self, wait: bool) -> Result<Piece, std::io::Error> {
+        let piece = self.produce(wait).await?;
+        if let (Some(tally), Piece::Data(data)) = (&self.tally, &piece) {
+            tally.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(piece)
+    }
+
+    /// [`BodyReader::next`], before the piece is counted.
+    async fn produce(&mut self, wait: bool) -> Result<Piece, std::io::Error> {
         loop {
             if self.ended {
                 return Ok(Piece::End);
@@ -1627,7 +1716,17 @@ impl fmt::Debug for BodyReader {
 /// the same name, and `set-cookie` in particular must never be folded
 /// together. Names are stored lowercase and compared case-insensitively.
 ///
-/// Two sections are equal when they hold the same fields in the same order.
+/// Values are held as the octets themselves ([`Octets`]), never decoded: RFC
+/// 9110 §5.5 allows `obs-text` (0x80 to 0xFF) in a value and has a recipient
+/// treat it as opaque, so two values that differ on the wire stay different
+/// here and go back out unchanged. The `&str` accessors ([`Headers::get`],
+/// [`Headers::get_all`], [`Headers::iter`]) see only values that are UTF-8,
+/// which is nearly every value; the `_bytes` accessors see every value as it
+/// is. Nothing is checked on the way in: a value carrying CR, LF or NUL is
+/// refused when the message is sent.
+///
+/// Two sections are equal when they hold the same fields in the same order,
+/// octet for octet.
 #[derive(Debug, Clone)]
 pub struct Headers {
     fields: Vec<HeaderField>,
@@ -1741,28 +1840,74 @@ impl Headers {
         !self.absent(name) && self.fields.iter().any(|field| Self::named(&field.name, name))
     }
 
-    /// The value of the first field with this name.
+    /// The value of the first field with this name, as a string.
+    ///
+    /// `None` when no field carries the name, and also when the first one's
+    /// value is not UTF-8: a value is held as the octets that were sent
+    /// (RFC 9110 §5.5 allows `obs-text`), and a string view of octets that
+    /// are not UTF-8 would have to change them. The answer is always about
+    /// the first field, as [`Headers::get_bytes`]'s is, never a later one
+    /// that happens to be UTF-8; [`Headers::contains`] says whether the name
+    /// is there at all.
     #[inline]
     pub fn get(&self, name: &str) -> Option<&str> {
+        self.first(name).and_then(Octets::to_str)
+    }
+
+    /// The value of the first field with this name, exactly as held.
+    #[inline]
+    pub fn get_bytes(&self, name: &str) -> Option<&[u8]> {
+        self.first(name).map(Octets::as_bytes)
+    }
+
+    /// The value of the first field with this name, as the [`Octets`] it is
+    /// held in.
+    #[inline]
+    pub fn first(&self, name: &str) -> Option<&Octets> {
         if self.absent(name) {
             return None;
         }
 
-        self.fields.iter().find(|field| Self::named(&field.name, name)).map(|field| field.value.as_str())
+        self.fields.iter().find(|field| Self::named(&field.name, name)).map(|field| &field.value)
     }
 
-    /// The values of every field with this name, in order.
+    /// The values of every field with this name that is UTF-8, in order.
+    ///
+    /// A value that is not UTF-8 has no string view and is passed over, as
+    /// [`Headers::get`] answers `None` for it. Code that must see every
+    /// field — anything that decides how a message is framed or routed, a
+    /// proxy, a signature — reads [`Headers::get_all_bytes`] instead.
     #[inline]
     pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.get_all_bytes(name).filter_map(|value| std::str::from_utf8(value).ok())
+    }
+
+    /// The values of every field with this name, exactly as held, in order.
+    #[inline]
+    pub fn get_all_bytes<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
         let fields = if self.absent(name) { &self.fields[..0] } else { &self.fields[..] };
 
-        fields.iter().filter(move |field| Self::named(&field.name, name)).map(|field| field.value.as_str())
+        fields.iter().filter(move |field| Self::named(&field.name, name)).map(|field| field.value.as_bytes())
+    }
+
+    /// The values of every field with this name as strings, or `None` when
+    /// any of them is not UTF-8.
+    ///
+    /// For code that reads a field as a list (RFC 9110 §5.6.1) and must not
+    /// act on part of it: a member that cannot be read makes the whole field
+    /// unreadable rather than shorter.
+    pub fn get_all_utf8<'a>(&'a self, name: &'a str) -> Option<impl Iterator<Item = &'a str>> {
+        if self.get_all_bytes(name).any(|value| std::str::from_utf8(value).is_err()) {
+            return None;
+        }
+
+        Some(self.get_all(name))
     }
 
     /// Adds a field, keeping any field that already carries this name.
     ///
     /// The name is lowercased on the way in.
-    pub fn append(&mut self, name: impl Into<Text>, value: impl Into<Text>) {
+    pub fn append(&mut self, name: impl Into<Text>, value: impl Into<Octets>) {
         let mut name = name.into();
         name.make_ascii_lowercase();
 
@@ -1777,7 +1922,7 @@ impl Headers {
     /// stored name that is not lowercase would be invisible to every lookup,
     /// so a `Content-Length` added this way could sit unseen beside one the
     /// serializer adds — two lengths in one message.
-    pub fn append_lowercase(&mut self, name: impl Into<Text>, value: impl Into<Text>) {
+    pub fn append_lowercase(&mut self, name: impl Into<Text>, value: impl Into<Octets>) {
         let mut name = name.into();
         if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
             name.make_ascii_lowercase();
@@ -1790,7 +1935,7 @@ impl Headers {
     /// Adds a field, dropping every field that already carries this name.
     ///
     /// The new field goes at the end. The name is lowercased on the way in.
-    pub fn set(&mut self, name: impl Into<Text>, value: impl Into<Text>) {
+    pub fn set(&mut self, name: impl Into<Text>, value: impl Into<Octets>) {
         // Both are taken in before any field is dropped, so a value that was
         // read out of these very fields is copied while it still exists.
         let mut name = name.into();
@@ -1822,10 +1967,20 @@ impl Headers {
         true
     }
 
-    /// Every field in order, as name and value pairs.
+    /// Every field whose value is UTF-8, in order, as name and value pairs.
+    ///
+    /// A field whose value is not UTF-8 is passed over, as
+    /// [`Headers::get_all`] passes it over; [`Headers::iter_bytes`] yields
+    /// every field.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.fields.iter().map(|field| (field.name.as_str(), field.value.as_str()))
+        self.fields.iter().filter_map(|field| Some((field.name.as_str(), field.value.to_str()?)))
+    }
+
+    /// Every field in order, with each value exactly as held.
+    #[inline]
+    pub fn iter_bytes(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.fields.iter().map(|field| (field.name.as_str(), field.value.as_bytes()))
     }
 
     /// Every field in order, as the [`HeaderField`]s they are stored as.
@@ -1999,9 +2154,28 @@ pub struct Message {
     // Response
     /// The status code, set on responses only.
     pub status_code: Option<u16>,
+    /// The informational (1xx) responses that came before this one, in the
+    /// order they arrived: a `103 Early Hints` (RFC 8297), a `100 Continue`
+    /// (RFC 9110 §15.2.1). Filled in on a final response a client received
+    /// through [`AnyConnection::request`], which reads past them; empty
+    /// otherwise, and never sent. At most [`Message::MAX_INFORMATIONAL`]
+    /// are kept.
+    ///
+    /// [`AnyConnection::request`]: crate::versions::connection::AnyConnection::request
+    pub informational: Vec<Message>,
+    /// Where informational responses to this request go ahead of the final
+    /// one; see [`Interim`]. Set on a request a server's default loop
+    /// receives over HTTP/1.1, HTTP/2 or HTTP/3, and `None` otherwise.
+    pub interim: Option<Interim>,
 }
 
 impl Message {
+    /// The most interim responses kept in [`Message::informational`]; any
+    /// past this are read and dropped. The count a server may send at all is
+    /// bounded separately, by the client's `max_informational_responses` and
+    /// each version's idle budget.
+    pub const MAX_INFORMATIONAL: usize = 16;
+
     /// Whether this message leaves its stream open as a tunnel.
     ///
     /// `method` is the method of the request the stream carries. A `CONNECT`
@@ -2036,6 +2210,8 @@ impl Message {
             target: None,
 
             status_code: None,
+            informational: Vec::new(),
+            interim: None,
         }
     }
 
@@ -2071,10 +2247,12 @@ impl Message {
             stream_id: self.stream_id,
             connection_id: self.connection_id.clone(),
             client: self.client,
-            security: self.security,
+            security: self.security.clone(),
             method: self.method,
             target: self.target.clone(),
             status_code: self.status_code,
+            informational: self.informational.iter().filter_map(Self::try_clone).collect(),
+            interim: self.interim.clone(),
         })
     }
 
@@ -2113,9 +2291,13 @@ impl Message {
     /// so. A body this crate decoded has had the field taken off it, so a
     /// message that still carries one is still coded — including when the
     /// coding is one this crate does not implement, which is exactly the case
-    /// a caller needs to be told about.
+    /// a caller needs to be told about. A coding that is not even UTF-8 is
+    /// one of those.
     pub fn is_compressed(&self) -> bool {
-        Compression::encoded(self.headers.get_all("content-encoding"))
+        match self.headers.get_all_utf8("content-encoding") {
+            Some(values) => Compression::encoded(values),
+            None => true,
+        }
     }
 
     /// The best coding this message's `Accept-Encoding` permits.
@@ -2173,36 +2355,7 @@ impl Message {
     /// The error a body arriving from a peer ended with if it ended short,
     /// and [`Error::IO`] when a file or a stream cannot be read.
     pub async fn next_body_piece(&mut self) -> Result<Option<Bytes>, Error> {
-        let Some(body) = self.body.take() else {
-            return Ok(None);
-        };
-
-        let Body::Stream(stream) = body else {
-            let data = body.into_bytes().await?;
-            return Ok((!data.is_empty()).then_some(data));
-        };
-
-        let mut incoming = match stream.into_incoming() {
-            Ok(incoming) => incoming,
-            Err(stream) => {
-                let data = Box::pin(stream.collect()).await?;
-                return Ok((!data.is_empty()).then_some(data));
-            }
-        };
-
-        match incoming.next().await {
-            Some(Ok(piece)) => {
-                self.body = Some(Body::Stream(BodyStream::incoming(incoming)));
-                Ok(Some(piece))
-            }
-            Some(Err(error)) => Err(error),
-            None => {
-                if let Some(trailers) = incoming.trailers() {
-                    self.trailers = Some(trailers);
-                }
-                Ok(None)
-            }
-        }
+        Body::next_piece(&mut self.body, &mut self.trailers).await
     }
 
     /// Opens a [`Body::File`] as a [`Body::Stream`], ready to be sent a piece
@@ -2280,6 +2433,16 @@ impl Message {
     /// Returns [`Error::Invalid`] for a [`Body::File`] that has not been
     /// opened, and otherwise as [`Compression::encode`].
     pub fn compress(&mut self, accepted: Option<Compression>) -> Result<(), Error> {
+        self.compress_with(accepted, &EncoderSettings::default())
+    }
+
+    /// [`Message::compress`], encoding with `settings` rather than the
+    /// defaults; what a connection does, with its own [`Limits::encoder`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Message::compress`], with [`Compression::encode_with`].
+    pub fn compress_with(&mut self, accepted: Option<Compression>, settings: &EncoderSettings) -> Result<(), Error> {
         let Some(compression) = self.compression else {
             return Ok(());
         };
@@ -2310,13 +2473,14 @@ impl Message {
             }
             Some(Body::Stream(stream)) => {
                 stream.set_coding(Some(coding));
+                stream.set_encoder(*settings);
                 None
             }
             Some(body) => {
                 let Some(inline) = body.inline() else {
                     return Err(Error::Protocol("the body is neither in memory nor a stream".into()));
                 };
-                let encoded = coding.encode(&inline)?;
+                let encoded = coding.encode_with(&inline, settings)?;
                 let length = encoded.len();
                 *body = Body::Data(encoded);
                 Some(length)
@@ -2424,7 +2588,9 @@ impl Message {
             return Ok(());
         }
 
-        let Some(coding) = Compression::applied(headers.get_all("content-encoding")) else {
+        // A coding that is not UTF-8 is one this crate cannot remove, so the
+        // body is left as it came, as for any other coding it does not know.
+        let Some(coding) = headers.get_all_utf8("content-encoding").and_then(Compression::applied) else {
             return Ok(());
         };
 
@@ -2459,7 +2625,7 @@ impl Message {
     }
 }
 
-impl<N: Into<Text>, V: Into<Text>> FromIterator<(N, V)> for Headers {
+impl<N: Into<Text>, V: Into<Octets>> FromIterator<(N, V)> for Headers {
     /// A section holding these fields in order, as [`Headers::append`] adds them.
     fn from_iter<I: IntoIterator<Item = (N, V)>>(fields: I) -> Self {
         let mut headers = Self::new();
@@ -2468,7 +2634,7 @@ impl<N: Into<Text>, V: Into<Text>> FromIterator<(N, V)> for Headers {
     }
 }
 
-impl<N: Into<Text>, V: Into<Text>> Extend<(N, V)> for Headers {
+impl<N: Into<Text>, V: Into<Octets>> Extend<(N, V)> for Headers {
     /// Appends these fields in order, as [`Headers::append`] does.
     fn extend<I: IntoIterator<Item = (N, V)>>(&mut self, fields: I) {
         for (name, value) in fields {
@@ -2477,7 +2643,7 @@ impl<N: Into<Text>, V: Into<Text>> Extend<(N, V)> for Headers {
     }
 }
 
-impl<N: Into<Text>, V: Into<Text>, const COUNT: usize> From<[(N, V); COUNT]> for Headers {
+impl<N: Into<Text>, V: Into<Octets>, const COUNT: usize> From<[(N, V); COUNT]> for Headers {
     /// A section holding these fields in order: `Headers::from([("content-type", "text/plain")])`.
     fn from(fields: [(N, V); COUNT]) -> Self {
         fields.into_iter().collect()
@@ -2518,6 +2684,53 @@ impl Body {
     /// A body read from the file at `path` when it is sent.
     pub fn file(path: impl Into<String>) -> Self {
         Self::File(path.into())
+    }
+
+    /// Takes the next piece of the body in `body`, or `None` once there is
+    /// no more; what [`Request::chunk`], [`Response::chunk`] and
+    /// [`Message::next_body_piece`] do with their own body and trailers.
+    ///
+    /// A body arriving from a peer comes a piece at a time, as it arrives;
+    /// once it has ended, the trailer section it ended with is put in
+    /// `trailers` and `body` is left empty. Any other body is taken whole, as
+    /// one piece, and an empty one gives no piece at all.
+    ///
+    /// # Errors
+    ///
+    /// The error a body arriving from a peer ended with if it ended short
+    /// (once; `None` follows), and [`Error::IO`] when a file or a stream
+    /// cannot be read.
+    pub async fn next_piece(body: &mut Option<Self>, trailers: &mut Option<Headers>) -> Result<Option<Bytes>, Error> {
+        let Some(taken) = body.take() else {
+            return Ok(None);
+        };
+
+        let Self::Stream(stream) = taken else {
+            let data = taken.into_bytes().await?;
+            return Ok((!data.is_empty()).then_some(data));
+        };
+
+        let mut incoming = match stream.into_incoming() {
+            Ok(incoming) => incoming,
+            Err(stream) => {
+                let data = Box::pin(stream.collect()).await?;
+                return Ok((!data.is_empty()).then_some(data));
+            }
+        };
+
+        match incoming.next().await {
+            Some(Ok(piece)) => {
+                *body = Some(Self::Stream(BodyStream::incoming(incoming)));
+                Ok(Some(piece))
+            }
+            Some(Err(error)) => Err(error),
+            None => {
+                if let Some(received) = incoming.trailers() {
+                    *trailers = Some(received);
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// Reads a [`Body::Stream`] in, so that the body holds the octets it
@@ -2583,6 +2796,147 @@ impl Body {
     }
 }
 
+/// One informational response on its way, and where to report how sending
+/// it went.
+pub type InterimSend = (Message, tokio::sync::oneshot::Sender<Result<(), Error>>);
+
+/// Where a handler sends informational (1xx) responses to one request ahead
+/// of the final response.
+///
+/// A server's default loop gives each request it hands to a handler one of
+/// these ([`Request::interim`]) and, while the handler runs, sends what
+/// arrives through it on the request's connection and stream, in the
+/// request's version. Once the final response has gone, the other end is
+/// gone, and [`Interim::send`] fails.
+///
+/// It is also what answers `Expect: 100-continue`: the loop sends
+/// `100 Continue` the first time the handler reads the body, unless one went
+/// out through here first, and never when the handler answers without
+/// reading it (RFC 9110 §10.1.1). [`Interim::continued`] says whether it has
+/// gone.
+#[derive(Debug, Clone)]
+pub struct Interim {
+    shared: std::sync::Arc<InterimShared>,
+}
+
+/// What an [`Interim`] and its [`InterimReceiver`] share.
+#[derive(Debug, Default)]
+struct InterimShared {
+    /// What has been sent and not yet taken; empty, and holding nothing,
+    /// unless the handler sends.
+    queue: std::sync::Mutex<std::collections::VecDeque<InterimSend>>,
+    /// Wakes the receiver when something is queued.
+    queued: tokio::sync::Notify,
+    /// The receiver is gone: the final response has been sent.
+    closed: std::sync::atomic::AtomicBool,
+    continued: std::sync::atomic::AtomicBool,
+}
+
+impl PartialEq for Interim {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.shared, &other.shared)
+    }
+}
+
+impl Eq for Interim {}
+
+impl Interim {
+    /// A sending end, and the receiving end that sends what it is given on.
+    ///
+    /// One small allocation; nothing more is held until something is sent.
+    pub fn channel() -> (Self, InterimReceiver) {
+        let shared = std::sync::Arc::new(InterimShared::default());
+        (Self { shared: shared.clone() }, InterimReceiver { shared })
+    }
+
+    /// Sends `response`, an informational response, and waits until it has
+    /// gone out.
+    ///
+    /// Its body, if it has one, is not sent: an informational response has
+    /// none (RFC 9110 §15.2). A `100 Continue` already sent is not sent
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] for a status outside 100 to 199, and for
+    /// `101 Switching Protocols`, which only an upgrade sends; and
+    /// [`Error::Closed`] once the final response has been sent. Otherwise the
+    /// error sending it on the connection failed with.
+    pub async fn send(&self, response: Response) -> Result<(), Error> {
+        let status = response.status_code;
+        if !(100..=199).contains(&status) || status == 101 {
+            return Err(Error::Invalid(format!("{status} is not an informational status a handler can send")));
+        }
+
+        if status == 100 && self.continued() {
+            return Ok(());
+        }
+
+        let mut message = Message::from(response);
+        message.body = None;
+        message.trailers = None;
+        message.interim = None;
+
+        let (reply, replied) = tokio::sync::oneshot::channel();
+        {
+            let mut queue = crate::helpers::sync::Lock::on(&self.shared.queue);
+            if self.shared.closed.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(Error::Closed);
+            }
+            queue.push_back((message, reply));
+        }
+        self.shared.queued.notify_one();
+
+        replied.await.map_err(|_| Error::Closed)?
+    }
+
+    /// Whether `100 Continue` has been sent.
+    pub fn continued(&self) -> bool {
+        self.shared.continued.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// The receiving end of an [`Interim`], held by whatever sends on the
+/// connection. Dropping it closes the channel: every send still waiting,
+/// and every later one, fails with [`Error::Closed`].
+#[derive(Debug)]
+pub struct InterimReceiver {
+    shared: std::sync::Arc<InterimShared>,
+}
+
+impl InterimReceiver {
+    /// The next informational response to send, and where to report how it
+    /// went. Waits for as long as nothing is sent, which may be forever.
+    pub async fn receive(&self) -> InterimSend {
+        loop {
+            let queued = self.shared.queued.notified();
+            if let Some(sent) = crate::helpers::sync::Lock::on(&self.shared.queue).pop_front() {
+                return sent;
+            }
+            queued.await;
+        }
+    }
+
+    /// Records that `100 Continue` has been sent, and says whether it had
+    /// been already.
+    pub fn mark_continued(&self) -> bool {
+        self.shared.continued.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Whether `100 Continue` has been sent.
+    pub fn continued(&self) -> bool {
+        self.shared.continued.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for InterimReceiver {
+    fn drop(&mut self) {
+        let mut queue = crate::helpers::sync::Lock::on(&self.shared.queue);
+        self.shared.closed.store(true, std::sync::atomic::Ordering::Release);
+        queue.clear();
+    }
+}
+
 /// An HTTP request, as a handler receives it and a client sends it.
 ///
 /// The application-level view of a [`Message`] that carries a method: every
@@ -2628,6 +2982,9 @@ pub struct Request {
     pub client: Option<std::net::SocketAddr>,
     /// What the transport the request crossed turned out to be.
     pub security: Security,
+    /// Where informational responses go ahead of the final one; see
+    /// [`Request::send_interim`].
+    pub interim: Option<Interim>,
 }
 
 impl Request {
@@ -2645,11 +3002,33 @@ impl Request {
             connection_id: None,
             client: None,
             security: Security::default(),
+            interim: None,
+        }
+    }
+
+    /// Sends an informational (1xx) response ahead of the final one: a
+    /// `103 Early Hints` (RFC 8297), say, or a `100 Continue` before the body
+    /// is read.
+    ///
+    /// Returns whether it went out. `false` where there is nowhere to send
+    /// it: an HTTP/1.0 request, to which a 1xx must not be sent (RFC 9110
+    /// §15.2), and a request that did not come through a server's default
+    /// loop. A `100 Continue` already sent — by an earlier call, or by the
+    /// server when the body was first read — is not sent again, and counts
+    /// as sent.
+    ///
+    /// # Errors
+    ///
+    /// As [`Interim::send`].
+    pub async fn send_interim(&self, response: impl Into<Response>) -> Result<bool, Error> {
+        match &self.interim {
+            Some(interim) => interim.send(response.into()).await.map(|()| true),
+            None => Ok(false),
         }
     }
 
     /// This request with a field added, keeping any already under the name.
-    pub fn with_header(mut self, name: impl Into<Text>, value: impl Into<Text>) -> Self {
+    pub fn with_header(mut self, name: impl Into<Text>, value: impl Into<Octets>) -> Self {
         self.headers.append(name, value);
         self
     }
@@ -2660,7 +3039,33 @@ impl Request {
         self
     }
 
-    /// The path the target names, without its query.
+    /// This request with `pairs` added to the query of its target; see
+    /// [`Request::add_params`].
+    ///
+    /// ```
+    /// use soyokaze::{Method, Request};
+    ///
+    /// let request = Request::new(Method::GET, "https://example.com/search").with_params(&[("q", "soyokaze"), ("page", "2")]);
+    ///
+    /// assert_eq!(request.target.as_str(), "https://example.com/search?q=soyokaze&page=2");
+    /// ```
+    pub fn with_params<N: AsRef<str>, V: AsRef<str>>(mut self, pairs: &[(N, V)]) -> Self {
+        self.add_params(pairs);
+        self
+    }
+
+    /// Adds `pairs` to the end of the target's query, encoded as
+    /// `application/x-www-form-urlencoded`, keeping what the query already
+    /// held; see [`Form::extend`]. [`Request::params`] reads them back.
+    ///
+    /// [`Form::extend`]: crate::codecs::percent::Form::extend
+    pub fn add_params<N: AsRef<str>, V: AsRef<str>>(&mut self, pairs: &[(N, V)]) {
+        if !pairs.is_empty() {
+            self.target = Text::from(crate::codecs::percent::Form::extend(self.target.as_str(), pairs));
+        }
+    }
+
+    /// The path the target names, without its query: [`URL::target_path`].
     ///
     /// For an origin-form target (`/a/b?c`) this is `/a/b`; for an absolute
     /// URL it is the path after the authority, or `/` when there is none; a
@@ -2668,25 +3073,13 @@ impl Request {
     /// no path and answers the empty string. Nothing is percent-decoded,
     /// since `%2F` and `/` mean different things in a path.
     pub fn path(&self) -> &str {
-        let target = self.target.as_str();
-        let target = target.split_once('#').map_or(target, |(before, _)| before);
-        let target = target.split_once('?').map_or(target, |(before, _)| before);
-
-        if target.starts_with('/') || target == "*" {
-            return target;
-        }
-
-        match target.split_once("://") {
-            Some((_, rest)) => rest.find('/').map_or("/", |start| &rest[start..]),
-            None => "",
-        }
+        URL::target_path(self.target.as_str())
     }
 
-    /// The query the target carries, without its `?`, if there is one.
+    /// The query the target carries, without its `?`, if there is one:
+    /// [`URL::target_query`].
     pub fn query(&self) -> Option<&str> {
-        let target = self.target.as_str();
-        let target = target.split_once('#').map_or(target, |(before, _)| before);
-        target.split_once('?').map(|(_, query)| query)
+        URL::target_query(self.target.as_str())
     }
 
     /// The name and value pairs in the query, decoded, in order.
@@ -2721,11 +3114,69 @@ impl Request {
         crate::websocket::Handshake::requested_by(self.version, Some(self.method), &self.headers)
     }
 
+    /// The protocol this request asks to open a tunnel for, if it asks for
+    /// one: an HTTP/1.1 upgrade or an extended `CONNECT`; see
+    /// [`Tunnel::requested`].
+    ///
+    /// [`Tunnel::requested`]: crate::tunnel::Tunnel::requested
+    pub fn tunnel_protocol(&self) -> Option<&str> {
+        crate::tunnel::Tunnel::requested_by(self.version, Some(self.method), &self.headers)
+    }
+
+    /// Whether this request asks to proxy UDP (RFC 9298): a tunnel for
+    /// `connect-udp`.
+    pub fn is_udp_proxy(&self) -> bool {
+        self.tunnel_protocol().is_some_and(|protocol| protocol.eq_ignore_ascii_case(crate::connectudp::ConnectUDP::PROTOCOL))
+    }
+
+    /// The priority the request asks its response to be sent at: its
+    /// `Priority` fields, or the defaults (RFC 9218 §5).
+    pub fn priority(&self) -> crate::priority::Priority {
+        crate::priority::Priority::of(&self.headers)
+    }
+
+    /// The next piece of the body, waiting for it to arrive, or `None` once
+    /// there is no more.
+    ///
+    /// For reading a body as it arrives without holding all of it: a body
+    /// arriving from the peer comes a piece at a time, and once it has ended
+    /// the trailer section it ended with is put in `trailers`. Any other body
+    /// comes whole, as one piece. The body is used up as it is read, so
+    /// `bytes` and `text` find only what is left.
+    ///
+    /// ```no_run
+    /// # async fn example(response: &mut soyokaze::Response) -> Result<(), soyokaze::Error> {
+    /// let mut total = 0;
+    /// while let Some(piece) = response.chunk().await? {
+    ///     total += piece.len();
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Body::next_piece`].
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
+        Body::next_piece(&mut self.body, &mut self.trailers).await
+    }
+
     /// The body as octets, empty when there is none.
     ///
     /// A body still arriving is read in first and kept, so it can be asked
     /// for again, and the trailer section it ended with is put in
-    /// `trailers`.
+    /// `trailers`. This takes `&mut self` for that reason, so it cannot be
+    /// called inside an expression that also borrows another field: read
+    /// the body into a variable first.
+    ///
+    /// ```no_run
+    /// # async fn example(client: &soyokaze::Client) -> Result<(), soyokaze::Error> {
+    /// let mut response = client.get("https://example.com/").await?;
+    /// let text = response.text().await?;
+    /// println!("{} {text}", response.status_code);
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
@@ -2759,6 +3210,51 @@ impl Request {
 
         String::from_utf8(self.bytes().await?.to_vec()).map_err(|_| Error::Protocol("the body is not UTF-8".into()))
     }
+
+    /// The fields of the HTML form the body carries: an
+    /// `application/x-www-form-urlencoded` body, or a `multipart/form-data`
+    /// one (RFC 7578), read under `limits`.
+    ///
+    /// A multipart body is parsed a piece at a time as it is read, so only
+    /// the fields themselves are held; a URL-encoded one is read whole, up
+    /// to [`MultipartLimits::max_size`]. The body is used up either way.
+    /// For an upload too large to hold, read the body with
+    /// [`Request::chunk`] into a [`MultipartParser`] instead.
+    ///
+    /// [`MultipartLimits::max_size`]: crate::multipart::MultipartLimits::max_size
+    /// [`MultipartParser`]: crate::multipart::MultipartParser
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the `Content-Type` is neither form
+    /// type, or names multipart with no usable boundary, and otherwise as
+    /// [`Form::urlencoded`](crate::multipart::Form::urlencoded),
+    /// [`FormReader::push`](crate::multipart::FormReader::push) and
+    /// [`Request::chunk`].
+    pub async fn form(&mut self, limits: &crate::multipart::MultipartLimits) -> Result<crate::multipart::Form, Error> {
+        use crate::multipart::{Form, FormReader, MultipartParser};
+
+        let content_type = self.headers.get("content-type").unwrap_or_default().to_string();
+        let media = content_type.split(';').next().unwrap_or_default().trim();
+
+        if media.eq_ignore_ascii_case(Form::URLENCODED) {
+            let mut body = bytes::BytesMut::new();
+            while let Some(piece) = self.chunk().await? {
+                if (body.len() + piece.len()) as u64 > limits.max_size {
+                    return Err(Error::Limit(format!("a form is longer than {}", limits.max_size)));
+                }
+                body.extend_from_slice(&piece);
+            }
+            return Form::urlencoded(&body, limits);
+        }
+
+        let boundary = MultipartParser::boundary(&content_type, "form-data").ok_or_else(|| Error::Protocol("the request body is not a form".into()))?;
+        let mut reader = FormReader::new(&boundary, *limits)?;
+        while let Some(piece) = self.chunk().await? {
+            reader.push(&piece)?;
+        }
+        reader.finish()
+    }
 }
 
 impl From<Request> for Message {
@@ -2773,6 +3269,7 @@ impl From<Request> for Message {
             security: request.security,
             method: Some(request.method),
             target: Some(request.target),
+            interim: request.interim,
             ..Self::new(request.version)
         }
     }
@@ -2809,6 +3306,7 @@ impl TryFrom<Message> for Request {
             connection_id: message.connection_id,
             client: message.client,
             security: message.security,
+            interim: message.interim,
         })
     }
 }
@@ -2851,6 +3349,10 @@ pub struct Response {
     /// What the transport the response crossed turned out to be; set on a
     /// response a client received.
     pub security: Security,
+    /// The informational (1xx) responses the server sent before this one,
+    /// in order — `103 Early Hints` among them; see
+    /// [`Message::informational`]. Empty on a response built to be sent.
+    pub informational: Vec<Response>,
 }
 
 impl Response {
@@ -2864,6 +3366,7 @@ impl Response {
             trailers: None,
             compression: None,
             security: Security::default(),
+            informational: Vec::new(),
         }
     }
 
@@ -2874,7 +3377,7 @@ impl Response {
     }
 
     /// This response with a field added, keeping any already under the name.
-    pub fn with_header(mut self, name: impl Into<Text>, value: impl Into<Text>) -> Self {
+    pub fn with_header(mut self, name: impl Into<Text>, value: impl Into<Octets>) -> Self {
         self.headers.append(name, value);
         self
     }
@@ -2945,11 +3448,48 @@ impl Response {
         self.set_cookie(&cookie.expired())
     }
 
+    /// The next piece of the body, waiting for it to arrive, or `None` once
+    /// there is no more.
+    ///
+    /// For reading a body as it arrives without holding all of it: a body
+    /// arriving from the peer comes a piece at a time, and once it has ended
+    /// the trailer section it ended with is put in `trailers`. Any other body
+    /// comes whole, as one piece. The body is used up as it is read, so
+    /// `bytes` and `text` find only what is left.
+    ///
+    /// ```no_run
+    /// # async fn example(response: &mut soyokaze::Response) -> Result<(), soyokaze::Error> {
+    /// let mut total = 0;
+    /// while let Some(piece) = response.chunk().await? {
+    ///     total += piece.len();
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Body::next_piece`].
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
+        Body::next_piece(&mut self.body, &mut self.trailers).await
+    }
+
     /// The body as octets, empty when there is none.
     ///
     /// A body still arriving is read in first and kept, so it can be asked
     /// for again, and the trailer section it ended with is put in
-    /// `trailers`.
+    /// `trailers`. This takes `&mut self` for that reason, so it cannot be
+    /// called inside an expression that also borrows another field: read
+    /// the body into a variable first.
+    ///
+    /// ```no_run
+    /// # async fn example(client: &soyokaze::Client) -> Result<(), soyokaze::Error> {
+    /// let mut response = client.get("https://example.com/").await?;
+    /// let text = response.text().await?;
+    /// println!("{} {text}", response.status_code);
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
@@ -2994,6 +3534,7 @@ impl From<Response> for Message {
             trailers: response.trailers,
             security: response.security,
             status_code: Some(response.status_code),
+            informational: response.informational.into_iter().map(Self::from).collect(),
             ..Self::new(response.version)
         }
     }
@@ -3021,6 +3562,7 @@ impl TryFrom<Message> for Response {
             trailers: message.trailers,
             compression: message.compression,
             security: message.security,
+            informational: message.informational.into_iter().filter_map(|interim| Self::try_from(interim).ok()).collect(),
         })
     }
 }
@@ -3055,6 +3597,15 @@ pub struct Limits {
     /// decoded, so [`Limits::max_message_body_size`] does not bound it: that
     /// counts the octets that arrived. Decoding past this produces
     /// [`Error::Limit`] and the decoded body is never held.
+    ///
+    /// A body is decoded as it is read, a piece at a time, so this is spent
+    /// only by a reader that gathers the whole body (`bytes`, `text`). The
+    /// default is that of [`Limits::max_message_body_size`], 64 MiB: decoding
+    /// then never lets a body take more memory than one sent plain could. A
+    /// coding multiplies what a peer sends by up to about a thousand (deflate's
+    /// ceiling is 1032:1), so this much can still be forced with some 64 KiB;
+    /// a reader that expects small bodies should lower it, or stream the body
+    /// instead of gathering it.
     pub max_decompressed_body_size: u64,
 
     /// In bytes, the request/status line ceiling.
@@ -3102,10 +3653,59 @@ pub struct Limits {
     pub read_timeout: f64,
     /// In seconds, how long one write may wait for the peer to accept more octets (0 waits forever).
     pub write_timeout: f64,
-    /// In seconds, how long one whole message may take to arrive once it has begun (0 waits forever).
+    /// In seconds, how long one whole message head may take to arrive (0 waits forever).
+    ///
+    /// The start line and field section, and over HTTP/1.x a body small
+    /// enough to arrive with them; a body that streams is held to
+    /// [`Limits::min_body_rate`] instead. Over HTTP/2 and HTTP/3 the wait for
+    /// the next message on the connection counts too.
+    ///
+    /// 60 s is nginx's `client_header_timeout`. A per-read deadline alone
+    /// ([`Limits::read_timeout`]) is no bound on a head: a peer can send one
+    /// octet just before each read would give up, and hold the connection
+    /// for as long as it pleases.
     pub receive_timeout: f64,
     /// In seconds, how long one whole message may take to send (0 waits forever).
     pub send_timeout: f64,
+    /// Octets per second a body being received must keep up, once [`Limits::body_rate_grace`] is spent (0 sets no floor).
+    ///
+    /// Only the time the body's reader spends waiting for more counts, so a
+    /// reader that is slow to ask is never blamed on the peer. A body that
+    /// falls behind ends short with [`Error::Timeout`]: the reader is told,
+    /// an HTTP/1.x connection is closed (the rest of the body would arrive
+    /// just as slowly), and over HTTP/2 and HTTP/3 the rest is discarded and
+    /// the peer is asked to stop sending it once this end has answered, as
+    /// when a reader drops a body. Tunnels (`CONNECT`, WebSocket over HTTP/2
+    /// and HTTP/3) are not held to it.
+    ///
+    /// Without a floor, [`Limits::read_timeout`] is the only bound on a body,
+    /// and a peer sending one octet every few seconds never trips it. The
+    /// default, 500, is Apache's `mod_reqtimeout` (`body=20,MinRate=500`).
+    /// [`ClientLimits`](crate::api::client::ClientLimits) turns it off by
+    /// default: a client chose its server, and responses that trickle on
+    /// purpose (server-sent events, streamed generation) are common.
+    ///
+    /// [`Error::Timeout`]: crate::errors::Error::Timeout
+    pub min_body_rate: u64,
+    /// In seconds, how long a body's reader may wait before [`Limits::min_body_rate`] applies; each octet that arrives earns `1 / min_body_rate` seconds more.
+    ///
+    /// 20 s is `mod_reqtimeout`'s `body=20`.
+    pub body_rate_grace: f64,
+    /// In seconds, how long a connection may go without hearing from its peer before it asks the peer to answer (0 never asks).
+    ///
+    /// HTTP/2 asks with a PING frame (RFC 9113 §6.7) and HTTP/3 with a QUIC
+    /// PING frame (RFC 9000 §19.2); HTTP/1 has nothing to ask with, and
+    /// relies on [`Limits::read_timeout`] and TCP. What it is for is a peer
+    /// that vanished without closing — a laptop that went to sleep, a NAT
+    /// that forgot the mapping — whose connection would otherwise be held
+    /// until something is sent on it, and keeping such a mapping alive.
+    /// Off by default.
+    pub keepalive_interval: f64,
+    /// In seconds, how long a keepalive question waits for an answer before the connection is closed as dead (0 waits as long as it takes).
+    ///
+    /// Anything heard from the peer is an answer, not only the PING's
+    /// acknowledgement.
+    pub keepalive_timeout: f64,
 
     // HTTP/1
     /// In bytes, the body size up to which the head and the body go out as one write.
@@ -3119,7 +3719,7 @@ pub struct Limits {
     pub max_concurrent_streams:     u32,
     /// In bytes, the unread message data one connection may hold across all of its streams.
     pub max_connection_buffer_size: u64,
-    /// The number of streams a peer may reset before a response was sent, per connection (mitigates rapid reset floods).
+    /// The number of streams that may end early, per connection: reset by the peer before a response was sent, or reset by this end over something the peer sent on them (mitigates rapid reset and MadeYouReset floods).
     pub max_premature_resets:       u32,
 
     /// In bytes, the largest field compression encoder table this end will keep, whatever the peer allows.
@@ -3144,6 +3744,13 @@ pub struct Limits {
     pub h2_linger_timeout:          f64,
     /// In bytes, the buffered output size at which a body write flushes rather than growing.
     pub output_high_water:          u64,
+    /// One frame in this many goes to the stream that has waited longest for its turn, whatever its priority (0 leaves the order to priority alone).
+    ///
+    /// A server sends the most urgent responses first (RFC 9218 §10), so a
+    /// steady supply of urgent ones could hold a less urgent one back for
+    /// good; §10 asks that no stream be starved. Each such turn costs the
+    /// urgent streams one frame in this many.
+    pub h2_fair_share:              u32,
 
     // HTTP/3
     /// The number of requests one connection may serve over its lifetime before it is wound down with GOAWAY (0 serves forever).
@@ -3199,6 +3806,23 @@ pub struct Limits {
     /// The number of continuation frames allowed in one message.
     pub websocket_max_fragments:  u32,
 
+    // HTTP Datagrams
+    /// In bytes, the largest HTTP Datagram payload sent or accepted (RFC 9297), whether it travels in a QUIC DATAGRAM frame or a DATAGRAM capsule.
+    ///
+    /// A larger one received is dropped, as RFC 9297 §5 permits for any
+    /// datagram; one this end is asked to send is refused.
+    pub max_datagram_size:        u64,
+    /// The number of received HTTP Datagrams one stream may hold unread before newer ones are dropped.
+    ///
+    /// Datagrams are unreliable by design (RFC 9297 §5), so dropping is the
+    /// back pressure they get, rather than flow control.
+    pub max_queued_datagrams:     u32,
+    /// In bytes, the longest capsule accepted on a stream that uses the Capsule Protocol (RFC 9297 §3.2), its type and length included.
+    ///
+    /// A capsule is read whole before it is acted on, so this bounds what one
+    /// stream holds; a longer one fails the stream.
+    pub max_capsule_size:         u64,
+
     // Client state
     /// The number of cookies one jar may hold across all origins.
     pub max_cookies:            u32,
@@ -3206,6 +3830,82 @@ pub struct Limits {
     pub max_cookies_per_domain: u16,
     /// The number of hosts one HSTS store may remember.
     pub max_hsts_entries:       u32,
+
+    // Content coding
+    /// The zstd level a body this end codes is encoded at; see [`EncoderSettings::zstd_level`].
+    pub zstd_level:     i32,
+    /// The brotli quality a body this end codes is encoded at; see [`EncoderSettings::brotli_quality`].
+    pub brotli_quality: u32,
+    /// The base-2 logarithm of the brotli window a body this end codes is encoded with; see [`EncoderSettings::brotli_window`].
+    ///
+    /// Most of what a brotli encoder holds is its window, and a body being
+    /// coded as it is sent holds one for as long as it is sent.
+    pub brotli_window:  u32,
+    /// The gzip and deflate level a body this end codes is encoded at; see [`EncoderSettings::deflate_level`].
+    pub deflate_level:  u32,
+}
+
+impl Limits {
+    /// Limits for small memory: a device with little RAM, or a server that
+    /// holds many connections that are mostly idle.
+    ///
+    /// Each value that changes, and why it is safe to lower (every other one
+    /// is [`Limits::default`]'s):
+    ///
+    /// | Field | Default | Compact | Why |
+    /// |---|---|---|---|
+    /// | [`max_message_size`](Limits::max_message_size), [`max_message_body_size`](Limits::max_message_body_size), [`max_decompressed_body_size`](Limits::max_decompressed_body_size) | 64 MiB | 1 MiB | what one gathered body may take; a larger body can still be streamed through a reader |
+    /// | [`max_headers_size`](Limits::max_headers_size) | 64 KiB | 16 KiB | twice nginx's 8 KiB per header line, and above the 8 KiB a field section usually stays within |
+    /// | [`read_chunk_size`](Limits::read_chunk_size) | 16 KiB | 4 KiB | one page; a request's field section usually fits in it, and a larger one takes more reads |
+    /// | [`stream_chunk_size`](Limits::stream_chunk_size), [`inline_body_size`](Limits::inline_body_size), [`output_high_water`](Limits::output_high_water), [`idle_capacity`](Limits::idle_capacity) | 64 KiB | 16 KiB | the largest TLS record, so a piece still fills one |
+    /// | [`max_pending_handshakes`](Limits::max_pending_handshakes) | 256 | 64 | handshakes in flight per port, each holding a TLS state |
+    /// | [`max_concurrent_streams`](Limits::max_concurrent_streams) | 100 | 32 | below the 100 RFC 9113 §6.5.2 recommends, on purpose: each open stream is a task and its buffers; a browser opens few at once on one page |
+    /// | [`max_connection_buffer_size`](Limits::max_connection_buffer_size) | 64 MiB | 1 MiB | the unread data one connection may hold; it bounds the flow-control window, so a fast, distant peer sends slower |
+    /// | [`max_encoder_table_size`](Limits::max_encoder_table_size) | 64 KiB | 4 KiB | the 4096 octets an HPACK table starts at (`SETTINGS_HEADER_TABLE_SIZE`, RFC 9113 §6.5.2) |
+    /// | [`max_outstanding_sections`](Limits::max_outstanding_sections) | 512 | 64 | QPACK sections tracked until acknowledged |
+    /// | [`tunnel_backlog`](Limits::tunnel_backlog) | 32 | 8 | reads or writes a tunnel queues |
+    /// | [`max_queued_datagrams`](Limits::max_queued_datagrams) | 32 | 8 | datagrams a stream holds unread; a datagram past them is dropped, which RFC 9297 §5 allows for any |
+    /// | [`command_backlog`](Limits::command_backlog) | 256 | 32 | one block of the channel underneath, which is allocated whole |
+    /// | [`zstd_level`](Limits::zstd_level), [`brotli_quality`](Limits::brotli_quality), [`brotli_window`](Limits::brotli_window), [`deflate_level`](Limits::deflate_level) | see [`EncoderSettings::default`] | [`EncoderSettings::compact`] | a body coded as it is sent holds its encoder's window for as long as it is sent |
+    ///
+    /// The timeouts, the cookie and HSTS ceilings (which grow only with use,
+    /// and whose defaults are RFC 6265 §6.1's minimums) and the WebSocket
+    /// limits are left as they are.
+    pub fn compact() -> Self {
+        let encoder = EncoderSettings::compact();
+
+        Self {
+            max_message_size: 1024 * 1024,
+            max_message_body_size: 1024 * 1024,
+            max_decompressed_body_size: 1024 * 1024,
+            max_headers_size: 16 * 1024,
+            read_chunk_size: 4 * 1024,
+            stream_chunk_size: 16 * 1024,
+            idle_capacity: 16 * 1024,
+            max_pending_handshakes: 64,
+            inline_body_size: 16 * 1024,
+            max_concurrent_streams: 32,
+            max_connection_buffer_size: 1024 * 1024,
+            max_encoder_table_size: 4 * 1024,
+            output_high_water: 16 * 1024,
+            max_outstanding_sections: 64,
+            tunnel_backlog: 8,
+            command_backlog: 32,
+            max_queued_datagrams: 8,
+            zstd_level: encoder.zstd_level,
+            brotli_quality: encoder.brotli_quality,
+            brotli_window: encoder.brotli_window,
+            deflate_level: encoder.deflate_level,
+            ..Self::default()
+        }
+    }
+
+    /// How a body this end codes is encoded: [`Limits::zstd_level`],
+    /// [`Limits::brotli_quality`], [`Limits::brotli_window`] and
+    /// [`Limits::deflate_level`] together.
+    pub fn encoder(&self) -> EncoderSettings {
+        EncoderSettings { zstd_level: self.zstd_level, brotli_quality: self.brotli_quality, brotli_window: self.brotli_window, deflate_level: self.deflate_level }
+    }
 }
 
 impl Default for Limits {
@@ -3213,7 +3913,7 @@ impl Default for Limits {
         Self {
             max_message_size: 64 * 1024 * 1024,
             max_message_body_size: 64 * 1024 * 1024,
-            max_decompressed_body_size: 256 * 1024 * 1024,
+            max_decompressed_body_size: 64 * 1024 * 1024,
 
             max_start_line_size: 8 * 1024,
             max_headers_size: 64 * 1024,
@@ -3229,8 +3929,12 @@ impl Default for Limits {
             handshake_timeout: 10.0,
             read_timeout: 30.0,
             write_timeout: 30.0,
-            receive_timeout: 300.0,
+            receive_timeout: 60.0,
             send_timeout: 1800.0,
+            min_body_rate: 500,
+            body_rate_grace: 20.0,
+            keepalive_interval: 0.0,
+            keepalive_timeout: 20.0,
 
             inline_body_size: 64 * 1024,
 
@@ -3242,6 +3946,7 @@ impl Default for Limits {
             h2_progress_octets: 1024,
             h2_linger_timeout: 1.0,
             output_high_water: 64 * 1024,
+            h2_fair_share: 8,
 
             max_requests_per_connection: 10_000,
             qpack_block_timeout: 5.0,
@@ -3257,9 +3962,18 @@ impl Default for Limits {
             websocket_linger_timeout: 10.0,
             websocket_max_fragments: 4096,
 
+            max_datagram_size: 65_535,
+            max_queued_datagrams: 32,
+            max_capsule_size: 65_600,
+
             max_cookies: 3000,
             max_cookies_per_domain: 50,
             max_hsts_entries: 4096,
+
+            zstd_level: Compression::ZSTD_LEVEL,
+            brotli_quality: Compression::BROTLI_QUALITY as u32,
+            brotli_window: Compression::BROTLI_WINDOW as u32,
+            deflate_level: Compression::DEFLATE_LEVEL,
         }
     }
 }

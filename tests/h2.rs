@@ -3039,3 +3039,421 @@ async fn a_body_that_passes_the_ceiling_while_read_fails_its_reader_alone() {
     assert_eq!(delivered.iter().map(|message| message.stream_id).collect::<Vec<_>>(), vec![Some(StreamID(3))]);
     assert!(reset_with(&raw.frames().await, 1, h2::Code::CANCEL));
 }
+
+/// A request body that stalls is ended with a timeout once its wait runs
+/// past the grace plus what it earned. Once the server has answered, the
+/// peer is asked to stop sending the rest with `RST_STREAM` (`NO_ERROR`,
+/// RFC 9113 §8.1), and the connection carries on for the streams beside it.
+#[tokio::test]
+async fn a_request_body_slower_than_the_floor_is_cut_off_and_its_stream_reset() {
+    let paced = Limits { min_body_rate: 1000, body_rate_grace: 0.3, ..limits() };
+    let (mut raw, mut server) = facing(Role::Origin, paced, Vec::new()).await;
+    raw.frames().await;
+
+    let opening = raw.headers(1, &POST, false);
+    raw.send(&[opening, data(1, b"0123456789", false)]).await;
+
+    let mut request = server.receive_message().await.expect("the request did not arrive");
+    let start = std::time::Instant::now();
+    let error = request.collect_body(u64::MAX).await.expect_err("a stalled body was waited on for ever");
+    assert!(matches!(error, Error::Timeout(_)), "{error:?}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "the floor was not held");
+    drop(request);
+
+    let mut response = Message { version: Version::V2_0, ..Message::from(soyokaze::PlainTextResponse::new("too slow")) };
+    response.status_code = Some(408);
+    response.stream_id = Some(StreamID(1));
+    server.send(response).await.expect("the response did not send");
+
+    let stopped = |frame: &Frame| matches!(frame, Frame::RstStream { stream_id: StreamID(1), error_code } if *error_code == h2::Code::NO_ERROR);
+    let frames = raw.until(stopped).await;
+    assert!(frames.iter().any(stopped), "{frames:?}");
+    assert!(!frames.iter().any(|frame| matches!(frame, Frame::GoAway { .. })), "{frames:?}");
+
+    // Another request on the same connection is still taken.
+    let next = raw.headers(3, &GET, true);
+    raw.send(&[next]).await;
+    let next = server.receive_message().await.expect("the connection did not carry on");
+    assert_eq!(next.stream_id, Some(StreamID(3)));
+}
+
+// ------------------------------------------------- extensible priorities
+
+/// RFC 9218 §7.1: type 0x10, on stream 0, the prioritized stream in 31 bits
+/// and the Priority field value after it.
+#[test]
+fn a_priority_update_frame_has_the_layout_rfc_9218_gives_it() {
+    let frame = Frame::PriorityUpdate { prioritized: StreamID(5), value: Bytes::from_static(b"u=1, i") };
+    let encoded = frame.encode();
+    let (header, payload) = split(&encoded);
+
+    assert_eq!(encoded[3], 0x10, "the frame type");
+    assert_eq!(header.kind, FrameType::PriorityUpdate);
+    assert_eq!(header.stream_id, StreamID(0), "the frame header names stream 0");
+    assert_eq!(&payload[..4], &[0, 0, 0, 5], "the prioritized stream");
+    assert_eq!(&payload[4..], b"u=1, i", "the Priority field value");
+    assert_eq!(reencode(&frame), Some(frame));
+}
+
+#[test]
+fn the_reserved_bit_of_a_prioritized_stream_is_ignored() {
+    let header = FrameHeader { length: 7, kind: FrameType::PriorityUpdate, flags: 0, stream_id: StreamID(0) };
+    let frame = Frame::decode(header, Bytes::from_static(&[0x80, 0, 0, 3, b'u', b'=', b'0']));
+    assert!(matches!(frame, Ok(Frame::PriorityUpdate { prioritized: StreamID(3), .. })), "{frame:?}");
+}
+
+/// RFC 9218 §7.1: a stream identifier other than 0 in the frame header is a
+/// connection error of type PROTOCOL_ERROR.
+#[test]
+fn a_priority_update_on_a_stream_is_refused() {
+    let header = FrameHeader { length: 4, kind: FrameType::PriorityUpdate, flags: 0, stream_id: StreamID(1) };
+    assert!(matches!(Frame::decode(header, Bytes::from_static(&[0, 0, 0, 1])), Err(Error::Protocol(_))));
+}
+
+/// RFC 9113 §4.2: a frame too small for its mandatory data is an error.
+#[test]
+fn a_priority_update_too_short_for_its_stream_is_refused() {
+    for length in 0..4u32 {
+        let header = FrameHeader { length, kind: FrameType::PriorityUpdate, flags: 0, stream_id: StreamID(0) };
+        assert!(Frame::decode(header, Bytes::from(vec![0; length as usize])).is_err(), "{length} octets");
+    }
+}
+
+/// RFC 9218 §2: SETTINGS_NO_RFC7540_PRIORITIES (0x9) is 0 or 1, and anything
+/// else is a connection error of type PROTOCOL_ERROR.
+#[test]
+fn no_rfc7540_priorities_is_a_flag() {
+    assert_eq!(h2::Settings::NO_RFC7540_PRIORITIES, 0x9);
+
+    let mut settings = Settings::default();
+    assert!(settings.apply(h2::Settings::NO_RFC7540_PRIORITIES, 0).is_ok());
+    assert!(!settings.no_rfc7540_priorities);
+    assert!(settings.apply(h2::Settings::NO_RFC7540_PRIORITIES, 1).is_ok());
+    assert!(settings.no_rfc7540_priorities);
+    assert!(matches!(settings.apply(h2::Settings::NO_RFC7540_PRIORITIES, 2), Err(Error::Protocol(_))));
+}
+
+/// RFC 9218 §2: the initial value is 0, so a peer that sends nothing has not
+/// left RFC 7540 priorities.
+#[test]
+fn a_peer_that_says_nothing_has_not_left_rfc7540_priorities() {
+    assert!(!Settings::peer().no_rfc7540_priorities);
+}
+
+/// RFC 9218 §2: an endpoint that uses the setting sends it in its first
+/// SETTINGS; this one ignores RFC 7540 priorities, so it says so.
+#[tokio::test]
+async fn a_server_says_in_its_first_settings_that_it_ignores_rfc7540_priorities() {
+    let (mut raw, _server) = facing(Role::Origin, limits(), Vec::new()).await;
+
+    let frames = raw.until(|frame| matches!(frame, Frame::Settings { ack: false, .. })).await;
+    let first = frames.iter().find_map(|frame| match frame {
+        Frame::Settings { ack: false, params } => Some(params.clone()),
+        _ => None,
+    });
+    let params = first.expect("no SETTINGS was sent");
+    assert!(params.contains(&(h2::Settings::NO_RFC7540_PRIORITIES, 1)), "{params:?}");
+}
+
+/// RFC 9218 §2: a receiver that detects a change after the first SETTINGS
+/// may treat it as a connection error of type PROTOCOL_ERROR.
+#[tokio::test]
+async fn a_change_to_no_rfc7540_priorities_is_refused() {
+    let (mut raw, server) = facing(Role::Origin, limits(), vec![(h2::Settings::NO_RFC7540_PRIORITIES, 1)]).await;
+
+    raw.send(&[Frame::Settings { ack: false, params: vec![(h2::Settings::NO_RFC7540_PRIORITIES, 0)] }]).await;
+
+    let (_, failure) = settle(&server).await;
+    assert!(matches!(failure, Some(Error::Protocol(_))), "{failure:?}");
+    assert_eq!(goaway_of(&raw.frames().await).map(|(_, code)| code), Some(h2::Code::PROTOCOL_ERROR));
+}
+
+/// RFC 9218 §7.1: a prioritized stream ID of 0 is a connection error of
+/// type PROTOCOL_ERROR.
+#[tokio::test]
+async fn a_priority_update_for_stream_zero_is_a_connection_error() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+
+    raw.send(&[Frame::PriorityUpdate { prioritized: StreamID(0), value: Bytes::from_static(b"u=1") }]).await;
+
+    let (_, failure) = settle(&server).await;
+    assert!(matches!(failure, Some(Error::Protocol(_))), "{failure:?}");
+    assert_eq!(goaway_of(&raw.frames().await).map(|(_, code)| code), Some(h2::Code::PROTOCOL_ERROR));
+}
+
+/// RFC 9218 §7.1: a PRIORITY_UPDATE for a push stream in the "idle" state is
+/// a connection error of type PROTOCOL_ERROR; this server never pushes, so
+/// every server-initiated stream is idle.
+#[tokio::test]
+async fn a_priority_update_for_an_idle_push_stream_is_a_connection_error() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+
+    raw.send(&[Frame::PriorityUpdate { prioritized: StreamID(2), value: Bytes::from_static(b"u=1") }]).await;
+
+    let (_, failure) = settle(&server).await;
+    assert!(matches!(failure, Some(Error::Protocol(_))), "{failure:?}");
+    assert_eq!(goaway_of(&raw.frames().await).map(|(_, code)| code), Some(h2::Code::PROTOCOL_ERROR));
+}
+
+/// RFC 9218 §7.1: servers never send PRIORITY_UPDATE, and a client that
+/// receives one responds with a connection error of type PROTOCOL_ERROR.
+#[tokio::test]
+async fn a_client_refuses_a_priority_update() {
+    let (mut raw, client) = facing(Role::UserAgent, limits(), Vec::new()).await;
+    client.settings_remote().await.expect("the settings did not arrive");
+
+    raw.send(&[Frame::PriorityUpdate { prioritized: StreamID(1), value: Bytes::from_static(b"u=1") }]).await;
+
+    let frames = raw.until(|frame| matches!(frame, Frame::GoAway { .. })).await;
+    assert_eq!(goaway_of(&frames).map(|(_, code)| code), Some(h2::Code::PROTOCOL_ERROR));
+}
+
+/// RFC 9218 §7.1: idle streams that have been prioritized plus active ones
+/// must not exceed SETTINGS_MAX_CONCURRENT_STREAMS, and a server that
+/// receives one past that responds with PROTOCOL_ERROR.
+#[tokio::test]
+async fn prioritized_idle_streams_count_against_the_concurrency_limit() {
+    let bounded = Limits { max_concurrent_streams: 2, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, bounded, Vec::new()).await;
+
+    let update = |stream_id| Frame::PriorityUpdate { prioritized: StreamID(stream_id), value: Bytes::from_static(b"u=1") };
+    raw.send(&[update(1), update(3)]).await;
+    let (_, failure) = settle(&server).await;
+    assert!(failure.is_none(), "two prioritized idle streams fit a limit of two: {failure:?}");
+
+    raw.send(&[update(5)]).await;
+    let (_, failure) = settle(&server).await;
+    assert!(matches!(failure, Some(Error::Protocol(_))), "{failure:?}");
+    assert_eq!(goaway_of(&raw.frames().await).map(|(_, code)| code), Some(h2::Code::PROTOCOL_ERROR));
+}
+
+/// RFC 9218 §7.1: updating the same idle stream again replaces the update
+/// held for it, so it takes no more room.
+#[tokio::test]
+async fn a_repeated_update_for_one_idle_stream_takes_one_place() {
+    let bounded = Limits { max_concurrent_streams: 1, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, bounded, Vec::new()).await;
+
+    let update = |value: &'static [u8]| Frame::PriorityUpdate { prioritized: StreamID(1), value: Bytes::from_static(value) };
+    raw.send(&[update(b"u=1"), update(b"u=2"), update(b"u=6")]).await;
+
+    let (_, failure) = settle(&server).await;
+    assert!(failure.is_none(), "{failure:?}");
+}
+
+/// RFC 9218 §4: a value that does not parse, or parameters of the wrong type
+/// or range, are ignored rather than an error.
+#[tokio::test]
+async fn a_priority_update_that_does_not_parse_is_ignored() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+
+    let update = |value: &'static [u8]| Frame::PriorityUpdate { prioritized: StreamID(1), value: Bytes::from_static(value) };
+    raw.send(&[update(b"u=("), update(b"u=9, i=3"), update(b"\xff\xfe")]).await;
+
+    let (_, failure) = settle(&server).await;
+    assert!(failure.is_none(), "{failure:?}");
+}
+
+/// A server facing `raw` that has received `requests` (each a stream and its
+/// `Priority` field, if any) and answered each with a ten-octet body that
+/// waits for flow-control credit, the peer having opened with an initial
+/// window of 0.
+async fn answered_without_credit(fair_share: u32, before: &[Frame], requests: &[(u64, Option<&str>, Option<&str>)]) -> Raw {
+    let shaped = Limits { h2_fair_share: fair_share, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, shaped, vec![(h2::Settings::INITIAL_WINDOW_SIZE, 0)]).await;
+    raw.send(before).await;
+
+    let mut frames = Vec::new();
+    for (stream_id, priority, _) in requests {
+        let mut fields = GET.to_vec();
+        if let Some(priority) = priority {
+            fields.push(("priority", priority));
+        }
+        frames.push(raw.headers(*stream_id, &fields, true));
+    }
+    raw.send(&frames).await;
+
+    for _ in requests {
+        let request = server.receive_message().await.expect("a request did not arrive");
+        let stream_id = request.stream_id.expect("the request named no stream");
+        let answer = requests.iter().find(|(id, _, _)| StreamID(*id) == stream_id).and_then(|(_, _, answer)| *answer);
+
+        let mut response = Message::response(200, Version::V2_0);
+        response.headers = Headers::new();
+        if let Some(answer) = answer {
+            response.headers.append("priority", answer);
+        }
+        response.body = Some(Body::Data(Bytes::from_static(b"0123456789")));
+        response.stream_id = Some(stream_id);
+
+        let sender = server.clone();
+        tokio::spawn(async move {
+            let _ = sender.send_message(response).await;
+        });
+    }
+
+    // Every response's field section goes out, which flow control does not
+    // hold back; only then is every body queued behind the closed window.
+    let mut answered = 0;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while answered < requests.len() && tokio::time::Instant::now() < deadline {
+        answered += raw.frames().await.iter().filter(|frame| matches!(frame, Frame::Headers { .. })).count();
+    }
+    assert_eq!(answered, requests.len(), "every response's field section went out");
+    raw
+}
+
+/// The streams DATA frames went out on, in order, once `streams` are given
+/// credit in that order in one write.
+async fn sent_after_credit(raw: &mut Raw, streams: &[u64]) -> Vec<u64> {
+    let credit: Vec<Frame> = streams.iter().map(|stream_id| Frame::WindowUpdate { stream_id: StreamID(*stream_id), increment: 1000 }).collect();
+    raw.send(&credit).await;
+
+    let frames = raw.frames().await;
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Data { stream_id, .. } => Some(stream_id.0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// RFC 9218 §10: higher-urgency responses go before lower-urgency ones, and
+/// non-incremental ones of the same urgency in ascending stream order —
+/// whatever order the credit to send them came in.
+#[tokio::test]
+async fn responses_go_out_by_urgency_and_then_by_stream() {
+    let mut raw = answered_without_credit(0, &[], &[(1, Some("u=5"), None), (3, Some("u=1"), None), (5, None, None), (7, Some("u=5"), None)]).await;
+    let order = sent_after_credit(&mut raw, &[7, 5, 3, 1]).await;
+    assert_eq!(order, vec![3, 5, 1, 7]);
+}
+
+/// RFC 9218 §7: a PRIORITY_UPDATE that arrives before its stream opens is
+/// buffered and applied once it does, overriding the request's own field.
+#[tokio::test]
+async fn an_early_priority_update_applies_when_its_stream_opens() {
+    let early = [Frame::PriorityUpdate { prioritized: StreamID(3), value: Bytes::from_static(b"u=0") }];
+    let mut raw = answered_without_credit(0, &early, &[(1, Some("u=1"), None), (3, Some("u=6"), None)]).await;
+    let order = sent_after_credit(&mut raw, &[1, 3]).await;
+    assert_eq!(order, vec![3, 1]);
+}
+
+/// RFC 9218 §8: a server's own Priority field on the response is merged over
+/// the client's, the parameters it leaves out keeping the client's values.
+#[tokio::test]
+async fn a_response_priority_field_overrides_the_requests() {
+    let mut raw = answered_without_credit(0, &[], &[(1, Some("u=1"), Some("u=6")), (3, Some("u=4"), None)]).await;
+    let order = sent_after_credit(&mut raw, &[1, 3]).await;
+    assert_eq!(order, vec![3, 1]);
+}
+
+/// RFC 9218 §10 recommends avoiding starvation; with a fair share of one,
+/// every turn goes to the stream that has waited longest.
+#[tokio::test]
+async fn a_fair_share_serves_streams_in_the_order_they_became_ready() {
+    let mut raw = answered_without_credit(1, &[], &[(1, Some("u=7"), None), (3, Some("u=0"), None)]).await;
+    let order = sent_after_credit(&mut raw, &[1, 3]).await;
+    assert_eq!(order, vec![1, 3]);
+}
+
+/// RFC 9218 §2.1.1: a client stops sending PRIORITY_UPDATE once the server
+/// shows, by 0 or by leaving the setting out, that it does not use them.
+#[tokio::test]
+async fn a_client_sends_no_priority_update_to_a_server_that_keeps_rfc7540() {
+    let (mut raw, client) = facing(Role::UserAgent, limits(), Vec::new()).await;
+    client.settings_remote().await.expect("the settings did not arrive");
+
+    let sent = client.prioritize(StreamID(1), soyokaze::Priority::new(1, true)).await;
+    assert_eq!(sent.ok(), Some(false));
+    assert!(!raw.frames().await.iter().any(|frame| matches!(frame, Frame::PriorityUpdate { .. })));
+}
+
+/// RFC 9218 §7.1: a client reprioritizes with PRIORITY_UPDATE on stream 0,
+/// naming the stream and carrying the Priority field value.
+#[tokio::test]
+async fn a_client_sends_priority_update_to_a_server_that_left_rfc7540() {
+    let (mut raw, client) = facing(Role::UserAgent, limits(), vec![(h2::Settings::NO_RFC7540_PRIORITIES, 1)]).await;
+    client.settings_remote().await.expect("the settings did not arrive");
+
+    let sent = client.prioritize(StreamID(1), soyokaze::Priority::new(1, true)).await;
+    assert_eq!(sent.ok(), Some(true));
+
+    let frames = raw.until(|frame| matches!(frame, Frame::PriorityUpdate { .. })).await;
+    let update = frames.iter().find_map(|frame| match frame {
+        Frame::PriorityUpdate { prioritized, value } => Some((*prioritized, value.clone())),
+        _ => None,
+    });
+    let (prioritized, value) = update.expect("no PRIORITY_UPDATE was sent");
+    assert_eq!(prioritized, StreamID(1));
+    assert_eq!(soyokaze::Priority::parse(&value), soyokaze::Priority::new(1, true));
+}
+
+/// RFC 9218 §7.1: the prioritized stream is a client-initiated one; a
+/// client asked to name any other is refused before anything is sent.
+#[tokio::test]
+async fn a_client_refuses_to_prioritize_a_stream_it_could_not_have_opened() {
+    let (_raw, client) = facing(Role::UserAgent, limits(), vec![(h2::Settings::NO_RFC7540_PRIORITIES, 1)]).await;
+    client.settings_remote().await.expect("the settings did not arrive");
+
+    for stream_id in [0, 2, 1 << 31] {
+        let sent = client.prioritize(StreamID(stream_id), soyokaze::Priority::DEFAULT).await;
+        assert!(matches!(sent, Err(Error::Invalid(_))), "{stream_id}: {sent:?}");
+    }
+}
+
+// ------------------------------------------------------------ frame sizes
+
+/// A frame of `kind` with `flags` on `stream_id` whose payload is `payload`,
+/// written octet by octet so its length may be one the type forbids.
+fn raw_frame(kind: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    let length = payload.len() as u32;
+    let mut octets = length.to_be_bytes()[1..].to_vec();
+    octets.extend_from_slice(&[kind, flags]);
+    octets.extend_from_slice(&stream_id.to_be_bytes());
+    octets.extend_from_slice(payload);
+    octets
+}
+
+/// The frames RFC 9113 §4.2 has answered with FRAME_SIZE_ERROR: too small
+/// for their mandatory data, or another length than their type fixes (§6.3
+/// to §6.9, and RFC 9218 §7.1 for PRIORITY_UPDATE's stream identifier).
+fn frames_of_the_wrong_size() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("HEADERS too short for its priority", raw_frame(0x1, h2::Flag::PRIORITY | h2::Flag::END_HEADERS, 1, &[0, 0, 0, 0])),
+        ("PRIORITY of four octets", raw_frame(0x2, 0, 1, &[0, 0, 0, 0])),
+        ("RST_STREAM of three octets", raw_frame(0x3, 0, 1, &[0, 0, 0])),
+        ("SETTINGS of five octets", raw_frame(0x4, 0, 0, &[0, 0, 0, 0, 0])),
+        ("SETTINGS acknowledgement with a payload", raw_frame(0x4, h2::Flag::ACK, 0, &[0, 0, 0, 0, 0, 0])),
+        ("PUSH_PROMISE of three octets", raw_frame(0x5, h2::Flag::END_HEADERS, 1, &[0, 0, 0])),
+        ("PING of seven octets", raw_frame(0x6, 0, 0, &[0; 7])),
+        ("GOAWAY of seven octets", raw_frame(0x7, 0, 0, &[0; 7])),
+        ("WINDOW_UPDATE of three octets", raw_frame(0x8, 0, 0, &[0, 0, 1])),
+        ("PRIORITY_UPDATE without its stream identifier", raw_frame(0x10, 0, 0, &[0, 0, 1])),
+    ]
+}
+
+/// RFC 9113 §4.2: each of these is a frame size error, which `Frame::take`
+/// reports as `Error::Limit`, as it does a frame past SETTINGS_MAX_FRAME_SIZE.
+#[test]
+fn a_frame_of_a_size_its_type_forbids_is_a_frame_size_error() {
+    for (name, octets) in frames_of_the_wrong_size() {
+        let mut buffer = BytesMut::from(&octets[..]);
+        assert!(matches!(Frame::take(&mut buffer, h2::Settings::DEFAULT_MAX_FRAME_SIZE), Err(Error::Limit(_))), "{name}");
+    }
+}
+
+/// RFC 9113 §4.2: a frame too small for its mandatory data, or of another
+/// length than its type fixes, gets FRAME_SIZE_ERROR — here a connection
+/// error, which GOAWAY reports (§5.4.1).
+#[tokio::test]
+async fn a_frame_of_a_size_its_type_forbids_closes_the_connection_with_frame_size_error() {
+    for (name, octets) in frames_of_the_wrong_size() {
+        let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+        raw.send_octets(&octets).await;
+
+        let (_, error) = settle(&server).await;
+        assert!(error.is_some(), "{name}");
+        assert_eq!(goaway_of(&raw.frames().await).map(|(_, code)| code), Some(h2::Code::FRAME_SIZE_ERROR), "{name}");
+    }
+}

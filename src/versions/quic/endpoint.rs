@@ -490,7 +490,7 @@ impl QUICListener {
         driver.resets = Some(Arc::clone(&self.resets));
         driver.ack_hold = self.settings.ack_hold();
         driver.batching = Arc::clone(&self.batching);
-        permit.send(QUICIncoming { driver });
+        permit.send(QUICIncoming { driver, datagrams: self.settings.enable_dgram });
     }
 
     /// Answers a long-header datagram of a version this end does not speak
@@ -616,9 +616,19 @@ impl QUICListener {
 /// and the client, hearing nothing, gives up.
 pub struct QUICIncoming {
     driver: QUICDriver,
+    datagrams: bool,
 }
 
 impl QUICIncoming {
+    /// Whether the listener offers QUIC datagrams ([`QUICConfig::enable_dgram`]),
+    /// which an HTTP/3 session says in its SETTINGS
+    /// ([`H3Session::with_datagrams`]).
+    ///
+    /// [`H3Session::with_datagrams`]: crate::versions::h3::H3Session::with_datagrams
+    pub fn datagrams(&self) -> bool {
+        self.datagrams
+    }
+
     /// The address the client connected from.
     pub fn peer_addr(&self) -> SocketAddr {
         self.driver.peer
@@ -687,6 +697,10 @@ pub struct QUICDriver {
     /// How the socket sends and receives more than one datagram per call;
     /// shared with the listener for a server's connections.
     pub batching: Arc<UDPBatching>,
+    /// Where the first session the server issues goes, for a client that
+    /// keeps sessions to resume with ([`QUICClientTLS::sessions`]); taken
+    /// once it has been handed one.
+    pub sessions: Option<Arc<dyn Fn(crate::tls::SessionTicket) + Send + Sync>>,
 }
 
 /// What woke a [`QUICDriver`] up.
@@ -741,6 +755,7 @@ impl QUICDriver {
             ack_hold: None,
             held_since: None,
             batching: Arc::new(UDPBatching::none()),
+            sessions: None,
         }
     }
 
@@ -774,6 +789,7 @@ impl QUICDriver {
             ack_hold: None,
             held_since: None,
             batching: Arc::new(UDPBatching::none()),
+            sessions: None,
         })
     }
 
@@ -806,6 +822,17 @@ impl QUICDriver {
             // application starts.
             if self.conn.is_established() {
                 self.on_established();
+            }
+
+            // A session arrives in a NewSessionTicket after the handshake,
+            // whenever the server sends one; the first is kept. One is
+            // enough to resume with, and RFC 8446 §C.4 has a client use each
+            // ticket once, so a newer one would only replace it.
+            if self.sessions.is_some() && let Some(session) = self.conn.session() {
+                let session = crate::tls::SessionTicket(session.to_vec());
+                if let Some(store) = self.sessions.take() {
+                    store(session);
+                }
             }
 
             if !acting && let Some(app) = application.as_mut() && (self.conn.is_established() || self.conn.is_in_early_data()) {
@@ -1228,13 +1255,21 @@ impl QUICDialer {
         let local = udp.local_addr()?;
         let peer = udp.peer_addr()?;
         let scid = QUICRoutes::fresh_id()?;
-        let conn = quiche::connect(server_name, &quiche::ConnectionId::from_ref(&scid), local, peer, &mut quiche).map_err(Error::tls)?;
+        let mut conn = quiche::connect(server_name, &quiche::ConnectionId::from_ref(&scid), local, peer, &mut quiche).map_err(Error::tls)?;
+
+        // A session that will not load (from another server, or expired in
+        // a way the stack can tell) costs nothing but the resumption: the
+        // handshake goes ahead in full.
+        if let Some(session) = &tls.session {
+            let _ = conn.set_session(&session.0);
+        }
 
         let started = Instant::now();
         let (established, outcome) = oneshot::channel();
         let batching = Arc::new(UDPBatching::enable(&udp));
         let mut driver = QUICDriver::client(conn, Arc::new(udp), started, config.handshake_deadline(started), established)?;
         driver.batching = batching;
+        driver.sessions = tls.sessions.clone();
 
         let task = AbortOnDrop::new(tokio::spawn(driver.run(application)));
         let outcome = outcome.await.unwrap_or_else(|_| Err(Error::TLS("the QUIC connection ended during the handshake".into())));

@@ -11,8 +11,9 @@ offer, the lower one is extended publicly.
         versions         H1Connection, H2Connection, H3Connection, negotiation, QUIC seam
            │
  types ─ responses ─ cookies ─ hsts ─ finalizer ─ websocket ─ tls ─ body
+       priority ─ tunnel ─ capsule ─ datagram ─ connectudp ─ blocking
            │
-   codecs / helpers      huffman, hpack, qpack, fields, compression, base64, date, ...
+   codecs / helpers      huffman, hpack, qpack, fields, structured, varint, compression, base64, date, ...
 ```
 
 `src/ffi/` wraps all of the above as a C ABI and is described in [ffi.md](ffi.md).
@@ -21,7 +22,8 @@ offer, the lower one is extended publicly.
 
 | Module | What it is |
 |---|---|
-| `helpers::text` | `Text`, the string field names and values are held in. Short strings (up to an inline limit) are held in the value and only longer ones reach the heap: a field section is mostly short strings, and allocating each costs more than the message |
+| `helpers::octets` | `Octets`, the byte string field values are held in. Up to 30 octets inline, longer ones behind an `Arc<[u8]>`: a field section is mostly short values, and allocating each costs more than the message. Holds any octets, so `obs-text` survives byte for byte (see [security/messages.md](security/messages.md#field-values-are-octets-not-text)) |
+| `helpers::text` | `Text`, the string field names are held in: an `Octets` that is always UTF-8, with the same inline layout |
 | `helpers::scan` | Word-at-a-time (SWAR, eight octets) searching and class checking over raw octets; byte loop for the tail. Assumes no encoding |
 | `helpers::sync` | `Lock` (a poisoned mutex is treated as an ordinary one), `Timeout`/`Elapsed`, drop guards |
 | `helpers::sha1` | The digest the WebSocket handshake needs |
@@ -156,8 +158,8 @@ one a connection arrived over.
 | Module | Role |
 |---|---|
 | `api::common` | `VERSIONS`, the default offered list (`[V3_0, V2_0, V1_1]`; HTTP/1.0 is a known `Version` but is not offered by default) |
-| `api::client` | `Client`, `ClientConfig`, `ClientLimits`: dialling (Happy Eyeballs, QUIC, TLS), `send`, redirects, cookies, HSTS |
-| `api::pool` | `Pool`: idle connection reuse per origin |
+| `api::client` | `Client`, `ClientConfig`, `ClientLimits`: dialling (Happy Eyeballs, QUIC, TLS, proxies, Unix sockets, `Alt-Svc`), `send`, redirects, retries, authentication, cookies, HSTS |
+| `api::pool` | `Pool`: idle connection reuse per origin, and one shared HTTP/2 connection per origin |
 | `api::server` | `Server`, `ServerConfig`, `ServerLimits`, `Handler`, `ServerHandle`, listeners, sockets, `Shutdown` |
 | `api::gate` | `Gate`, `Permit`: admission control |
 | `api::cluster` | `Cluster`: `Server::run`'s worker threads |
@@ -166,9 +168,11 @@ one a connection arrived over.
 
 ```
 accept (Listener) → Gate::admit (Permit held for the connection's life)
-  → Negotiation → AnyConnection → Handler::on_connection
+  → Negotiation (PROXY header, if configured; then TLS or sniffing) → AnyConnection
+  → Observation::watch (only with an observer) → Handler::on_connection
       → receive Message → (H2/H3: spawn a task per stream) → Exchange::answer
           → Handler::on_request / accept_websocket + on_websocket
+             (relayed by Exchange::relay: interim responses, deferred 100-continue)
           → ResponseFinalizer → AnyConnection::send
 ```
 
@@ -213,6 +217,512 @@ thread that also drives its runtime, so no timer and no shutdown ran and
   platform that is best-effort; the priority order (safety before speed) picked the
   single worker. The QUIC port already needed one worker there.
 
+### Client features and why they are shaped as they are
+
+The client-side modules `auth`, `proxy`, `altsvc` and `sse` stand alone (each is
+a parser or a state machine usable without a `Client`); `api::client` wires them
+in. The decisions, with what was rejected:
+
+- **Unix sockets are a map from origin to path** (`ClientConfig::unix_sockets`),
+  not a `http+unix://%2Fpath/` URL scheme. A URL scheme puts the socket where the
+  host goes, so `Host`, cookies, HSTS, redirects and certificate checks would all
+  see a path. With the map, every one of them sees the origin, and the transport
+  alone changes.
+- **Every proxied request is tunnelled** (`CONNECT` for HTTP and HTTPS proxies,
+  SOCKS5 `CONNECT`), `http` URLs included. Absolute-form forwarding of `http`
+  requests (what curl does by default) was rejected: it lets the proxy read and
+  change the request, needs a second request path through the client, and buys
+  only caching, which the client does not do. HTTP/3 is not used through a proxy
+  (CONNECT-UDP would be needed). The environment is read only when
+  `proxy_from_environment` asks for it, so a program never starts using a proxy
+  it was not told about, and only the lowercase `http_proxy` is read (httpoxy).
+- **TLS sessions are kept by the client, not by BoringSSL** (`SessionCache`,
+  `SSL_SESS_CACHE_CLIENT | NO_INTERNAL` and a new-session callback keyed by the
+  authority set as ex-data). BoringSSL's client cache cannot be keyed by origin.
+  Each session is taken once (RFC 8446 Appendix C.4) and at most two are kept per
+  origin. 0-RTT is never sent: replay protection is the server's job and most
+  servers do not do it, so the round trip it saves is not worth a replayed POST.
+  For QUIC only the first ticket of a connection is kept; quiche hands out one
+  session blob at a time.
+- **`Alt-Svc` races, and forgets on loss.** A learnt `h3` alternative is tried
+  first, with TCP started after `connection_attempt_delay`. An alternative that
+  fails *or loses the race* is forgotten. Keeping one that lost (only forgetting
+  on failure) was the first design; it made every later connection on a network
+  that drops UDP pay the delay, about 250 ms each, which a test caught. The cost of
+  forgetting is one more TCP connection before the server's next `Alt-Svc`
+  teaches it again.
+- **HTTP/2 connections are shared through exact stream reservations.** The pool
+  keeps one shared HTTP/2 connection per origin. `H2Connection::reserve` hands out
+  a handle only when `open + reserved` is below the peer's
+  `SETTINGS_MAX_CONCURRENT_STREAMS`; the reservation is given back when the
+  stream opens (the driver subtracts it after publishing `open`) or when an unused
+  handle is dropped. Counting lent handles instead was tried first and
+  double-counted a stream between being lent and being opened, so a second
+  connection was dialled at about half the limit. HTTP/3 connections are still
+  pooled one request at a time; concurrent first requests each dial their own
+  connection rather than wait for one being dialled.
+- **Retries are off by default.** `RetryPolicy::max_retries` is 0, since a
+  library that retries on its own hides load from the server that asked for it
+  to stop; when on, only idempotent methods and replayable bodies are retried, on
+  I/O errors, closed connections, timeouts and 429/503, with equal-jitter
+  exponential backoff and `Retry-After` capped at `max_retry_after` (a longer one
+  hands the response back rather than sleeping for it).
+- **Authentication is per origin, answered once.** Credentials are configured
+  by origin and never cross to another, a redirect's included. Digest is
+  preferred over Basic, and the strongest Digest algorithm offered is used;
+  RFC 7616 §3.7 leaves the choice among several challenges to the client. Basic
+  goes over TLS only unless `basic_over_plaintext`. What answered a challenge is
+  sent pre-emptively to the whole origin (not path-scoped, which RFC 7617 §2.2
+  allows a client to do but does not require).
+- **`Expect: 100-continue` waits on HTTP/1.1 only.** `H1Connection` writes the
+  head, waits up to `expect_timeout` for a first octet, and if a final response
+  came instead stashes it, skips the body and marks the connection to close
+  (the body was announced and not sent). HTTP/2 and HTTP/3 send the body at once,
+  as RFC 9110 §10.1.1 allows; waiting there would need a per-stream state the
+  drivers do not have, for no protocol gain.
+- **Interim responses are kept, bounded.** `Message::informational` holds up to
+  `Message::MAX_INFORMATIONAL` (16) 1xx responses on the final response;
+  `max_informational_responses` still bounds how many are read past.
+- **The Public Suffix List is built in** (`BundledSuffixes`, feature `psl`), as
+  three sorted newline-joined blobs searched by binary search over line
+  boundaries: no index, no allocation, no start-up cost. A `phf` map or a `HashSet`
+  built at start-up were rejected (a dependency, or ~9000 allocations). The data
+  is generated by `tools/public_suffix_list.py`, which never downloads; see
+  [docs/limits.md](../docs/limits.md#the-public-suffix-list) for the copy built
+  in and how to refresh it. The list is under the MPL 2.0, which applies file by
+  file, so `src/data/public_suffix_list.rs` carries the MPL notice and the
+  crate's `license` stays `MIT`. *Set aside:* `MIT AND MPL-2.0` in `Cargo.toml`
+  (it would read as if all of Soyokaze were under both), and not bundling the
+  list (every user would have to find, fetch and refresh it before cookies are
+  safe, which is what the default is meant to spare them).
+
+### Serving features beyond `on_request`
+
+**Interim responses.** `Request::send_interim` writes through an `Interim`, a
+small `Arc` (a queue, a `Notify`, and two flags) that `Exchange::answer` hands
+the request for HTTP/1.1, HTTP/2 and HTTP/3, never HTTP/1.0 (RFC 9110 §15.2).
+`Exchange::relay` polls the handler's future and the queue in one
+`tokio::select!`, sends each interim response on the request's stream, and
+answers the handler's `oneshot` once it is written. Rejected: giving the
+handler a `&mut AnyConnection` (the handler would then own framing and could
+send a final response twice), and a callback on `Response` (an interim
+response has to go out *while* the handler is still working). The channel is
+dropped before the final response is sent, so a late `send_interim` fails with
+`Closed` instead of following it.
+
+**Deferred 100-continue.** HTTP/1 `admit` no longer writes `100 Continue` as
+soon as it reads the head. A request that asked for it streams its body even
+when it is small (an inline read would wait for the octets the client is
+holding back), and `IncomingBody` carries a `BodyProgress` (a demand flag, a
+`Notify`, and a count of octets received). `relay` sends the 100 the first time
+the handler polls the body, unless it sent one itself. Rejected: sending it
+eagerly (what nginx does) forces the upload even when the handler is about to
+answer 401 or 413, which is what RFC 9110 §10.1.1 lets a server avoid; and
+asking handlers to send it themselves (most would forget, and the client then
+waits out its own timer). An `on_connection` override that drives exchanges
+itself does not get this, and the docs say so.
+
+**Observer.** `ServerConfig::observer` is an `Arc<dyn Observer>`. `launch`
+wraps the connection in `Observation::watch`, which emits the connection events
+and sets a tokio task-local that `Exchange::answer` reads for the request
+events (H2/H3 stream tasks re-enter it with `Observation::scope`). Without an
+observer the task-local is never set, so no clock is read and no counter
+allocated: the cost of the feature when unused is one task-local lookup per
+exchange. Response octets are counted by a shared `AtomicU64` that
+`BodyStream::tally` hands out and `BodyReader::next` adds to; a file body is
+opened before sending when observed, so its length is known. Rejected: the
+`tracing` crate (a dependency every user pays for, and a format choice that
+belongs to the application) and a `Stream` of events (backpressure from a slow
+consumer would stall connections, or the events would need an unbounded
+buffer). Request events come only from the default loop, and a WebSocket's
+finished event carries no status, since the upgrade's 101 is not a final
+response for the exchange.
+
+`BodyStream::tally` made `Body` 8 octets larger, which trips
+`clippy::result_large_err` on `Body::into_inline` and
+`BodyStream::into_incoming`; both are allowed there, since the value handed back
+is the one passed in, and boxing it would allocate on every call. Considered:
+a `Source::Counted` variant (size-neutral, but every match on `Source` would
+have to see through it).
+
+**Server names and reload.** `IdentityStore` holds an
+`RwLock<Option<Arc<IdentitySet>>>`, shared by every acceptor a server builds
+(TCP and QUIC, every worker). The BoringSSL `select_certificate` callback
+reads the set once per handshake and picks an `SSL_CREDENTIAL` by name: exact
+names in a hash map keyed by the lowercased name, wildcards by the name minus
+its first label, so a lookup allocates nothing. `Server::reload` builds the
+whole new set first (every identity turned into a credential, every OCSP
+response checked as a DER `SEQUENCE`) and swaps it in one step, so an error
+replaces nothing.
+
+A BoringSSL credential carries its own signing preferences: the context's
+`signature_algorithms` list reaches only a certificate set on the context, and a
+credential without a list of its own signs with BoringSSL's built-in list, which
+includes `ecdsa_sha1`. Every credential is therefore given the configured list
+(`TLSConfig::signing_algorithms`, which reads the names through
+`SSL_get_signature_algorithm_name` so no table of code points is kept here).
+`tests/tls.rs` checks that an algorithm left off the list is never signed with. Rejected: rebuilding the `SslAcceptor` (QUIC listeners hold their
+context, and swapping it under them would need a second reload path), and the
+`servername` callback with `SSL_set_SSL_CTX` (one context per name, and
+session tickets and ECH would have to be duplicated across them).
+
+**OCSP stapling.** `Identity::ocsp` is a DER response the caller fetched; the
+library staples it and does not fetch or refresh it. Fetching would mean an
+HTTP client, a responder URL from the AIA extension, a cache and a refresh
+schedule inside a server library, with failure modes (a responder that is down)
+the application is better placed to handle. `reload` is the refresh path.
+
+**Forwarded and trusted proxies.** `TrustedProxies::resolve` walks
+`Forwarded` (or, absent that, `X-Forwarded-For`/`-Proto`/`-Host`) from the
+nearest hop outward and stops at the first hop that is not a trusted network:
+everything further out was written by a party the server does not trust. The
+server does not rewrite `request.client` from it. Rejected: an option that
+makes the server rewrite the client address (a handler that logs
+`request.client` would silently start logging forgeable data the day someone
+misconfigures the list), and taking the left-most entry (the classic
+spoofable choice).
+
+**PROXY protocol.** Read in `Negotiation::accept`, inside the handshake
+timeout and before TLS or HTTP/2 sniffing, so a slow header costs the same as
+a slow handshake. Octets read past the header are put back with `Rewind`. The
+header's source replaces the client address and the connection ID for
+everything after negotiation: requests, the observer, logs. Admission
+(`Gate::admit`) has already counted the load balancer's address by then, and
+cannot do otherwise, since the header arrives after the accept; behind a load
+balancer the per-address ceiling has to be raised, as the user docs say. QUIC ports do not read
+one: the protocol is defined over streams, and QUIC load balancers forward the
+client's own address.
+
+**Keepalive.** HTTP/2's driver keeps a `Sleep` reset by every read; when it
+fires it sends a `PING` and arms the timeout, and silence past the timeout ends
+the connection with `Error::Timeout`. HTTP/3's worker tracks when it last heard
+a datagram and asks quiche to send an ack-eliciting packet
+(`send_ack_eliciting`, a QUIC `PING`). Any datagram counts as an answer for
+HTTP/3, since quiche does not report which packet was acknowledged. Off by
+default: a server that pings every idle connection costs packets and battery
+on mobile clients for a benefit only some deployments need.
+
+**Multipart.** `MultipartParser` is a push parser (`push`, `finish`,
+`next_event`) rather than an `AsyncRead` adapter, so it works the same on
+bytes in hand, on a body stream, and from C. Its delimiter search
+looks for the delimiter's first octet and compares from there, with no
+dependency added (a delimiter is at most 74 octets: CRLF, `--` and a boundary
+of at most 70, RFC 2046 §5.1.1), and content is handed out as soon as it cannot be
+the start of a delimiter, so a part is never held whole. `Request::form` does
+hold the form, bounded by `MultipartLimits`; uploads larger than memory are
+what the parser is for.
+
+**CONNECT tunnels** stay out of the default loop: it answers a 2xx to
+`CONNECT` with 501, since it has no tunnel to run. The exception is a
+`connect-udp` request the handler took on with `accept_udp_proxy`, which
+`Exchange::udp_proxy` answers through `on_udp_proxy`. An `on_connection` override
+takes the stream with `AnyConnection::into_transport`; in C,
+`soyokaze_connection_tunnel` splits it into read and write halves behind tokio
+mutexes so one thread can read while another writes.
+
+### Priorities (RFC 9218)
+
+`codecs::structured` is RFC 9651 (Structured Field Values) on its own. It
+knows no field, so `Priority` and `Capsule-Protocol` share it, and so will
+any later field. `priority::Priority` is the two parameters plus `parse`,
+`of`, `merged` and `to_field`. `codecs::varint` is the QUIC variable-length
+integer (RFC 9000 §16), which HTTP/3 frames and capsules share.
+
+- **Parse failures are ignored, not errors.** RFC 9218 §4 says a parameter
+  that is missing, mistyped or out of range is ignored. A value that is not a
+  valid Dictionary is treated the same way, leaving the current priority, in
+  both the field and `PRIORITY_UPDATE`. Rejected: failing the stream or the
+  connection over a malformed hint. Nothing in RFC 9218 asks for it, and an
+  intermediary that rewrote the field would then break streams that work
+  without it.
+- **HTTP/2 scheduler.** `H2Session::next_sender` picks the next stream to
+  write a frame for from the queue of streams with something to send. A
+  client sends in turn. A server ranks by `(urgency, incremental, stream ID
+  if not incremental)`. A non-incremental response is sent whole before the
+  next at its urgency, lowest ID first, which suits a resource used only
+  whole. Incremental ones compare equal and so rotate, one frame each. A
+  tunnel counts as incremental whatever its field says (§11): it may never
+  end, and as a non-incremental stream it would hold back everything at its
+  urgency for good. Every `h2_fair_share`th frame goes to the head of the
+  queue (the stream that has waited longest) instead, so a steady supply of
+  urgent responses cannot starve the rest (§10 asks that none be). Rejected:
+  weighted fair queueing over all eight urgencies, which costs more per frame
+  and means more state per stream, with no ordering the RFC asks for that
+  the simple rank does not already give; and no anti-starvation turn at all,
+  which a client sending only `u=0` requests could exploit to stall others.
+  The queue is short (streams with data ready, at most
+  `max_concurrent_streams`), so the linear scan costs less than keeping a
+  heap ordered as priorities change.
+- **Early updates.** A `PRIORITY_UPDATE` can arrive before its request. They
+  are kept in a `Vec` of `(StreamID, Priority)`, one per stream, bounded as
+  RFC 9218 §7.1 requires (with the open streams, no more than
+  `SETTINGS_MAX_CONCURRENT_STREAMS`; past it, `PROTOCOL_ERROR`), and taken
+  when the stream opens, where an update outranks the request's own field.
+  When a stream opens, entries for lower IDs are dropped, since those
+  streams can no longer open. An update for a closed stream is discarded,
+  which §7.1 permits.
+- **Announcing.** A server sends `SETTINGS_NO_RFC7540_PRIORITIES = 1` (§2.1).
+  A client sends `PRIORITY_UPDATE` only after the server's SETTINGS said 1.
+  §2.1 lets a client go on as if it had been 1 when it was absent, but an
+  RFC 7540-only server is entitled to treat an unknown frame type as
+  noise, so sending one there buys nothing. A peer that changes the value
+  after its first SETTINGS is a `PROTOCOL_ERROR`, which §2.1 permits.
+- **HTTP/3.** quiche schedules the streams. `QUICTransport::prioritize`
+  passes urgency + 1 and the incremental flag through `stream_priority`, and
+  this end's control and QPACK streams are set to 0, so a SETTINGS, GOAWAY or
+  QPACK instruction is never queued behind a response body. Early updates
+  are kept only for request streams the peer may open now (the QUIC stream
+  limit). One past it is dropped rather than answered with `H3_ID_ERROR`,
+  which §7.2 allows but does not require, so a client that runs slightly
+  ahead of the stream credit does not lose its connection. The fairness
+  turn is quiche's own round-robin among incremental streams; there is no
+  `h2_fair_share` equivalent. A tunnel is kept incremental (§11) by
+  `StreamState::scheduled`, which every place that hands a priority to
+  quiche goes through: the request's own field, an early update, a
+  `PRIORITY_UPDATE` and a server's `prioritize`. The first version forced
+  the flag once, when the request arrived, and the next reprioritization
+  took it away again, so a tunnel could hold back the other streams at its
+  urgency. Rejected: storing the forced flag in the stream's `Priority`,
+  which would then be reported back as what the client asked for.
+- **API.** A request asks through `RequestBuilder::priority`, which writes
+  the field. `AnyConnection::prioritize(stream_id, priority)` is the one call
+  for both roles: on a client it sends `PRIORITY_UPDATE`, on a server it
+  reorders. A handler overrides with its response's own `Priority` field,
+  merged as §8 says. Rejected: a separate `Response::priority` setter. The
+  field is what §8 defines, it reaches the client too, and it would be
+  a second way to say the same thing.
+
+### HTTP Datagrams, capsules and `connect-udp`
+
+Four modules, each usable on its own:
+
+- `tunnel::Tunnel` opens a tunnel for any named protocol: an HTTP/1.1
+  `Upgrade` answered `101`, or an extended `CONNECT` (`:protocol`) over
+  HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220) answered `2xx`.
+  `AnyConnection::open_tunnel` and `accept_tunnel` run it and hand back the
+  stream as a `Transport`. WebSocket keeps its own handshake, which adds a
+  nonce, but rides the same extended-CONNECT plumbing, so
+  `SETTINGS_ENABLE_CONNECT_PROTOCOL` now means "any protocol" and is not
+  checked against WebSocket.
+- `capsule` is the Capsule Protocol (RFC 9297 §3): `Capsule`, a
+  `CapsuleReader` that holds at most one capsule (`max_capsule_size`), and
+  the `Capsule-Protocol` field.
+- `datagram::HTTPDatagrams` sends and receives HTTP Datagrams over a tunnel.
+  Over HTTP/3 a datagram goes in a QUIC DATAGRAM frame (quarter stream ID,
+  RFC 9297 §2.1) when both ends sent `SETTINGS_H3_DATAGRAM = 1` (§2.1.1
+  forbids sending otherwise) and the datagram fits, and otherwise in a
+  DATAGRAM capsule. Over HTTP/1.1 and HTTP/2 it is always a capsule.
+  `send_or_drop` drops a datagram too big for a QUIC DATAGRAM frame instead
+  of falling back to a capsule, for a sender that would rather lose it.
+  `abort` ends the stream with an error: `H3_DATAGRAM_ERROR` over HTTP/3,
+  `PROTOCOL_ERROR` over HTTP/2, and over HTTP/1.1, which has no stream
+  error, by shutting the connection's write side.
+  Received QUIC datagrams are routed by `H3Worker` to the stream's queue,
+  bounded by `max_queued_datagrams`, with the newest dropped past it.
+  Datagrams are unreliable by definition (§5), and making the QUIC
+  connection wait would stall every stream for one slow reader.
+- **Which streams take datagrams.** RFC 9297 §2 says a datagram for a
+  request without datagram semantics terminates that request, with
+  `H3_DATAGRAM_ERROR` over HTTP/3. A stream has datagram semantics here when
+  it is an extended `CONNECT` (any `:protocol`), which `StreamState` notes
+  as its headers are sent or read. A datagram for a stream whose headers
+  have not arrived, or for a stream that is gone, is dropped (§2.1 allows
+  dropping or buffering; dropping needs no memory). One for a stream whose
+  receive side has ended is dropped as §2.1 requires. One for an ordinary
+  request resets that stream with `H3_DATAGRAM_ERROR`. Rejected: a list of
+  `:protocol` tokens known to carry datagrams. It would make a tunnel
+  protocol of the user's own fail until the library learned its name. The
+  cost is that a WebSocket stream also takes datagrams, which a WebSocket
+  peer never sends.
+- **Nothing is sent once the send side is not open.** RFC 9297 §2.1: "HTTP/3
+  Datagrams MUST NOT be sent unless the corresponding stream's send side is
+  open." `H3Worker::send_datagram` answers `Error::Closed` once this end
+  has finished the stream, reset it, or been stopped by the peer, and for a
+  stream it never had. The stream's state says which while it has one; a
+  tunnel loses its state when the peer finishes its side, while this end's
+  side may still be open, so the worker also keeps the set of tunnels whose
+  send side is open (`writable`), emptied as each ends. `HTTPDatagrams`
+  also refuses after its own `close` or `abort`, on every version: a
+  tunnel's end goes to the worker by the raw-write queue and a datagram by
+  the command queue, so the datagram could overtake the end it follows.
+  Rejected: dropping silently, as for a full queue. The caller closed the
+  stream itself or is sending into a dead one, and `Error::Closed` is what
+  every other send on a closed stream returns. Rejected too: asking quiche
+  whether the stream is writable. The `QUICTransport` trait has no such
+  call, and adding one for this would put a quiche detail into every
+  transport the tests and other ends implement.
+- **A queue is let go with its stream.** `H3Worker` holds the sending half
+  of each stream's datagram queue. It is removed when the stream is
+  forgotten, and the map is pruned of queues whose reader has gone, so a
+  connection with many short tunnels does not accumulate them.
+- **Whether this end takes QUIC datagrams.** quiche reports the peer's
+  `SETTINGS_H3_DATAGRAM` but not the one this end sent, so
+  `H3Session::with_datagrams` is told from `QUICConfig::enable_dgram`
+  (through `QUICIncoming::datagrams` on a server). With it off, the setting
+  is not sent and no QUIC datagram is sent or accepted.
+- `connectudp` is RFC 9298: `UDPTemplate`, `UDPTarget`, `ConnectUDP` (the
+  request and response shapes), `UDPProxySession` (Context ID 0 only),
+  `UDPProxyRequest` and the optional `UDPForwarder`.
+- **Templates.** RFC 9298 §2 limits a template to RFC 6570 level 3 with
+  only simple string, `?` and `&` expressions, no fragment, and the
+  variables only in the path or query; it MAY name other variables.
+  `UDPTemplate::new` checks all of it, so a bad template fails when it is
+  made rather than producing a URI a proxy cannot read. Variables other than
+  the two expand to nothing (RFC 6570 §2.3, undefined variables) and are
+  ignored when a request target is read. A template may also be only a path
+  from `/`, which is what a server compares against;
+  `ConnectUDP::request` refuses one, since a client needs the whole URI.
+  Rejected: refusing other variables, as the first version did. §2 allows
+  them, and a proxy that uses them (a template shared with other services,
+  say) would have been unusable.
+- **Capsule Protocol messages.** `CapsuleProtocol::check` holds a message
+  that starts the Capsule Protocol to RFC 9297 §3.2: no `Content-Length`,
+  `Content-Type` or `Transfer-Encoding`, and no `204`, `205` or `206`.
+  `ConnectUDP::verify_request` (server, answered `400`) and
+  `ConnectUDP::verify_response` (client, `Error::Protocol`, the tunnel
+  dropped) both use it.
+- **65 527 octets.** A UDP payload is at most 65 527 octets over IPv6 and
+  less over IPv4, and RFC 9298 §5 forbids sending more and requires
+  aborting the stream on receiving more. `ConnectUDP::MAX_PAYLOAD` holds
+  the number; `UDPProxySession::send` refuses past it and `receive` aborts.
+  It is not a `Limits` field, since the RFC fixes it.
+
+Decisions:
+
+- **QUIC datagrams on by default.** `QUICConfig::enable_dgram` is true and
+  `SETTINGS_H3_DATAGRAM = 1` is sent. The cost when unused is a transport
+  parameter and an empty queue. Off, an HTTP/3 UDP tunnel would fall back to
+  capsules, which works but brings head-of-line blocking to traffic that
+  would rather be lost than late. A peer that sends
+  `SETTINGS_H3_DATAGRAM = 1` without the QUIC `max_datagram_frame_size`
+  transport parameter is `H3_SETTINGS_ERROR`, and a datagram for a stream
+  that cannot carry one is `H3_DATAGRAM_ERROR`, as RFC 9297 §2.1 and §2.1.1
+  require.
+- **Context ID 0 only.** RFC 9298 defines only 0 and leaves others to
+  extensions; datagrams with other IDs are dropped (§4 allows dropping).
+  Unknown capsule types are skipped (RFC 9297 §3.2).
+- **The server never relays by itself.** `Handler::accept_udp_proxy` is
+  false by default, the default `on_udp_proxy` refuses with 501, and
+  `UDPForwarder` exists only if the handler builds one. Its
+  `UDPProxyPolicy` permits nothing by default, and internal ranges take
+  `allow_internal` even when an allow network covers them. See
+  [security/README.md](security/README.md#proxying-udp). Rejected: a
+  forwarder on by default with a deny list of internal ranges, which turns
+  every deployment into an open UDP reflector the day the handler says yes.
+- **The forwarder resolves before it answers** (RFC 9298 §3.1), while the
+  client can still be told, rather than answering 2xx and then closing a
+  tunnel that never worked. All resolved addresses are checked against the
+  policy and the first permitted one is used, so a name that resolves to
+  both a public and an internal address cannot be used to reach the
+  internal one.
+- **Refusals carry `Proxy-Status`.** §3.1 says a proxy SHOULD use it
+  (RFC 9209) when it cannot reach the target. The status follows RFC
+  9209's recommendation for each error: `502` for `dns_error` and
+  `destination_ip_prohibited`, `500` for `proxy_internal_error`. The first
+  version answered `403` for a forbidden target, which RFC 9209 does not
+  recommend; that change is visible to clients and is in the user docs.
+  The proxy names itself by the request's host, as an sf-string, since that
+  is the name the client used. Rejected: a configurable proxy name, which
+  is more API for a value only logs read.
+- **No IP fragmentation.** §3.1 says the proxy MUST NOT fragment and SHOULD
+  set Don't Fragment. `UDPForwarder::unfragmented` sets it with
+  `setsockopt` through `libc`: `IP_MTU_DISCOVER`/`IPV6_MTU_DISCOVER` to
+  `IP_PMTUDISC_DO` on Linux and Android, `IP_DONTFRAG`/`IPV6_DONTFRAG` on
+  Apple systems and FreeBSD, `IPV6_DONTFRAG` alone on the other BSDs (they
+  have no IPv4 option). Where none applies the socket is used as it is,
+  since refusing every tunnel would help no one; the RFC's "if possible"
+  allows that. A send the system refuses as too big (`EMSGSIZE`) is
+  dropped, as a router would. socket2 0.6, already a dependency, has
+  no setter for any of these options, so the one `unsafe` call is
+  `setsockopt` itself (see [security/unsafe.md](security/unsafe.md)).
+- **Which socket errors end a relay.** §3.1 ties the socket to the stream
+  and says the proxy SHOULD close the stream when the system says the
+  socket can no longer be used. `UDPForwarder::transient` lists the errors
+  that leave a connected UDP socket usable, and they drop one datagram:
+  `ECONNREFUSED` (an ICMP port unreachable), host and network unreachable,
+  `ECONNRESET`, `EMSGSIZE`, `ENOBUFS`, `EWOULDBLOCK` and `EINTR`. Anything
+  else (`ENETDOWN`, `EBADF`, ...) ends the relay, closes the stream and is
+  returned. The RFC gives ICMP Destination Unreachable as its example of a
+  closing error; it is treated as transient on purpose. The socket stays
+  usable afterwards, the target may only be restarting, and one ICMP
+  message is easy to forge, so honouring it would let anyone on the path end
+  a tunnel. Rejected: ending on every error, which made a single lost
+  target port fatal.
+- **No capsule fallback in the forwarder.** §6.1 says a proxy SHOULD NOT
+  turn a datagram too big for a QUIC DATAGRAM frame into a capsule, since
+  the capsule would be reliable and hide the path's real size. The
+  forwarder sends what comes from the target through
+  `UDPProxySession::send_or_drop`. A client's own `send` still falls back,
+  which §6.1 leaves to it.
+- **Idle timeout.** 120 s by default, the least §3.1 advises. It goes
+  through `Timeout::duration`, so 0, infinity and values past what a timer
+  holds all mean no timeout instead of panicking.
+- **Over HTTP/1.1 the connection is consumed**, as with any upgrade. Over
+  HTTP/2 and HTTP/3 only the stream is, and the connection keeps serving.
+- **Limits.** A tunnel takes its limits from `Handler::udp_proxy_limits`
+  (server) or `ClientLimits::message` (client), since a handler may want
+  smaller datagrams than its request limits imply. The default
+  `udp_proxy_limits` is `Limits::default()` because a `Handler` has no view
+  of `ServerConfig`. The C and Python bindings pass the configured limits
+  through.
+
+### The blocking API
+
+`soyokaze::blocking` wraps the async client and server for code with no
+runtime. It owns a current-thread Tokio runtime driven by a thread of its
+own (`soyokaze-blocking`). Each call is `handle.block_on` on that runtime
+from the caller's thread.
+
+- **Why a driving thread**, rather than a runtime entered on each call:
+  connections outlive calls. An HTTP/2 connection's driver task and a pooled
+  connection's keepalive must keep running between calls, and a runtime
+  entered only during calls would freeze them, so the peer's PINGs would go
+  unanswered. Rejected: a multi-threaded runtime (more threads than a
+  blocking program asks for) and the `reqwest::blocking` approach of a
+  thread per client with channels (the same idea, but every call would be
+  serialised through a channel instead of `block_on`).
+- **Refused on a runtime's task.** `Runtime::block_on` calls
+  `Handle::block_on` and turns Tokio's own refusal, a panic raised before
+  the future is first polled, into `Error::Invalid`. The future is polled
+  under `catch_unwind` of its own, so a panic of the future's is told apart
+  and passed on. This matches the C ABI's `Runtime::block_on` (see
+  [ffi.md](ffi.md#panics-and-blocking-inside-a-runtime)). Rejected: refusing
+  whenever `Handle::try_current()` succeeds. That was the first version, and
+  it also refused `spawn_blocking` closures, which carry a runtime context
+  but may wait. That is where async code is told to put blocking calls, and
+  where a `blocking::Server` handler runs, so a handler could not have used
+  a `blocking::Client`. The cost of matching Tokio is that its panic message
+  reaches the panic hook (stderr by default) once per refused call, and that
+  with `panic = "abort"` a refused call aborts the program. Both are in the
+  user docs. Tokio documents no way to ask whether the current thread is
+  driving a runtime, which is what would avoid them. To keep the cost to
+  where it can apply, the call goes straight to `Handle::block_on` when
+  `Handle::try_current()` fails: a thread outside every runtime cannot be
+  refused, so nothing is caught there.
+- **Server handlers** are `Fn(Request) -> Response`, run under
+  `spawn_blocking`. A body that is not inline is collected first (failure
+  answers 400), since a blocking handler cannot poll a stream, and a panic
+  answers 500.
+- **No feature gate.** The module adds no dependency (Tokio is already
+  required) and compiles in every build; a feature would add a build
+  combination to test and gain nothing.
+- **No C or Python counterpart.** Every C call already blocks on the
+  library's runtime (with the same refusal inside a runtime, see
+  [ffi.md](ffi.md#panics-and-blocking-inside-a-runtime)), and Python is
+  `asyncio`, with blocking calls offloaded to threads.
+
+### Not offered, and why
+
+| Feature | Why not | What instead |
+|---|---|---|
+| Routing, middleware, ASGI, Tower | Framework concerns; each comes with opinions (path syntax, extractor types, error handling) that a protocol library should not impose. Akikaze, built on this crate, provides them | `Handler` is the seam a framework implements |
+| HTTP/2 server push | Dropped by the major browsers, disabled by any client with `SETTINGS_ENABLE_PUSH` (RFC 9113 §8.4), and it sends octets the client may have cached | `103 Early Hints` (`send_interim`) |
+| h2c via `Upgrade` | Removed from HTTP/2 by RFC 9113 §3.1, and an upgrade path is a second negotiation to keep correct | Prior knowledge (the preface), which the plaintext port sniffs |
+| RFC 7540 priorities | Deprecated by RFC 9113 §5.3.2; few clients sent a consistent tree | PRIORITY frames are parsed and checked, and otherwise ignored; RFC 9218 (above) |
+| WebTransport | Still a draft whose wire format has changed between versions; implementing it now means re-implementing it later | WebSocket over HTTP/1.1, HTTP/2 and HTTP/3 (RFC 6455, 8441, 9220); the pieces it would build on (extended CONNECT for any protocol, capsules, HTTP Datagrams) are in place |
+| Windows | POSIX sockets, `SO_REUSEPORT` and Unix sockets are assumed throughout; see "Workers" above for what Windows did to the accept loop | Builds and runs one worker, best effort |
+| `no_std` | Needs an async runtime, sockets and BoringSSL | none |
+
 ## Cross-cutting decisions
 
 - **`Error` is graded.** `Stream` costs one stream; every other variant costs the
@@ -228,3 +738,175 @@ thread that also drives its runtime, so no timer and no shutdown ran and
 - **The response's version is replaced by the request's** at send time.
 - **Panics in handlers are contained to their stream** (an armed guard ends the stream
   if the task ends without answering).
+
+## Memory per connection
+
+An idle connection is what a server holds most of, so its size decides how many
+connections fit. Measured with 10 000 idle connections (resident size with them
+open, less without, divided by the count; see
+[docs/performance.md](../docs/performance.md#measuring-by-hand-cpu-per-request-and-memory-per-connection)),
+an idle HTTP/1.1 connection went from about 16 KB to about 4.6 KB, and an idle h2c
+connection from about 36 KB to about 13.5 KB. What made the difference:
+
+- **A read that waits does not hold its room.** `Buffer::poll_read` gives the
+  buffer's memory back when it finds the buffer empty and the read would wait, and
+  while nothing is allocated it reads into room on the stack
+  (`Buffer::IDLE_READ_SIZE`), copying only what arrived into a fresh allocation. A
+  buffer that is never left empty and waiting keeps its memory, so a body arriving
+  faster than it is read costs nothing extra. The copy is of octets that just
+  arrived and are about to be parsed, so it is cheap; one allocation per wake-up
+  from idle is the price.
+- **Large futures are boxed where they are not always alive.** The server's
+  exchange (handler call and response send) and the WebSocket handshake are
+  `Box::pin`ned inside the connection's future, so a connection waiting for its next
+  request does not carry room for the state of one being answered. That is one
+  allocation per request, small next to what a request already allocates.
+  Rejected: boxing the whole connection task (an allocation for a few hundred
+  octets), and boxing the HTTP/1 receive future (it is alive while idle, so boxing
+  only moves it).
+- **Channel items are small.** tokio's `mpsc` sets aside a block of 32 slots as soon
+  as the channel is made, so an item the size of a `Message` (about 320 octets)
+  costs some 10 KB on every connection whether or not anything is sent. `h2::Delivery`
+  and `h3::H3Event` carry a `Box<Message>` instead. Rejected: a queue of our own
+  (`VecDeque` behind a lock with a `Notify`), which saves the allocation per message
+  but re-creates a channel, with its wake-up and close races, to save little.
+- **HTTP/2 announces the peer's settings through a command, not a `watch`.** A
+  `tokio::sync::watch` holds a lock and eight `Notify`s, which on macOS each become a
+  pthread mutex once used; reading the peer's settings is rare, so
+  `h2::Command::Settings` asks the driver and gets a `oneshot` answer (dropped
+  unanswered if the connection shuts first). HTTP/3 still uses a `watch`
+  (`H3Connection::announced_settings` returns its receiver, which is public), and
+  QUIC connections are few enough that it was left.
+
+## CPU per request
+
+Measured as server CPU time over requests answered, one worker, against nginx on
+the same machine (method in docs/performance.md). The changes that mattered:
+
+- **`Text::as_str` does not validate.** Field names and other `Text` values were
+  checked as UTF-8 on every read, about 5% of the CPU of an h2c request. Every way of
+  making a `Text` checks its octets once, so reading uses `str::from_utf8_unchecked`;
+  the invariant is recorded in [security/unsafe.md](security/unsafe.md), and a debug
+  build still checks. Safe Rust has no way to skip the check, so keeping it was the
+  only alternative; it was rejected for its cost on every field of every request.
+- **Fewer copies of large futures.** The boxing above also removed copies of the
+  exchange future as it moved through the spawn path.
+
+What is left:
+
+- **HTTP/1.1** is about 1.2 times nginx's CPU per request; the largest pieces are
+  copying futures and messages between layers and request parsing. Shrinking
+  `Message` itself would help everywhere but touches every layer, and was not done.
+- **HTTP/3** is about 1.15 times nginx's; most of it is QUIC (quiche's packet
+  processing, crypto, one `sendmsg` per packet), which is shared with any server on
+  quiche.
+- **Several workers on one shared socket** cost more per request than one worker,
+  for nginx as much as for this crate (about 1.8 to 2 times on macOS). With
+  long-lived connections accepts are rare, so it is not a thundering herd: a worker
+  with fewer connections finds fewer requests ready per wake-up, and pays the
+  runtime's park and unpark more often per request. `reuseport` does not change
+  that; comparing a shared socket with one worker is comparing unbatched with
+  batched work.
+
+## Cargo features
+
+| Feature | Brings | Implies |
+|---|---|---|
+| `tls` | BoringSSL (`boring`, `tokio-boring`), TLS ports, `https` | `flate2` (zlib certificate compression, RFC 8879) |
+| `http3` | quiche, `versions::quic`, `versions::h3`, QUIC ports | `tls` |
+| `gzip`, `deflate` | `flate2` | |
+| `brotli` | `brotli` | |
+| `zstd` | `zstd` (libzstd) | |
+| `full` | all of the above | |
+| `ffi` | `soyokaze::ffi`, tokio's multi-thread runtime | `full` |
+
+`default = ["full", "ffi"]`: a build that names no features gets everything, as
+before features existed. `cargo build --no-default-features` gives HTTP/1.1 and h2c
+in plaintext with no C dependency at all (about 1.2 MB stripped for a plaintext
+server, against 5.7 MB for the default).
+
+Decisions:
+
+- **The vocabulary does not change with the features.** `Version::V3_0`,
+  `Port::QUIC`, `Compression::Zstd` and the rest, `Identity`, `TLSConfig` and the
+  configuration fields exist in every build, so a program, a configuration file and
+  the C layouts mean the same everywhere. Only what acts on them is left out.
+  Rejected: removing the variants and fields, which would make every exhaustive
+  `match` in a user's code depend on the features and change struct layouts.
+- **Asking for something left out is `Error::Invalid`**, built by
+  `Error::without(feature, what)`, which names the feature. A server with an
+  identity but no `tls` refuses to start rather than serve plaintext; a QUIC port
+  without `http3` is refused; an `https` URL without `tls` is refused; a coding left
+  out is `compression::Error::Unavailable`, which converts to `Invalid`. A coding
+  left out is never advertised (`Compression::ACCEPTED`, `CODINGS`), and a received
+  body in such a coding is handed on as it came, as for any coding not understood.
+  Never a silent downgrade.
+- **`tls::Acceptor`** is `SslAcceptor` with `tls`, and an uninhabited `enum` without,
+  so `Option<Arc<Acceptor>>` keeps its place in the server and negotiation, and the
+  one place that would use it is `match **acceptor {}`. Rejected: a `#[cfg]` on every
+  field and signature that carries it.
+- **HTTP/3 is gated whole.** `H3Connection` drives quiche's connection directly, so
+  building HTTP/3 framing without quiche would need the QUIC seam redone. The `H3`
+  arm of every `AnyConnection` match carries a `#[cfg]`.
+- **Random octets** (WebSocket masks, the Unix socket directory, ticket keys) come
+  from `helpers::random::Random`: BoringSSL with `tls`, otherwise the OS
+  (`getentropy`, or `/dev/urandom` where it is missing). Rejected: the `getrandom`
+  crate (a new dependency for one call), and std's `RandomState` (not a
+  cryptographic source, which RFC 6455 §5.3 asks for). `Frame::random` now reports a
+  failing source as `Error::IO` rather than panicking.
+- **`Secret::cleanse`** uses `OPENSSL_cleanse` with `tls`, and volatile writes
+  without.
+- **tokio's multi-thread runtime is only `ffi`'s**: the C and Python layers run their
+  own runtime, while a Rust program brings its own. The test and bench targets need
+  it, so a dev-dependency turns it on for them; CI's `features` job checks the library
+  alone so that unification does not hide a missing feature.
+- **C and Python use the default features.** The header and the ctypes layouts are
+  fixed, and a library built without a feature still answers every call (with
+  `Invalid`), so a reduced build stays ABI-compatible; see [ffi.md](ffi.md).
+
+## Content-coding settings
+
+`Limits` carries `zstd_level`, `brotli_quality`, `brotli_window` and
+`deflate_level` (as `EncoderSettings`), and every version's send path compresses
+with them. The defaults are the values that were constants before (zstd 3, brotli
+quality 5 with a 4 MiB window, level 6), so output did not change. Each value is
+clamped where it is used rather than rejected, so no setting can fail a message.
+
+- **zstd stops at level 19.** RFC 9659 §3 caps the window a zstd body may need at
+  8 MiB, and levels above 19 use more.
+- **A body whose size is known gets the window it needs.** Brotli's window is
+  narrowed to the smallest that holds the body (RFC 7932 §9.1: window `2^w` holds
+  `2^w - 16` octets), and zstd is told the size (`set_pledged_src_size`), which sizes
+  its tables to it: about 0.1 to 0.3 MB for a 4 KiB body instead of 1.4 to 94 MB.
+- **But not below 17 at brotli qualities 5 to 9.** Measured with brotli 9.1: at those
+  qualities a window of 16 or less makes the encoder pick a match finder holding some
+  32 MiB whatever the body's size, where 17 costs 1 to 2 MB. The first version of the
+  narrowing did exactly that, and a 4 KiB body at the default quality cost 33 MB. The
+  floor is `EncoderSettings::BROTLI_WINDOW_HASHED`, and a test checks the property
+  rather than the number.
+- The measured costs are in [docs/limits.md](../docs/limits.md#what-an-encoder-holds).
+  Rejected: pooling encoders across messages (state that outlives a message, for
+  bodies that are mostly small), and lowering the defaults (would change what every
+  existing user sends; `Limits::compact()` lowers them instead).
+
+## Compact presets
+
+`Limits::compact()`, `ServerLimits::compact()`, `ServerConfig::compact()`,
+`ClientLimits::compact()`, `ClientConfig::compact()` and `PoolLimits::compact()`
+are presets for small memory, documented field by field in docs/limits.md and
+docs/server.md. They only lower ceilings, keep what a specification requires
+(the one SHOULD relaxed is RFC 9113 §5.1.2's 100 concurrent streams, to 32), and
+keep timeouts and flood counters at their defaults, since those protect the
+server rather than cost it memory. Rejected: a `Profile` enum chosen in the
+configuration (a second way to say what the fields already say).
+
+## Portability of 64-bit atomics
+
+`helpers::sync::Counter` is an `AtomicU64` where `cfg(target_has_atomic = "64")`,
+and a `Mutex<u64>` elsewhere (32-bit MIPS and PowerPC, ARMv5). Nothing else in the
+crate names `AtomicU64`. Checked with `cargo check --lib --no-default-features`
+(and with `gzip,deflate,brotli`) for `armv7-unknown-linux-gnueabihf`,
+`powerpc-unknown-linux-gnu` and `armv5te-unknown-linux-gnueabi`; the features with C
+code (`tls`, `http3`, `zstd`) need a C cross compiler for the target. Rejected: the
+`portable-atomic` crate (a dependency for one type whose operations are all
+`Relaxed` counts).

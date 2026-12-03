@@ -131,7 +131,7 @@ class Security:
     its session out.
     """
 
-    def __init__(self, secure: bool = False, early_data: bool = False, tls: bool = False, tls_version: Optional[int] = None, tls_group: Optional[int] = None, tls_cipher: Optional[int] = None, quic: bool = False, quic_version: Optional[int] = None) -> None:
+    def __init__(self, secure: bool = False, early_data: bool = False, tls: bool = False, tls_version: Optional[int] = None, tls_group: Optional[int] = None, tls_cipher: Optional[int] = None, quic: bool = False, quic_version: Optional[int] = None, peer_certificate: Optional[bytes] = None) -> None:
         self.secure: bool = secure
         self.early_data: bool = early_data
         self.tls: bool = tls
@@ -140,6 +140,11 @@ class Security:
         self.tls_cipher: Optional[int] = tls_cipher
         self.quic: bool = quic
         self.quic_version: Optional[int] = quic_version
+        self.peer_certificate: Optional[bytes] = peer_certificate
+        """The certificate the peer presented, as DER, or ``None``: the
+        server's on a client, and a client's on a server that asked for one
+        (mutual TLS). ``soyokaze_security_t`` has no room for it, so
+        :meth:`taken` and :meth:`build` leave it out."""
 
     @classmethod
     def taken(cls, struct: ffi.Security) -> "Security":
@@ -168,7 +173,9 @@ class Security:
     @classmethod
     def of(cls, message: Message) -> "Security":
         """What a message's connection turned out to be underneath."""
-        return cls.taken(library.soyokaze_message_security(message.handle))
+        security = cls.taken(library.soyokaze_message_security(message.handle))
+        security.peer_certificate = message.peer_certificate
+        return security
 
     def build(self) -> ffi.Security:
         """The ``soyokaze_security_t`` this stands for."""
@@ -293,6 +300,19 @@ class Identity:
         if key is None:
             raise TLSError("the identity holds no private key that will parse")
         return key
+
+    def set_ocsp(self, ocsp: Optional[bytes]) -> None:
+        """Staples ``ocsp``, a DER OCSP response for the leaf certificate, to
+        every handshake that asks for one (RFC 6066 §8): the crate's
+        ``Identity::with_ocsp``. ``None`` or empty staples nothing.
+
+        The response is sent as it is given: fetching a fresh one before the
+        last expires, and :meth:`Server.reload
+        <soyokaze.api.server.Server.reload>` with it, is the caller's.
+        """
+        octets = bytes(ocsp) if ocsp else None
+        if library.soyokaze_identity_set_ocsp(self.handle, octets, 0 if octets is None else len(octets)) != 0:
+            raise InvalidError("the OCSP response was refused")
 
     @classmethod
     def from_pkcs12(cls, raw: Union[str, bytes], passphrase: Union[str, bytes]) -> "Identity":

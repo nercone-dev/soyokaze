@@ -11,14 +11,19 @@ result is an ordinary response that can be adjusted further::
     return TextResponse("text/csv; charset=utf-8", "a,b\\n1,2\\n")
 
 The names and arguments are the crate's: ``PlainTextResponse::new("Hello!")``
-there. Each also takes ``headers=``, which the crate's do not (see
-:class:`Labelled`).
+there. Each also takes ``status_code=`` and ``headers=``, which the crate's
+do not (see :class:`Labelled`): keyword arguments are how a Python
+constructor is adjusted, where the crate chains ``with_status_code`` and
+``headers.set`` — which work here too::
+
+    return JSONResponse({"error": "not found"}, status_code=404)
 """
 
+import ctypes
 import json
 import pathlib
 
-from typing import Any, ClassVar, Iterable, Mapping, Optional, Tuple, TypeAlias, Union
+from typing import Any, ClassVar, Iterable, List, Mapping, Optional, Tuple, TypeAlias, Union
 
 from . import ffi
 from .ffi import library
@@ -26,7 +31,7 @@ from .errors import InvalidError
 from .types import Body, Headers, Message, Request, Response
 from .runtime import Runtime
 
-HeadersArgument: TypeAlias = Optional[Union[Headers, Mapping[str, str], Iterable[Tuple[str, str]]]]
+HeadersArgument: TypeAlias = Optional[Union[Headers, Mapping[str, Union[str, bytes]], Iterable[Tuple[str, Union[str, bytes]]]]]
 """What a response constructor takes as ``headers``."""
 
 class Status:
@@ -50,8 +55,8 @@ class Labelled(Response):
     ``headers`` here, the same is done with ``response.headers.set``.
     """
 
-    def __init__(self, content_type: str, body: Body, headers: HeadersArgument) -> None:
-        super().__init__(200, body=body)
+    def __init__(self, content_type: str, body: Body, headers: HeadersArgument, status_code: int = 200) -> None:
+        super().__init__(status_code, body=body)
         self.headers.append("content-type", content_type)
         Labelled.apply(self, headers, "content-type")
 
@@ -67,7 +72,7 @@ class Labelled(Response):
             return
         fields = headers if isinstance(headers, Headers) else Headers(headers)
         replaced = False
-        for name, value in fields:
+        for name, value in fields.iter_bytes():
             if name.lower() == labelled and not replaced:
                 response.headers.set(name, value)
                 replaced = True
@@ -82,8 +87,10 @@ class TextResponse(Labelled):
     ``TextResponse::new(content_type, content)``.
     """
 
-    def __init__(self, content_type: str, content: str, *, headers: HeadersArgument = None) -> None:
-        super().__init__(content_type, content, headers)
+    def __init__(self, content_type: str, content: str, *, status_code: int = 200, headers: HeadersArgument = None) -> None:
+        if not isinstance(content, str):
+            raise TypeError(f"the content of a {type(self).__name__} is a str, not {type(content).__name__}")
+        super().__init__(content_type, content, headers, status_code)
 
 class PlainTextResponse(TextResponse):
     """A ``200 OK`` of ``text/plain; charset=utf-8``."""
@@ -91,8 +98,8 @@ class PlainTextResponse(TextResponse):
     CONTENT_TYPE: ClassVar[str] = "text/plain; charset=utf-8"
     """The media type this response is labelled with."""
 
-    def __init__(self, content: str, *, headers: HeadersArgument = None) -> None:
-        super().__init__(self.CONTENT_TYPE, content, headers=headers)
+    def __init__(self, content: str, *, status_code: int = 200, headers: HeadersArgument = None) -> None:
+        super().__init__(self.CONTENT_TYPE, content, status_code=status_code, headers=headers)
 
 class HTMLResponse(TextResponse):
     """A ``200 OK`` of ``text/html; charset=utf-8``."""
@@ -100,8 +107,8 @@ class HTMLResponse(TextResponse):
     CONTENT_TYPE: ClassVar[str] = "text/html; charset=utf-8"
     """The media type this response is labelled with."""
 
-    def __init__(self, content: str, *, headers: HeadersArgument = None) -> None:
-        super().__init__(self.CONTENT_TYPE, content, headers=headers)
+    def __init__(self, content: str, *, status_code: int = 200, headers: HeadersArgument = None) -> None:
+        super().__init__(self.CONTENT_TYPE, content, status_code=status_code, headers=headers)
 
 class MarkdownResponse(TextResponse):
     """A ``200 OK`` of ``text/markdown; charset=utf-8``.
@@ -112,8 +119,8 @@ class MarkdownResponse(TextResponse):
     CONTENT_TYPE: ClassVar[str] = "text/markdown; charset=utf-8"
     """The media type this response is labelled with."""
 
-    def __init__(self, content: str, *, headers: HeadersArgument = None) -> None:
-        super().__init__(self.CONTENT_TYPE, content, headers=headers)
+    def __init__(self, content: str, *, status_code: int = 200, headers: HeadersArgument = None) -> None:
+        super().__init__(self.CONTENT_TYPE, content, status_code=status_code, headers=headers)
 
 class JSONResponse(TextResponse):
     """A ``200 OK`` of ``application/json``.
@@ -127,9 +134,52 @@ class JSONResponse(TextResponse):
     CONTENT_TYPE: ClassVar[str] = "application/json"
     """The media type this response is labelled with."""
 
-    def __init__(self, content: Any, *, headers: HeadersArgument = None) -> None:
+    def __init__(self, content: Any, *, status_code: int = 200, headers: HeadersArgument = None) -> None:
         # Any: ``content`` is whatever the caller wants serialized, as json.dumps takes it.
-        super().__init__(self.CONTENT_TYPE, json.dumps(content, ensure_ascii=False), headers=headers)
+        super().__init__(self.CONTENT_TYPE, json.dumps(content, ensure_ascii=False), status_code=status_code, headers=headers)
+
+class ByteRanges:
+    """What a ``Range`` field asks of a representation when several ranges
+    may be answered: the crate's ``ByteRanges``, from ``ByteRange::parse_set``.
+
+    ``kind`` is :attr:`SATISFIABLE`, with ``ranges`` the ``(first, last)``
+    octet offsets to send, both inclusive, sorted, and merged where they
+    overlap or nearly touch; :attr:`UNSATISFIABLE`, for a set none of whose
+    ranges asks for octets that exist (answered ``416``); or :attr:`IGNORED`,
+    for one to ignore and answer whole (RFC 9110 §14.2).
+    :meth:`FileResponse.serve` answers several ranges with
+    ``multipart/byteranges`` itself.
+    """
+
+    IGNORED: int = 0
+    SATISFIABLE: int = 1
+    UNSATISFIABLE: int = 2
+
+    def __init__(self, kind: int, ranges: Optional[List[Tuple[int, int]]] = None) -> None:
+        self.kind: int = kind
+        self.ranges: List[Tuple[int, int]] = list(ranges) if ranges is not None else []
+
+    @classmethod
+    def parse_set(cls, value: str, size: int, max: int) -> "ByteRanges":
+        """Reads a ``Range`` field value against a representation of ``size``
+        octets; a set of more than ``max`` ranges is ignored."""
+        if size < 0 or max < 0:
+            raise InvalidError("size and max cannot be negative")
+        encoded = ffi.Library.encoded(value)
+        numbers = (ctypes.c_uint64 * (2 * max or 1))()
+        count = ctypes.c_size_t(0)
+        kind = library.soyokaze_byte_ranges_parse(encoded, len(encoded), size, max, numbers, ctypes.byref(count))
+        if kind != cls.SATISFIABLE:
+            return cls(kind)
+        return cls(kind, [(numbers[2 * index], numbers[2 * index + 1]) for index in range(count.value)])
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ByteRanges):
+            return NotImplemented
+        return (self.kind, self.ranges) == (other.kind, other.ranges)
+
+    def __repr__(self) -> str:
+        return f"ByteRanges({self.kind}, {self.ranges!r})"
 
 class FileResponse(Labelled):
     """A ``200 OK`` serving a file, typed by its extension.
@@ -139,9 +189,11 @@ class FileResponse(Labelled):
     then.
     """
 
-    def __init__(self, path: Union[str, pathlib.Path], *, headers: HeadersArgument = None) -> None:
+    def __init__(self, path: Union[str, pathlib.Path], *, status_code: int = 200, headers: HeadersArgument = None) -> None:
+        if not isinstance(path, (str, pathlib.Path)):
+            raise TypeError(f"a path is a str or a pathlib.Path, not {type(path).__name__}")
         path = pathlib.Path(path)
-        super().__init__(self.content_type(str(path)), path, headers)
+        super().__init__(self.content_type(str(path)), path, headers, status_code)
 
     @classmethod
     async def serve(cls, request: Request, path: Union[str, pathlib.Path], runtime: Optional[Runtime] = None) -> Response:
@@ -182,13 +234,14 @@ class RedirectResponse(Response):
     """A redirect, ``307 Temporary Redirect`` by default, which keeps the method.
 
     ``301``, ``302``, ``303`` and ``308`` are the other redirect codes (RFC
-    9110 §15.4); pass one to :meth:`with_status_code
-    <soyokaze.types.Response.with_status_code>`. A ``Location`` passed in
+    9110 §15.4); pass one as ``status_code``. A ``Location`` passed in
     ``headers`` replaces ``location``, since the field carries a single URI
     (RFC 9110 §10.2.2); every other field is appended.
     """
 
-    def __init__(self, location: str, *, headers: HeadersArgument = None) -> None:
-        super().__init__(307)
+    def __init__(self, location: str, *, status_code: int = 307, headers: HeadersArgument = None) -> None:
+        if not isinstance(location, str):
+            raise TypeError(f"a location is a str, not {type(location).__name__}")
+        super().__init__(status_code)
         self.headers.append("location", location)
         Labelled.apply(self, headers, "location")

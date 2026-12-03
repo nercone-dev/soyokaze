@@ -38,6 +38,12 @@ pub fn field_line(data: &[u8]) {
     assert!(!name.bytes().any(|byte| byte.is_ascii_uppercase()), "field name {name:?} was not lowercased");
     assert!(scan::is_field_value(value.as_bytes()), "field value {value:?} carries a control character");
 
+    // RFC 9110 §5.5: the value is the octets between the colon and the end of
+    // the line, less the whitespace around them, with obs-text kept as it is.
+    let colon = data.iter().position(|octet| *octet == b':').expect("a parsed field line has a colon");
+    let expected = scan::trim_whitespace(&data[colon + 1..]);
+    assert_eq!(value.as_bytes(), expected, "the parsed value is not the octets of the line");
+
     let line = h1::Field::encode(&name, &value, soyokaze::HeaderCase::Lower)
         .expect("a parsed field line did not write back out");
 
@@ -60,8 +66,13 @@ pub fn header_block(data: &[u8]) {
 
     assert_eq!(headers.len(), parsed.len(), "the block and its lines disagreed on how many fields there are");
 
-    for ((name, value), (line_name, line_value)) in headers.iter().zip(&parsed) {
+    for ((name, value), (line_name, line_value)) in headers.iter_bytes().zip(&parsed) {
         assert_eq!(name, line_name.as_str(), "the block and its lines disagreed on a field name");
-        assert_eq!(value, line_value.as_str(), "the block and its lines disagreed on a field value");
+        assert_eq!(value, line_value.as_bytes(), "the block and its lines disagreed on a field value");
     }
+
+    // Written back out, the block is the same octets field for field.
+    let written = h1::Field::encode_all(&headers, soyokaze::HeaderCase::Lower).expect("an accepted block did not write back out");
+    let again = h1::Field::parse_block(&written, 100).expect("a written block did not parse back");
+    assert_eq!(again, headers, "a field block changed on its way out and back");
 }

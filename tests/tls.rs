@@ -734,10 +734,10 @@ fn an_unusable_tls_list_is_refused_when_the_context_is_built() {
 
     for unusable in [&bad_ciphers, &bad_groups, &bad_algorithms] {
         assert!(
-            unusable.server(&identity, &versions, None, None).is_err(),
+            unusable.server(&identity, &versions, None, None, None).is_err(),
             "a list naming nothing usable must surface when the context is built, not at some later handshake",
         );
-        assert!(unusable.client(&[], &versions).is_err());
+        assert!(unusable.client(&[], &versions, None).is_err());
     }
 }
 
@@ -751,8 +751,8 @@ fn a_cipher_list_the_profile_recognises_is_accepted() {
         ..tls::TLSConfig::default()
     };
 
-    assert!(tls.server(&identity, &[Version::V2_0], None, None).is_ok());
-    assert!(tls.client(&[], &[Version::V2_0]).is_ok());
+    assert!(tls.server(&identity, &[Version::V2_0], None, None, None).is_ok());
+    assert!(tls.client(&[], &[Version::V2_0], None).is_ok());
 }
 
 #[test]
@@ -1058,8 +1058,8 @@ fn contexts_sharing_ticket_keys_resume_each_others_sessions() {
     let keys = tls::TicketKeys::new(0.0);
 
     for version in [boring::ssl::SslVersion::TLS1_3, boring::ssl::SslVersion::TLS1_2] {
-        let first = config.server(&identity, &[Version::V1_1], None, Some(&keys)).expect("no context");
-        let second = config.server(&identity, &[Version::V1_1], None, Some(&keys)).expect("no context");
+        let first = config.server(&identity, &[Version::V1_1], None, Some(&keys), None).expect("no context");
+        let second = config.server(&identity, &[Version::V1_1], None, Some(&keys), None).expect("no context");
         assert!(resumes(first, second, version, &issued.certificate_der), "a ticket from one context must resume on another sharing its keys ({version:?})");
     }
 }
@@ -1072,8 +1072,8 @@ fn contexts_with_keys_of_their_own_do_not_resume_each_others_sessions() {
     let identity = Identity::new(vec![issued.certificate_der.clone()], issued.key_der.clone());
     let config = tls::TLSConfig::default();
 
-    let first = config.server(&identity, &[Version::V1_1], None, Some(&tls::TicketKeys::new(0.0))).expect("no context");
-    let second = config.server(&identity, &[Version::V1_1], None, Some(&tls::TicketKeys::new(0.0))).expect("no context");
+    let first = config.server(&identity, &[Version::V1_1], None, Some(&tls::TicketKeys::new(0.0)), None).expect("no context");
+    let second = config.server(&identity, &[Version::V1_1], None, Some(&tls::TicketKeys::new(0.0)), None).expect("no context");
     assert!(!resumes(first, second, boring::ssl::SslVersion::TLS1_3, &issued.certificate_der), "keys that differ must not open each other's tickets");
 }
 
@@ -1146,8 +1146,8 @@ fn a_minimum_below_tls_1_2_or_unknown_is_refused() {
 
     for code in [0x0300, 0x0301, 0x0302, 0x0305, 0x7f1c] {
         let config = tls::TLSConfig { minimum_version: tls::TLSVersion(code), ..tls::TLSConfig::default() };
-        assert!(config.server(&identity, &[Version::V1_1], None, None).is_err(), "0x{code:04x} must be refused");
-        assert!(config.client(&[], &[Version::V1_1]).is_err(), "0x{code:04x} must be refused");
+        assert!(config.server(&identity, &[Version::V1_1], None, None, None).is_err(), "0x{code:04x} must be refused");
+        assert!(config.client(&[], &[Version::V1_1], None).is_err(), "0x{code:04x} must be refused");
     }
 
     assert_eq!(tls::TLSConfig::default().minimum_version, tls::TLSVersion::V1_2);
@@ -1162,7 +1162,7 @@ fn one_trust_store_serves_many_quic_contexts() {
     let config = tls::TLSConfig::default();
 
     for _ in 0..3 {
-        assert!(config.quic_client(&store).is_ok());
+        assert!(config.quic_client(&store, None).is_ok());
     }
 
     assert!(tls::TLSConfig::trust_store(&[b"not a certificate".to_vec()]).is_err());
@@ -1330,6 +1330,30 @@ fn a_default_server_admits_only_the_listed_signature_algorithms() {
 }
 
 #[test]
+fn a_configured_signature_list_binds_every_certificate() {
+    let offering = |algorithms: &'static str| {
+        move |builder: &mut boring::ssl::SslConnectorBuilder| {
+            offer_tls12(builder, "ECDHE-ECDSA-AES256-GCM-SHA384");
+            builder.set_sigalgs_list(algorithms).expect("the test's algorithms were refused");
+        }
+    };
+
+    // TLS 1.2 lets a P-256 key sign with SHA-384 too, so only the server's
+    // list can refuse it.
+    for list in ["ecdsa_secp256r1_sha256", "ECDSA+SHA256"] {
+        let only = || tls::TLSConfig { signature_algorithms: Some(list.into()), ..tls::TLSConfig::default() };
+        assert!(offer_to(only(), offering("ecdsa_secp256r1_sha256")).is_some(), "{list}: the listed algorithm is used");
+        assert!(offer_to(only(), offering("ecdsa_secp384r1_sha384")).is_none(), "{list}: an algorithm left off the list must not be signed with");
+    }
+}
+
+#[test]
+fn an_unknown_signature_algorithm_is_refused() {
+    let config = tls::TLSConfig { signature_algorithms: Some("ecdsa_secp256r1_sha256:no_such_algorithm".into()), ..tls::TLSConfig::default() };
+    assert!(matches!(config.signing_algorithms(), Err(soyokaze::Error::TLS(_))), "a name that means nothing must not be dropped silently");
+}
+
+#[test]
 fn a_default_server_admits_only_the_listed_groups() {
     for (group, code) in [("X25519MLKEM768", X25519MLKEM768), ("MLKEM1024", MLKEM1024), ("P-384", SECP384R1), ("P-256", SECP256R1)] {
         let settled = offer_to(tls::TLSConfig::default(), |builder| builder.set_curves_list(group).expect("the test's group was refused"));
@@ -1486,10 +1510,10 @@ fn a_cipher_list_without_a_tls12_suite_needs_tls13_as_the_minimum() {
     let only_tls13 = Some("TLS_AES_256_GCM_SHA384".to_owned());
 
     let with_tls12 = tls::TLSConfig { ciphers: only_tls13.clone(), ..tls::TLSConfig::default() };
-    assert!(with_tls12.server(&identity, &[Version::V2_0], None, None).is_err(), "TLS 1.2 would be left with no suite");
+    assert!(with_tls12.server(&identity, &[Version::V2_0], None, None, None).is_err(), "TLS 1.2 would be left with no suite");
 
     let without_tls12 = tls::TLSConfig { ciphers: only_tls13, minimum_version: tls::TLSVersion::V1_3, ..tls::TLSConfig::default() };
-    assert!(without_tls12.server(&identity, &[Version::V2_0], None, None).is_ok());
+    assert!(without_tls12.server(&identity, &[Version::V2_0], None, None, None).is_ok());
 }
 
 #[test]
@@ -1498,8 +1522,8 @@ fn a_tls13_only_cipher_list_builds_a_quic_context_whatever_the_minimum() {
     let identity = Identity::new(vec![issued.certificate_pem.into_bytes()], issued.key_pem.into_bytes());
     let tls = tls::TLSConfig { ciphers: Some("TLS_AES_256_GCM_SHA384".into()), ..tls::TLSConfig::default() };
 
-    assert!(tls.quic_server(&identity, None, None).is_ok(), "RFC 9001 §4.2: QUIC never speaks TLS 1.2, so it needs no TLS 1.2 suite");
-    assert!(tls.quic_client(&tls::TLSConfig::trust_store(&[]).expect("no store")).is_ok());
+    assert!(tls.quic_server(&identity, None, None, None).is_ok(), "RFC 9001 §4.2: QUIC never speaks TLS 1.2, so it needs no TLS 1.2 suite");
+    assert!(tls.quic_client(&tls::TLSConfig::trust_store(&[]).expect("no store"), None).is_ok());
 }
 
 #[test]
@@ -1507,7 +1531,7 @@ fn a_cipher_list_that_names_nothing_is_refused() {
     for empty in ["", ":", " : "] {
         let tls = tls::TLSConfig { ciphers: Some(empty.into()), minimum_version: tls::TLSVersion::V1_3, ..tls::TLSConfig::default() };
 
-        assert!(tls.client(&[], &[Version::V2_0]).is_err(), "{empty:?} must not fall back on BoringSSL's own suites");
+        assert!(tls.client(&[], &[Version::V2_0], None).is_err(), "{empty:?} must not fall back on BoringSSL's own suites");
     }
 }
 
@@ -1516,7 +1540,7 @@ fn a_rule_on_a_tls13_suite_is_refused_rather_than_ignored() {
     for rule in ["!TLS_CHACHA20_POLY1305_SHA256", "-TLS_CHACHA20_POLY1305_SHA256", "+TLS_AES_128_GCM_SHA256", "[TLS_AES_128_GCM_SHA256|TLS_AES_256_GCM_SHA384]"] {
         let tls = tls::TLSConfig { ciphers: Some(format!("{rule}:ECDHE-ECDSA-AES256-GCM-SHA384")), ..tls::TLSConfig::default() };
 
-        assert!(tls.client(&[], &[Version::V2_0]).is_err(), "{rule} would have no effect on TLS 1.3 and must be refused");
+        assert!(tls.client(&[], &[Version::V2_0], None).is_err(), "{rule} would have no effect on TLS 1.3 and must be refused");
     }
 }
 
@@ -1524,7 +1548,7 @@ fn a_rule_on_a_tls13_suite_is_refused_rather_than_ignored() {
 fn a_cipher_list_with_one_unknown_entry_is_refused_whole() {
     let tls = tls::TLSConfig { ciphers: Some("ECDHE-ECDSA-AES256-GCM-SHA384:NO-SUCH-CIPHER".into()), ..tls::TLSConfig::default() };
 
-    assert!(tls.client(&[], &[Version::V2_0]).is_err(), "a typo must not silently narrow the list");
+    assert!(tls.client(&[], &[Version::V2_0], None).is_err(), "a typo must not silently narrow the list");
 }
 
 #[test]
@@ -1554,6 +1578,75 @@ fn building_a_context_for_a_key_nothing_can_sign_with_fails_at_start_up() {
     let identity = Identity::new(vec![issued.certificate_der.clone()], rsa.private_key_to_der_pkcs8().unwrap());
 
     let tls = tls::TLSConfig::default();
-    assert!(tls.server(&identity, &[Version::V2_0], None, None).is_err());
-    assert!(tls.quic_server(&identity, None, None).is_err());
+    assert!(tls.server(&identity, &[Version::V2_0], None, None, None).is_err());
+    assert!(tls.quic_server(&identity, None, None, None).is_err());
+}
+
+/// Answers with every `x-opaque` value the request carried, as fields and as
+/// the body, so the client can see what the server read.
+#[derive(Clone)]
+struct Opaque;
+
+impl Handler for Opaque {
+    async fn on_request(&self, request: Request) -> Response {
+        let values: Vec<&[u8]> = request.headers.get_all_bytes("x-opaque").collect();
+
+        let mut response = Response::new(200).with_body(values.join(&b'\n'));
+        for value in values {
+            response.headers.append("x-opaque", value);
+        }
+        response
+    }
+}
+
+/// RFC 9110 §5.5 lets a field value carry obs-text (%x80-FF) and has a
+/// recipient treat it as opaque; RFC 9112 §5, RFC 7541 §5.2 and RFC 9204
+/// §4.1.2 each carry any octets. Over HTTP/1.1, HTTP/2 and HTTP/3, a client
+/// sends values a server reads and sends back, and both ends see exactly the
+/// octets that were set: none replaced, and none that differ made the same.
+#[test]
+fn an_obs_text_value_crosses_every_version_octet_for_octet() {
+    let long: Vec<u8> = (0x80..=0xffu8).chain(0x80..=0xffu8).collect();
+    let values: Vec<&[u8]> = vec![b"caf\xe9", b"caf\xc3\xa9", b"\xff", b"\xfe", &long];
+
+    for (version, port) in [(Version::V1_1, Port::TCP(0)), (Version::V2_0, Port::TCP(0)), (Version::V3_0, Port::QUIC(0))] {
+        let issued = issue("localhost");
+        let identity = Identity::new(vec![issued.certificate_pem.clone().into_bytes()], issued.key_pem.into_bytes());
+        let server = Server::new(ServerConfig { versions: vec![version], identity: Some(identity), ..ServerConfig::default() });
+
+        let cluster = server.run(Opaque, std::slice::from_ref(&port), 1).expect("the port did not open");
+        let address = cluster.address().expect("the cluster has no address");
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
+
+        let response = runtime.block_on(async {
+            let client = Client::new(ClientConfig { versions: vec![version], roots: Some(vec![issued.certificate_pem.into_bytes()]), ..ClientConfig::default() });
+
+            let target = match port {
+                Port::QUIC(_) => Port::QUIC(address.port()),
+                _ => Port::TCP(address.port()),
+            };
+
+            let mut connection = client.connect("localhost", target).await.expect("the client could not reach the server");
+            let mut request = Message::request(Method::GET, "/", version);
+            for value in &values {
+                request.headers.append("x-opaque", *value);
+            }
+
+            let response = tokio::time::timeout(std::time::Duration::from_secs(10), client.request(&mut connection, request))
+                .await
+                .expect("the server did not answer")
+                .expect("the exchange failed");
+
+            connection.close().await;
+            response
+        });
+
+        cluster.close(Some(1.0));
+
+        assert_eq!(response.status_code, Some(200), "{version}");
+        assert_eq!(response.body.as_ref().and_then(Body::inline), Some(Bytes::from(values.join(&b'\n'))), "{version}: the server read different octets");
+        assert_eq!(response.headers.get_all_bytes("x-opaque").collect::<Vec<_>>(), values, "{version}: the client read different octets");
+        assert_eq!(response.headers.get("x-opaque"), None, "{version}: the first value is not UTF-8 and has no string view");
+        assert_eq!(response.headers.get_all("x-opaque").collect::<Vec<_>>(), ["caf\u{e9}"], "{version}");
+    }
 }

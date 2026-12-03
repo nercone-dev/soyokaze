@@ -14,7 +14,7 @@ when it is dropped.
 import ctypes
 
 from types import TracebackType
-from typing import Iterable, List, Optional, Tuple, Type, Union
+from typing import Iterable, List, Literal, Optional, Tuple, Type, Union
 
 from .. import ffi
 from ..ffi import library
@@ -50,7 +50,7 @@ class Permit:
     def __enter__(self) -> "Permit":
         return self
 
-    def __exit__(self, kind: Optional[Type[BaseException]], value: Optional[BaseException], traceback: Optional[TracebackType]) -> bool:
+    def __exit__(self, kind: Optional[Type[BaseException]], value: Optional[BaseException], traceback: Optional[TracebackType]) -> Literal[False]:
         self.release()
         return False
 

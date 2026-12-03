@@ -29,6 +29,7 @@ class Error(enum.IntEnum):
     HUFFMAN_INVALID_PADDING = 3
     HUFFMAN_UNKNOWN_SYMBOL = 4
     INVALID = 5
+    NAME = 6
 
     def message(self) -> str:
         """A fixed description of the error."""
@@ -42,6 +43,11 @@ class HeaderField:
     the field sends it that way again. The constructor is the crate's
     ``HeaderField::new``, with ``never_indexed`` standing in for
     ``with_never_indexed``.
+
+    A value may be given as ``str`` (sent as UTF-8) or ``bytes``; a decoder
+    hands every value back as ``bytes``, exactly as it was sent, since a value
+    may carry ``obs-text`` (RFC 9110 §5.5) that no ``str`` stands for. Two
+    fields are equal when their octets are, whichever form each was given in.
     """
 
     OVERHEAD: ClassVar[int] = library.soyokaze_field_overhead()
@@ -78,7 +84,11 @@ class HeaderField:
         return not self.never_indexed and not self.sensitive()
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, HeaderField) and (self.name, self.value, self.never_indexed) == (other.name, other.value, other.never_indexed)
+        if not isinstance(other, HeaderField):
+            return False
+        mine = (ffi.Library.encoded(self.name), ffi.Library.encoded(self.value), self.never_indexed)
+        theirs = (ffi.Library.encoded(other.name), ffi.Library.encoded(other.value), other.never_indexed)
+        return mine == theirs
 
     def __iter__(self) -> Iterator[Union[str, bytes]]:
         return iter((self.name, self.value))
@@ -104,7 +114,7 @@ class Fields:
             name, value = ffi.Library.encoded(field.name), ffi.Library.encoded(field.value)
             if not library.soyokaze_fields_append(handle, name, len(name), value, len(value)):
                 library.soyokaze_fields_free(handle)
-                raise ProtocolError("a field name or value is not UTF-8")
+                raise ProtocolError("a field name is not UTF-8")
             library.soyokaze_fields_set_never_indexed(handle, index, bool(field.never_indexed))
 
         return handle
@@ -116,7 +126,7 @@ class Fields:
         fields = [
             HeaderField(
                 library.soyokaze_fields_name(handle, index).text() or "",
-                library.soyokaze_fields_value(handle, index).text() or "",
+                library.soyokaze_fields_value(handle, index).bytes() or b"",
                 library.soyokaze_fields_never_indexed(handle, index),
             )
             for index in range(library.soyokaze_fields_count(handle))

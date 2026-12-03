@@ -712,7 +712,9 @@ fn without_a_list_only_a_single_label_is_a_public_suffix() {
 #[test]
 fn a_shared_jar_takes_a_list_later() {
     let now = Instant::now();
-    let jar = std::sync::Arc::new(CookieJar::new());
+    // Starts from the list-less default rule alone, as a jar built without
+    // the `psl` feature does.
+    let jar = std::sync::Arc::new(CookieJar::new().with_suffixes(std::sync::Arc::new(cookies::SingleLabel)));
 
     jar.learn(&url("https://evil.example.co.uk/"), &["before=1; Domain=co.uk"], now);
     jar.set_suffixes(list());
@@ -750,7 +752,10 @@ fn a_list_reaches_a_jar_through_the_c_interface() {
     let jar = unsafe { soyokaze_cookiejar_new(std::ptr::null()) };
     let domain = |text: &str| unsafe { soyokaze_cookiejar_is_public_suffix(jar, text.as_ptr(), text.len()) };
 
-    assert!(domain("com") && !domain("co.uk"), "with no list, only a single label is a public suffix");
+    // RFC 6265 §5.3 step 5 needs a list: the built-in one (`psl` feature)
+    // knows `co.uk`, and without it only the default rule `*` applies.
+    assert!(domain("com"), "a single label is always a public suffix");
+    assert_eq!(domain("co.uk"), cookies::BundledSuffixes::AVAILABLE, "a new jar starts from the built-in list when there is one");
 
     assert!(unsafe { soyokaze_cookiejar_set_public_suffixes(jar, LIST.as_ptr(), LIST.len()) });
     assert!(domain("co.uk") && domain("github.io") && !domain("example.co.uk"));
@@ -870,4 +875,60 @@ fn only_one_leading_dot_is_dropped_from_a_domain() {
     jar.learn(&host, &["b=1; Domain=..example.test"], now);
     assert_eq!(jar.cookie(&host, now), None);
     assert_eq!(jar.cookie(&sibling, now), None);
+}
+
+/// The built-in Public Suffix List follows the list's algorithm
+/// (https://publicsuffix.org/list/): a plain rule, a wildcard rule covering
+/// one label more, an exception taking priority and losing its leftmost
+/// label, and the default rule `*` for a name no rule matches.
+#[cfg(feature = "psl")]
+#[test]
+fn the_built_in_list_follows_the_lists_algorithm() {
+    use cookies::{BundledSuffixes, PublicSuffixes};
+
+    const { assert!(BundledSuffixes::AVAILABLE) };
+    assert_eq!(BundledSuffixes::public_suffix("www.example.co.uk"), "co.uk");
+    assert_eq!(BundledSuffixes::public_suffix("example.com"), "com");
+    assert_eq!(BundledSuffixes::public_suffix("victim.github.io"), "github.io", "private-section rules apply to cookies too");
+    assert_eq!(BundledSuffixes::public_suffix("a.b.ck"), "b.ck", "*.ck covers one label more");
+    assert_eq!(BundledSuffixes::public_suffix("www.ck"), "ck", "!www.ck prevails, less its leftmost label");
+    assert_eq!(BundledSuffixes::public_suffix("host.unknowntld"), "unknowntld", "the default rule *");
+
+    let list = BundledSuffixes;
+    assert!(list.is_public_suffix("co.uk") && list.is_public_suffix("github.io") && list.is_public_suffix("com"));
+    assert!(!list.is_public_suffix("example.co.uk") && !list.is_public_suffix("www.ck") && !list.is_public_suffix(""));
+}
+
+/// RFC 6265 §5.3 step 5 with the jar's default list: a `Domain` that is a
+/// public suffix is refused, unless it is the request host itself, which
+/// then gets a host-only cookie.
+#[cfg(feature = "psl")]
+#[test]
+fn a_new_jar_refuses_a_public_suffix_domain() {
+    let now = Instant::now();
+    let jar = CookieJar::new();
+
+    jar.learn(&url("https://evil.github.io/"), &["toss=1; Domain=github.io"], now);
+    assert_eq!(jar.cookie(&url("https://victim.github.io/"), now), None, "cookie tossing across github.io is refused");
+
+    jar.learn(&url("https://www.example.co.uk/"), &["wide=1; Domain=co.uk", "site=1; Domain=example.co.uk"], now);
+    assert_eq!(jar.cookie(&url("https://other.example.co.uk/"), now).as_deref(), Some("site=1"));
+}
+
+/// The binary search over the sorted, newline-joined rules finds exactly
+/// the lines it holds, at either end and in the middle, and nothing that
+/// is only a part of a line.
+#[test]
+fn the_sorted_rule_search_finds_whole_lines_only() {
+    use cookies::BundledSuffixes;
+
+    let sorted = "a\nab\nb.c\nzz";
+    for line in ["a", "ab", "b.c", "zz"] {
+        assert!(BundledSuffixes::contains(sorted, line), "{line}");
+    }
+    for absent in ["", "b", "c", "a\nab", "zzz", "0", "~"] {
+        assert!(!BundledSuffixes::contains(sorted, absent), "{absent:?}");
+    }
+    assert!(!BundledSuffixes::contains("", "a"));
+    assert!(BundledSuffixes::contains("only", "only"));
 }

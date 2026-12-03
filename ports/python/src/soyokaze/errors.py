@@ -2,10 +2,10 @@
 
 :class:`Status` mirrors ``soyokaze_status_t``, and each failing status has an
 exception class of its own, all under :class:`Error` — the same grading as the
-crate's ``Error`` enum, plus the two statuses the boundary itself raises
+crate's ``Error`` enum, plus the statuses the boundary itself raises
 (:class:`InvalidError` for an argument the boundary refuses, which the crate
-also raises as ``Error::Invalid``, and :class:`RuntimeError`, which only the C
-ABI has).
+also raises as ``Error::Invalid``, and :class:`RuntimeError` and
+:class:`PanicError`, which only the C ABI has).
 
 Each exception carries the crate's payload as :attr:`Error.reason` and reads,
 through ``str()``, exactly as the crate's ``Display`` renders the same
@@ -17,7 +17,7 @@ import builtins
 import ctypes
 import enum
 
-from typing import Callable, ClassVar, Optional, Tuple, Type
+from typing import Any, Callable, ClassVar, Optional, Tuple, Type
 
 from .ffi import library
 
@@ -35,6 +35,7 @@ class Status(enum.IntEnum):
     IO = 8
     INVALID = 9
     RUNTIME = 10
+    PANIC = 11
 
     def message(self) -> str:
         """A fixed description of the status."""
@@ -67,10 +68,11 @@ class Error(Exception):
         """The failure as the crate's ``Display`` renders it.
 
         Rendered by the library itself, so the text cannot drift from the
-        crate's. :class:`RuntimeError` has no crate variant behind it and reads
-        as its status's description followed by the reason.
+        crate's. :class:`RuntimeError` and :class:`PanicError` have no crate
+        variant behind them and read as their status's description followed by
+        the reason.
         """
-        if self.status == Status.RUNTIME:
+        if self.status in (Status.RUNTIME, Status.PANIC):
             return f"{self.status.message()}: {self.reason}" if self.reason else self.status.message()
 
         # A reason carrying lone surrogates is still rendered, with them
@@ -92,7 +94,7 @@ class Error(Exception):
         """The error :meth:`__reduce__` describes, rebuilt as it was."""
         return cls(reason, id=id, code=code, message=message)
 
-    def __reduce__(self) -> Tuple[Callable[..., "Error"], Tuple[str, Optional[int], Optional[int], str]]:
+    def __reduce__(self) -> Tuple[Callable[..., "Error"], Tuple[Any, ...]]:
         """Pickles and copies the error with its reason, stream and rendering intact.
 
         The default would call the class with ``str(self)`` alone, which a
@@ -258,3 +260,14 @@ class RuntimeError(Error, builtins.RuntimeError):
     """
 
     status = Status.RUNTIME
+
+class PanicError(Error):
+    """The library panicked during the call: a bug in the library.
+
+    The crate's ``Error`` has no such variant: this mirrors the C ABI's
+    ``SOYOKAZE_STATUS_PANIC``, which the boundary raises in place of letting a
+    panic unwind into the caller (which would abort the process). The handles
+    the call was given may be left half-changed, and are fit only to be freed.
+    """
+
+    status = Status.PANIC

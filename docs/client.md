@@ -12,31 +12,89 @@ the HSTS store.
 
 ## Sending requests
 
+Most programs need only these calls. Each verb returns a `RequestBuilder`, which
+is awaited to send the request; before that, it takes fields, query
+parameters, a body and timeouts:
+
+```rust
+use soyokaze::Client;
+
+let client = Client::default();
+let mut response = client
+    .get("https://example.com/search")
+    .header("accept", "application/json")
+    .params(&[("q", "soyokaze"), ("page", "2")])
+    .timeout(10.0)
+    .await?;
+println!("{}", response.text().await?);
+```
+
 | Call | Purpose |
 |---|---|
 | `get`, `head`, `delete`, `options` | A request with no body, from a URL string |
 | `post`, `put`, `patch` | A request with a body (`impl Into<Body>`) |
 | `send(Request)` | Any method, headers and body. `request.target` is the absolute URL |
+| `send_with(Request, RequestOptions)` | `send` with per-request timeouts |
 | `websocket(url)` | Opens a WebSocket (see [WebSocket](websocket.md)) |
-| `open(&URL)` / `connect(host, Port)` | A connection you drive yourself |
-| `request(&mut connection, message)` | One exchange on a connection from `open` |
+
+| `RequestBuilder` | Effect |
+|---|---|
+| `.header(name, value)` | Adds a field, keeping any already under the name |
+| `.params(&[(name, value)])` | Adds query parameters after the URL's own, encoded as `application/x-www-form-urlencoded` (`Form::extend`) |
+| `.body(body)` | Sets the body |
+| `.timeout(seconds)` | Overrides `request_timeout` for this request; 0 sets no bound |
+| `.total_timeout(seconds)` | Overrides `total_timeout` for this request; 0 sets no bound |
+| `.priority(Priority)` | Asks for the response at that priority with the `Priority` field (RFC 9218); see [Priorities](#priorities) |
+
+A request built by hand goes through `send`:
 
 ```rust
 use soyokaze::{Client, Method, Request};
 
 let request = Request::new(Method::POST, "https://example.com/items")
     .with_header("content-type", "application/json")
+    .with_params(&[("dry_run", "1")])
     .with_body(r#"{"name":"soyokaze"}"#);
 let mut response = Client::default().send(request).await?;
 ```
+
+Python takes the same settings as keyword arguments:
+
+```python
+response = await client.get(url, headers={"accept": "application/json"}, params={"q": "soyokaze"}, timeout=10.0)
+response = await client.send(request, total_timeout=60.0)
+```
+
+C builds the request with `soyokaze_request_new` and
+`soyokaze_message_add_param`, and sends it with `soyokaze_client_send_with` and a
+`soyokaze_request_options_t` (see [C](c.md#a-client)).
 
 The scheme decides the transport: `http` dials plain TCP, `https` dials TLS over
 TCP, or QUIC when the client offers only HTTP/3. The version is negotiated by
 ALPN, so you do not name it.
 
 A `Response` body is read a piece at a time. `response.text()` and
-`response.bytes()` collect it, bounded by the limits; for large bodies read the
-`BodyReader`/`BodyStream` instead of collecting (see [Messages](messages.md)).
+`response.bytes()` collect it, bounded by the limits; for large bodies read it
+with `response.chunk()` instead of collecting (see
+[Messages](messages.md#reading-a-received-body)).
+
+### Timeouts
+
+| Timeout | Default | Bounds |
+|---|---|---|
+| `request_timeout` | 300 s | Each exchange, from sending to the final response's head |
+| `total_timeout` | none (0) | The whole request, redirects included, up to the last octet of the body |
+| `ClientLimits::connection_timeout` | 10 s | Establishing one connection, TLS handshake included |
+| `Limits` read and write timeouts | see [Limits](limits.md#timeouts) | Each read and write |
+
+`total_timeout` is off by default because a download's size is not known in
+advance, and a bound that suits a JSON reply cuts a large file short. When it is
+set, a body still arriving when it passes fails to read with
+`Error::Timeout`, so the bound holds even though `send` has already returned.
+
+The calls in [Driving a connection yourself](#driving-a-connection-yourself)
+(`open`, `connect`, `request`) are building blocks: they skip the pool,
+cookies, HSTS and redirects.
 
 ## What `send` does for you
 
@@ -54,6 +112,14 @@ A `Response` body is read a piece at a time. `response.text()` and
   idempotent (RFC 9110 §9.2.2) and the body can be sent again (not a
   `Body::Stream`).
 - **Redirects** are followed up to `max_redirects` times (see below).
+- **Retries**, when a `RetryPolicy` asks for them (none by default; see
+  [Retries](#retries)).
+- **Authentication**: a `401` from an origin listed in `credentials` is
+  answered once with Basic or Digest (see [Authentication](#authentication)).
+- **Interim responses** (1xx) are kept on the final response as
+  `response.informational`, up to 16 of them, `103 Early Hints` included.
+- **`Alt-Svc`** from a secure response is learnt, and later connections to
+  the origin try HTTP/3 (see [HTTP/3 through Alt-Svc](#http3-through-alt-svc)).
 - **Compression**: `Accept-Encoding: zstd, br, gzip, deflate` is added unless the
   request has one (never on `CONNECT`), and a compressed response is handed to
   you decoded, within `Limits::max_decompressed_body_size`.
@@ -79,6 +145,22 @@ rewritten as RFC 9110 §15.4 describes:
 Past `max_redirects`, or for a redirect that cannot be followed, the redirect
 response is returned.
 
+`redirect_policy` decides redirect by redirect. It is called with a
+`Redirect` holding `from` and `to` (both absolute URLs), the `status`, the
+`method` of the request that was redirected, and `hop` (1 for the first
+redirect of a request). `false` hands the redirect back as the response.
+Credentials and cookies are stripped from a cross-origin redirect whatever
+the policy says.
+
+```rust
+let config = ClientConfig {
+    max_redirects: 10,
+    // Stay on the same host.
+    redirect_policy: Some(Arc::new(|redirect: &Redirect<'_>| redirect.to.host == redirect.from.host)),
+    ..ClientConfig::default()
+};
+```
+
 ## Configuration
 
 | Field | Default | Meaning |
@@ -92,14 +174,35 @@ response is returned.
 | `cookies` | `true` | Keep a `CookieJar` across requests |
 | `hsts` | `true` | Keep an `HSTSStore` across requests |
 | `max_informational_responses` | 8 | 1xx responses read past before giving up on a final one |
-| `request_timeout` | 300 s | Whole time from sending to the final response's head. 0 waits forever. The body is read after that, held to the per-read timeouts |
-| `connection_attempt_delay` | 0.25 s | RFC 8305 Happy Eyeballs delay between attempts on a host's addresses |
+| `request_timeout` | 300 s | Each exchange, from sending to the final response's head. 0 waits forever. The body is read after that, held to the per-read timeouts |
+| `total_timeout` | 0 (none) | The whole request up to the last octet of the body, redirects included. 0 sets no bound |
+| `connection_attempt_delay` | 0.25 s | RFC 8305 Happy Eyeballs delay between attempts on a host's addresses. 0 tries every address at once |
 | `pool` | 8 per origin, 64 total, 30 s idle | Idle connections kept for reuse. `per_origin = 0` turns reuse off |
 | `max_redirects` | 0 | Redirects followed |
+| `redirect_policy` | none (follow) | Asked before each redirect |
+| `identity` | none | Client certificate and key for mutual TLS |
+| `unix_sockets` | none | Origin → Unix socket path |
+| `proxy` / `no_proxy` | none | Proxy every request tunnels through, and the hosts it skips |
+| `proxy_from_environment` | `false` | Read `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy` |
+| `resolver` | `SystemResolver` | What turns a host name into addresses |
+| `max_tls_sessions` | 64 | TLS sessions kept to resume with; 0 turns resumption off |
+| `alt_svc` / `alt_svc_limits` | on; 256 origins, 8 each | Follow `Alt-Svc` to HTTP/3 |
+| `retry` | 0 retries | `RetryPolicy` |
+| `credentials` | none | Origin → `Credentials` for `401` challenges |
+| `basic_over_plaintext` | `false` | Let Basic go over plain `http` |
+| `expect_timeout` | 1 s | How long `Expect: 100-continue` waits for `100 Continue` (HTTP/1.1) |
 
 `ClientLimits` holds `message` (the [`Limits`](limits.md) each connection holds
 itself to) and `connection_timeout` (10 s: establishing one connection, TLS
 handshake included).
+
+`ClientConfig::compact()` is the default configuration for small memory:
+`ClientLimits::compact()` (each connection held to
+[`Limits::compact()`](limits.md#compact-limits), still with no floor on body
+rate) and `PoolLimits::compact()`, which keeps at most 2 idle connections per
+origin and 8 in all. Two per origin is the persistent-connection limit RFC
+2616 §8.1.4 once set, and still lets a request go out while another's
+connection is busy.
 
 ### Uploads that take longer than five minutes
 
@@ -123,6 +226,134 @@ By default the platform trust store is used. `roots` replaces it: a client with
 `roots` set trusts exactly those certificates. To trust a private CA or a
 self-signed test certificate, give its PEM.
 
+### Mutual TLS
+
+`identity` is the certificate chain and key the client presents when a
+server asks for one (RFC 8446 §4.4.2), over TCP and QUIC alike. Build it with
+`Identity::new(chain, key)` or `Identity::from_pkcs12`. The certificate the
+server presented is `response.security.peer_certificate` (DER).
+
+### Unix sockets
+
+`unix_sockets` maps an origin to the socket that reaches it:
+
+```rust
+let mut config = ClientConfig::default();
+config.unix_sockets.insert("http://docker".into(), "/var/run/docker.sock".into());
+let response = Client::new(config).get("http://docker/v1.47/info").send().await?;
+```
+
+The URL stays as written, so `Host`, cookies, HSTS and redirects see the
+origin, not the socket, and an `https` origin runs TLS over the socket with
+the certificate checked against the URL's host. Neither a proxy nor HTTP/3
+is used for it. A `http+unix://` URL scheme was not chosen: it puts a path
+where the host goes, which breaks `Host`, cookies and redirects.
+
+### Proxies
+
+`proxy` takes a `Proxy::parse("http://proxy:3128")`; the schemes are `http`,
+`https` (TLS to the proxy itself), `socks5` (the client resolves the name) and
+`socks5h` (the proxy resolves it). Credentials go in the URL's userinfo
+(`http://user:pass@proxy:3128`) and are sent as `Proxy-Authorization: Basic`
+or as SOCKS5 username/password (RFC 1929).
+
+Every request is **tunnelled**: an HTTP proxy gets `CONNECT host:port` (RFC
+9110 §9.3.6), a SOCKS5 proxy a SOCKS `CONNECT` (RFC 1928), and TLS runs end to
+end through it, for `http` URLs as much as `https` ones. A proxy never sees the
+request itself, so it cannot read or cache it. HTTP/3 is never used through a
+proxy.
+
+`no_proxy` lists the hosts that go direct, in the usual syntax (`localhost,
+.internal, 10.0.0.0/8, *`). `proxy_from_environment` reads `http_proxy`,
+`https_proxy`, `all_proxy` and `no_proxy` once, when the client is made; it
+is **off by default**, so a program goes through a proxy only when asked to.
+Only the lowercase `http_proxy` is read, since `HTTP_PROXY` can be set by a
+request header in CGI (httpoxy).
+
+### Resolver
+
+`resolver` is any `Resolver` (an async `resolve(host, port)` that returns
+addresses); `SystemResolver`, the default, asks the platform. An IP literal
+in the URL is never handed to it. A resolver that fails fails the request:
+nothing falls back to the platform behind its back.
+
+### TLS session resumption
+
+The client keeps up to `max_tls_sessions` TLS sessions (two per origin, each
+used once, as RFC 8446 Appendix C.4 asks) and resumes later handshakes with
+them, over TCP and QUIC. 0-RTT early data is never sent: a replayed request is
+the server's problem to detect, and most servers do not. Call
+`client.network_changed()` when the machine moves to another network; it
+forgets the sessions and the learnt `Alt-Svc` alternatives.
+
+### HTTP/3 through Alt-Svc
+
+With `alt_svc` on (the default) and HTTP/3 in `versions` beside a TCP version,
+an `h3` alternative a server advertises over a secure connection is remembered
+for its `ma` (RFC 7838). The next connection to that origin tries QUIC first
+and starts TCP too once `connection_attempt_delay` passes; whichever connects
+first carries the request. An alternative that fails, or loses the race, is
+forgotten, so a network that blocks UDP costs one delay, not one per request.
+The certificate is always checked against the origin's host. `Alt-Svc: clear`
+forgets the origin's alternatives.
+
+### Retries
+
+```rust
+config.retry = RetryPolicy { max_retries: 3, ..RetryPolicy::default() };
+```
+
+A request is retried after an I/O error, a closed connection or a timeout, and
+after a response whose status is in `statuses` (429 and 503). Only idempotent
+methods are retried (RFC 9110 §9.2.2) unless `idempotent_only` is off, and
+never a streamed body. The wait before retry *n* is `backoff · 2ⁿ` capped at
+`max_backoff`, half of it random (0.1 s and 10 s by default). A `Retry-After`
+(seconds or a date) is honoured up to `max_retry_after` (60 s); a longer one
+hands the response back instead of waiting. `max_retries` is 0 by default, so
+nothing is retried unless asked for.
+
+### Authentication
+
+```rust
+config.credentials.insert("https://api.example".into(), Credentials::new("user", "pass"));
+```
+
+A `401` from that origin is answered once with Digest (RFC 7616, SHA-256
+preferred over MD5, `qop=auth`) or Basic (RFC 7617), whichever its
+`WWW-Authenticate` offers, Digest first. What answered is then sent with later
+requests to the origin (a Basic answer to the whole origin, not only the path
+that was challenged). Credentials never go to another origin, a redirect's
+included. Basic sends the password as it is, so it is only sent over TLS unless
+`basic_over_plaintext` is set. A request that already has `Authorization` is
+left alone.
+
+### Expect: 100-continue
+
+A request carrying `Expect: 100-continue` over HTTP/1.1 sends its head, then
+waits up to `expect_timeout` for `100 Continue`. A final response instead
+(say `401` or `413`) is returned without the body being sent, and the
+connection is closed rather than reused. HTTP/2 and HTTP/3 send the body at
+once, which RFC 9110 §10.1.1 allows.
+
+### HTTP/2 connection sharing
+
+An HTTP/2 connection in the pool is shared: requests to its origin are
+multiplexed on it, up to the server's `SETTINGS_MAX_CONCURRENT_STREAMS`, and
+a new connection is dialled only when it is full. Requests that start
+together before any connection exists each dial their own. HTTP/3
+connections are pooled one request at a time.
+
+## WebSocket
+
+`client.websocket(url)` opens a WebSocket over whichever version is
+negotiated; `client.websocket_with(url, &WebSocketOptions { headers,
+protocols })` adds request fields and offers subprotocols (RFC 6455 §4.1),
+most preferred first. The handshake carries the jar's cookies and the
+origin's credentials like any request. The fields the handshake sets itself
+(`Sec-WebSocket-Key`, `Upgrade` and the rest) are refused in `headers`. The
+subprotocol the server chose is `socket.subprotocol`; a server that names one
+that was not offered fails the handshake.
+
 ## Cookies and HSTS
 
 `client.jar` and `client.store` are the live `CookieJar` and `HSTSStore` (both
@@ -130,12 +361,14 @@ self-signed test certificate, give its PEM.
 
 - A `CookieJar` holds at most `max_cookies` (3000) cookies overall and
   `max_cookies_per_domain` (50) per domain, evicting beyond that. Which domains a
-  cookie may be scoped to is decided by a `PublicSuffixes`: `SingleLabel` (the
-  default, which only refuses a single-label domain) or a `PublicSuffixList`
-  built from the Public Suffix List you supply. **Soyokaze does not bundle the
-  list**, so to stop cookies being set for `co.uk`-style suffixes, load one with
-  `PublicSuffixList::load(path)` (or `parse`) and hand it to
-  `client.jar`'s `set_suffixes`.
+  cookie may be scoped to is decided by a `PublicSuffixes`. With the `psl`
+  feature (in `full` and the default), a new jar uses `BundledSuffixes`, the
+  Public Suffix List built into the library, so a cookie for `co.uk` or
+  `github.io` is refused (RFC 6265 §5.3 step 5). Without it the default is
+  `SingleLabel`, which only refuses single-label domains. A newer list can be
+  loaded at run time with `PublicSuffixList::load(path)` (or `parse`) and
+  handed to the jar's `set_suffixes`. Which copy is built in, and how to
+  refresh it, is in [Limits](limits.md#the-public-suffix-list).
 - An `HSTSStore` remembers at most `max_hsts_entries` (4096) hosts. A policy is
   learned only from a response received over a secure transport.
 
@@ -144,6 +377,159 @@ On the server side, `Response::set_cookie(&SetCookie)` and `delete_cookie` build
 `HttpOnly` and `SameSite`), and `request.cookies()` parses the `Cookie` field.
 `ServerConfig::hsts` attaches a `Strict-Transport-Security` policy to every
 secure response.
+
+## Server-Sent Events
+
+`EventStream` parses `text/event-stream` (the WHATWG HTML "Server-sent
+events" section). Feed it a response's body with `next_from`:
+
+```rust
+let mut response = client.get(url).header("accept", "text/event-stream").send().await?;
+let mut events = EventStream::new(EventLimits::default());
+while let Some(event) = events.next_from(&mut response).await? {
+    println!("{}: {}", event.event, event.data);
+}
+```
+
+Reconnecting is left to the caller, with `events.last_event_id()` for
+`Last-Event-ID` and `events.retry()` for the delay the server asked for.
+
+## Priorities
+
+RFC 9218 lets a client say how urgent a response is and whether it is useful
+a piece at a time. `Priority { urgency, incremental }` holds the two: an
+urgency from 0 (most urgent) to 7, default 3, and `incremental`, default
+`false`. `.priority(Priority::new(1, true))` on a request sends
+`Priority: u=1, i`; the default priority sends nothing, since it is what a
+server assumes anyway.
+
+```rust
+use soyokaze::{Client, Priority};
+
+let client = Client::default();
+let mut page = client.get("https://example.com/").priority(Priority::new(0, false)).await?;
+let mut image = client.get("https://example.com/hero.avif").priority(Priority::new(5, true)).await?;
+```
+
+To change the priority of a response that is already on its way, hold the
+connection ([Driving a connection yourself](#driving-a-connection-yourself))
+and call `connection.prioritize(stream_id, priority)` with the request's
+stream ID. Over HTTP/2 and HTTP/3 this sends a `PRIORITY_UPDATE` frame. It
+returns `false` and sends nothing when an HTTP/2 server has not set
+`SETTINGS_NO_RFC7540_PRIORITIES` to 1, since such a server may not
+understand the frame (RFC 9218 §2.1), and for a stream that has finished.
+HTTP/1.x has no streams, so it returns `Error::Version` there.
+
+A priority is a hint. The server weighs it against its own view and may
+ignore it. `Priority::parse` reads a field value, `Priority::of(&headers)`
+reads a message's fields, and `to_field` writes one. A parameter that is
+missing, of the wrong type or out of range is ignored, as RFC 9218 §4
+requires. A value that does not parse leaves the default.
+
+## Proxying UDP
+
+`client.udp_proxy(template, host, port)` opens a tunnel for UDP to
+`host:port` through a proxy (RFC 9298, "connect-udp"). `template` is the
+proxy's URI template, a whole URI with `{target_host}` and `{target_port}`
+in it. The usual one is
+`https://proxy.example/.well-known/masque/udp/{target_host}/{target_port}/`.
+The request goes as an HTTP/1.1 `Upgrade` or as an HTTP/2 or HTTP/3
+extended `CONNECT`, whichever the connection to the proxy negotiates. A
+template that breaks RFC 9298 §2, or one that is only a path, fails with
+`Error::Invalid` before anything is sent. A `2xx` answer that could not
+start the Capsule Protocol (a `204`, `205` or `206`, or one with
+`Content-Length`, `Content-Type` or `Transfer-Encoding`) is malformed by
+RFC 9297 §3.2: the tunnel is dropped and the call fails with
+`Error::Protocol`. A refusal also fails with `Error::Protocol`. A proxy
+that refuses usually says why in a `Proxy-Status` field (RFC 9209); to read
+it, build the request with `ConnectUDP::request` and send it on a
+connection of your own (see
+[Driving a connection yourself](#driving-a-connection-yourself)).
+
+```rust
+let session = client
+    .udp_proxy("https://proxy.example/.well-known/masque/udp/{target_host}/{target_port}/", "192.0.2.53", 53)
+    .await?;
+session.send(&query).await?;
+let answer = session.receive().await?; // None once the tunnel has closed
+session.close().await?;
+```
+
+Each payload is an HTTP Datagram with Context ID 0 (RFC 9298 §5), and at
+most 65 527 octets, the most a UDP datagram carries. `send` refuses a
+longer one with `Error::Invalid`; one the proxy sends makes `receive` abort
+the stream and fail with `Error::Protocol`, as §5 requires. After
+`session.close()`, or once the stream has been reset or stopped, `send`
+fails with `Error::Closed`: RFC 9297 §2.1 forbids sending a datagram for a
+stream whose send side is not open. `receive` goes on until the proxy's
+side ends. Over HTTP/3 a
+payload goes in a QUIC DATAGRAM frame when both ends have sent
+`SETTINGS_H3_DATAGRAM = 1` (which this end does only with `enable_dgram`
+on) and it fits, and may be lost, as UDP may. `session.unreliable()` says
+whether that can happen. Otherwise payloads go in DATAGRAM capsules on the
+request stream (RFC 9297 §3.5), and arrive in order and without loss.
+Datagrams with any other Context ID are dropped, since none other is
+defined. The ceilings on datagram size, on queued datagrams and on capsule
+size are in [Limits](limits.md#http-datagrams-and-capsules).
+
+`UDPTemplate` expands and matches templates on its own. A target host that
+is an IPv6 literal has its colons percent-encoded, as RFC 9298 §2 requires.
+Variables other than `target_host` and `target_port` are allowed, as §2
+permits, and expand to nothing.
+`Capsule` and `CapsuleProtocol` encode and decode capsules and the
+`Capsule-Protocol` field for a protocol of your own over a tunnel.
+
+## Blocking API
+
+`soyokaze::blocking` is the client and server for code that does not use
+`async`. `blocking::Client` has the same calls as `Client`, and each call
+blocks the calling thread until it is done:
+
+```rust
+use soyokaze::blocking::Client;
+
+let client = Client::default();
+let text = client.get("https://example.com/").send()?.text()?;
+```
+
+Underneath is a runtime of its own: a single-threaded Tokio runtime driven
+by a thread it owns. Connections stay alive between calls (an HTTP/2
+connection's driver, a pooled connection's keepalive), and the calling
+thread only waits. Dropping the last client or server that uses the runtime
+stops that thread. `Client::default()` panics if the runtime cannot be
+started; `Client::new(config)` returns the error instead.
+`blocking::Response` implements `std::io::Read`, so a body can be copied
+with `std::io::copy`. `blocking::WebSocket` wraps a WebSocket the same way,
+and `blocking::Server::serve` takes a plain `Fn(Request) -> Response` that
+runs on Tokio's blocking pool.
+
+A blocking call made from a task of an async runtime is refused with
+`Error::Invalid` instead of blocking. A task that blocks its worker thread
+stalls every other task on it, and on a single-threaded runtime it would
+wait for itself forever. Tokio itself draws the line, and it is the same one
+the C library draws: a `spawn_blocking` closure may wait, so async code that
+has to call blocking code calls it there. A `blocking::Server` handler runs
+on such a thread too, so it may use a `blocking::Client`. A thread that has
+only entered a runtime with `Handle::enter`, without driving it, may wait as
+well.
+
+Tokio gives no way to ask whether the current thread is driving a runtime,
+so the refusal is found by trying: Tokio panics when it is asked to block in
+such a thread, and the panic is caught and turned into the error. Two things
+follow. The default panic hook still prints Tokio's message to stderr, and
+a program built with `panic = "abort"` aborts instead of getting the error.
+Neither happens to a thread outside any runtime, where the check is not
+needed and the call goes straight through.
+
+`blocking::ServerHandle::close` waits for every request still being
+handled. Called from the server's own handler it waits for itself, until
+the timeout aborts the connection (with a timeout of 0, which waits as long
+as it takes, it never returns). A handler that wants to stop the server
+signals another thread to close it.
+
+The module needs no
+Cargo feature, since it adds no dependency. The C and Python bindings have
+no counterpart: every C call already blocks, and Python is `asyncio`.
 
 ## Driving a connection yourself
 

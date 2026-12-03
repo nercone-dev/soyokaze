@@ -85,10 +85,15 @@ impl<'a> Input<'a> {
         }
     }
 
-    pub fn value(&mut self, max: usize) -> String {
+    /// A field value as raw octets, so that a round trip is checked against
+    /// obs-text and every other octet as well as UTF-8 (RFC 9110 §5.5).
+    pub fn value(&mut self, max: usize) -> Vec<u8> {
         match self.byte() % 3 {
-            0 => VALUES[self.below(VALUES.len())].to_owned(),
-            _ => self.text(max),
+            0 => VALUES[self.below(VALUES.len())].as_bytes().to_vec(),
+            _ => {
+                let count = self.below(max + 1);
+                self.take(count).to_vec()
+            }
         }
     }
 

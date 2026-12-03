@@ -306,3 +306,55 @@ async def test_a_file_body_is_read_before_it_is_coded(tmp_path):
 
     assert message.is_compressed()
     assert message.body_len() < 4096
+
+def test_a_section_keeps_each_value_as_its_octets():
+    # RFC 9110 §5.5: obs-text is allowed in a field value and kept opaque.
+    headers = Headers([("x-opaque", b"caf\xe9"), ("x-opaque", "café"), ("x-opaque", b"caf\xe8")])
+
+    assert headers.get_bytes("X-Opaque") == b"caf\xe9"
+    assert headers.get_all_bytes("x-opaque") == [b"caf\xe9", "café".encode(), b"caf\xe8"]
+    assert list(headers.iter_bytes()) == [("x-opaque", b"caf\xe9"), ("x-opaque", "café".encode()), ("x-opaque", b"caf\xe8")]
+
+def test_a_string_view_has_nothing_to_show_for_a_value_that_is_not_utf_8():
+    headers = Headers([("x-opaque", b"caf\xe9"), ("x-opaque", "café")])
+
+    assert headers.get("x-opaque") is None, "the first value is not UTF-8, and a later one does not stand in for it"
+    assert headers.get_all("x-opaque") == ["café"]
+    assert headers.get_all_utf8("x-opaque") is None
+    assert list(headers) == [("x-opaque", "café")]
+    with pytest.raises(UnicodeDecodeError):
+        headers["x-opaque"]
+    with pytest.raises(KeyError):
+        headers["x-absent"]
+
+def test_two_sections_differing_in_one_octet_stay_apart():
+    first, second = Headers([("x-opaque", b"\xe9")]), Headers([("x-opaque", b"\xe8")])
+
+    assert first.get_bytes("x-opaque") != second.get_bytes("x-opaque")
+    assert list(first.iter_bytes()) != list(second.iter_bytes())
+
+def test_a_message_keeps_a_header_value_as_its_octets():
+    message = Message.request(Method.GET, "/", Version.V1_1)
+    message.headers = Headers([("x-opaque", b"\x80\xff")])
+
+    assert message.header("x-opaque") is None
+    assert message.header_bytes("x-opaque") == b"\x80\xff"
+    assert message.headers.get_bytes("x-opaque") == b"\x80\xff"
+
+def test_octets_hold_any_octets_and_have_a_string_view_only_when_utf_8():
+    from soyokaze import Octets
+    from soyokaze.helpers.octets import INLINE
+
+    for value in (b"", b"plain", b"caf\xe9", bytes(range(256)), b"\xff" * INLINE, b"\xff" * (INLINE + 1)):
+        octets = Octets.from_slice(value)
+        assert octets.as_bytes() == value
+        assert octets.len() == len(value)
+        assert octets.is_inline() == (len(value) <= INLINE)
+        try:
+            text = value.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        assert octets.to_str() == text
+
+    assert Octets.from_slice(b"\xe9") != Octets.from_slice(b"\xe8")
+    assert Octets.from_slice(b"\xe9") == Octets.from_slice(b"\xe9")

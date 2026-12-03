@@ -12,7 +12,10 @@
 //! carries the cookie types, [`hsts`] the HSTS policy,
 //! [`responses`] the response constructors,
 //! [`finalizer`] the date formatting, [`websocket`] the WebSocket connection,
-//! [`tls`] the identities and Encrypted Client Hello, [`api`] the two entry
+//! [`tls`] the identities and Encrypted Client Hello, [`auth`] the
+//! authentication challenges and answers, [`proxy`] the proxy settings,
+//! [`altsvc`] the alternative services, [`sse`] the event-stream parser,
+//! [`api`] the two entry
 //! points, and [`helpers`] the codecs. What every module shares lives here —
 //! the [`Slice`] and [`Buffer`] octet views, and the [`Runtime`] that turns
 //! the crate's async surface into blocking calls.
@@ -69,6 +72,14 @@
 //!   one exception is an `_interrupt` call, which may be made from any thread
 //!   while another call on the same handle is running — it is how a call that
 //!   is waiting on the peer is made to give up.
+//! - No call lets a panic out. A panic unwinding into C is undefined
+//!   behaviour, and Rust aborts the process rather than let it happen, which
+//!   takes a host such as Python down with it. Every function's body runs
+//!   under [`Guard`], which turns a panic into the answer an absent argument
+//!   would get ([`Fallback`]); a call that returns a [`Status`] answers
+//!   [`Status::Panic`] and writes the panic's message through its `error`
+//!   out parameter. A panic is a bug in the library: the handles the call was
+//!   given may be left half-changed, and are fit only to be freed.
 
 pub mod types;
 pub mod errors;
@@ -78,6 +89,15 @@ pub mod responses;
 pub mod finalizer;
 pub mod websocket;
 pub mod tls;
+pub mod auth;
+pub mod proxy;
+pub mod altsvc;
+pub mod sse;
+pub mod forwarded;
+pub mod proxyprotocol;
+pub mod multipart;
+pub mod priority;
+pub mod connectudp;
 
 pub mod api {
     //! The two entry points a caller of the library reaches for first, from C.
@@ -118,6 +138,8 @@ pub mod codecs {
     //! Each module wraps its namesake in [`crate::codecs`].
 
     pub mod base64;
+    pub mod percent;
+    pub mod punycode;
     pub mod huffman;
     pub mod fields;
     pub mod hpack;
@@ -131,12 +153,64 @@ pub mod helpers {
     //! Each module wraps its namesake in [`crate::helpers`].
 
     pub mod scan;
+    pub mod octets;
     pub mod text;
     pub mod sha1;
+    pub mod md5;
+    pub mod sha256;
     pub mod sync;
 }
 
 pub use errors::Status;
+
+use std::mem::MaybeUninit;
+
+/// How a number in a configuration struct, or a timeout argument, crosses
+/// the ABI when its Rust zero means something other than a quantity: no
+/// bound, no floor, wait forever, at once.
+///
+/// **Zero takes the default, and a negative number stands for the Rust
+/// zero.** A zeroed struct (one built against an older header, or by a
+/// caller who forgot a field) so means "the default" rather than "no limit",
+/// and every value Rust can hold still has a spelling. Every `double` in a
+/// configuration struct, and every timeout argument, follows this; see
+/// `.docs/ffi.md`.
+pub struct Double;
+
+impl Double {
+    /// The Rust value a C number stands for: zero takes `default`, a
+    /// negative one (or NaN) is the Rust zero, and anything else is itself.
+    pub fn parse(value: f64, default: f64) -> f64 {
+        if value == 0.0 {
+            default
+        } else if value < 0.0 || value.is_nan() {
+            0.0
+        } else {
+            value
+        }
+    }
+
+    /// The C number for a Rust value, so that [`Double::parse`] reads it
+    /// back: anything that is not positive — the Rust zero, and the negative
+    /// and NaN values Rust reads as it — is written as `-1`.
+    pub fn build(value: f64) -> f64 {
+        if value > 0.0 { value } else { -1.0 }
+    }
+
+    /// A timeout argument read as the Rust `Option` it stands for, for a call
+    /// whose Rust `None` takes a configured default: zero is `None`, a
+    /// negative number is `Some(0.0)` (wait as long as it takes), and anything
+    /// else is itself.
+    pub fn optional(value: f64) -> Option<f64> {
+        if value == 0.0 {
+            None
+        } else if value < 0.0 || value.is_nan() {
+            Some(0.0)
+        } else {
+            Some(value)
+        }
+    }
+}
 
 /// A borrowed view of octets.
 ///
@@ -167,10 +241,11 @@ impl Slice {
         Self::new(text.as_bytes())
     }
 
-    /// A view of `text`, or [`Slice::ABSENT`] when there is none.
-    pub fn maybe(text: Option<&str>) -> Self {
-        match text {
-            Some(text) => Self::text(text),
+    /// A view of `octets` (text or not), or [`Slice::ABSENT`] when there is
+    /// none.
+    pub fn maybe<T: AsRef<[u8]> + ?Sized>(octets: Option<&T>) -> Self {
+        match octets {
+            Some(octets) => Self::new(octets.as_ref()),
             None => Self::ABSENT,
         }
     }
@@ -288,18 +363,22 @@ impl Buffer {
 /// `buffer` must be one this library produced and has not yet been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_buffer_free(buffer: Buffer) {
-    if !buffer.data.is_null() {
-        // SAFETY: `buffer.data` is not null, and the caller promises the buffer
-        // came from `Buffer::new` untouched and is freed once, so its pointer,
-        // length and capacity are those of a `Vec<u8>` nobody else owns.
-        drop(unsafe { Vec::from_raw_parts(buffer.data, buffer.len, buffer.capacity) });
-    }
+    crate::ffi::Guard::run(move || {
+        if !buffer.data.is_null() {
+            // SAFETY: `buffer.data` is not null, and the caller promises the buffer
+            // came from `Buffer::new` untouched and is freed once, so its pointer,
+            // length and capacity are those of a `Vec<u8>` nobody else owns.
+            drop(unsafe { Vec::from_raw_parts(buffer.data, buffer.len, buffer.capacity) });
+        }
+    })
 }
 
 /// The crate's version, as `MAJOR.MINOR.PATCH`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_version() -> Slice {
-    Slice::text(env!("CARGO_PKG_VERSION"))
+    crate::ffi::Guard::run(move || {
+        Slice::text(env!("CARGO_PKG_VERSION"))
+    })
 }
 
 /// A raw pointer wrapped so a spawned task may carry it.
@@ -448,6 +527,167 @@ impl Interrupt {
     }
 }
 
+/// Running the body of an `extern "C"` function so that no panic leaves it.
+///
+/// See the module documentation. The library is built to unwind (the
+/// default `panic` strategy); a build with `panic = "abort"` aborts at the
+/// panic itself, before anything here could answer for it.
+pub struct Guard;
+
+/// What a call answers in place of a result when it panicked: what it would
+/// answer for an absent argument, as far as the return type can say it.
+pub trait Fallback {
+    /// The answer.
+    fn fallback() -> Self;
+}
+
+/// A blocking call made where it cannot wait: on a thread that is already
+/// driving asynchronous work, such as one of a runtime's workers.
+///
+/// Raised by [`Runtime::block_on`] as a panic payload, and answered by
+/// [`Guard::status`] with [`Status::Runtime`] rather than [`Status::Panic`]:
+/// it is the caller's mistake, not the library's.
+#[derive(Debug, Clone, Copy)]
+pub struct InsideRuntime;
+
+impl InsideRuntime {
+    /// What the failure says.
+    pub const MESSAGE: &'static str = "a blocking call was made on a thread that is driving asynchronous work, where it cannot wait; make it from another thread";
+}
+
+impl Guard {
+    /// Runs `body`, answering [`Fallback::fallback`] if it panics.
+    pub fn run<R: Fallback>(body: impl FnOnce() -> R) -> R {
+        // AssertUnwindSafe: what a panic may have left half-changed is the
+        // handles the call was given, and the module documentation tells the
+        // caller they are then fit only to be freed.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or_else(|_| R::fallback())
+    }
+
+    /// Runs the body of a call that reports its failures through `error`,
+    /// answering [`Status::Panic`] — or [`Status::Runtime`] for
+    /// [`InsideRuntime`] — with the panic's message if it panics.
+    pub fn status(mut error: Option<&mut MaybeUninit<*mut errors::ErrorHandle>>, body: impl FnOnce(Option<&mut MaybeUninit<*mut errors::ErrorHandle>>) -> Status) -> Status {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(error.as_deref_mut())));
+
+        match outcome {
+            Ok(status) => status,
+            Err(payload) if payload.is::<InsideRuntime>() => errors::ErrorHandle::refuse_with(error, Status::Runtime, InsideRuntime::MESSAGE),
+            Err(payload) => errors::ErrorHandle::refuse_with(error, Status::Panic, &Self::message(payload.as_ref())),
+        }
+    }
+
+    /// What a panic said, from its payload: the text `panic!` was given, or
+    /// a fixed description when it carried something else.
+    pub fn message(payload: &(dyn std::any::Any + Send)) -> String {
+        let said = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        format!("the library panicked: {}", said.unwrap_or("no message"))
+    }
+}
+
+/// A future that catches a panic raised while it is polled, so it comes
+/// back as a value rather than unwinding through whatever polls it.
+pub struct CatchUnwind<F>(pub F);
+
+impl<F: std::future::Future> std::future::Future for CatchUnwind<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        // SAFETY: the inner future is never moved out of the pin: it is only
+        // reached through this projection, and `CatchUnwind` has no `Drop`
+        // or `Unpin` of its own that could move it.
+        let inner = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
+
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(context))) {
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Ok(std::task::Poll::Ready(value)) => std::task::Poll::Ready(Ok(value)),
+            Err(payload) => std::task::Poll::Ready(Err(payload)),
+        }
+    }
+}
+
+macro_rules! fallback {
+    ($value:expr => $($kind:ty),+ $(,)?) => {
+        $(impl Fallback for $kind {
+            fn fallback() -> Self {
+                $value
+            }
+        })+
+    };
+}
+
+fallback!(() => ());
+fallback!(false => bool);
+fallback!(0 => u8, u16, u32, u64, usize);
+fallback!(-1 => i32, i64, isize);
+fallback!(0.0 => f32, f64);
+fallback!(Status::Panic => Status);
+fallback!(Slice::ABSENT => Slice);
+fallback!(Buffer::EMPTY => Buffer);
+fallback!(crate::types::Version::V1_1 => crate::types::Version);
+fallback!(types::TransportKind::Stream => types::TransportKind);
+fallback!(types::HeaderCase::Title => types::HeaderCase);
+fallback!(types::BodyKind::None => types::BodyKind);
+fallback!(tls::Format::DER => tls::Format);
+fallback!(versions::h1::BodyKind::None => versions::h1::BodyKind);
+fallback!(versions::h2::Kind::Data => versions::h2::Kind);
+fallback!(versions::h3::FrameKind::Data => versions::h3::FrameKind);
+fallback!(versions::h3::Kind::Control => versions::h3::Kind);
+fallback!(codecs::qpack::EncoderInstructionKind::SetDynamicTableCapacity => codecs::qpack::EncoderInstructionKind);
+fallback!(codecs::qpack::DecoderInstructionKind::SectionAcknowledgment => codecs::qpack::DecoderInstructionKind);
+
+impl<T> Fallback for *mut T {
+    fn fallback() -> Self {
+        std::ptr::null_mut()
+    }
+}
+
+impl<T> Fallback for *const T {
+    fn fallback() -> Self {
+        std::ptr::null()
+    }
+}
+
+/// Plain C structs, answered all zero.
+macro_rules! fallback_zeroed {
+    ($($kind:ty),+ $(,)?) => {
+        $(impl Fallback for $kind {
+            fn fallback() -> Self {
+                // SAFETY: every field of the struct is an integer, a float, a
+                // bool, a raw pointer, or a struct of those (each listed
+                // here), and all zero is a valid value of every one: zero,
+                // false, null.
+                unsafe { std::mem::zeroed() }
+            }
+        })+
+    };
+}
+
+fallback_zeroed!(
+    types::Limits,
+    websocket::WebSocketLimits,
+    hsts::HSTSPolicy,
+    tls::TLSConfig,
+    tls::Security,
+    codecs::huffman::Symbol,
+    codecs::compression::EncoderSettings,
+    versions::h1::H1Limits,
+    priority::Priority,
+    versions::h2::H2Limits,
+    versions::h2::H2Settings,
+    versions::h2::Parameter,
+    versions::h3::H3Limits,
+    versions::h3::H3Settings,
+    versions::h3::Parameter,
+    api::client::ClientLimits,
+    api::client::ClientConfig,
+    api::client::RequestOptions,
+    api::server::HandlerCallbacks,
+    api::server::ServerLimits,
+    api::server::ServerConfig,
+    api::gate::Rate,
+);
+
 /// The runtime the blocking calls in this module drive.
 ///
 /// The crate's own surface is async; every FFI call that has to wait runs on
@@ -460,33 +700,82 @@ impl Interrupt {
 /// one runtime at once. Only [`soyokaze_runtime_free`] must have it to itself.
 pub struct Runtime(pub tokio::runtime::Runtime);
 
+impl Runtime {
+    /// Runs `future` to completion on this runtime, blocking the calling
+    /// thread, as [`tokio::runtime::Runtime::block_on`] does.
+    ///
+    /// The one difference is what happens when the call is made where it
+    /// cannot block: on a thread that is already driving asynchronous work.
+    /// Tokio panics there; this raises [`InsideRuntime`] instead, which
+    /// [`Guard`] reports as [`Status::Runtime`] — the caller's mistake —
+    /// rather than as a panic of the library's. A panic of `future`'s own goes
+    /// on as the panic it is.
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        Self::block(|caught| self.0.block_on(caught), future)
+    }
+
+    /// [`Runtime::block_on`] through a handle to a runtime.
+    pub fn block_on_handle<F: std::future::Future>(handle: &tokio::runtime::Handle, future: F) -> F::Output {
+        Self::block(|caught| handle.block_on(caught), future)
+    }
+
+    /// Blocks on `future` with `block`, telling a panic of `future`'s apart
+    /// from one `block` raises before it ever polls it.
+    fn block<F: std::future::Future>(block: impl FnOnce(CatchUnwind<F>) -> std::thread::Result<F::Output>, future: F) -> F::Output {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block(CatchUnwind(future)))) {
+            Ok(Ok(output)) => output,
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(_) => std::panic::resume_unwind(Box::new(InsideRuntime)),
+        }
+    }
+}
+
 /// Builds a [`Runtime`] with `workers` threads, or one thread per core when
 /// `workers` is zero.
 ///
 /// Returns null when the runtime cannot be built.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_runtime_new(workers: u32) -> *mut Runtime {
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all();
+    crate::ffi::Guard::run(move || {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.enable_all();
 
-    if workers > 0 {
-        builder.worker_threads(workers as usize);
-    }
+        if workers > 0 {
+            builder.worker_threads(workers as usize);
+        }
 
-    match builder.build() {
-        Ok(runtime) => Box::into_raw(Box::new(Runtime(runtime))),
-        Err(_) => std::ptr::null_mut(),
-    }
+        match builder.build() {
+            Ok(runtime) => Box::into_raw(Box::new(Runtime(runtime))),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
 }
 
 /// Releases a [`Runtime`], waiting for the work still on it to finish.
+///
+/// Released from a thread that is inside a runtime — one of its own workers
+/// or blocking threads, or another runtime's — it cannot wait: waiting there
+/// is refused by tokio, or would wait on the very thread doing the waiting.
+/// It is then shut down without waiting
+/// ([`tokio::runtime::Runtime::shutdown_background`]): its work is dropped
+/// where it stands rather than finished.
 ///
 /// # Safety
 ///
 /// `runtime` must come from [`soyokaze_runtime_new`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_runtime_free(runtime: *mut Runtime) {
-    // SAFETY: the caller promises `runtime` is null or a live handle from
-    // `Box::into_raw` that nobody else owns.
-    unsafe { Owned::free(runtime) }
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `runtime` is null or a live handle from
+        // `Box::into_raw` that nobody else owns.
+        let Some(runtime) = (unsafe { Owned::from_raw(runtime) }).take() else {
+            return;
+        };
+
+        if tokio::runtime::Handle::try_current().is_ok() {
+            runtime.0.shutdown_background();
+        } else {
+            drop(runtime);
+        }
+    })
 }

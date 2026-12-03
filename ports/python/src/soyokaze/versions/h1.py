@@ -42,6 +42,12 @@ class H1Limits:
     write_timeout: float
     receive_timeout: float
     send_timeout: float
+    min_body_rate: int
+    body_rate_grace: float
+    zstd_level: int
+    brotli_quality: int
+    brotli_window: int
+    deflate_level: int
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         defaults = library.soyokaze_h1_limits_default()
@@ -164,17 +170,19 @@ class Field:
     """One field line, and the block of them a message carries."""
 
     @classmethod
-    def encode(cls, name: Union[str, bytes], value: Union[str, bytes], case: HeaderCase) -> str:
-        """One field line, terminator included, its name written in ``case``."""
+    def encode(cls, name: Union[str, bytes], value: Union[str, bytes], case: HeaderCase) -> bytes:
+        """One field line, terminator included, its name written in ``case``
+        and its value exactly as given."""
         encoded_name, encoded_value = ffi.Library.encoded(name), ffi.Library.encoded(value)
-        return library.soyokaze_h1_field_encode(encoded_name, len(encoded_name), encoded_value, len(encoded_value), int(case)).take().decode()
+        return library.soyokaze_h1_field_encode(encoded_name, len(encoded_name), encoded_value, len(encoded_value), int(case)).take()
 
     @classmethod
-    def encode_all(cls, headers: Headers, case: HeaderCase) -> str:
-        """A whole field section, one line per field, names written in ``case``."""
+    def encode_all(cls, headers: Headers, case: HeaderCase) -> bytes:
+        """A whole field section, one line per field, names written in
+        ``case`` and values exactly as held."""
         native = headers.build()
         try:
-            return library.soyokaze_h1_field_encode_all(native.peek(), int(case)).take().decode()
+            return library.soyokaze_h1_field_encode_all(native.peek(), int(case)).take()
         finally:
             native.release()
 
@@ -196,9 +204,13 @@ class Field:
         return name.take().decode(), value.take().decode()
 
     @classmethod
-    def parse_bytes(cls, line: Union[str, bytes]) -> Tuple[str, str]:
-        """As :meth:`parse`, taking octets."""
-        return cls.parse(line)
+    def parse_bytes(cls, line: Union[str, bytes]) -> Tuple[str, bytes]:
+        """As :meth:`parse`, taking octets and handing the value back exactly
+        as it was, ``obs-text`` included (RFC 9110 §5.5)."""
+        encoded = ffi.Library.encoded(line)
+        name, value, error = ffi.Buffer(), ffi.Buffer(), Error.out()
+        Error.raise_for(library.soyokaze_h1_field_parse(encoded, len(encoded), ctypes.byref(name), ctypes.byref(value), ctypes.byref(error)), error)
+        return name.take().decode(), value.take()
 
     @classmethod
     def parse_block(cls, block: Union[str, bytes], max_count: int) -> Headers:

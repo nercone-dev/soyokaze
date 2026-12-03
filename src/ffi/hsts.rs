@@ -65,32 +65,36 @@ impl HSTSPolicy {
 /// `out` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_hsts_policy_parse(value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<HSTSPolicy>>) -> bool {
-    let Some(out) = out else {
-        return false;
-    };
+    crate::ffi::Guard::run(move || {
+        let Some(out) = out else {
+            return false;
+        };
 
-    // SAFETY: the caller promises `value` is null or points to `value_len`
-    // readable octets, which outlive this call.
-    let Some(value) = (unsafe { Slice::borrow_text(value, value_len) }) else {
-        return false;
-    };
+        // SAFETY: the caller promises `value` is null or points to `value_len`
+        // readable octets, which outlive this call.
+        let Some(value) = (unsafe { Slice::borrow_text(value, value_len) }) else {
+            return false;
+        };
 
-    match crate::hsts::HSTSPolicy::parse(value) {
-        Some(policy) => {
-            out.write(HSTSPolicy::build(&policy));
-            true
+        match crate::hsts::HSTSPolicy::parse(value) {
+            Some(policy) => {
+                out.write(HSTSPolicy::build(&policy));
+                true
+            }
+            None => false,
         }
-        None => false,
-    }
+    })
 }
 
 /// Writes the policy out as a field value, owned by the caller.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hsts_policy_build(policy: Option<&HSTSPolicy>) -> Buffer {
-    match policy {
-        Some(policy) => Buffer::new(policy.parse().build().into_bytes()),
-        None => Buffer::EMPTY,
-    }
+    crate::ffi::Guard::run(move || {
+        match policy {
+            Some(policy) => Buffer::new(policy.parse().build().into_bytes()),
+            None => Buffer::EMPTY,
+        }
+    })
 }
 
 /// Builds an empty [`HSTSStore`].
@@ -99,7 +103,9 @@ pub extern "C" fn soyokaze_hsts_policy_build(policy: Option<&HSTSPolicy>) -> Buf
 /// lifetimes count from the moment a policy is learned.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hsts_store_new(limits: Option<&Limits>) -> *mut HSTSStore {
-    Box::into_raw(Box::new(HSTSStore::new().with_limits(Limits::parse_or_default(limits))))
+    crate::ffi::Guard::run(move || {
+        Box::into_raw(Box::new(HSTSStore::new().with_limits(Limits::parse_or_default(limits))))
+    })
 }
 
 /// Releases an [`HSTSStore`].
@@ -109,9 +115,11 @@ pub extern "C" fn soyokaze_hsts_store_new(limits: Option<&Limits>) -> *mut HSTSS
 /// `store` must come from `soyokaze_hsts_store_new` and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_hsts_store_free(store: *mut HSTSStore) {
-    // SAFETY: the caller promises `store` is null or a live handle from
-    // `Box::into_raw` that nobody else owns.
-    unsafe { crate::ffi::Owned::free(store) }
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `store` is null or a live handle from
+        // `Box::into_raw` that nobody else owns.
+        unsafe { crate::ffi::Owned::free(store) }
+    })
 }
 
 /// Takes in the `Strict-Transport-Security` field a response carried.
@@ -126,16 +134,18 @@ pub unsafe extern "C" fn soyokaze_hsts_store_free(store: *mut HSTSStore) {
 /// must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_hsts_store_learn(store: Option<&HSTSStore>, host: *const u8, host_len: usize, header: *const u8, header_len: usize, secure: bool) -> bool {
-    // SAFETY: the caller promises `host` is null or points to `host_len`
-    // readable octets; `header` is null or points to `header_len` readable
-    // octets; all of which outlive this call.
-    let (Some(store), Some(host), Some(header)) = (store, unsafe { Slice::borrow_text(host, host_len) }, unsafe { Slice::borrow_text(header, header_len) })
-    else {
-        return false;
-    };
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `host` is null or points to `host_len`
+        // readable octets; `header` is null or points to `header_len` readable
+        // octets; all of which outlive this call.
+        let (Some(store), Some(host), Some(header)) = (store, unsafe { Slice::borrow_text(host, host_len) }, unsafe { Slice::borrow_text(header, header_len) })
+        else {
+            return false;
+        };
 
-    store.learn(host, header, secure, Instant::now());
-    true
+        store.learn(host, header, secure, Instant::now());
+        true
+    })
 }
 
 /// Whether `host` must be reached over TLS.
@@ -146,33 +156,41 @@ pub unsafe extern "C" fn soyokaze_hsts_store_learn(store: Option<&HSTSStore>, ho
 /// `host` must point to `host_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_hsts_store_is_known_host(store: Option<&HSTSStore>, host: *const u8, host_len: usize) -> bool {
-    // SAFETY: the caller promises `host` is null or points to `host_len`
-    // readable octets, which outlive this call.
-    let (Some(store), Some(host)) = (store, unsafe { Slice::borrow_text(host, host_len) }) else {
-        return false;
-    };
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `host` is null or points to `host_len`
+        // readable octets, which outlive this call.
+        let (Some(store), Some(host)) = (store, unsafe { Slice::borrow_text(host, host_len) }) else {
+            return false;
+        };
 
-    store.is_known_host(host, Instant::now())
+        store.is_known_host(host, Instant::now())
+    })
 }
 
 /// Drops every entry that has expired.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hsts_store_prune(store: Option<&HSTSStore>) {
-    if let Some(store) = store {
-        store.prune(Instant::now());
-    }
+    crate::ffi::Guard::run(move || {
+        if let Some(store) = store {
+            store.prune(Instant::now());
+        }
+    })
 }
 
 /// How many hosts one [`HSTSStore`] may remember unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hsts_default_max_entries() -> u32 {
-    crate::hsts::HSTSLimits::default().max_hsts_entries
+    crate::ffi::Guard::run(move || {
+        crate::hsts::HSTSLimits::default().max_hsts_entries
+    })
 }
 
 /// A policy lasting `max_age` seconds, covering this host alone.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hsts_policy_new(max_age: i64) -> HSTSPolicy {
-    HSTSPolicy::build(&crate::hsts::HSTSPolicy::new(max_age))
+    crate::ffi::Guard::run(move || {
+        HSTSPolicy::build(&crate::hsts::HSTSPolicy::new(max_age))
+    })
 }
 
 /// The form of a host name the store keys on, owned by the caller.
@@ -186,25 +204,31 @@ pub extern "C" fn soyokaze_hsts_policy_new(max_age: i64) -> HSTSPolicy {
 /// `host` must either be null or point to `host_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_hsts_normalize(host: *const u8, host_len: usize) -> Buffer {
-    // SAFETY: the caller promises `host` is null or points to `host_len`
-    // readable octets, which outlive this call.
-    match unsafe { Slice::borrow_text(host, host_len) }.and_then(HSTSStore::normalize) {
-        Some(host) => Buffer::new(host.into_bytes()),
-        None => Buffer::EMPTY,
-    }
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `host` is null or points to `host_len`
+        // readable octets, which outlive this call.
+        match unsafe { Slice::borrow_text(host, host_len) }.and_then(HSTSStore::normalize) {
+            Some(host) => Buffer::new(host.into_bytes()),
+            None => Buffer::EMPTY,
+        }
+    })
 }
 
 /// How many hosts the store is remembering.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hsts_store_len(store: Option<&HSTSStore>) -> usize {
-    match store {
-        Some(store) => crate::helpers::sync::Lock::on(&store.entries).len(),
-        None => 0,
-    }
+    crate::ffi::Guard::run(move || {
+        match store {
+            Some(store) => crate::helpers::sync::Lock::on(&store.entries).len(),
+            None => 0,
+        }
+    })
 }
 
 /// How many hosts the store may remember.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hsts_store_max_entries(store: Option<&HSTSStore>) -> u32 {
-    store.map_or(0, |store| store.limits.max_hsts_entries)
+    crate::ffi::Guard::run(move || {
+        store.map_or(0, |store| store.limits.max_hsts_entries)
+    })
 }

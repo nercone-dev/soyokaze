@@ -2,14 +2,15 @@
 
 The workflows in `.github/workflows/` are thin callers of the shared workflows of
 [nercone-dev/workflows](https://github.com/nercone-dev/workflows) (`test.yml`,
-`release.yml`, `bench.yml`, always the latest `main`), plus `conformance.yml`, which is
+`release.yml`, `bench.yml`, `fuzz.yml`, always the latest `main`), plus `conformance.yml`, which is
 particular to this crate. The helper scripts are in `.github/scripts/`. What each shared
 job does, and every input, is in that repository's `docs/`; this file records how this
 crate uses them.
 
 | Workflow | Runs on | Purpose |
 |---|---|---|
-| `test.yml` | push to `main`, pull requests, manual, and called from `release.yml` | Shared `test.yml` (Rust, rustdoc, FFI, Python, OSV-Scanner) and `conformance.yml` |
+| `test.yml` | push to `main`, pull requests, manual, and called from `release.yml` | Shared `test.yml` (Rust, feature sets, rustdoc, FFI, Python, OSV-Scanner, cargo-deny), and `conformance.yml` |
+| `fuzz.yml` | weekly (Monday 03:17 UTC), manual | Shared `fuzz.yml`: a short cargo-fuzz run of every target |
 | `conformance.yml` | called from `test.yml`; manual | h2spec, Autobahn, curl and nginx interoperability |
 | `bench.yml` | manual | Shared `bench.yml`: `cargo bench`, then `.github/scripts/bench.sh` |
 | `release.yml` | a pushed `vX.Y.Z` tag, or a published GitHub release | `test.yml` in the release profile, then the shared `release.yml` |
@@ -29,6 +30,31 @@ All jobs run on linux x86_64/aarch64 and macOS x86_64/aarch64 unless noted.
 | `test-ffi` | Builds the library, compiles `tests/ffi.c` with `-std=c11 -Wall -Wextra` and runs it against the **shared** library, then against the **static** library (native libs found with `cargo rustc --crate-type staticlib -- --print native-static-libs`; the job fails if rustc reports none, since the link would fail obscurely) |
 | `test-python` | Builds the library (`python-native: true`), then in `ports/python/`: `uv lock --check`, `uv build`, `uv run pytest` (Python 3.14) |
 | `test-osv` | OSV-Scanner over the repository |
+
+| `test-rust-features` | For each of no feature, `tls`, `http3`, `gzip`, `deflate`, `brotli`, `zstd` and `full` alone (`rust-feature-sets`, Linux x86_64, one after another): `cargo check --lib --no-default-features --features F`, then `cargo clippy --all-targets ... -- -D warnings` and `cargo test` with the same features |
+| `test-deny` | `cargo deny --all-features --locked check` through `EmbarkStudios/cargo-deny-action@v2`, configured by `deny.toml`: RustSec advisories (vulnerable, unsound and unmaintained crates), licenses (an allow-list of those the graph uses today, all compatible with MIT), bans (wildcard requirements denied; duplicate versions only warned), and sources (crates.io only) |
+
+The feature sets are checked because the other jobs build with `--all-features`, where a
+`#[cfg]` that is wrong for a smaller build never shows. `cargo check --lib` comes
+first and alone because a dev-dependency (tokio with `rt-multi-thread`) is unified
+into every test build, which would hide a library that forgot to ask for it. Targets
+that need more than the build has carry `required-features` in `Cargo.toml`, so they
+are skipped rather than failing; `tests/features.rs` has no requirement and checks,
+in every build, that what is left out is refused as `Error::Invalid`. It runs on one
+platform only: the features select code, not platform behavior, and the other jobs
+already cover every platform with everything built.
+
+Both began here as jobs of this repository and moved into the shared workflows, with
+`fuzz.yml`, once other repositories needed them; the reasons that apply to every
+repository are in nercone-dev/workflows' `.docs/design.md`.
+
+cargo-deny rather than cargo-audit: OSV-Scanner already reports known
+vulnerabilities from the lock file, so a second advisory-only scanner would add
+little; cargo-deny also reads RustSec's unsound and unmaintained notices, and
+checks licenses and sources, which nothing else does. An advisory that does not
+apply is ignored in `deny.toml` by its ID with the reason, never by switching a
+whole kind off. A dependency under a license not on the list fails the job until
+someone has read the license and added it.
 
 System dependencies on Linux: `cmake clang libclang-dev golang-go perl`. On macOS:
 `cmake go` (Homebrew). BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
@@ -64,6 +90,21 @@ caller's name under `workflow_call`).
 interpreter a runner has. Subcommands: `wait URL`, `h2spec REPORT [--allow ...]`,
 `autobahn INDEX AGENT`, `bench JSONL TITLE`, `load JSONL TITLE`. Run python with `-I`
 (isolated), as the workflows do.
+
+## `fuzz.yml`
+
+The shared `fuzz.yml` runs each cargo-fuzz target in `fuzz/` (see
+[testing.md](testing.md); every binary target of the crate, so a new one needs no change
+here) on its own Linux x86_64 job with the nightly toolchain for 120 s (the `seconds` input of a manual run
+changes that), starting from its directory in `fuzz/corpus/`. A crash fails that
+target's job and uploads `fuzz/artifacts/<target>` as an artifact; add the input to
+the corpus and as a named test, as testing.md says.
+
+It is scheduled rather than run on pull requests: a fuzz run explores new inputs, so
+it would fail a pull request over a bug the pull request did not bring, and it needs
+minutes per target to be worth anything. The fixed seeds and a seeded generator run
+on every push as part of `cargo test` (`tests/fuzz.rs`), which is the deterministic
+half of the same harnesses.
 
 ## `bench.yml`
 
@@ -137,4 +178,7 @@ published to with API tokens.
 - The release workflow pushes a commit to `main`; do not merge to `main` while a
   release is being cut.
 - `ports/python/src/soyokaze/ffi.py` looks for the library in `ports/python/target`
-  and the root `target`; moving the package again means changing that lookup.
+  and the root `target` only when it recognises the checkout around it
+  (`Library.checkout`: `Cargo.toml`, `include/soyokaze.h` and
+  `ports/python/pyproject.toml` at the places the layout puts them); moving the
+  package again means changing that check.

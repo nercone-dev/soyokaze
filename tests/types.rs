@@ -1134,3 +1134,170 @@ fn an_origin_is_scheme_host_and_port() {
     assert_ne!(origin("https://example.com:8443/"), origin("https://example.com/"));
     assert_eq!(origin("http://[::1]:8080/"), "http://[::1]:8080");
 }
+
+/// A server holds the bodies it receives to a rate floor by default, which
+/// is what keeps a slow sender from holding a connection open on a trickle;
+/// a client holds none, since a response streamed as it is produced (server
+/// events, generated text) is slow by design.
+#[test]
+fn a_server_holds_bodies_to_a_rate_floor_by_default_and_a_client_does_not() {
+    let server = soyokaze::ServerLimits::default();
+    assert!(server.message.min_body_rate > 0, "a server has no floor by default");
+    assert!(server.message.body_rate_grace > 0.0, "a server floor has no grace by default");
+
+    let client = soyokaze::ClientLimits::default();
+    assert_eq!(client.message.min_body_rate, 0, "a client cuts off a response streamed slowly by default");
+}
+
+/// What a body may decode to is no more than what it may arrive as, so the
+/// default does not let a small compressed body outgrow the plain limit.
+#[test]
+fn the_decoded_body_ceiling_is_no_larger_than_the_received_one_by_default() {
+    for message in [soyokaze::ServerLimits::default().message, soyokaze::ClientLimits::default().message] {
+        assert!(message.max_decompressed_body_size > 0);
+        assert!(message.max_decompressed_body_size <= message.max_message_body_size);
+    }
+}
+
+/// RFC 9110 §4.2 and RFC 9112 §3.2: the path and query of each target form,
+/// with a fragment (which is never part of a target, but may be in a URL a
+/// request is built from) left out of both.
+#[test]
+fn a_target_splits_into_its_path_and_query() {
+    assert_eq!(URL::target_path("/a/b?c=1"), "/a/b");
+    assert_eq!(URL::target_query("/a/b?c=1"), Some("c=1"));
+    assert_eq!(URL::target_path("/a%2Fb"), "/a%2Fb", "nothing is percent-decoded");
+    assert_eq!(URL::target_query("/a"), None);
+    assert_eq!(URL::target_query("/a?"), Some(""));
+    assert_eq!(URL::target_path("https://h.test"), "/");
+    assert_eq!(URL::target_path("https://h.test/x?y#z"), "/x");
+    assert_eq!(URL::target_query("https://h.test/x?y#z"), Some("y"));
+    assert_eq!(URL::target_path("*"), "*");
+    assert_eq!(URL::target_path("h.test:443"), "");
+}
+
+/// Query parameters added to a request read back as they were given.
+#[test]
+fn parameters_added_to_a_request_read_back() {
+    let mut request = Request::new(Method::GET, "/search?page=2").with_params(&[("q", "a b&c")]);
+    request.add_params(&[("q", "second")]);
+
+    assert_eq!(request.path(), "/search");
+    assert_eq!(request.query(), Some("page=2&q=a+b%26c&q=second"));
+    assert_eq!(request.param("q").as_deref(), Some("a b&c"), "the first of a repeated name");
+    assert_eq!(request.params().len(), 3);
+}
+
+/// RFC 9110 §5.5: a field value may carry obs-text (%x80-FF), which a
+/// recipient SHOULD treat as opaque. The bytes accessors give every value as
+/// it was set; the string accessors never alter one, and so read only values
+/// that are UTF-8.
+#[test]
+fn a_section_keeps_each_value_as_its_octets() {
+    let mut headers = Headers::new();
+    headers.append("x-opaque", &b"caf\xe9"[..]);
+    headers.append("x-opaque", "caf\u{e9}");
+    headers.append("x-opaque", b"\xff".to_vec());
+
+    assert!(headers.contains("x-opaque"));
+    assert_eq!(headers.get_bytes("x-opaque"), Some(&b"caf\xe9"[..]));
+    assert_eq!(headers.get("x-opaque"), None, "the first value is not UTF-8, and a later one must not stand in for it");
+    assert_eq!(headers.first("x-opaque").map(|value| value.as_bytes()), Some(&b"caf\xe9"[..]));
+
+    let all: Vec<&[u8]> = headers.get_all_bytes("x-opaque").collect();
+    assert_eq!(all, [&b"caf\xe9"[..], b"caf\xc3\xa9", b"\xff"]);
+    assert_eq!(headers.get_all("x-opaque").collect::<Vec<_>>(), ["caf\u{e9}"], "only the UTF-8 value has a string view");
+    assert!(headers.get_all_utf8("x-opaque").is_none(), "one value is not UTF-8, so the list as a whole is not");
+
+    assert_eq!(headers.iter_bytes().count(), 3);
+    assert_eq!(headers.iter().count(), 1);
+
+    headers.set("x-opaque", "plain");
+    assert_eq!(headers.get("x-opaque"), Some("plain"));
+    assert_eq!(headers.get_all_utf8("x-opaque").map(|values| values.collect::<Vec<_>>()), Some(vec!["plain"]));
+}
+
+#[test]
+fn two_sections_differing_in_one_octet_differ() {
+    let mut left = Headers::new();
+    left.append("x-v", &b"\xff"[..]);
+    let mut right = Headers::new();
+    right.append("x-v", &b"\xfe"[..]);
+
+    assert_ne!(left, right, "values once replaced by the same U+FFFD must stay apart");
+}
+
+/// What [`Limits::compact`] and the presets built on it promise: less memory
+/// than the defaults, never more, and nothing a peer that keeps to the RFCs
+/// is refused for.
+mod compact {
+    use soyokaze::codecs::compression::EncoderSettings;
+    use soyokaze::{ClientConfig, ClientLimits, Limits, PoolLimits, ServerConfig, ServerLimits};
+
+    #[test]
+    fn no_ceiling_that_holds_memory_is_raised() {
+        let (compact, default) = (Limits::compact(), Limits::default());
+
+        let sizes = |limits: &Limits| {
+            [
+                limits.max_message_size,
+                limits.max_message_body_size,
+                limits.max_decompressed_body_size,
+                limits.max_headers_size,
+                limits.read_chunk_size,
+                limits.stream_chunk_size,
+                limits.idle_capacity,
+                limits.inline_body_size,
+                limits.max_connection_buffer_size,
+                limits.max_encoder_table_size,
+                limits.output_high_water,
+                u64::from(limits.max_pending_handshakes),
+                u64::from(limits.max_concurrent_streams),
+                u64::from(limits.max_outstanding_sections),
+                u64::from(limits.tunnel_backlog),
+                u64::from(limits.command_backlog),
+                u64::from(limits.brotli_window),
+                u64::from(limits.brotli_quality),
+            ]
+        };
+
+        for (index, (small, large)) in sizes(&compact).into_iter().zip(sizes(&default)).enumerate() {
+            assert!(small <= large, "ceiling {index} is raised: {small} > {large}");
+        }
+        assert!(compact.zstd_level <= default.zstd_level);
+        assert_eq!(compact.encoder(), EncoderSettings::compact());
+    }
+
+    /// RFC 9112 §2.3 and RFC 9110 §5.4 leave the size of a request line and a
+    /// field section to the recipient, but RFC 9110 §4.1 has every recipient
+    /// take at least 8000 octets of URI; RFC 6265 §6.1 has a user agent keep
+    /// at least 3000 cookies and 50 per domain; RFC 9113 §6.5.2 starts the
+    /// HPACK table at 4096 octets; RFC 8446 §5.1 lets a TLS record carry 2^14.
+    #[test]
+    fn what_the_rfcs_ask_a_recipient_to_take_is_still_taken() {
+        let limits = Limits::compact();
+
+        assert!(limits.max_start_line_size >= 8000);
+        assert!(limits.max_headers_size >= 8000);
+        assert!(limits.max_cookies >= 3000 && limits.max_cookies_per_domain >= 50);
+        assert!(limits.max_encoder_table_size >= 4096);
+        assert!(limits.stream_chunk_size >= 1 << 14);
+        assert!(limits.max_concurrent_streams > 0, "a server that allows no stream serves nothing");
+    }
+
+    #[test]
+    fn the_presets_are_built_on_the_compact_limits() {
+        assert_eq!(ServerLimits::compact().message, Limits::compact());
+        assert_eq!(ServerConfig::compact().limits.message, Limits::compact());
+        assert!(ServerLimits::compact().max_connections <= ServerLimits::default().max_connections);
+        assert!(ServerLimits::compact().backlog <= ServerLimits::default().backlog);
+
+        let client = ClientLimits::compact();
+        assert_eq!(client.message, Limits { min_body_rate: 0, ..Limits::compact() }, "a client keeps no floor on how fast a body arrives");
+        assert_eq!(ClientConfig::compact().limits.message, client.message);
+
+        let (pool, default) = (PoolLimits::compact(), PoolLimits::default());
+        assert!(pool.per_origin <= default.per_origin && pool.total <= default.total && pool.per_origin > 0);
+        assert_eq!(ClientConfig::compact().pool.total, pool.total);
+    }
+}

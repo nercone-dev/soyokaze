@@ -11,12 +11,11 @@ directory when the package sits in the repository, and the system loader.
 """
 
 import ctypes
-import ctypes.util
 import os
 import pathlib
 import sys
 
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, ClassVar, List, Optional, Sequence, Tuple, Union
 
 from ctypes import CFUNCTYPE, POINTER, Structure, c_bool, c_char_p, c_double, c_float, c_int32, c_int64, c_size_t, c_ssize_t, c_uint8, c_uint16, c_uint32, c_uint64, c_void_p
 
@@ -31,7 +30,7 @@ class Slice(Structure):
     found nothing is told apart from one that found an empty value.
     """
 
-    _fields_: List[Tuple[str, Any]] = [("data", POINTER(c_uint8)), ("len", c_size_t)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("data", POINTER(c_uint8)), ("len", c_size_t)]
 
     keepalive: "Optional[ctypes.Array[c_uint8]]"
     """The copy the slice points into, kept alive as long as the slice is."""
@@ -67,7 +66,7 @@ class Slice(Structure):
 class Buffer(Structure):
     """Octets owned by the caller: ``soyokaze_buffer_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("data", POINTER(c_uint8)), ("len", c_size_t), ("capacity", c_size_t)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("data", POINTER(c_uint8)), ("len", c_size_t), ("capacity", c_size_t)]
 
     def take(self) -> bytes:
         """The octets held here, releasing the buffer as they are read."""
@@ -87,12 +86,17 @@ class Buffer(Structure):
 class Port(Structure):
     """A port to dial or bind: ``soyokaze_port_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("kind", c_int32), ("number", c_uint16), ("path", c_char_p), ("path_len", c_size_t)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("kind", c_int32), ("number", c_uint16), ("path", c_char_p), ("path_len", c_size_t)]
+
+class EncoderSettings(Structure):
+    """How hard, and with how much memory, each codec encodes: ``soyokaze_encoder_settings_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("zstd_level", c_int32), ("brotli_quality", c_int32), ("brotli_window", c_int32), ("deflate_level", c_int32)]
 
 class Limits(Structure):
     """What one connection may spend on the peer's behalf: ``soyokaze_limits_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("max_message_size", c_uint64),
         ("max_message_body_size", c_uint64),
         ("max_decompressed_body_size", c_uint64),
@@ -133,22 +137,34 @@ class Limits(Structure):
         ("max_cookies_per_domain", c_uint16),
         ("max_hsts_entries", c_uint32),
         ("quic_ack_hold", c_double),
+        ("min_body_rate", c_double),
+        ("body_rate_grace", c_double),
+        ("zstd_level", c_int32),
+        ("brotli_quality", c_int32),
+        ("brotli_window", c_int32),
+        ("deflate_level", c_int32),
+        ("keepalive_interval", c_double),
+        ("keepalive_timeout", c_double),
+        ("h2_fair_share", c_int32),
+        ("max_queued_datagrams", c_uint32),
+        ("max_datagram_size", c_uint64),
+        ("max_capsule_size", c_uint64),
     ]
 
 class ClientLimits(Structure):
     """The limits a client adds on top: ``soyokaze_client_limits_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("message", Limits), ("connection_timeout", c_double)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("message", Limits), ("connection_timeout", c_double)]
 
 class Rate(Structure):
     """One sliding-window rate limit: ``soyokaze_rate_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("period", c_double), ("count", c_uint32)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("period", c_double), ("count", c_uint32)]
 
 class ServerLimits(Structure):
     """The limits a server adds on top: ``soyokaze_server_limits_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("message", Limits),
         ("backlog", c_uint32),
         ("max_connections", c_uint32),
@@ -162,7 +178,7 @@ class ServerLimits(Structure):
 class TLSConfig(Structure):
     """The TLS details a context is built with: ``soyokaze_tls_config_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("ciphers", Slice),
         ("groups", Slice),
         ("signature_algorithms", Slice),
@@ -176,12 +192,27 @@ class TLSConfig(Structure):
 class ECHEntry(Structure):
     """One host's ECH configuration list: ``soyokaze_ech_entry_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("host", Slice), ("config_list", Slice)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("host", Slice), ("config_list", Slice)]
+
+class OriginPath(Structure):
+    """An origin and the Unix socket that reaches it: ``soyokaze_origin_path_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("origin", Slice), ("path", Slice)]
+
+class OriginCredentials(Structure):
+    """An origin and the credentials its challenges are answered with: ``soyokaze_origin_credentials_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("origin", Slice), ("username", Slice), ("password", Slice)]
+
+# Any: CFUNCTYPE builds a function-pointer type at run time, which ctypes
+# does not expose as a type to annotate with.
+RESOLVE: Any = CFUNCTYPE(c_int64, c_void_p, POINTER(c_uint8), c_size_t, c_uint16, POINTER(c_uint8), c_size_t)
+REDIRECT_POLICY: Any = CFUNCTYPE(c_bool, c_void_p, c_void_p, c_void_p, c_uint16, c_int32, c_uint32)
 
 class ClientConfig(Structure):
     """How a client is configured: ``soyokaze_client_config_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("versions", POINTER(c_int32)),
         ("version_count", c_size_t),
         ("limits", POINTER(ClientLimits)),
@@ -201,12 +232,42 @@ class ClientConfig(Structure):
         ("pool_idle_per_origin", c_uint32),
         ("pool_idle_total", c_uint32),
         ("pool_idle_timeout", c_double),
+        ("total_timeout", c_double),
+        ("identity", c_void_p),
+        ("unix_sockets", POINTER(OriginPath)),
+        ("unix_socket_count", c_size_t),
+        ("proxy", Slice),
+        ("no_proxy", Slice),
+        ("proxy_from_environment", c_bool),
+        ("resolver", RESOLVE),
+        ("resolver_context", c_void_p),
+        ("max_tls_sessions", c_uint32),
+        ("disable_tls_resumption", c_bool),
+        ("disable_alt_svc", c_bool),
+        ("max_retries", c_uint32),
+        ("retry_non_idempotent", c_bool),
+        ("retry_statuses", POINTER(c_uint16)),
+        ("retry_status_count", c_size_t),
+        ("retry_backoff", c_double),
+        ("retry_max_backoff", c_double),
+        ("retry_max_retry_after", c_double),
+        ("credentials", POINTER(OriginCredentials)),
+        ("credential_count", c_size_t),
+        ("basic_over_plaintext", c_bool),
+        ("expect_timeout", c_double),
+        ("redirect_policy", REDIRECT_POLICY),
+        ("redirect_context", c_void_p),
     ]
+
+class RequestOptions(Structure):
+    """Per-request settings: ``soyokaze_request_options_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("timeout", c_double), ("total_timeout", c_double)]
 
 class StoredCookie(Structure):
     """A cookie as a jar holds it: ``soyokaze_stored_cookie_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("name", Slice),
         ("value", Slice),
         ("domain", Slice),
@@ -219,7 +280,7 @@ class StoredCookie(Structure):
 class Security(Structure):
     """What a connection turned out to be underneath: ``soyokaze_security_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("secure", c_bool),
         ("early_data", c_bool),
         ("tls", c_bool),
@@ -233,7 +294,7 @@ class Security(Structure):
 class WebSocketFrameHead(Structure):
     """The head of a frame: ``soyokaze_websocket_frame_head_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("fin", c_bool),
         ("opcode", c_uint8),
         ("masked", c_bool),
@@ -245,7 +306,7 @@ class WebSocketFrameHead(Structure):
 class WebSocketLimits(Structure):
     """What one WebSocket connection may spend: ``soyokaze_websocket_limits_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("max_message_size", c_uint64),
         ("websocket_max_fragments", c_uint32),
         ("websocket_linger_timeout", c_double),
@@ -258,12 +319,55 @@ class WebSocketLimits(Structure):
 class HSTSPolicy(Structure):
     """One Strict-Transport-Security policy: ``soyokaze_hsts_policy_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("max_age", c_int64), ("include_subdomains", c_bool), ("preload", c_bool)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("max_age", c_int64), ("include_subdomains", c_bool), ("preload", c_bool)]
+
+class NamedIdentity(Structure):
+    """An identity served for one server name: ``soyokaze_named_identity_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("name", Slice), ("identity", c_void_p)]
+
+class ProxyProtocol(Structure):
+    """How a server reads a PROXY protocol header: ``soyokaze_proxy_protocol_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
+        ("sources", c_void_p),
+        ("timeout", c_double),
+        ("max_size", c_size_t),
+        ("disable_v1", c_bool),
+        ("disable_v2", c_bool),
+    ]
+
+class ServerEvent(Structure):
+    """What a server tells its observer: ``soyokaze_server_event_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
+        ("kind", c_int32),
+        ("connection_id", Slice),
+        ("client", Slice),
+        ("version", c_int32),
+        ("stream_id", c_int64),
+        ("method", c_int32),
+        ("target", Slice),
+        ("status_code", c_int32),
+        ("request_bytes", c_uint64),
+        ("response_bytes", c_int64),
+        ("duration", c_double),
+        ("error", Slice),
+    ]
+
+# Any: CFUNCTYPE builds a function-pointer type at run time, which ctypes
+# does not expose as a type to annotate with.
+ON_EVENT: Any = CFUNCTYPE(None, c_void_p, POINTER(ServerEvent))
+
+class Observer(Structure):
+    """A server's observer: ``soyokaze_observer_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("context", c_void_p), ("on_event", ON_EVENT)]
 
 class ServerConfig(Structure):
     """How a server is configured: ``soyokaze_server_config_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("versions", POINTER(c_int32)),
         ("version_count", c_size_t),
         ("limits", POINTER(ServerLimits)),
@@ -281,22 +385,30 @@ class ServerConfig(Structure):
         ("accept_backoff_maximum", c_double),
         ("ticket_rotation", c_double),
         ("disable_quic_retry", c_bool),
+        ("shutdown_timeout", c_double),
+        ("client_auth_roots", POINTER(Slice)),
+        ("client_auth_root_count", c_size_t),
+        ("client_auth_required", c_bool),
+        ("server_names", POINTER(NamedIdentity)),
+        ("server_name_count", c_size_t),
+        ("proxy_protocol", POINTER(ProxyProtocol)),
+        ("observer", Observer),
     ]
 
 class Field(Structure):
     """One field going into an encoder: ``soyokaze_field_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("name", Slice), ("value", Slice)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("name", Slice), ("value", Slice)]
 
 class HuffmanSymbol(Structure):
     """One Huffman code word: ``soyokaze_huffman_symbol_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("code", c_uint32), ("length", c_uint8)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("code", c_uint32), ("length", c_uint8)]
 
 class H1Limits(Structure):
     """What one HTTP/1.x connection may spend: ``soyokaze_h1_limits_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("max_message_size", c_uint64),
         ("max_message_body_size", c_uint64),
         ("max_decompressed_body_size", c_uint64),
@@ -313,12 +425,18 @@ class H1Limits(Structure):
         ("write_timeout", c_double),
         ("receive_timeout", c_double),
         ("send_timeout", c_double),
+        ("min_body_rate", c_uint64),
+        ("body_rate_grace", c_double),
+        ("zstd_level", c_int32),
+        ("brotli_quality", c_uint32),
+        ("brotli_window", c_uint32),
+        ("deflate_level", c_uint32),
     ]
 
 class H2Limits(Structure):
     """What one HTTP/2 connection may spend: ``soyokaze_h2_limits_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("max_message_size", c_uint64),
         ("max_message_body_size", c_uint64),
         ("max_decompressed_body_size", c_uint64),
@@ -339,12 +457,21 @@ class H2Limits(Structure):
         ("send_timeout", c_double),
         ("progress_octets", c_uint64),
         ("linger_timeout", c_double),
+        ("min_body_rate", c_uint64),
+        ("body_rate_grace", c_double),
+        ("zstd_level", c_int32),
+        ("brotli_quality", c_uint32),
+        ("brotli_window", c_uint32),
+        ("deflate_level", c_uint32),
+        ("keepalive_interval", c_double),
+        ("keepalive_timeout", c_double),
+        ("fair_share", c_uint32),
     ]
 
 class H3Limits(Structure):
     """What one HTTP/3 connection may spend: ``soyokaze_h3_limits_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("max_message_size", c_uint64),
         ("max_message_body_size", c_uint64),
         ("max_decompressed_body_size", c_uint64),
@@ -367,22 +494,32 @@ class H3Limits(Structure):
         ("idle_capacity", c_uint64),
         ("receive_timeout", c_double),
         ("send_timeout", c_double),
+        ("min_body_rate", c_uint64),
+        ("body_rate_grace", c_double),
+        ("zstd_level", c_int32),
+        ("brotli_quality", c_uint32),
+        ("brotli_window", c_uint32),
+        ("deflate_level", c_uint32),
+        ("keepalive_interval", c_double),
+        ("keepalive_timeout", c_double),
+        ("max_datagram_size", c_uint64),
+        ("max_queued_datagrams", c_uint32),
     ]
 
 class H2FrameHeader(Structure):
     """The head of an HTTP/2 frame: ``soyokaze_h2_frame_header_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("length", c_uint32), ("kind", c_int32), ("flags", c_uint8), ("stream_id", c_uint64)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("length", c_uint32), ("kind", c_int32), ("flags", c_uint8), ("stream_id", c_uint64)]
 
 class H2Parameter(Structure):
     """One HTTP/2 settings parameter: ``soyokaze_h2_parameter_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("id", c_uint16), ("value", c_uint32)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("id", c_uint16), ("value", c_uint32)]
 
 class H2Settings(Structure):
     """The HTTP/2 connection parameters: ``soyokaze_h2_settings_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("header_table_size", c_uint32),
         ("enable_push", c_bool),
         ("max_concurrent_streams", c_int64),
@@ -390,21 +527,23 @@ class H2Settings(Structure):
         ("max_frame_size", c_uint32),
         ("max_header_list_size", c_int64),
         ("enable_connect_protocol", c_bool),
+        ("no_rfc7540_priorities", c_bool),
     ]
 
 class H3Parameter(Structure):
     """One HTTP/3 settings parameter: ``soyokaze_h3_parameter_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("id", c_uint64), ("value", c_uint64)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("id", c_uint64), ("value", c_uint64)]
 
 class H3Settings(Structure):
     """The HTTP/3 connection parameters: ``soyokaze_h3_settings_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
         ("qpack_max_table_capacity", c_uint64),
         ("qpack_blocked_streams", c_uint64),
         ("max_field_section_size", c_int64),
         ("enable_connect_protocol", c_bool),
+        ("h3_datagram", c_bool),
     ]
 
 # Any: CFUNCTYPE builds a function-pointer type at run time, which ctypes
@@ -412,48 +551,129 @@ class H3Settings(Structure):
 ON_REQUEST: Any = CFUNCTYPE(c_void_p, c_void_p, c_void_p)
 ACCEPT_WEBSOCKET: Any = CFUNCTYPE(c_bool, c_void_p, c_void_p)
 ON_WEBSOCKET: Any = CFUNCTYPE(None, c_void_p, c_void_p, c_void_p)
+PERCENT_KEEP: Any = CFUNCTYPE(c_bool, c_void_p, c_uint8)
+ON_CONNECTION: Any = CFUNCTYPE(None, c_void_p, c_void_p)
+ACCEPT_UDP_PROXY: Any = CFUNCTYPE(c_bool, c_void_p, c_void_p)
+ON_UDP_PROXY: Any = CFUNCTYPE(None, c_void_p, c_void_p)
 
 class HandlerCallbacks(Structure):
     """A server's handler as C sees it: ``soyokaze_handler_t``."""
 
-    _fields_: List[Tuple[str, Any]] = [("context", c_void_p), ("on_request", ON_REQUEST), ("accept_websocket", ACCEPT_WEBSOCKET), ("on_websocket", ON_WEBSOCKET), ("websocket_any_origin", c_bool)]
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("context", c_void_p), ("on_request", ON_REQUEST), ("accept_websocket", ACCEPT_WEBSOCKET), ("on_websocket", ON_WEBSOCKET), ("websocket_any_origin", c_bool), ("on_connection", ON_CONNECTION), ("accept_udp_proxy", ACCEPT_UDP_PROXY), ("on_udp_proxy", ON_UDP_PROXY), ("udp_proxy_template", Slice)]
+
+    keepalive: "Optional[Slice]"
+    """The slice the template field points into, kept alive with the struct."""
+
+class Priority(Structure):
+    """A response's priority (RFC 9218): ``soyokaze_priority_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("urgency", c_uint8), ("incremental", c_bool)]
+
+class MultipartLimits(Structure):
+    """What reading one form or multipart body may spend: ``soyokaze_multipart_limits_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("max_parts", c_uint32), ("max_header_size", c_uint32), ("max_part_size", c_uint64), ("max_size", c_uint64)]
+
+class MultipartEvent(Structure):
+    """One thing a multipart parser read: ``soyokaze_multipart_event_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("kind", c_int32), ("headers", c_void_p), ("data", Buffer)]
+
+class Double:
+    """How a number of seconds or a rate crosses the C ABI: the crate's
+    ``ffi::Double``.
+
+    The C structs read zero as "the default", so a number whose zero means
+    something in the crate (no bound, at once, no floor) is written there as a
+    negative number instead. This class does the translation both ways, so
+    every Python value keeps the crate's meaning: zero is the crate's zero.
+    """
+
+    @classmethod
+    def build(cls, value: float) -> float:
+        """The C number for a crate value: anything not positive is ``-1``."""
+        return float(value) if value > 0 else -1.0
+
+    @classmethod
+    def load(cls, value: float) -> float:
+        """The crate value a C number stands for: a negative one is zero."""
+        return value if value > 0 else 0.0
+
+    @classmethod
+    def optional(cls, value: Optional[float]) -> float:
+        """The C number for an optional timeout argument.
+
+        ``None`` takes the configured value, which C says with zero; the
+        crate's zero (wait as long as it takes) is said with ``-1``.
+        """
+        return 0.0 if value is None else cls.build(value)
 
 class Library:
     """The shared library the bindings call through, and how it is reached."""
 
     @classmethod
     def locate(cls) -> List[str]:
-        """Every path or name the shared library might load from, in order.
+        """Every path the shared library might load from, in order.
 
-        ``SOYOKAZE_LIBRARY`` first, then a copy beside this package, then the
-        crate's ``target`` directory, then whatever the system loader knows.
+        ``SOYOKAZE_LIBRARY`` alone when it is set. Otherwise the copy bundled
+        beside this package — and, only when the package is running from a
+        checkout of the repository (see :meth:`checkout`), the builds in its
+        ``target`` directories as well, newest first, so that a stale build
+        never wins over a fresh one. Nothing else is searched: not a
+        directory derived from where the package happens to be installed,
+        and not the system loader's path, either of which could load a
+        library nobody asked for.
         """
         override = os.environ.get("SOYOKAZE_LIBRARY")
         if override:
             return [override]
 
-        if sys.platform == "darwin":
-            name = "libsoyokaze.dylib"
-        elif sys.platform in ("win32", "cygwin"):
-            name = "soyokaze.dll"
-        else:
-            name = "libsoyokaze.so"
-
+        name = cls.filename()
         package = pathlib.Path(__file__).resolve().parent
         candidates = [package / name]
 
-        # ports/python (a target directory of its own) and the repository root.
-        for target in (package.parents[1], package.parents[3]):
-            for profile in ("release", "debug"):
-                candidates.append(target / "target" / profile / name)
+        root = cls.checkout(package)
+        if root is not None:
+            # ports/python (a target directory of its own) and the repository root.
+            for target in (root / "ports" / "python" / "target", root / "target"):
+                for profile in ("release", "debug"):
+                    candidates.append(target / profile / name)
 
-        located = [str(candidate) for candidate in candidates if candidate.is_file()]
+        located = [candidate for candidate in candidates if candidate.is_file()]
+        if root is not None:
+            located.sort(key=lambda candidate: candidate.stat().st_mtime, reverse=True)
 
-        found = ctypes.util.find_library("soyokaze")
-        if found:
-            located.append(found)
+        return [str(candidate) for candidate in located]
 
-        return located
+    @classmethod
+    def filename(cls) -> str:
+        """The shared library's file name on this platform."""
+        if sys.platform == "darwin":
+            return "libsoyokaze.dylib"
+        if sys.platform in ("win32", "cygwin"):
+            return "soyokaze.dll"
+        return "libsoyokaze.so"
+
+    @classmethod
+    def checkout(cls, package: pathlib.Path) -> Optional[pathlib.Path]:
+        """The repository root, when ``package`` is the source tree's own
+        ``ports/python/src/soyokaze`` inside a checkout; ``None`` otherwise.
+
+        Recognised by its layout, not by how deep the package sits: the
+        crate's ``Cargo.toml`` and ``include/soyokaze.h`` beside
+        ``ports/python/pyproject.toml``. An installed package (a wheel in
+        ``site-packages``) has none of these around it.
+        """
+        if package.name != "soyokaze" or package.parent.name != "src":
+            return None
+
+        python = package.parent.parent
+        root = python.parent.parent
+        if python.name != "python" or python.parent.name != "ports":
+            return None
+
+        markers = (python / "pyproject.toml", root / "Cargo.toml", root / "include" / "soyokaze.h")
+        return root if all(marker.is_file() for marker in markers) else None
 
     @classmethod
     def load(cls) -> ctypes.CDLL:
@@ -506,6 +726,7 @@ library: ctypes.CDLL = Library.load()
 Library.declare("soyokaze_buffer_free", None, Buffer)
 Library.declare("soyokaze_version", Slice)
 Library.declare("soyokaze_limits_default", Limits)
+Library.declare("soyokaze_limits_compact", Limits)
 Library.declare("soyokaze_runtime_new", c_void_p, c_uint32)
 Library.declare("soyokaze_runtime_free", None, c_void_p)
 
@@ -562,6 +783,9 @@ Library.declare("soyokaze_headers_absent", c_bool, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_headers_get", Slice, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_headers_get_all_count", c_size_t, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_headers_get_all", Slice, c_void_p, c_char_p, c_size_t, c_size_t)
+Library.declare("soyokaze_headers_get_bytes", Slice, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_headers_get_all_bytes_count", c_size_t, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_headers_get_all_bytes", Slice, c_void_p, c_char_p, c_size_t, c_size_t)
 Library.declare("soyokaze_headers_append", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_headers_append_lowercase", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_headers_set", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
@@ -581,6 +805,7 @@ Library.declare("soyokaze_url_authority", Buffer, c_void_p)
 
 # ------------------------------------------------------------------ message
 Library.declare("soyokaze_message_new", c_void_p, c_int32)
+Library.declare("soyokaze_request_new", c_void_p, c_int32, c_char_p, c_size_t)
 Library.declare("soyokaze_message_request", c_void_p, c_int32, c_char_p, c_size_t, c_int32)
 Library.declare("soyokaze_message_response", c_void_p, c_uint16, c_int32)
 Library.declare("soyokaze_message_free", None, c_void_p)
@@ -588,6 +813,12 @@ Library.declare("soyokaze_message_version", c_int32, c_void_p)
 Library.declare("soyokaze_message_method", c_int32, c_void_p)
 Library.declare("soyokaze_message_status_code", c_int32, c_void_p)
 Library.declare("soyokaze_message_target", Slice, c_void_p)
+Library.declare("soyokaze_message_path", Slice, c_void_p)
+Library.declare("soyokaze_message_query", Slice, c_void_p)
+Library.declare("soyokaze_message_param_count", c_size_t, c_void_p)
+Library.declare("soyokaze_message_param_at", c_bool, c_void_p, c_size_t, POINTER(Buffer), POINTER(Buffer))
+Library.declare("soyokaze_message_param", c_bool, c_void_p, c_char_p, c_size_t, POINTER(Buffer))
+Library.declare("soyokaze_message_add_param", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_message_is_request", c_bool, c_void_p)
 Library.declare("soyokaze_message_is_response", c_bool, c_void_p)
 Library.declare("soyokaze_message_is_informational", c_bool, c_void_p)
@@ -597,6 +828,7 @@ Library.declare("soyokaze_message_header_count", c_size_t, c_void_p)
 Library.declare("soyokaze_message_header_name", Slice, c_void_p, c_size_t)
 Library.declare("soyokaze_message_header_value", Slice, c_void_p, c_size_t)
 Library.declare("soyokaze_message_header", Slice, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_message_header_bytes", Slice, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_message_append_header", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_message_set_header", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_message_remove_header", c_bool, c_void_p, c_char_p, c_size_t)
@@ -604,6 +836,7 @@ Library.declare("soyokaze_message_trailer_count", c_size_t, c_void_p)
 Library.declare("soyokaze_message_trailer_name", Slice, c_void_p, c_size_t)
 Library.declare("soyokaze_message_trailer_value", Slice, c_void_p, c_size_t)
 Library.declare("soyokaze_message_trailer", Slice, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_message_trailer_bytes", Slice, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_message_append_trailer", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_message_set_trailer", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_message_remove_trailer", c_bool, c_void_p, c_char_p, c_size_t)
@@ -625,6 +858,9 @@ Library.declare("soyokaze_message_tls_group", c_int32, c_void_p)
 Library.declare("soyokaze_message_tls_cipher", c_int32, c_void_p)
 Library.declare("soyokaze_message_quic", c_bool, c_void_p)
 Library.declare("soyokaze_message_quic_version", c_int64, c_void_p)
+Library.declare("soyokaze_message_peer_certificate", Slice, c_void_p)
+Library.declare("soyokaze_message_informational_count", c_size_t, c_void_p)
+Library.declare("soyokaze_message_informational_at", c_void_p, c_void_p, c_size_t)
 Library.declare("soyokaze_message_set_body_data", c_bool, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_message_set_body_text", c_bool, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_message_set_body_file", c_bool, c_void_p, c_char_p, c_size_t)
@@ -648,6 +884,7 @@ Library.declare("soyokaze_message_accepted", c_int32, c_void_p)
 Library.declare("soyokaze_message_materialize", c_int32, c_void_p, c_void_p, POINTER(c_void_p))
 Library.declare("soyokaze_message_next_body_piece", c_int32, c_void_p, c_void_p, POINTER(Buffer), POINTER(c_bool), POINTER(c_void_p))
 Library.declare("soyokaze_message_compress", c_int32, c_void_p, c_int32, POINTER(c_void_p))
+Library.declare("soyokaze_message_compress_with", c_int32, c_void_p, c_int32, POINTER(EncoderSettings), POINTER(c_void_p))
 Library.declare("soyokaze_message_decompress", c_int32, c_void_p, c_uint64, POINTER(c_void_p))
 
 # -------------------------------------------------------------- compression
@@ -664,6 +901,9 @@ Library.declare("soyokaze_compression_quality", c_float, c_char_p, c_size_t)
 Library.declare("soyokaze_compression_qvalue", c_float, c_char_p, c_size_t)
 Library.declare("soyokaze_compression_encode", c_int32, c_int32, c_char_p, c_size_t, POINTER(Buffer), POINTER(c_void_p))
 Library.declare("soyokaze_compression_decode", c_int32, c_int32, c_char_p, c_size_t, c_uint64, POINTER(Buffer), POINTER(c_void_p))
+Library.declare("soyokaze_compression_encode_with", c_int32, c_int32, c_char_p, c_size_t, POINTER(EncoderSettings), POINTER(Buffer), POINTER(c_void_p))
+Library.declare("soyokaze_encoder_settings_default", EncoderSettings)
+Library.declare("soyokaze_encoder_settings_compact", EncoderSettings)
 
 # ---------------------------------------------------------------- responses
 Library.declare("soyokaze_response_new", c_void_p, c_uint16, c_char_p, c_size_t)
@@ -803,6 +1043,7 @@ Library.declare("soyokaze_permit_address", Buffer, c_void_p)
 Library.declare("soyokaze_permit_gate", c_void_p, c_void_p)
 
 Library.declare("soyokaze_client_limits_default", ClientLimits)
+Library.declare("soyokaze_client_limits_compact", ClientLimits)
 Library.declare("soyokaze_client_id", Buffer, c_void_p, c_char_p, c_size_t, POINTER(Port))
 Library.declare("soyokaze_client_authority", Buffer, c_void_p, c_char_p, c_size_t, POINTER(Port))
 Library.declare("soyokaze_client_ech", Slice, c_void_p, c_char_p, c_size_t)
@@ -818,11 +1059,17 @@ Library.declare("soyokaze_client_config_default", ClientConfig)
 Library.declare("soyokaze_client_new", c_void_p, POINTER(ClientConfig))
 Library.declare("soyokaze_client_free", None, c_void_p)
 Library.declare("soyokaze_client_send", c_int32, c_void_p, c_void_p, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_request_options_default", RequestOptions)
+Library.declare("soyokaze_client_send_with", c_int32, c_void_p, c_void_p, c_void_p, POINTER(RequestOptions), POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_client_get", c_int32, c_void_p, c_void_p, c_char_p, c_size_t, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_client_open", c_int32, c_void_p, c_void_p, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_client_connect", c_int32, c_void_p, c_void_p, c_char_p, c_size_t, POINTER(Port), POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_client_request", c_int32, c_void_p, c_void_p, c_void_p, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_client_websocket", c_int32, c_void_p, c_void_p, c_char_p, c_size_t, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_client_websocket_with", c_int32, c_void_p, c_void_p, c_char_p, c_size_t, c_void_p, POINTER(Slice), c_size_t, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_client_alternative_count", c_size_t, c_void_p)
+Library.declare("soyokaze_client_clear_alternatives", None, c_void_p)
+Library.declare("soyokaze_client_network_changed", None, c_void_p)
 Library.declare("soyokaze_connection_version", c_int32, c_void_p)
 Library.declare("soyokaze_connection_role", c_int32, c_void_p)
 Library.declare("soyokaze_connection_id", Buffer, c_void_p)
@@ -840,6 +1087,7 @@ Library.declare("soyokaze_websocket_free", None, c_void_p)
 Library.declare("soyokaze_websocket_role", c_int32, c_void_p)
 Library.declare("soyokaze_websocket_closing", c_bool, c_void_p)
 Library.declare("soyokaze_websocket_id", Buffer, c_void_p)
+Library.declare("soyokaze_websocket_subprotocol", Slice, c_void_p)
 Library.declare("soyokaze_websocket_send", c_int32, c_void_p, c_bool, c_uint8, c_char_p, c_size_t, POINTER(c_void_p))
 Library.declare("soyokaze_websocket_receive", c_int32, c_void_p, POINTER(c_bool), POINTER(c_uint8), POINTER(Buffer), POINTER(c_void_p))
 Library.declare("soyokaze_websocket_send_message", c_int32, c_void_p, c_uint8, c_char_p, c_size_t, POINTER(c_void_p))
@@ -885,6 +1133,7 @@ Library.declare("soyokaze_websocket_limits", WebSocketLimits, c_void_p)
 
 # ------------------------------------------------------------------- server
 Library.declare("soyokaze_server_limits_default", ServerLimits)
+Library.declare("soyokaze_server_limits_compact", ServerLimits)
 Library.declare("soyokaze_cores", c_uint32)
 Library.declare("soyokaze_server_new", c_void_p, POINTER(ServerConfig))
 Library.declare("soyokaze_server_free", None, c_void_p)
@@ -898,6 +1147,11 @@ Library.declare("soyokaze_server_handle_callbacks", c_void_p, c_void_p)
 Library.declare("soyokaze_cluster_callbacks", c_void_p, c_void_p)
 Library.declare("soyokaze_callback_count_in_flight", c_size_t, c_void_p)
 Library.declare("soyokaze_callback_count_free", None, c_void_p)
+Library.declare("soyokaze_handler_default", HandlerCallbacks)
+Library.declare("soyokaze_server_handle_signal", c_void_p, c_void_p)
+Library.declare("soyokaze_cluster_signal", c_void_p, c_void_p)
+Library.declare("soyokaze_shutdown_signalled", c_bool, c_void_p)
+Library.declare("soyokaze_shutdown_free", None, c_void_p)
 Library.declare("soyokaze_server_config_default", ServerConfig)
 Library.declare("soyokaze_server_run", c_int32, c_void_p, POINTER(HandlerCallbacks), POINTER(Port), c_size_t, c_uint32, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_cluster_port", c_uint16, c_void_p)
@@ -1031,6 +1285,7 @@ Library.declare("soyokaze_h2_frame_ping", c_void_p, c_bool, c_char_p)
 Library.declare("soyokaze_h2_frame_goaway", c_void_p, c_uint64, c_uint32, c_char_p, c_size_t)
 Library.declare("soyokaze_h2_frame_window_update", c_void_p, c_uint64, c_uint32)
 Library.declare("soyokaze_h2_frame_continuation", c_void_p, c_uint64, c_bool, c_char_p, c_size_t)
+Library.declare("soyokaze_h2_frame_priority_update", c_void_p, c_uint64, c_char_p, c_size_t)
 Library.declare("soyokaze_h2_frame_free", None, c_void_p)
 Library.declare("soyokaze_h2_frame_kind", c_int32, c_void_p)
 Library.declare("soyokaze_h2_frame_stream_id", c_uint64, c_void_p)
@@ -1058,6 +1313,7 @@ Library.declare("soyokaze_h2_setting_initial_window_size", c_uint16)
 Library.declare("soyokaze_h2_setting_max_frame_size", c_uint16)
 Library.declare("soyokaze_h2_setting_max_header_list_size", c_uint16)
 Library.declare("soyokaze_h2_setting_enable_connect_protocol", c_uint16)
+Library.declare("soyokaze_h2_setting_no_rfc7540_priorities", c_uint16)
 Library.declare("soyokaze_h2_default_initial_window_size", c_uint32)
 Library.declare("soyokaze_h2_default_max_frame_size", c_uint32)
 Library.declare("soyokaze_h2_maximum_frame_size", c_uint32)
@@ -1078,6 +1334,7 @@ Library.declare("soyokaze_h3_frame_settings", c_void_p, POINTER(H3Parameter), c_
 Library.declare("soyokaze_h3_frame_push_promise", c_void_p, c_uint64, c_char_p, c_size_t)
 Library.declare("soyokaze_h3_frame_goaway", c_void_p, c_uint64)
 Library.declare("soyokaze_h3_frame_max_push_id", c_void_p, c_uint64)
+Library.declare("soyokaze_h3_frame_priority_update", c_void_p, c_bool, c_uint64, c_char_p, c_size_t)
 Library.declare("soyokaze_h3_frame_free", None, c_void_p)
 Library.declare("soyokaze_h3_frame_kind", c_int32, c_void_p)
 Library.declare("soyokaze_h3_frame_bytes", Slice, c_void_p)
@@ -1097,11 +1354,25 @@ Library.declare("soyokaze_h3_setting_qpack_max_table_capacity", c_uint64)
 Library.declare("soyokaze_h3_setting_max_field_section_size", c_uint64)
 Library.declare("soyokaze_h3_setting_qpack_blocked_streams", c_uint64)
 Library.declare("soyokaze_h3_setting_enable_connect_protocol", c_uint64)
+Library.declare("soyokaze_h3_setting_h3_datagram", c_uint64)
 Library.declare("soyokaze_h3_reserved_setting_count", c_size_t)
 Library.declare("soyokaze_h3_reserved_setting", c_int64, c_size_t)
 Library.declare("soyokaze_h3_error_code_name", Slice, c_uint64)
 
 # ------------------------------------------------------------------ helpers
+Library.declare("soyokaze_octets_inline", c_size_t)
+Library.declare("soyokaze_octets_new", c_void_p)
+Library.declare("soyokaze_octets_from_slice", c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_octets_free", None, c_void_p)
+Library.declare("soyokaze_octets_bytes", Slice, c_void_p)
+Library.declare("soyokaze_octets_to_str", Slice, c_void_p)
+Library.declare("soyokaze_octets_len", c_size_t, c_void_p)
+Library.declare("soyokaze_octets_is_empty", c_bool, c_void_p)
+Library.declare("soyokaze_octets_is_inline", c_bool, c_void_p)
+Library.declare("soyokaze_octets_make_ascii_lowercase", c_bool, c_void_p)
+Library.declare("soyokaze_octets_into_vec", Buffer, c_void_p)
+Library.declare("soyokaze_octets_equals", c_bool, c_void_p, c_void_p)
+Library.declare("soyokaze_octets_compare", c_int32, c_void_p, c_void_p)
 Library.declare("soyokaze_text_inline", c_size_t)
 Library.declare("soyokaze_text_new", c_void_p)
 Library.declare("soyokaze_text_from_utf8", c_void_p, c_char_p, c_size_t)
@@ -1138,6 +1409,16 @@ Library.declare("soyokaze_timeout_nanos", c_int64, c_double)
 Library.declare("soyokaze_elapsed_message", Buffer, c_double)
 Library.declare("soyokaze_elapsed_status", c_int32)
 
+Library.declare("soyokaze_percent_hex_value", c_int32, c_uint8)
+Library.declare("soyokaze_percent_form_safe", c_bool, c_uint8)
+Library.declare("soyokaze_percent_decode", Buffer, c_char_p, c_size_t)
+Library.declare("soyokaze_percent_encode", Buffer, c_char_p, c_size_t, PERCENT_KEEP, c_void_p)
+Library.declare("soyokaze_form_decode_part", Buffer, c_char_p, c_size_t)
+Library.declare("soyokaze_form_encode_part", Buffer, c_char_p, c_size_t)
+Library.declare("soyokaze_form_build", Buffer, POINTER(Slice), POINTER(Slice), c_size_t)
+Library.declare("soyokaze_form_extend", Buffer, c_char_p, c_size_t, POINTER(Slice), POINTER(Slice), c_size_t)
+Library.declare("soyokaze_punycode_encode", c_bool, c_char_p, c_size_t, POINTER(Buffer))
+Library.declare("soyokaze_punycode_digit", c_uint8, c_uint32)
 Library.declare("soyokaze_base64_error_message", Slice, c_int32)
 Library.declare("soyokaze_base64_alphabet", Slice)
 Library.declare("soyokaze_base64_pad", c_uint8)
@@ -1324,3 +1605,272 @@ Library.declare("soyokaze_qpack_decoder_reclaim_stream", c_bool, c_void_p, Buffe
 Library.declare("soyokaze_qpack_decoder_on_encoder_instructions", c_int32, c_void_p, c_char_p, c_size_t, POINTER(Buffer), POINTER(c_void_p))
 Library.declare("soyokaze_qpack_decoder_on_encoder_instruction", c_int32, c_void_p, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_qpack_decode", c_int32, c_void_p, c_uint64, c_char_p, c_size_t, POINTER(c_void_p), POINTER(Buffer), POINTER(c_void_p))
+
+# ------------------------------------- md5, sha256, auth, proxy, altsvc, sse
+# Declared together, after the rest, as the header declares each in its own
+# section; the two structs they pass by value are here with them.
+
+class AltSvcLimits(Structure):
+    """The ceilings of an Alt-Svc cache: ``soyokaze_altsvc_limits_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("max_origins", c_size_t), ("max_per_origin", c_size_t)]
+
+class EventLimits(Structure):
+    """How much one event stream may hold: ``soyokaze_event_limits_t``."""
+
+    _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("max_line", c_size_t), ("max_event", c_size_t)]
+
+# Any: as ON_REQUEST above.
+PROXY_LOOKUP: Any = CFUNCTYPE(c_bool, c_void_p, POINTER(c_uint8), c_size_t, POINTER(Slice))
+
+Library.declare("soyokaze_md5_block_size", c_size_t)
+Library.declare("soyokaze_md5_digest_size", c_size_t)
+Library.declare("soyokaze_md5_initial_state", POINTER(c_uint32))
+Library.declare("soyokaze_md5_constants", POINTER(c_uint32))
+Library.declare("soyokaze_md5", Buffer, c_char_p, c_size_t)
+Library.declare("soyokaze_md5_new", c_void_p)
+Library.declare("soyokaze_md5_free", None, c_void_p)
+Library.declare("soyokaze_md5_update", c_bool, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_md5_compress", c_bool, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_md5_finish", c_bool, c_void_p, POINTER(Buffer))
+
+Library.declare("soyokaze_sha256_block_size", c_size_t)
+Library.declare("soyokaze_sha256_digest_size", c_size_t)
+Library.declare("soyokaze_sha256_initial_state", POINTER(c_uint32))
+Library.declare("soyokaze_sha256_constants", POINTER(c_uint32))
+Library.declare("soyokaze_sha256", Buffer, c_char_p, c_size_t)
+Library.declare("soyokaze_sha256_new", c_void_p)
+Library.declare("soyokaze_sha256_free", None, c_void_p)
+Library.declare("soyokaze_sha256_update", c_bool, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_sha256_compress", c_bool, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_sha256_finish", c_bool, c_void_p, POINTER(Buffer))
+
+Library.declare("soyokaze_challenge_max_challenges", c_size_t)
+Library.declare("soyokaze_challenge_max_params", c_size_t)
+Library.declare("soyokaze_challenges_parse", c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_challenges_free", None, c_void_p)
+Library.declare("soyokaze_challenges_count", c_size_t, c_void_p)
+Library.declare("soyokaze_challenges_get", c_void_p, c_void_p, c_size_t)
+Library.declare("soyokaze_challenge_new", c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
+Library.declare("soyokaze_challenge_free", None, c_void_p)
+Library.declare("soyokaze_challenge_append_param", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
+Library.declare("soyokaze_challenge_scheme", Slice, c_void_p)
+Library.declare("soyokaze_challenge_token68", Slice, c_void_p)
+Library.declare("soyokaze_challenge_param_count", c_size_t, c_void_p)
+Library.declare("soyokaze_challenge_param_name", Slice, c_void_p, c_size_t)
+Library.declare("soyokaze_challenge_param_value", Slice, c_void_p, c_size_t)
+Library.declare("soyokaze_challenge_param", Slice, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_challenge_preferred", c_bool, POINTER(c_void_p), c_size_t, POINTER(c_size_t))
+Library.declare("soyokaze_credentials_new", c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
+Library.declare("soyokaze_credentials_free", None, c_void_p)
+Library.declare("soyokaze_credentials_username", Slice, c_void_p)
+Library.declare("soyokaze_credentials_password", Slice, c_void_p)
+Library.declare("soyokaze_credentials_basic", c_int32, c_void_p, POINTER(Buffer), POINTER(c_void_p))
+Library.declare("soyokaze_digest_algorithm_parse", c_int32, c_char_p, c_size_t)
+Library.declare("soyokaze_digest_algorithm_name", Slice, c_int32)
+Library.declare("soyokaze_digest_algorithm_is_session", c_bool, c_int32)
+Library.declare("soyokaze_digest_algorithm_strength", c_uint8, c_int32)
+Library.declare("soyokaze_digest_algorithm_digest", Buffer, c_int32, POINTER(Slice), c_size_t)
+Library.declare("soyokaze_digest_cnonce_size", c_size_t)
+Library.declare("soyokaze_digest_cnonce", c_int32, POINTER(Buffer), POINTER(c_void_p))
+Library.declare("soyokaze_digest_from_challenge", c_int32, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_digest_free", None, c_void_p)
+Library.declare("soyokaze_digest_realm", Slice, c_void_p)
+Library.declare("soyokaze_digest_nonce", Slice, c_void_p)
+Library.declare("soyokaze_digest_opaque", Slice, c_void_p)
+Library.declare("soyokaze_digest_charset", Slice, c_void_p)
+Library.declare("soyokaze_digest_algorithm", c_int32, c_void_p)
+Library.declare("soyokaze_digest_qop_count", c_size_t, c_void_p)
+Library.declare("soyokaze_digest_qop", Slice, c_void_p, c_size_t)
+Library.declare("soyokaze_digest_userhash", c_bool, c_void_p)
+Library.declare("soyokaze_digest_stale", c_bool, c_void_p)
+Library.declare("soyokaze_digest_authorization", c_int32, c_void_p, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t, c_uint32, c_char_p, c_size_t, POINTER(Buffer), POINTER(c_void_p))
+
+Library.declare("soyokaze_proxy_scheme_from_name", c_int32, c_char_p, c_size_t)
+Library.declare("soyokaze_proxy_scheme_name", Slice, c_int32)
+Library.declare("soyokaze_proxy_scheme_default_port", c_uint16, c_int32)
+Library.declare("soyokaze_proxy_scheme_resolves_remotely", c_bool, c_int32)
+Library.declare("soyokaze_proxy_credentials_new", c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
+Library.declare("soyokaze_proxy_credentials_from_userinfo", c_int32, c_char_p, c_size_t, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_proxy_credentials_free", None, c_void_p)
+Library.declare("soyokaze_proxy_credentials_username", Slice, c_void_p)
+Library.declare("soyokaze_proxy_credentials_password", Slice, c_void_p)
+Library.declare("soyokaze_proxy_credentials_basic", c_int32, c_void_p, POINTER(Buffer), POINTER(c_void_p))
+Library.declare("soyokaze_proxy_parse", c_int32, c_char_p, c_size_t, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_proxy_new", c_void_p, c_int32, c_char_p, c_size_t, c_uint16, c_void_p)
+Library.declare("soyokaze_proxy_free", None, c_void_p)
+Library.declare("soyokaze_proxy_scheme", c_int32, c_void_p)
+Library.declare("soyokaze_proxy_host", Slice, c_void_p)
+Library.declare("soyokaze_proxy_port", c_uint16, c_void_p)
+Library.declare("soyokaze_proxy_credentials", c_void_p, c_void_p)
+Library.declare("soyokaze_proxy_authorization", Buffer, c_void_p)
+Library.declare("soyokaze_proxy_target_max_name", c_size_t)
+Library.declare("soyokaze_proxy_target_parse", c_int32, c_char_p, c_size_t, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_proxy_target_free", None, c_void_p)
+Library.declare("soyokaze_proxy_target_is_ip", c_bool, c_void_p)
+Library.declare("soyokaze_proxy_target_host", Buffer, c_void_p)
+Library.declare("soyokaze_proxy_target_authority", Buffer, c_void_p, c_uint16)
+Library.declare("soyokaze_proxy_target_is_name", c_bool, c_char_p, c_size_t)
+Library.declare("soyokaze_proxy_target_parse_port", c_bool, c_char_p, c_size_t, POINTER(c_uint16))
+Library.declare("soyokaze_no_proxy_max_entries", c_size_t)
+Library.declare("soyokaze_no_proxy_parse", c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_no_proxy_free", None, c_void_p)
+Library.declare("soyokaze_no_proxy_count", c_size_t, c_void_p)
+Library.declare("soyokaze_no_proxy_matches", c_bool, c_void_p, c_char_p, c_size_t, c_uint16)
+Library.declare("soyokaze_proxy_environment_variable", Slice, c_int32, c_size_t)
+Library.declare("soyokaze_proxy_environment_read", c_int32, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_proxy_environment_from_lookup", c_int32, PROXY_LOOKUP, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_proxy_environment_new", c_void_p, c_void_p, c_void_p, c_void_p, c_void_p)
+Library.declare("soyokaze_proxy_environment_free", None, c_void_p)
+Library.declare("soyokaze_proxy_environment_http", c_void_p, c_void_p)
+Library.declare("soyokaze_proxy_environment_https", c_void_p, c_void_p)
+Library.declare("soyokaze_proxy_environment_all", c_void_p, c_void_p)
+Library.declare("soyokaze_proxy_environment_no_proxy", c_void_p, c_void_p)
+Library.declare("soyokaze_proxy_environment_select", c_void_p, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t, c_uint16)
+
+Library.declare("soyokaze_altsvc_limits_default", AltSvcLimits)
+Library.declare("soyokaze_alt_service_default_max_age", c_uint64)
+Library.declare("soyokaze_altsvc_max_alternatives", c_size_t)
+Library.declare("soyokaze_altsvc_cache_max_age", c_uint64)
+Library.declare("soyokaze_alt_service_parse", c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_alt_service_new", c_void_p, c_char_p, c_size_t, c_char_p, c_size_t, c_uint16, c_uint64, c_bool)
+Library.declare("soyokaze_alt_service_free", None, c_void_p)
+Library.declare("soyokaze_alt_service_protocol", Slice, c_void_p)
+Library.declare("soyokaze_alt_service_host", Slice, c_void_p)
+Library.declare("soyokaze_alt_service_port", c_uint16, c_void_p)
+Library.declare("soyokaze_alt_service_max_age", c_uint64, c_void_p)
+Library.declare("soyokaze_alt_service_persist", c_bool, c_void_p)
+Library.declare("soyokaze_alt_service_same", c_bool, c_void_p, c_void_p)
+Library.declare("soyokaze_altsvc_parse", c_int32, c_char_p, c_size_t, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_altsvc_new_clear", c_void_p)
+Library.declare("soyokaze_altsvc_new_services", c_void_p, POINTER(c_void_p), c_size_t)
+Library.declare("soyokaze_altsvc_free", None, c_void_p)
+Library.declare("soyokaze_altsvc_is_clear", c_bool, c_void_p)
+Library.declare("soyokaze_altsvc_count", c_size_t, c_void_p)
+Library.declare("soyokaze_altsvc_get", c_void_p, c_void_p, c_size_t)
+Library.declare("soyokaze_altsvc_cache_new", c_void_p, POINTER(AltSvcLimits))
+Library.declare("soyokaze_altsvc_cache_free", None, c_void_p)
+Library.declare("soyokaze_altsvc_cache_limits", AltSvcLimits, c_void_p)
+Library.declare("soyokaze_altsvc_cache_learn", c_bool, c_void_p, c_char_p, c_size_t, c_void_p)
+Library.declare("soyokaze_altsvc_cache_lookup", c_void_p, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
+Library.declare("soyokaze_altsvc_cache_forget", c_bool, c_void_p, c_char_p, c_size_t, c_void_p)
+Library.declare("soyokaze_altsvc_cache_network_changed", None, c_void_p)
+Library.declare("soyokaze_altsvc_cache_prune", None, c_void_p)
+Library.declare("soyokaze_altsvc_cache_clear", None, c_void_p)
+Library.declare("soyokaze_altsvc_cache_len", c_size_t, c_void_p)
+
+Library.declare("soyokaze_event_limits_default", EventLimits)
+Library.declare("soyokaze_event_stream_media_type", Slice)
+Library.declare("soyokaze_event_stream_new", c_void_p, POINTER(EventLimits))
+Library.declare("soyokaze_event_stream_free", None, c_void_p)
+Library.declare("soyokaze_event_stream_push", c_int32, c_void_p, c_char_p, c_size_t, POINTER(c_void_p))
+Library.declare("soyokaze_event_stream_finish", None, c_void_p)
+Library.declare("soyokaze_event_stream_next_event", c_int32, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_event_stream_last_event_id", Slice, c_void_p)
+Library.declare("soyokaze_event_stream_retry", c_bool, c_void_p, POINTER(c_uint64))
+Library.declare("soyokaze_event_free", None, c_void_p)
+Library.declare("soyokaze_event_type", Slice, c_void_p)
+Library.declare("soyokaze_event_data", Slice, c_void_p)
+Library.declare("soyokaze_event_id", Slice, c_void_p)
+
+Library.declare("soyokaze_bundled_suffixes_source", Slice)
+Library.declare("soyokaze_bundled_suffixes_date", Slice)
+Library.declare("soyokaze_bundled_suffixes_sha256", Slice)
+Library.declare("soyokaze_bundled_suffixes_available", c_bool)
+Library.declare("soyokaze_bundled_suffixes_public_suffix", Slice, c_char_p, c_size_t)
+Library.declare("soyokaze_bundled_suffixes_is_public_suffix", c_bool, c_char_p, c_size_t)
+
+Library.declare("soyokaze_byte_ranges_parse", c_int32, c_char_p, c_size_t, c_uint64, c_size_t, POINTER(c_uint64), POINTER(c_size_t))
+Library.declare("soyokaze_identity_set_ocsp", c_int32, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_server_reload", c_int32, c_void_p, c_void_p, POINTER(NamedIdentity), c_size_t, POINTER(c_void_p))
+Library.declare("soyokaze_message_send_interim", c_int32, c_void_p, c_void_p, c_void_p, POINTER(c_bool), POINTER(c_void_p))
+
+Library.declare("soyokaze_connection_tunnel", c_int32, c_void_p, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_tunnel_read", c_int32, c_void_p, c_void_p, c_void_p, c_size_t, POINTER(c_size_t), POINTER(c_void_p))
+Library.declare("soyokaze_tunnel_write", c_int32, c_void_p, c_void_p, c_char_p, c_size_t, POINTER(c_void_p))
+Library.declare("soyokaze_tunnel_shutdown", c_int32, c_void_p, c_void_p, POINTER(c_void_p))
+Library.declare("soyokaze_tunnel_free", None, c_void_p)
+
+Library.declare("soyokaze_trusted_proxies_new", c_int32, POINTER(Slice), c_size_t, c_bool, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_trusted_proxies_free", None, c_void_p)
+Library.declare("soyokaze_trusted_proxies_set_max_hops", None, c_void_p, c_size_t)
+Library.declare("soyokaze_trusted_proxies_trusts", c_bool, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_trusted_proxies_resolve", c_void_p, c_void_p, c_void_p)
+Library.declare("soyokaze_forwarded_client_free", None, c_void_p)
+Library.declare("soyokaze_forwarded_client_address", Buffer, c_void_p)
+Library.declare("soyokaze_forwarded_client_port", c_int32, c_void_p)
+Library.declare("soyokaze_forwarded_client_proto", Slice, c_void_p)
+Library.declare("soyokaze_forwarded_client_host", Slice, c_void_p)
+Library.declare("soyokaze_forwarded_client_hops", c_size_t, c_void_p)
+Library.declare("soyokaze_forwarded_parse", c_int32, c_char_p, c_size_t, c_size_t, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_forwarded_free", None, c_void_p)
+Library.declare("soyokaze_forwarded_count", c_size_t, c_void_p)
+Library.declare("soyokaze_forwarded_parameter", Slice, c_void_p, c_size_t, c_int32)
+
+Library.declare("soyokaze_proxy_protocol_default", ProxyProtocol)
+Library.declare("soyokaze_proxy_header_parse", c_int32, c_char_p, c_size_t, c_size_t, POINTER(c_void_p), POINTER(c_size_t), POINTER(c_void_p))
+Library.declare("soyokaze_proxy_header_new", c_int32, c_char_p, c_size_t, c_char_p, c_size_t, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_proxy_header_free", None, c_void_p)
+Library.declare("soyokaze_proxy_header_version", c_uint8, c_void_p)
+Library.declare("soyokaze_proxy_header_relayed", c_bool, c_void_p)
+Library.declare("soyokaze_proxy_header_source", Buffer, c_void_p)
+Library.declare("soyokaze_proxy_header_destination", Buffer, c_void_p)
+Library.declare("soyokaze_proxy_header_tlv_count", c_size_t, c_void_p)
+Library.declare("soyokaze_proxy_header_tlv_type", c_int32, c_void_p, c_size_t)
+Library.declare("soyokaze_proxy_header_tlv_value", Slice, c_void_p, c_size_t)
+Library.declare("soyokaze_proxy_header_add_tlv", c_int32, c_void_p, c_uint8, c_char_p, c_size_t)
+Library.declare("soyokaze_proxy_header_encode", c_int32, c_void_p, c_uint8, POINTER(Buffer), POINTER(c_void_p))
+
+Library.declare("soyokaze_multipart_limits_default", MultipartLimits)
+Library.declare("soyokaze_message_form", c_int32, c_void_p, c_void_p, POINTER(MultipartLimits), POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_form_urlencoded", c_int32, c_char_p, c_size_t, POINTER(MultipartLimits), POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_form_multipart", c_int32, c_char_p, c_size_t, c_char_p, c_size_t, POINTER(MultipartLimits), POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_form_free", None, c_void_p)
+Library.declare("soyokaze_form_count", c_size_t, c_void_p)
+Library.declare("soyokaze_form_field", Slice, c_void_p, c_size_t, c_int32)
+Library.declare("soyokaze_multipart_boundary", Buffer, c_char_p, c_size_t, c_char_p, c_size_t)
+Library.declare("soyokaze_multipart_parser_new", c_int32, c_char_p, c_size_t, POINTER(MultipartLimits), POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_multipart_parser_free", None, c_void_p)
+Library.declare("soyokaze_multipart_parser_push", c_int32, c_void_p, c_char_p, c_size_t, POINTER(c_void_p))
+Library.declare("soyokaze_multipart_parser_finish", c_int32, c_void_p, POINTER(c_void_p))
+Library.declare("soyokaze_multipart_parser_next_event", c_int32, c_void_p, POINTER(MultipartEvent), POINTER(c_void_p))
+
+Library.declare("soyokaze_priority_default", Priority)
+Library.declare("soyokaze_priority_parse", Priority, c_char_p, c_size_t)
+Library.declare("soyokaze_priority_merged", Priority, Priority, c_char_p, c_size_t)
+Library.declare("soyokaze_priority_of", Priority, c_void_p)
+Library.declare("soyokaze_priority_to_field", Buffer, Priority)
+Library.declare("soyokaze_connection_prioritize", c_int32, c_void_p, c_void_p, c_uint64, Priority, POINTER(c_bool), POINTER(c_void_p))
+
+Library.declare("soyokaze_capsule_encode", Buffer, c_uint64, c_char_p, c_size_t)
+Library.declare("soyokaze_capsule_decode", c_int32, c_char_p, c_size_t, c_uint64, POINTER(c_uint64), POINTER(Slice), POINTER(c_size_t), POINTER(c_void_p))
+Library.declare("soyokaze_capsule_protocol_present", c_bool, c_void_p)
+Library.declare("soyokaze_capsule_protocol_announce", None, c_void_p)
+Library.declare("soyokaze_udp_template_default", Slice)
+Library.declare("soyokaze_udp_template_expand", c_int32, c_char_p, c_size_t, c_char_p, c_size_t, c_uint16, POINTER(Buffer), POINTER(c_void_p))
+Library.declare("soyokaze_udp_template_match", c_bool, c_char_p, c_size_t, c_char_p, c_size_t, POINTER(Buffer), POINTER(c_uint16))
+Library.declare("soyokaze_client_udp_proxy", c_int32, c_void_p, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t, c_uint16, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_udp_session_send", c_int32, c_void_p, c_char_p, c_size_t, POINTER(c_void_p))
+Library.declare("soyokaze_udp_session_receive", c_int32, c_void_p, c_double, POINTER(Buffer), POINTER(c_void_p))
+Library.declare("soyokaze_udp_session_close", c_int32, c_void_p, POINTER(c_void_p))
+Library.declare("soyokaze_udp_session_interrupt", None, c_void_p)
+Library.declare("soyokaze_udp_session_host", Slice, c_void_p)
+Library.declare("soyokaze_udp_session_port", c_uint16, c_void_p)
+Library.declare("soyokaze_udp_session_unreliable", c_bool, c_void_p)
+Library.declare("soyokaze_udp_session_free", None, c_void_p)
+Library.declare("soyokaze_udp_request_message", c_void_p, c_void_p)
+Library.declare("soyokaze_udp_request_host", Slice, c_void_p)
+Library.declare("soyokaze_udp_request_port", c_uint16, c_void_p)
+Library.declare("soyokaze_udp_request_accept", c_int32, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_udp_request_refuse", c_int32, c_void_p, c_uint16, POINTER(c_void_p))
+Library.declare("soyokaze_udp_request_free", None, c_void_p)
+Library.declare("soyokaze_udp_policy_new", c_void_p)
+Library.declare("soyokaze_udp_policy_internet", c_void_p)
+Library.declare("soyokaze_udp_policy_add", c_bool, c_void_p, c_bool, c_char_p, c_size_t)
+Library.declare("soyokaze_udp_policy_set_allow_internal", None, c_void_p, c_bool)
+Library.declare("soyokaze_udp_policy_permits", c_bool, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_udp_address_internal", c_bool, c_char_p, c_size_t)
+Library.declare("soyokaze_udp_policy_free", None, c_void_p)
+Library.declare("soyokaze_udp_forwarder_new", c_void_p, c_void_p, c_double)
+Library.declare("soyokaze_udp_forwarder_serve", c_int32, c_void_p, c_void_p, POINTER(c_void_p))
+Library.declare("soyokaze_udp_forwarder_free", None, c_void_p)

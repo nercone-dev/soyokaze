@@ -13,7 +13,7 @@ from typing import ClassVar, Iterable, List, Optional, Tuple, Union
 from .. import ffi
 from ..errors import Error, ProtocolError
 from ..ffi import library
-from ..codecs.fields import Fields as FieldSection
+from ..codecs.fields import Fields as FieldSection, HeaderField
 from ..types import Message, Version
 
 class Buffer:
@@ -135,7 +135,7 @@ class Fields:
         return library.soyokaze_pseudo_status(status_code).take().decode()
 
     @classmethod
-    def of(cls, message: Message) -> List[Tuple[Optional[str], Optional[str]]]:
+    def of(cls, message: Message) -> List[HeaderField]:
         """The field section a message is sent as.
 
         Pseudo-fields come first, then the ordinary fields with the
@@ -158,7 +158,7 @@ class Fields:
             for name, value in fields:
                 encoded_name, encoded_value = ffi.Library.encoded(name), ffi.Library.encoded(value)
                 if not library.soyokaze_fields_append(section, encoded_name, len(encoded_name), encoded_value, len(encoded_value)):
-                    raise ProtocolError("a field name or value is not UTF-8")
+                    raise ProtocolError("a field name is not UTF-8")
 
             out, error = ctypes.c_void_p(), Error.out()
             status = library.soyokaze_fields_to_message(section, int(version), ctypes.byref(out), ctypes.byref(error))

@@ -15,19 +15,25 @@ use crate::versions::quic::{QUICStreamID, Varint};
 /// The largest value a QUIC variable-length integer can hold.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_varint_maximum() -> u64 {
-    Varint::MAXIMUM
+    crate::ffi::Guard::run(move || {
+        Varint::MAXIMUM
+    })
 }
 
 /// The most octets a QUIC variable-length integer takes.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_varint_max_size() -> usize {
-    Varint::MAX_SIZE
+    crate::ffi::Guard::run(move || {
+        Varint::MAX_SIZE
+    })
 }
 
 /// How many octets a value takes when it is written out.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_varint_len(value: u64) -> usize {
-    Varint::len(value)
+    crate::ffi::Guard::run(move || {
+        Varint::len(value)
+    })
 }
 
 /// Encodes a variable-length integer, owned by the caller.
@@ -36,13 +42,15 @@ pub extern "C" fn soyokaze_varint_len(value: u64) -> usize {
 /// carry the length, so a larger value cannot be written out at all.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_varint_encode(value: u64) -> Buffer {
-    if value > Varint::MAXIMUM {
-        return Buffer::EMPTY;
-    }
+    crate::ffi::Guard::run(move || {
+        if value > Varint::MAXIMUM {
+            return Buffer::EMPTY;
+        }
 
-    let mut out = Vec::with_capacity(Varint::len(value));
-    Varint::encode(&mut out, value);
-    Buffer::new(out)
+        let mut out = Vec::with_capacity(Varint::len(value));
+        Varint::encode(&mut out, value);
+        Buffer::new(out)
+    })
 }
 
 /// Decodes a variable-length integer, writing the value through `out` and how
@@ -60,26 +68,28 @@ pub extern "C" fn soyokaze_varint_encode(value: u64) -> Buffer {
 /// for both, which two `&mut` references may not be. Should it, `read` wins.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_varint_decode(data: *const u8, data_len: usize, out: *mut u64, read: *mut usize) -> bool {
-    // SAFETY: the caller promises `data` is null or points to `data_len`
-    // readable octets, which outlive this call.
-    let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
-    let (consumed, value) = Varint::decode(data);
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `data` is null or points to `data_len`
+        // readable octets, which outlive this call.
+        let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
+        let (consumed, value) = Varint::decode(data);
 
-    if consumed == 0 {
-        return false;
-    }
+        if consumed == 0 {
+            return false;
+        }
 
-    if !out.is_null() {
-        // SAFETY: not null, and the caller promises it is writable.
-        unsafe { out.write(value) };
-    }
+        if !out.is_null() {
+            // SAFETY: not null, and the caller promises it is writable.
+            unsafe { out.write(value) };
+        }
 
-    if !read.is_null() {
-        // SAFETY: not null, and the caller promises it is writable.
-        unsafe { read.write(consumed) };
-    }
+        if !read.is_null() {
+            // SAFETY: not null, and the caller promises it is writable.
+            unsafe { read.write(consumed) };
+        }
 
-    true
+        true
+    })
 }
 
 /// Reads a payload that must be exactly one variable-length integer.
@@ -93,70 +103,84 @@ pub unsafe extern "C" fn soyokaze_varint_decode(data: *const u8, data_len: usize
 /// readable octets, and `out` must either be null or be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_varint_only(payload: *const u8, payload_len: usize, name: *const u8, name_len: usize, out: Option<&mut MaybeUninit<u64>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
-    // SAFETY: the caller promises `name` is null or points to `name_len`
-    // readable octets, which outlive this call.
-    let Some(name) = (unsafe { Slice::borrow_text(name, name_len) }) else {
-        return ErrorHandle::refuse(error, Status::Invalid);
-    };
+    crate::ffi::Guard::status(error, move |error| {
+        // SAFETY: the caller promises `name` is null or points to `name_len`
+        // readable octets, which outlive this call.
+        let Some(name) = (unsafe { Slice::borrow_text(name, name_len) }) else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
 
-    // SAFETY: the caller promises `payload` is null or points to `payload_len`
-    // readable octets, which outlive this call.
-    let payload = unsafe { Slice::borrow(payload, payload_len) }.unwrap_or_default();
+        // SAFETY: the caller promises `payload` is null or points to `payload_len`
+        // readable octets, which outlive this call.
+        let payload = unsafe { Slice::borrow(payload, payload_len) }.unwrap_or_default();
 
-    match Varint::only(payload, name) {
-        Ok(value) => {
-            if let Some(out) = out {
-                out.write(value);
+        match Varint::only(payload, name) {
+            Ok(value) => {
+                if let Some(out) = out {
+                    out.write(value);
+                }
+
+                Status::Ok
             }
-
-            Status::Ok
+            Err(failure) => ErrorHandle::fail(error, &failure),
         }
-        Err(failure) => ErrorHandle::fail(error, &failure),
-    }
+    })
 }
 
 /// How far apart two stream identifiers of the same kind are.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_stream_step() -> u64 {
-    QUICStreamID::STEP
+    crate::ffi::Guard::run(move || {
+        QUICStreamID::STEP
+    })
 }
 
 /// Whether a stream identifier names a bidirectional stream.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_stream_is_bidi(stream_id: u64) -> bool {
-    QUICStreamID::is_bidi(stream_id)
+    crate::ffi::Guard::run(move || {
+        QUICStreamID::is_bidi(stream_id)
+    })
 }
 
 /// Whether a stream identifier names a unidirectional stream.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_stream_is_uni(stream_id: u64) -> bool {
-    QUICStreamID::is_uni(stream_id)
+    crate::ffi::Guard::run(move || {
+        QUICStreamID::is_uni(stream_id)
+    })
 }
 
 /// Whether a stream identifier names one the client opened.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_stream_client_initiated(stream_id: u64) -> bool {
-    QUICStreamID::client_initiated(stream_id)
+    crate::ffi::Guard::run(move || {
+        QUICStreamID::client_initiated(stream_id)
+    })
 }
 
 /// The first bidirectional stream a role may open.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_stream_first_bidi(role: i32) -> u64 {
-    let Some(role) = Role::from_code(role) else {
-        return u64::MAX;
-    };
+    crate::ffi::Guard::run(move || {
+        let Some(role) = Role::from_code(role) else {
+            return u64::MAX;
+        };
 
-    QUICStreamID::first_bidi(role)
+        QUICStreamID::first_bidi(role)
+    })
 }
 
 /// The first unidirectional stream a role may open.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_stream_first_uni(role: i32) -> u64 {
-    let Some(role) = Role::from_code(role) else {
-        return u64::MAX;
-    };
+    crate::ffi::Guard::run(move || {
+        let Some(role) = Role::from_code(role) else {
+            return u64::MAX;
+        };
 
-    QUICStreamID::first_uni(role)
+        QUICStreamID::first_uni(role)
+    })
 }
 
 /// The version a QUIC handshake's ALPN identifier settles on.
@@ -173,27 +197,29 @@ pub extern "C" fn soyokaze_quic_stream_first_uni(role: i32) -> u64 {
 /// `versions` must either be null or point to `count` readable versions.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_quic_handshake_negotiated(alpn: *const u8, alpn_len: usize, versions: *const i32, count: usize, out: Option<&mut MaybeUninit<Version>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
-    // SAFETY: the caller promises `versions` is null or points to `count`
-    // readable `i32`s that outlive this call.
-    let Some(versions) = (unsafe { Version::read_all(versions, count) }) else {
-        return ErrorHandle::refuse(error, Status::Invalid);
-    };
+    crate::ffi::Guard::status(error, move |error| {
+        // SAFETY: the caller promises `versions` is null or points to `count`
+        // readable `i32`s that outlive this call.
+        let Some(versions) = (unsafe { Version::read_all(versions, count) }) else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
 
-    // SAFETY: the caller promises `alpn` is null or points to `alpn_len`
-    // readable octets, which outlive this call.
-    let alpn = unsafe { Slice::borrow(alpn, alpn_len) }.unwrap_or_default().to_vec();
-    let handshake = crate::versions::quic::QUICNegotiated { alpn, version: 0 };
+        // SAFETY: the caller promises `alpn` is null or points to `alpn_len`
+        // readable octets, which outlive this call.
+        let alpn = unsafe { Slice::borrow(alpn, alpn_len) }.unwrap_or_default().to_vec();
+        let handshake = crate::versions::quic::QUICNegotiated { alpn, version: 0, peer_certificate: None };
 
-    match handshake.negotiated(&versions) {
-        Ok(version) => {
-            if let Some(out) = out {
-                out.write(version);
+        match handshake.negotiated(&versions) {
+            Ok(version) => {
+                if let Some(out) = out {
+                    out.write(version);
+                }
+
+                Status::Ok
             }
-
-            Status::Ok
+            Err(failure) => ErrorHandle::fail(error, &failure),
         }
-        Err(failure) => ErrorHandle::fail(error, &failure),
-    }
+    })
 }
 
 /// What a completed QUIC handshake reports as its security.
@@ -202,6 +228,8 @@ pub unsafe extern "C" fn soyokaze_quic_handshake_negotiated(alpn: *const u8, alp
 /// out, so the cipher suite and group are left unsettled.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_handshake_security(quic_version: u32) -> crate::ffi::tls::Security {
-    let handshake = crate::versions::quic::QUICNegotiated { alpn: Vec::new(), version: quic_version };
-    crate::ffi::tls::Security::build(&handshake.security())
+    crate::ffi::Guard::run(move || {
+        let handshake = crate::versions::quic::QUICNegotiated { alpn: Vec::new(), version: quic_version, peer_certificate: None };
+        crate::ffi::tls::Security::build(&handshake.security())
+    })
 }

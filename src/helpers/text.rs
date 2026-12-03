@@ -1,9 +1,13 @@
-//! [`Text`], the string type field names and values are held in.
+//! [`Text`], the string type field names, targets and other text are held in.
 //!
 //! A field section is mostly short strings — `host`, `accept`, `gzip`, a
 //! status code — and allocating each one costs more than the message itself.
 //! [`Text`] keeps anything up to [`INLINE`] octets in the value and only
 //! reaches for the heap beyond that.
+//!
+//! [`Text`] is an [`Octets`] known to be UTF-8, so it shares that type's
+//! storage; field values, which may carry octets that are not UTF-8, are held
+//! in [`Octets`] itself.
 //!
 //! [`Text`] is immutable apart from [`Text::make_ascii_lowercase`], which is
 //! what field names need, and compares and hashes as the string it holds, so
@@ -13,75 +17,72 @@ use std::borrow::Borrow;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
-use std::sync::Arc;
 
+use crate::helpers::octets::Octets;
 use crate::helpers::scan;
 
-/// The longest string held without allocating.
+/// The longest string held without allocating: [`octets::INLINE`], since a
+/// [`Text`] keeps its octets in an [`Octets`].
 ///
-/// Chosen so that [`Text`] fits in the same space as an `Arc<str>` plus its
-/// discriminant and length, which covers all but the longest field values.
-pub const INLINE: usize = 30;
-
-/// Where a [`Text`] keeps its octets.
-#[derive(Clone)]
-enum Repr {
-    /// Held in the value itself: the first `len` octets of `octets` are the
-    /// string, and every octet after them is zero.
-    ///
-    /// The octets are always valid UTF-8, because they are only ever copied
-    /// from a `&str`; and the trailing zeros let two inline values be
-    /// compared as whole arrays.
-    Inline { len: u8, octets: [u8; INLINE] },
-    /// Held on the heap, for anything longer than [`INLINE`].
-    ///
-    /// Shared rather than owned, so cloning a long field value — which the
-    /// HPACK and QPACK tables do on every insertion and resolution — costs a
-    /// reference count rather than a copy.
-    Heap(Arc<str>),
-}
+/// [`octets::INLINE`]: crate::helpers::octets::INLINE
+pub const INLINE: usize = crate::helpers::octets::INLINE;
 
 /// A short immutable string that stays off the heap.
 ///
-/// Every constructor takes a `&str` or decodes octets as UTF-8, so a [`Text`]
-/// is always valid UTF-8. It derefs to `str`, so the usual string methods are
+/// An [`Octets`] known to be UTF-8: every constructor takes a `&str`, decodes
+/// octets as UTF-8, or checks them ([`Text::from_octets`]), so a [`Text`] is
+/// always valid UTF-8. It derefs to `str`, so the usual string methods are
 /// available on it directly.
 #[derive(Clone)]
-pub struct Text(Repr);
+pub struct Text(Octets);
 
 impl Text {
     /// The empty string.
     pub const fn new() -> Self {
-        Self(Repr::Inline { len: 0, octets: [0; INLINE] })
+        Self(Octets::new())
     }
 
     /// Copies a string slice, staying inline when it is short enough.
     #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn from_str(text: &str) -> Self {
-        if text.len() > INLINE {
-            return Self(Repr::Heap(text.into()));
-        }
-
-        let mut octets = [0u8; INLINE];
-        octets[..text.len()].copy_from_slice(text.as_bytes());
-        Self(Repr::Inline { len: text.len() as u8, octets })
+        Self(Octets::from_slice(text.as_bytes()))
     }
 
     /// Takes ownership of a `String`.
     #[inline]
     pub fn from_string(text: String) -> Self {
-        match text.len() <= INLINE {
-            true => Self::from_str(&text),
-            false => Self(Repr::Heap(text.into())),
+        Self(Octets::from_vec(text.into_bytes()))
+    }
+
+    /// Takes octets as they are when they are UTF-8, and hands them back
+    /// untouched when they are not.
+    ///
+    /// Nothing is copied either way: a long value keeps sharing its heap
+    /// octets.
+    ///
+    /// # Errors
+    ///
+    /// Returns the octets themselves when they are not UTF-8.
+    #[inline]
+    pub fn from_octets(octets: Octets) -> Result<Self, Octets> {
+        match std::str::from_utf8(octets.as_bytes()) {
+            Ok(_) => Ok(Self(octets)),
+            Err(_) => Err(octets),
         }
     }
 
-    /// Copies octets, replacing anything that is not valid UTF-8.
+    /// Copies octets when they are UTF-8, or `None` when they are not.
+    #[inline]
+    pub fn from_utf8(octets: &[u8]) -> Option<Self> {
+        std::str::from_utf8(octets).ok().map(Self::from_str)
+    }
+
+    /// Copies octets, replacing anything that is not UTF-8.
     ///
-    /// This is the constructor to reach for when nothing is known about the
-    /// input; it never fails. Each maximal invalid sequence becomes one
-    /// U+FFFD, exactly as [`String::from_utf8_lossy`] does.
+    /// Each maximal invalid sequence becomes one U+FFFD, exactly as
+    /// [`String::from_utf8_lossy`] does. This changes the octets, and so is
+    /// never what a field value goes through; field values are [`Octets`].
     #[inline]
     pub fn from_utf8_lossy(octets: &[u8]) -> Self {
         match std::str::from_utf8(octets) {
@@ -92,8 +93,8 @@ impl Text {
 
     /// [`Text::from_utf8_lossy`], with the ASCII letters lowercased.
     ///
-    /// This is what field names go through: a name is a token, and so ASCII,
-    /// once it has been parsed, and is compared in lowercase.
+    /// Meant for field names a parser has already held to `token` (RFC 9110
+    /// §5.6.2), which are ASCII and so come through unchanged but for case.
     #[inline]
     pub fn from_ascii_lowercase(octets: &[u8]) -> Self {
         let mut text = Self::from_utf8_lossy(octets);
@@ -104,38 +105,48 @@ impl Text {
     /// The string held, wherever it lives.
     #[inline]
     pub fn as_str(&self) -> &str {
-        match &self.0 {
-            // Inline octets are copied from a `&str` and only ever changed by
-            // ASCII lowercasing, so this check always passes.
-            Repr::Inline { len, octets } => std::str::from_utf8(&octets[..usize::from(*len)]).unwrap_or_default(),
-            Repr::Heap(text) => text,
-        }
+        let octets = self.0.as_bytes();
+        debug_assert!(std::str::from_utf8(octets).is_ok(), "a Text holds UTF-8");
+        // SAFETY: the octets are UTF-8. The field is private to this module,
+        // and every constructor here takes a `&str` or a `String`
+        // (`from_str`, `from_string`, `new`), checks the octets
+        // (`from_octets`, `from_utf8`), or produces UTF-8
+        // (`from_utf8_lossy`); the one change made afterwards,
+        // `make_ascii_lowercase`, rewrites ASCII octets as other ASCII octets
+        // and touches nothing else, which keeps them UTF-8. Checking them
+        // again on every call is what this replaces: every field name is
+        // read through here, often several times per field, and the check
+        // was a measurable share of a request's cost.
+        unsafe { std::str::from_utf8_unchecked(octets) }
     }
 
     /// The octets of the string held.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        match &self.0 {
-            Repr::Inline { len, octets } => &octets[..usize::from(*len)],
-            Repr::Heap(text) => text.as_bytes(),
-        }
+        self.0.as_bytes()
+    }
+
+    /// The octets, as the byte string the text is held in.
+    #[inline]
+    pub fn as_octets(&self) -> &Octets {
+        &self.0
     }
 
     /// The length in octets, not characters.
     #[inline]
     pub fn len(&self) -> usize {
-        self.as_bytes().len()
+        self.0.len()
     }
 
     /// Whether the string is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.0.is_empty()
     }
 
     /// Whether the octets are held in the value rather than on the heap.
     pub fn is_inline(&self) -> bool {
-        matches!(self.0, Repr::Inline { .. })
+        self.0.is_inline()
     }
 
     /// Lowercases the ASCII letters in place, leaving everything else alone.
@@ -143,13 +154,7 @@ impl Text {
     /// A shared heap string is rebuilt rather than mutated, since other clones
     /// of it must not change under their holders.
     pub fn make_ascii_lowercase(&mut self) {
-        match &mut self.0 {
-            Repr::Inline { len, octets } => octets[..usize::from(*len)].make_ascii_lowercase(),
-            Repr::Heap(text) => match Arc::get_mut(text) {
-                Some(text) => text.make_ascii_lowercase(),
-                None => *text = text.to_ascii_lowercase().into(),
-            },
-        }
+        self.0.make_ascii_lowercase();
     }
 
     /// Consumes the text and returns a `String`.
@@ -159,7 +164,13 @@ impl Text {
 
     /// Consumes the text and returns its octets.
     pub fn into_bytes(self) -> Vec<u8> {
-        self.into_string().into_bytes()
+        self.0.into_vec()
+    }
+
+    /// Consumes the text and returns the byte string it is held in, without
+    /// copying.
+    pub fn into_octets(self) -> Octets {
+        self.0
     }
 }
 
@@ -219,6 +230,20 @@ impl From<std::borrow::Cow<'_, str>> for Text {
     }
 }
 
+impl From<Text> for Octets {
+    #[inline]
+    fn from(text: Text) -> Self {
+        text.into_octets()
+    }
+}
+
+impl From<&Text> for Octets {
+    #[inline]
+    fn from(text: &Text) -> Self {
+        text.0.clone()
+    }
+}
+
 impl From<Text> for String {
     fn from(text: Text) -> Self {
         text.into_string()
@@ -228,13 +253,7 @@ impl From<Text> for String {
 impl PartialEq for Text {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            // Everything past the length is zero, so two inline values are
-            // equal exactly when their whole arrays are, which compiles to a
-            // few fixed-width comparisons.
-            (Repr::Inline { len, octets }, Repr::Inline { len: other_len, octets: other_octets }) => len == other_len && octets == other_octets,
-            _ => self.as_bytes() == other.as_bytes(),
-        }
+        self.0 == other.0
     }
 }
 

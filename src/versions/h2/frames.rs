@@ -97,6 +97,9 @@ pub enum FrameType {
     WindowUpdate,
     /// `CONTINUATION`: more of the field section a HEADERS frame began.
     Continuation,
+    /// `PRIORITY_UPDATE`: a client's new priority for one response (RFC
+    /// 9218 §7.1).
+    PriorityUpdate,
 }
 
 impl FrameType {
@@ -113,6 +116,7 @@ impl FrameType {
             Self::GoAway => 0x7,
             Self::WindowUpdate => 0x8,
             Self::Continuation => 0x9,
+            Self::PriorityUpdate => 0x10,
         }
     }
 
@@ -132,6 +136,7 @@ impl FrameType {
             0x7 => Some(Self::GoAway),
             0x8 => Some(Self::WindowUpdate),
             0x9 => Some(Self::Continuation),
+            0x10 => Some(Self::PriorityUpdate),
             _ => None,
         }
     }
@@ -144,7 +149,7 @@ impl FrameType {
         match self {
             Self::Data | Self::Headers | Self::Priority | Self::RstStream | Self::PushPromise
             | Self::Continuation => Some(true),
-            Self::Settings | Self::Ping | Self::GoAway => Some(false),
+            Self::Settings | Self::Ping | Self::GoAway | Self::PriorityUpdate => Some(false),
             Self::WindowUpdate => None,
         }
     }
@@ -343,6 +348,16 @@ pub enum Frame {
         /// The next part of the compressed field block.
         block: Bytes,
     },
+    /// A client's new priority for one response, sent on stream zero (RFC
+    /// 9218 §7.1).
+    PriorityUpdate {
+        /// The stream whose response is reprioritised, which this frame
+        /// does not travel on.
+        prioritized: StreamID,
+        /// The Priority Field Value, written as the `Priority` header field
+        /// is; see [`crate::priority::Priority::parse`].
+        value: Bytes,
+    },
 }
 
 impl Frame {
@@ -375,6 +390,7 @@ impl Frame {
             Self::GoAway { .. } => FrameType::GoAway,
             Self::WindowUpdate { .. } => FrameType::WindowUpdate,
             Self::Continuation { .. } => FrameType::Continuation,
+            Self::PriorityUpdate { .. } => FrameType::PriorityUpdate,
         }
     }
 
@@ -388,7 +404,7 @@ impl Frame {
             | Self::PushPromise { stream_id, .. }
             | Self::WindowUpdate { stream_id, .. }
             | Self::Continuation { stream_id, .. } => *stream_id,
-            Self::Settings { .. } | Self::Ping { .. } | Self::GoAway { .. } => StreamID(0),
+            Self::Settings { .. } | Self::Ping { .. } | Self::GoAway { .. } | Self::PriorityUpdate { .. } => StreamID(0),
         }
     }
 
@@ -406,7 +422,7 @@ impl Frame {
             Self::Settings { ack, .. } | Self::Ping { ack, .. } => u8::from(*ack) * Flag::ACK,
             Self::PushPromise { .. } => Flag::END_HEADERS,
             Self::Continuation { end_headers, .. } => u8::from(*end_headers) * Flag::END_HEADERS,
-            Self::Priority { .. } | Self::RstStream { .. } | Self::GoAway { .. } | Self::WindowUpdate { .. } => 0,
+            Self::Priority { .. } | Self::RstStream { .. } | Self::GoAway { .. } | Self::WindowUpdate { .. } | Self::PriorityUpdate { .. } => 0,
         }
     }
 
@@ -455,6 +471,11 @@ impl Frame {
             }
 
             Self::WindowUpdate { increment, .. } => out.extend_from_slice(&increment.to_be_bytes()),
+
+            Self::PriorityUpdate { prioritized, value } => {
+                out.extend_from_slice(&(prioritized.0 as u32 & Frame::LOW_31_BITS).to_be_bytes());
+                out.extend_from_slice(value);
+            }
         }
     }
 
@@ -535,8 +556,9 @@ impl Frame {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Limit`] for a frame larger than `max_frame_size`, and
-    /// otherwise as [`Frame::decode`].
+    /// Returns [`Error::Limit`] for a frame whose size RFC 9113 §4.2 answers
+    /// with `FRAME_SIZE_ERROR`: one larger than `max_frame_size`, or one
+    /// [`Frame::check_size`] refuses. Otherwise as [`Frame::decode`].
     pub fn take(buffer: &mut BytesMut, max_frame_size: u32) -> Result<Option<Measured>, Error> {
         let Some(&octets) = buffer.first_chunk::<{ FrameHeader::SIZE }>() else {
             return Ok(None);
@@ -556,9 +578,53 @@ impl Frame {
         let payload = buffer.split_to(whole).freeze().split_off(FrameHeader::SIZE);
 
         match header {
-            Some(header) => Frame::decode(header, payload).map(|frame| Some((Ok(frame), length))),
+            Some(header) => {
+                if let Err(Error::Protocol(reason)) = Frame::check_size(&header, &payload) {
+                    return Err(Error::Limit(reason));
+                }
+                Frame::decode(header, payload).map(|frame| Some((Ok(frame), length)))
+            }
             None => Ok(Some((Err(octets[3]), length))),
         }
+    }
+
+    /// Checks that `payload` is a size a frame of `header`'s type may have:
+    /// long enough for every field the type requires, and exactly as long
+    /// where the type fixes its length (RFC 9113 §6, RFC 9218 §7.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] saying what is wrong. RFC 9113 §4.2 makes
+    /// each of these a `FRAME_SIZE_ERROR`, which is why [`Frame::take`]
+    /// reports it as [`Error::Limit`].
+    pub fn check_size(header: &FrameHeader, payload: &[u8]) -> Result<(), Error> {
+        let padded = header.flags & Flag::PADDED != 0 && matches!(header.kind, FrameType::Data | FrameType::Headers | FrameType::PushPromise);
+        let pad = usize::from(padded);
+        let ack = header.flags & Flag::ACK != 0;
+
+        let (least, exact) = match header.kind {
+            FrameType::Data => (pad, None),
+            FrameType::Headers if header.flags & Flag::PRIORITY != 0 => (pad + 5, None),
+            FrameType::Headers => (pad, None),
+            FrameType::Priority => (5, Some(5)),
+            FrameType::RstStream | FrameType::WindowUpdate => (4, Some(4)),
+            FrameType::Settings if ack => (0, Some(0)),
+            FrameType::Settings => (0, None),
+            FrameType::PushPromise => (pad + 4, None),
+            FrameType::Ping => (8, Some(8)),
+            FrameType::GoAway => (8, None),
+            FrameType::Continuation => (0, None),
+            FrameType::PriorityUpdate => (4, None),
+        };
+
+        let length = payload.len();
+        if length < least || exact.is_some_and(|exact| length != exact) {
+            return Err(Error::Protocol(format!("{:?} frame of {length} octets is not a size its type allows", header.kind)));
+        }
+        if header.kind == FrameType::Settings && !length.is_multiple_of(6) {
+            return Err(Error::Protocol("SETTINGS length is not a multiple of six".into()));
+        }
+        Ok(())
     }
 
     /// Decodes a frame from its header and payload.
@@ -574,7 +640,8 @@ impl Frame {
     /// declared length, when the frame is on a stream its type does not
     /// belong on, when padding runs past the payload, when a HEADERS,
     /// PUSH_PROMISE or GOAWAY payload is too short for its fixed fields, when
-    /// a fixed-size frame is the wrong size, when a SETTINGS acknowledgement
+    /// a fixed-size frame is the wrong size, when a PRIORITY_UPDATE is
+    /// shorter than its stream identifier, when a SETTINGS acknowledgement
     /// carries a payload or its length is not a multiple of six, or when a
     /// `WINDOW_UPDATE` increment is zero.
     pub fn decode(header: FrameHeader, payload: Bytes) -> Result<Self, Error> {
@@ -586,6 +653,7 @@ impl Frame {
         if header.kind.streamed().is_some_and(|expected| expected != streamed) {
             return Err(Error::Protocol(format!("{:?} frame on stream {}", header.kind, header.stream_id.0)));
         }
+        Self::check_size(&header, &payload)?;
 
         let stream_id = header.stream_id;
         let payload = if header.flags & Flag::PADDED != 0 && matches!(header.kind, FrameType::Data | FrameType::Headers | FrameType::PushPromise)
@@ -715,6 +783,17 @@ impl Frame {
                 end_headers: header.flags & Flag::END_HEADERS != 0,
                 block: payload,
             }),
+
+            FrameType::PriorityUpdate => {
+                let Some(&prioritized) = payload.first_chunk::<4>() else {
+                    return Err(Error::Protocol("PRIORITY_UPDATE is too short for its stream identifier".into()));
+                };
+
+                Ok(Self::PriorityUpdate {
+                    prioritized: StreamID((u32::from_be_bytes(prioritized) & Frame::LOW_31_BITS) as u64),
+                    value: payload.slice(4..),
+                })
+            }
         }
     }
 }
@@ -740,6 +819,10 @@ pub struct Settings {
     pub max_header_list_size: Option<u32>,
     /// Whether extended CONNECT, and so WebSocket, is allowed.
     pub enable_connect_protocol: bool,
+    /// Whether the RFC 7540 priority signals are left out in favour of RFC
+    /// 9218's (RFC 9218 §2.1). Advertised on here; a peer that leaves it out
+    /// or sends 0 is sent no `PRIORITY_UPDATE`.
+    pub no_rfc7540_priorities: bool,
 }
 
 impl Settings {
@@ -759,6 +842,9 @@ impl Settings {
     ///
     /// This is what WebSocket over HTTP/2 is carried by.
     pub const ENABLE_CONNECT_PROTOCOL: u16 = 0x8;
+    /// `SETTINGS_NO_RFC7540_PRIORITIES`: whether the sender has left the RFC
+    /// 7540 priority scheme behind (RFC 9218 §2.1).
+    pub const NO_RFC7540_PRIORITIES: u16 = 0x9;
 
     /// The flow control window both ends assume before any setting says otherwise.
     pub const DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535;
@@ -785,6 +871,7 @@ impl Settings {
             max_frame_size: Settings::DEFAULT_MAX_FRAME_SIZE,
             max_header_list_size: None,
             enable_connect_protocol: false,
+            no_rfc7540_priorities: false,
         }
     }
 
@@ -799,6 +886,7 @@ impl Settings {
             (Settings::INITIAL_WINDOW_SIZE, self.initial_window_size),
             (Settings::MAX_FRAME_SIZE, self.max_frame_size),
             (Settings::ENABLE_CONNECT_PROTOCOL, u32::from(self.enable_connect_protocol)),
+            (Settings::NO_RFC7540_PRIORITIES, u32::from(self.no_rfc7540_priorities)),
         ];
 
         if let Some(streams) = self.max_concurrent_streams {
@@ -869,6 +957,15 @@ impl Settings {
                 self.enable_connect_protocol = value == 1;
             }
 
+            Settings::NO_RFC7540_PRIORITIES => {
+                // RFC 9218 §2.1: any value other than 0 or 1 is a
+                // connection error of type PROTOCOL_ERROR.
+                if value > 1 {
+                    return Err(Error::Protocol("SETTINGS_NO_RFC7540_PRIORITIES is not a flag".into()));
+                }
+                self.no_rfc7540_priorities = value == 1;
+            }
+
             _ => {}
         }
 
@@ -886,6 +983,7 @@ impl Default for Settings {
             max_frame_size: Settings::DEFAULT_MAX_FRAME_SIZE,
             max_header_list_size: None,
             enable_connect_protocol: true,
+            no_rfc7540_priorities: true,
         }
     }
 }

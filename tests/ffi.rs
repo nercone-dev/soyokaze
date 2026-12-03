@@ -31,6 +31,9 @@ mod c {
             pub fn soyokaze_headers_get(headers: *const Headers, name: *const u8, name_len: usize) -> Slice;
             pub fn soyokaze_headers_get_all(headers: *const Headers, name: *const u8, name_len: usize, index: usize) -> Slice;
             pub fn soyokaze_headers_get_all_count(headers: *const Headers, name: *const u8, name_len: usize) -> usize;
+            pub fn soyokaze_headers_get_all_bytes(headers: *const Headers, name: *const u8, name_len: usize, index: usize) -> Slice;
+            pub fn soyokaze_headers_get_all_bytes_count(headers: *const Headers, name: *const u8, name_len: usize) -> usize;
+            pub fn soyokaze_headers_get_bytes(headers: *const Headers, name: *const u8, name_len: usize) -> Slice;
             pub fn soyokaze_headers_is_empty(headers: *const Headers) -> bool;
             pub fn soyokaze_headers_len(headers: *const Headers) -> usize;
             pub fn soyokaze_headers_name(headers: *const Headers, index: usize) -> Slice;
@@ -49,12 +52,15 @@ mod c {
             pub fn soyokaze_message_clear_body(message: *mut Message) -> bool;
             pub fn soyokaze_message_client(message: *const Message) -> Buffer;
             pub fn soyokaze_message_compress(message: *mut Message, accepted: i32, error: *mut *mut ErrorHandle) -> Status;
+            pub fn soyokaze_message_compress_with(message: *mut Message, accepted: i32, settings: *const crate::c::codecs::compression::EncoderSettings, error: *mut *mut ErrorHandle) -> Status;
             pub fn soyokaze_message_compression(message: *const Message) -> i32;
             pub fn soyokaze_message_connection_id(message: *const Message) -> Slice;
             pub fn soyokaze_message_decompress(message: *mut Message, max: u64, error: *mut *mut ErrorHandle) -> Status;
             pub fn soyokaze_message_early_data(message: *const Message) -> bool;
             pub fn soyokaze_message_header(message: *const Message, name: *const u8, name_len: usize) -> Slice;
+            pub fn soyokaze_message_header_bytes(message: *const Message, name: *const u8, name_len: usize) -> Slice;
             pub fn soyokaze_message_header_count(message: *const Message) -> usize;
+            pub fn soyokaze_message_trailer_bytes(message: *const Message, name: *const u8, name_len: usize) -> Slice;
             pub fn soyokaze_message_header_name(message: *const Message, index: usize) -> Slice;
             pub fn soyokaze_message_header_value(message: *const Message, index: usize) -> Slice;
             pub fn soyokaze_message_headers(message: *mut Message) -> *mut Headers;
@@ -285,6 +291,7 @@ mod c {
                 pub fn soyokaze_compression_applied(headers: *const Headers) -> i32;
                 pub fn soyokaze_compression_decode(compression: i32, data: *const u8, data_len: usize, max: u64, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
                 pub fn soyokaze_compression_encode(compression: i32, data: *const u8, data_len: usize, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_compression_encode_with(compression: i32, data: *const u8, data_len: usize, settings: *const EncoderSettings, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
                 pub fn soyokaze_compression_encoded(headers: *const Headers) -> bool;
             }
         }
@@ -653,6 +660,18 @@ mod c {
                 pub fn soyokaze_sha1_update(hash: *mut SHA1, data: *const u8, data_len: usize) -> bool;
             }
         }
+        pub mod octets {
+            pub use soyokaze::ffi::helpers::octets::*;
+            use soyokaze::ffi::{Buffer, Slice};
+            unsafe extern "C" {
+                pub fn soyokaze_octets_bytes(octets: *const Octets) -> Slice;
+                pub fn soyokaze_octets_compare(octets: *const Octets, other: *const Octets) -> i32;
+                pub fn soyokaze_octets_equals(octets: *const Octets, other: *const Octets) -> bool;
+                pub fn soyokaze_octets_is_inline(octets: *const Octets) -> bool;
+                pub fn soyokaze_octets_len(octets: *const Octets) -> usize;
+                pub fn soyokaze_octets_to_str(octets: *const Octets) -> Slice;
+            }
+        }
         pub mod text {
             pub use soyokaze::ffi::helpers::text::*;
             use soyokaze::ffi::{Buffer, Slice};
@@ -685,7 +704,7 @@ use crate::c::types::{
     soyokaze_message_set_header, soyokaze_message_is_request, soyokaze_message_is_response, soyokaze_message_method,
     soyokaze_message_remove_header, soyokaze_message_request, soyokaze_message_response, soyokaze_message_set_body_data,
     soyokaze_message_set_body_file, soyokaze_message_set_body_text, soyokaze_message_status_code, soyokaze_message_target,
-    soyokaze_message_accepted, soyokaze_message_client, soyokaze_message_compress, soyokaze_message_is_compressed,
+    soyokaze_message_accepted, soyokaze_message_client, soyokaze_message_compress, soyokaze_message_compress_with, soyokaze_message_is_compressed,
     soyokaze_message_compression, soyokaze_message_body_inline, soyokaze_message_decompress,
     soyokaze_message_set_compression, soyokaze_message_version, soyokaze_url_authority, soyokaze_url_free, soyokaze_url_host, soyokaze_url_parse,
     soyokaze_url_port, soyokaze_url_scheme, soyokaze_url_is_secure, soyokaze_url_target, Port, PortKind,
@@ -748,6 +767,7 @@ fn every_status_carries_a_description() {
         Status::IO,
         Status::Invalid,
         Status::Runtime,
+        Status::Panic,
     ];
 
     for status in statuses {
@@ -1162,7 +1182,7 @@ extern "C" fn echo(context: *mut c_void, request: *mut Message) -> *mut Message 
 /// The handler a test serves: `on_request`, with WebSockets accepted and
 /// run by `on_websocket` when one is given.
 fn handler(on_request: crate::c::api::server::OnRequest, on_websocket: Option<crate::c::api::server::OnWebSocket>, context: *mut c_void) -> HandlerCallbacks {
-    HandlerCallbacks { context, on_request: Some(on_request), accept_websocket: on_websocket.map(|_| accept_every as crate::c::api::server::AcceptWebSocket), on_websocket, websocket_any_origin: false }
+    HandlerCallbacks { context, on_request: Some(on_request), accept_websocket: on_websocket.map(|_| accept_every as crate::c::api::server::AcceptWebSocket), on_websocket, websocket_any_origin: false, on_connection: None, accept_udp_proxy: None, on_udp_proxy: None, udp_proxy_template: crate::c::Slice::ABSENT }
 }
 
 /// Accepts every WebSocket upgrade.
@@ -1487,6 +1507,7 @@ fn the_connection_facts_cross_as_the_wire_codes_the_handshake_settled() {
         tls_group: Some(TLSGroup(0x001d)),
         quic: false,
         quic_version: None,
+        peer_certificate: None,
     };
 
     let message = soyokaze_message_response(200, Version::V1_1 as i32);
@@ -1689,7 +1710,7 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(crate::c::Slice, 16, 8, { data: 0, len: 8 });
     layout!(crate::c::Buffer, 24, 8, { data: 0, len: 8, capacity: 16 });
     layout!(crate::c::types::Port, 24, 8, { kind: 0, number: 4, path: 8, path_len: 16 });
-    layout!(crate::c::types::Limits, 280, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, read_chunk_size: 48, stream_chunk_size: 56, idle_capacity: 64, max_pending_handshakes: 72, handshake_timeout: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112, inline_body_size: 120, max_concurrent_streams: 128, max_connection_buffer_size: 136, max_premature_resets: 144, max_encoder_table_size: 152, max_idle_frames: 160, h2_progress_octets: 168, h2_linger_timeout: 176, output_high_water: 184, max_requests_per_connection: 192, qpack_block_timeout: 200, qpack_feedback_delay: 208, qpack_feedback_timeout: 216, max_peer_uni_streams: 224, max_outstanding_sections: 228, max_blocked_streams: 232, tunnel_backlog: 236, command_backlog: 240, websocket_linger_timeout: 248, websocket_max_fragments: 256, max_cookies: 260, max_cookies_per_domain: 264, max_hsts_entries: 268, quic_ack_hold: 272 });
+    layout!(crate::c::types::Limits, 352, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, read_chunk_size: 48, stream_chunk_size: 56, idle_capacity: 64, max_pending_handshakes: 72, handshake_timeout: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112, inline_body_size: 120, max_concurrent_streams: 128, max_connection_buffer_size: 136, max_premature_resets: 144, max_encoder_table_size: 152, max_idle_frames: 160, h2_progress_octets: 168, h2_linger_timeout: 176, output_high_water: 184, max_requests_per_connection: 192, qpack_block_timeout: 200, qpack_feedback_delay: 208, qpack_feedback_timeout: 216, max_peer_uni_streams: 224, max_outstanding_sections: 228, max_blocked_streams: 232, tunnel_backlog: 236, command_backlog: 240, websocket_linger_timeout: 248, websocket_max_fragments: 256, max_cookies: 260, max_cookies_per_domain: 264, max_hsts_entries: 268, quic_ack_hold: 272, min_body_rate: 280, body_rate_grace: 288, zstd_level: 296, brotli_quality: 300, brotli_window: 304, deflate_level: 308, keepalive_interval: 312, keepalive_timeout: 320, h2_fair_share: 328, max_queued_datagrams: 332, max_datagram_size: 336, max_capsule_size: 344 });
     layout!(crate::c::api::gate::Rate, 16, 8, { period: 0, count: 8 });
     layout!(crate::c::api::server::Rate, 16, 8, { period: 0, count: 8 });
     layout!(crate::c::cookies::StoredCookie, 88, 8, { name: 0, value: 16, domain: 32, host_only: 48, path: 56, secure: 72, expires_in: 80 });
@@ -1697,22 +1718,33 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(crate::c::tls::TLSConfig, 56, 8, { ciphers: 0, groups: 16, signature_algorithms: 32, prefer_server_ciphers: 48, session_tickets: 49, early_data: 50, certificate_compression: 51, minimum_version: 52 });
     layout!(crate::c::tls::Security, 32, 8, { secure: 0, early_data: 1, tls: 2, tls_version: 4, tls_group: 8, tls_cipher: 12, quic: 16, quic_version: 24 });
     layout!(crate::c::tls::ECHEntry, 32, 8, { host: 0, config_list: 16 });
-    layout!(crate::c::api::client::ClientLimits, 288, 8, { message: 0, connection_timeout: 280 });
-    layout!(crate::c::api::client::ClientConfig, 120, 8, { versions: 0, version_count: 8, limits: 16, secure: 24, cookies: 25, hsts: 26, roots: 32, root_count: 40, tls: 48, ech: 56, ech_count: 64, max_informational_responses: 72, request_timeout: 80, connection_attempt_delay: 88, max_redirects: 96, disable_pool: 100, pool_idle_per_origin: 104, pool_idle_total: 108, pool_idle_timeout: 112 });
+    layout!(crate::c::api::client::ClientLimits, 360, 8, { message: 0, connection_timeout: 352 });
+    layout!(crate::c::api::client::ClientConfig, 312, 8, { versions: 0, version_count: 8, limits: 16, secure: 24, cookies: 25, hsts: 26, roots: 32, root_count: 40, tls: 48, ech: 56, ech_count: 64, max_informational_responses: 72, request_timeout: 80, connection_attempt_delay: 88, max_redirects: 96, disable_pool: 100, pool_idle_per_origin: 104, pool_idle_total: 108, pool_idle_timeout: 112, total_timeout: 120, identity: 128, unix_sockets: 136, unix_socket_count: 144, proxy: 152, no_proxy: 168, proxy_from_environment: 184, resolver: 192, resolver_context: 200, max_tls_sessions: 208, disable_tls_resumption: 212, disable_alt_svc: 213, max_retries: 216, retry_non_idempotent: 220, retry_statuses: 224, retry_status_count: 232, retry_backoff: 240, retry_max_backoff: 248, retry_max_retry_after: 256, credentials: 264, credential_count: 272, basic_over_plaintext: 280, expect_timeout: 288, redirect_policy: 296, redirect_context: 304 });
+    layout!(crate::c::api::client::OriginPath, 32, 8, { origin: 0, path: 16 });
+    layout!(crate::c::api::client::OriginCredentials, 48, 8, { origin: 0, username: 16, password: 32 });
+    layout!(crate::c::api::client::RequestOptions, 16, 8, { timeout: 0, total_timeout: 8 });
     layout!(crate::c::websocket::FrameHead, 24, 8, { fin: 0, opcode: 1, masked: 2, mask: 3, start: 8, length: 16 });
     layout!(crate::c::websocket::WebSocketLimits, 56, 8, { max_message_size: 0, websocket_max_fragments: 8, websocket_linger_timeout: 16, read_timeout: 24, write_timeout: 32, read_chunk_size: 40, idle_capacity: 48 });
-    layout!(crate::c::api::server::HandlerCallbacks, 40, 8, { context: 0, on_request: 8, accept_websocket: 16, on_websocket: 24, websocket_any_origin: 32 });
-    layout!(crate::c::api::server::ServerLimits, 328, 8, { message: 0, backlog: 280, max_connections: 284, max_connections_per_ip: 288, max_connection_rate: 296, rate_count: 304, max_connection_history: 312, worker_stack_size: 320 });
-    layout!(crate::c::api::server::ServerConfig, 152, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136, disable_quic_retry: 144 });
-    layout!(crate::c::versions::h1::H1Limits, 120, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, inline_body_size: 48, max_concurrent_streams: 56, read_chunk_size: 64, stream_chunk_size: 72, idle_capacity: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112 });
-    layout!(crate::c::versions::h2::H2Limits, 144, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_headers_size: 24, max_header_count: 32, max_concurrent_streams: 36, max_connection_buffer_size: 40, max_premature_resets: 48, max_idle_frames: 52, output_high_water: 56, max_encoder_table_size: 64, read_chunk_size: 72, stream_chunk_size: 80, idle_capacity: 88, read_timeout: 96, write_timeout: 104, receive_timeout: 112, send_timeout: 120, progress_octets: 128, linger_timeout: 136 });
+    layout!(crate::c::api::server::HandlerCallbacks, 80, 8, { context: 0, on_request: 8, accept_websocket: 16, on_websocket: 24, websocket_any_origin: 32, on_connection: 40, accept_udp_proxy: 48, on_udp_proxy: 56, udp_proxy_template: 64 });
+    layout!(crate::c::api::server::ServerLimits, 400, 8, { message: 0, backlog: 352, max_connections: 356, max_connections_per_ip: 360, max_connection_rate: 368, rate_count: 376, max_connection_history: 384, worker_stack_size: 392 });
+    layout!(crate::c::api::server::ServerConfig, 224, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136, disable_quic_retry: 144, shutdown_timeout: 152, client_auth_roots: 160, client_auth_root_count: 168, client_auth_required: 176, server_names: 184, server_name_count: 192, proxy_protocol: 200, observer: 208 });
+    layout!(crate::c::api::server::Observer, 16, 8, { context: 0, on_event: 8 });
+    layout!(crate::c::api::server::NamedIdentity, 24, 8, { name: 0, identity: 16 });
+    layout!(crate::c::api::server::ServerEvent, 128, 8, { kind: 0, connection_id: 8, client: 24, version: 40, stream_id: 48, method: 56, target: 64, status_code: 80, request_bytes: 88, response_bytes: 96, duration: 104, error: 112 });
+    layout!(crate::c::proxyprotocol::ProxyProtocol, 32, 8, { sources: 0, timeout: 8, max_size: 16, disable_v1: 24, disable_v2: 25 });
+    layout!(crate::c::multipart::MultipartLimits, 24, 8, { max_parts: 0, max_header_size: 4, max_part_size: 8, max_size: 16 });
+    layout!(crate::c::multipart::MultipartEventOut, 40, 8, { kind: 0, headers: 8, data: 16 });
+    layout!(crate::c::versions::h1::H1Limits, 152, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, inline_body_size: 48, max_concurrent_streams: 56, read_chunk_size: 64, stream_chunk_size: 72, idle_capacity: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112, min_body_rate: 120, body_rate_grace: 128, zstd_level: 136, brotli_quality: 140, brotli_window: 144, deflate_level: 148 });
+    layout!(crate::c::versions::h2::H2Limits, 200, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_headers_size: 24, max_header_count: 32, max_concurrent_streams: 36, max_connection_buffer_size: 40, max_premature_resets: 48, max_idle_frames: 52, output_high_water: 56, max_encoder_table_size: 64, read_chunk_size: 72, stream_chunk_size: 80, idle_capacity: 88, read_timeout: 96, write_timeout: 104, receive_timeout: 112, send_timeout: 120, progress_octets: 128, linger_timeout: 136, min_body_rate: 144, body_rate_grace: 152, zstd_level: 160, brotli_quality: 164, brotli_window: 168, deflate_level: 172, keepalive_interval: 176, keepalive_timeout: 184, fair_share: 192 });
     layout!(crate::c::versions::h2::Header, 24, 8, { length: 0, kind: 4, flags: 8, stream_id: 16 });
     layout!(crate::c::versions::h2::Parameter, 8, 4, { id: 0, value: 4 });
-    layout!(crate::c::versions::h2::H2Settings, 40, 8, { header_table_size: 0, enable_push: 4, max_concurrent_streams: 8, initial_window_size: 16, max_frame_size: 20, max_header_list_size: 24, enable_connect_protocol: 32 });
-    layout!(crate::c::versions::h3::H3Limits, 152, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_headers_size: 24, max_header_count: 32, max_concurrent_streams: 36, max_connection_buffer_size: 40, max_premature_resets: 48, max_requests_per_connection: 56, max_encoder_table_size: 64, qpack_block_timeout: 72, qpack_feedback_delay: 80, qpack_feedback_timeout: 88, max_peer_uni_streams: 96, max_outstanding_sections: 100, max_blocked_streams: 104, tunnel_backlog: 108, command_backlog: 112, stream_chunk_size: 120, idle_capacity: 128, receive_timeout: 136, send_timeout: 144 });
+    layout!(crate::c::versions::h2::H2Settings, 40, 8, { header_table_size: 0, enable_push: 4, max_concurrent_streams: 8, initial_window_size: 16, max_frame_size: 20, max_header_list_size: 24, enable_connect_protocol: 32, no_rfc7540_priorities: 33 });
+    layout!(crate::c::versions::h3::H3Limits, 216, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_headers_size: 24, max_header_count: 32, max_concurrent_streams: 36, max_connection_buffer_size: 40, max_premature_resets: 48, max_requests_per_connection: 56, max_encoder_table_size: 64, qpack_block_timeout: 72, qpack_feedback_delay: 80, qpack_feedback_timeout: 88, max_peer_uni_streams: 96, max_outstanding_sections: 100, max_blocked_streams: 104, tunnel_backlog: 108, command_backlog: 112, stream_chunk_size: 120, idle_capacity: 128, receive_timeout: 136, send_timeout: 144, min_body_rate: 152, body_rate_grace: 160, zstd_level: 168, brotli_quality: 172, brotli_window: 176, deflate_level: 180, keepalive_interval: 184, keepalive_timeout: 192, max_datagram_size: 200, max_queued_datagrams: 208 });
     layout!(crate::c::versions::h3::Parameter, 16, 8, { id: 0, value: 8 });
-    layout!(crate::c::versions::h3::H3Settings, 32, 8, { qpack_max_table_capacity: 0, qpack_blocked_streams: 8, max_field_section_size: 16, enable_connect_protocol: 24 });
+    layout!(crate::c::versions::h3::H3Settings, 32, 8, { qpack_max_table_capacity: 0, qpack_blocked_streams: 8, max_field_section_size: 16, enable_connect_protocol: 24, h3_datagram: 25 });
+    layout!(crate::c::priority::Priority, 2, 1, { urgency: 0, incremental: 1 });
     layout!(crate::c::codecs::huffman::Symbol, 8, 4, { code: 0, length: 4 });
+    layout!(crate::c::codecs::compression::EncoderSettings, 16, 4, { zstd_level: 0, brotli_quality: 4, brotli_window: 8, deflate_level: 12 });
     layout!(crate::c::codecs::fields::Field, 32, 8, { name: 0, value: 16 });
 }
 
@@ -2438,11 +2470,13 @@ fn a_message_codes_and_uncodes_its_own_body() {
     unsafe { soyokaze_message_free(message) };
 }
 
-/// The wire ceiling counts what arrived; the decoded one counts what it becomes.
+/// The wire ceiling counts what arrived; the decoded one counts what it
+/// becomes, and is never tighter: a body that may arrive plain may arrive
+/// coded too.
 #[test]
 fn the_default_limits_bound_a_decoded_body_separately() {
     let limits = soyokaze_limits_default();
-    assert!(limits.max_decompressed_body_size > limits.max_message_body_size);
+    assert!(limits.max_decompressed_body_size >= limits.max_message_body_size);
 }
 
 // ---------------------------------------------------------------- conformance
@@ -2475,7 +2509,7 @@ fn a_number_that_names_no_enumeration_value_is_refused() {
         assert!(!soyokaze_role_is_server(code));
     }
 
-    for code in [11i32, 12, 1000, -5, i32::MAX] {
+    for code in [12i32, 13, 1000, -5, i32::MAX] {
         assert!(read(soyokaze_status_message(code)).is_none(), "status {code} names none");
         assert!(unsafe { crate::c::errors::soyokaze_error_new(code, ptr::null(), 0) }.is_null(), "and describes no failure");
     }
@@ -2752,7 +2786,7 @@ fn a_server_without_a_request_callback_is_refused() {
     let server = unsafe { soyokaze_server_new(ptr::null()) };
     let port = Port { kind: PortKind::TCP as i32, number: 0, path: ptr::null(), path_len: 0 };
 
-    let without = HandlerCallbacks { context: ptr::null_mut(), on_request: None, accept_websocket: None, on_websocket: None, websocket_any_origin: false };
+    let without = HandlerCallbacks { context: ptr::null_mut(), on_request: None, accept_websocket: None, on_websocket: None, websocket_any_origin: false, on_connection: None, accept_udp_proxy: None, on_udp_proxy: None, udp_proxy_template: crate::c::Slice::ABSENT };
 
     for callbacks in [ptr::null(), &without as *const HandlerCallbacks] {
         let mut handle = ptr::null_mut();
@@ -3121,7 +3155,7 @@ fn a_c_handler_refuses_foreign_origins_unless_it_takes_the_decision() {
     use crate::c::api::server::{CallbackHandler, CallbackCount};
 
     let count = CallbackCount::new();
-    let limits = soyokaze::websocket::WebSocketLimits::default();
+    let limits = soyokaze::types::Limits::default();
 
     let mut callbacks = handler(echo, None, ptr::null_mut());
     let guarded = unsafe { CallbackHandler::of(&callbacks, limits, &count) }.expect("the callbacks are usable");
@@ -3198,4 +3232,564 @@ fn a_decoder_given_one_pointer_for_both_outputs_keeps_the_count() {
     let mut status = Error::Ok;
     assert!(unsafe { soyokaze_integer_decode([0x1f, 0x9a, 0x0a].as_ptr(), 3, 5, pointer, pointer.cast(), &mut status) });
     assert_eq!(shared, 3);
+}
+
+// ------------------------------------------------------------------- panics
+
+/// A panic unwinding into C is undefined behaviour, and Rust aborts the
+/// process instead, host and all. The boundary answers a panic as it would an
+/// absent argument; a call that reports a status says `Panic`, with the
+/// message, through its `error`.
+#[test]
+fn a_panic_is_answered_rather_than_carried_across_the_boundary() {
+    use soyokaze::ffi::Guard;
+
+    let mut slot = std::mem::MaybeUninit::uninit();
+    let status = Guard::status(Some(&mut slot), |_| panic!("a bug the caller should hear about"));
+    assert_eq!(status, Status::Panic);
+
+    // SAFETY: a failing status always writes the handle when given somewhere to.
+    let error = unsafe { slot.assume_init() };
+    assert_eq!(unsafe { soyokaze_error_status(error) }, Status::Panic);
+    let message = read(unsafe { soyokaze_error_message(error) }).expect("a panic says what it was");
+    assert!(std::str::from_utf8(message).unwrap().contains("a bug the caller should hear about"));
+    unsafe { soyokaze_error_free(error) };
+
+    assert_eq!(Guard::status(None, |_| panic!("nobody asked for the message")), Status::Panic);
+    assert!(!Guard::run(|| -> bool { panic!("a boolean answers false") }));
+    assert!(Guard::run(|| -> *mut Message { panic!("a handle answers null") }).is_null());
+    assert!(Guard::run(|| -> Slice { panic!("a slice answers absent") }).is_absent());
+    assert_eq!(Guard::run(|| -> i32 { panic!("a code answers -1") }), -1);
+}
+
+/// A blocking call cannot wait on a thread that is already driving
+/// asynchronous work. It is the caller's mistake, reported as `Runtime`,
+/// rather than a panic of the library's.
+#[test]
+fn a_blocking_call_made_inside_a_runtime_is_refused_with_the_runtime_status() {
+    let runtime = soyokaze_runtime_new(1);
+    assert!(!runtime.is_null());
+
+    let (target, length) = text("/");
+    let message = unsafe { soyokaze_message_request(Method::GET as i32, target, length, Version::V1_1 as i32) };
+    assert!(!message.is_null());
+
+    let outer = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let (status, error) = outer.block_on(async {
+        let mut error: *mut ErrorHandle = ptr::null_mut();
+        let status = unsafe { crate::c::types::soyokaze_message_materialize(runtime, message, &mut error) };
+        (status, error as usize)
+    });
+    let error = error as *mut ErrorHandle;
+
+    assert_eq!(status, Status::Runtime);
+    assert!(!error.is_null(), "the refusal says why");
+    assert_eq!(unsafe { soyokaze_error_status(error) }, Status::Runtime);
+    unsafe { soyokaze_error_free(error) };
+
+    // The handles the refused call was given are untouched and still usable.
+    let mut error: *mut ErrorHandle = ptr::null_mut();
+    assert_eq!(unsafe { crate::c::types::soyokaze_message_materialize(runtime, message, &mut error) }, Status::Ok);
+
+    unsafe { soyokaze_message_free(message) };
+    unsafe { soyokaze_runtime_free(runtime) };
+}
+
+/// Freeing a runtime where waiting is impossible — inside another runtime,
+/// as a callback would — shuts it down without waiting instead of panicking.
+#[test]
+fn a_runtime_freed_inside_a_runtime_is_shut_down_rather_than_aborting() {
+    let runtime = soyokaze_runtime_new(1) as usize;
+    assert_ne!(runtime, 0);
+
+    let outer = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+    outer.block_on(async move {
+        tokio::spawn(async move { unsafe { soyokaze_runtime_free(runtime as *mut Runtime) } }).await.expect("freeing must not panic");
+    });
+}
+
+/// The C rule for a number Rust can set to zero, as `include/soyokaze.h`
+/// states it: zero takes the documented default, a negative value stands for
+/// the Rust zero, and a value written back out reads the same way again.
+#[test]
+fn a_c_number_takes_its_default_at_zero_and_the_rust_zero_below_it() {
+    let defaults = soyokaze::Limits::default();
+
+    let mut limits = soyokaze_limits_default();
+    limits.read_timeout = 0.0;
+    limits.handshake_timeout = -1.0;
+    let parsed = limits.parse();
+    assert_eq!(parsed.read_timeout, defaults.read_timeout, "zero takes the default");
+    assert_eq!(parsed.handshake_timeout, 0.0, "a negative value is the Rust zero (no bound)");
+    let back = crate::c::types::Limits::build(&parsed);
+    assert!(back.handshake_timeout < 0.0, "the Rust zero goes back out negative");
+    assert_eq!(back.parse().handshake_timeout, 0.0);
+    assert_eq!(back.parse().read_timeout, defaults.read_timeout);
+
+    let client = ClientConfig { request_timeout: -1.0, total_timeout: 12.0, connection_attempt_delay: -1.0, ..ClientConfig::DEFAULT };
+    let built = unsafe { client.build() }.expect("the config must build");
+    assert_eq!(built.config.request_timeout, 0.0);
+    assert_eq!(built.config.total_timeout, 12.0);
+    assert_eq!(built.config.connection_attempt_delay, 0.0);
+    let zeroed = unsafe { ClientConfig { total_timeout: 0.0, ..ClientConfig::DEFAULT }.build() }.expect("the config must build");
+    assert_eq!(zeroed.config.total_timeout, soyokaze::ClientConfig::default().total_timeout);
+
+    let server = unsafe { crate::c::api::server::ServerConfig { shutdown_timeout: 0.0, ..crate::c::api::server::ServerConfig::DEFAULT }.build() }.expect("the config must build");
+    assert_eq!(server.config.shutdown_timeout, soyokaze::api::server::ServerConfig::SHUTDOWN_TIMEOUT);
+    let forever = unsafe { crate::c::api::server::ServerConfig { shutdown_timeout: -1.0, ..crate::c::api::server::ServerConfig::DEFAULT }.build() }.expect("the config must build");
+    assert_eq!(forever.config.shutdown_timeout, 0.0);
+
+    // A per-request option or a close timeout has a Rust `None` (the
+    // configured value) as well as a zero (no bound).
+    let options = crate::c::api::client::soyokaze_request_options_default();
+    assert_eq!(options.parse(), soyokaze::RequestOptions::default());
+    let options = crate::c::api::client::RequestOptions { timeout: -1.0, total_timeout: 4.0 };
+    assert_eq!(options.parse(), soyokaze::RequestOptions { timeout: Some(0.0), total_timeout: Some(4.0) });
+}
+
+/// A ServerConfig that names no address listens on this machine only.
+#[test]
+fn a_c_server_config_listens_on_loopback_by_default() {
+    let built = unsafe { crate::c::api::server::ServerConfig::DEFAULT.build() }.expect("the default config must build");
+    assert!(built.config.address.is_loopback());
+}
+
+#[test]
+fn a_header_value_carrying_obs_text_is_kept_and_read_back_as_its_octets() {
+    // RFC 9110 §5.5: obs-text is allowed in a field value and kept opaque; a
+    // string view has nothing to show for it, while the octets come back as
+    // they went in.
+    use crate::c::types::{
+        soyokaze_headers_append, soyokaze_headers_free, soyokaze_headers_get, soyokaze_headers_get_all_bytes,
+        soyokaze_headers_get_all_bytes_count, soyokaze_headers_get_all_count, soyokaze_headers_get_bytes,
+        soyokaze_headers_new, soyokaze_headers_value, soyokaze_message_header_bytes,
+    };
+
+    let headers = soyokaze_headers_new();
+    let (name, name_len) = text("x-opaque");
+    let first: &[u8] = b"caf\xe9";
+    let second: &[u8] = b"caf\xe8";
+    assert!(unsafe { soyokaze_headers_append(headers, name, name_len, first.as_ptr(), first.len()) });
+    assert!(unsafe { soyokaze_headers_append(headers, name, name_len, second.as_ptr(), second.len()) });
+
+    assert!(unsafe { soyokaze_headers_get(headers, name, name_len) }.is_absent(), "a value that is not UTF-8 has no string view");
+    assert_eq!(unsafe { soyokaze_headers_get_all_count(headers, name, name_len) }, 0);
+    assert_eq!(read(unsafe { soyokaze_headers_get_bytes(headers, name, name_len) }), Some(first));
+    assert_eq!(unsafe { soyokaze_headers_get_all_bytes_count(headers, name, name_len) }, 2);
+    assert_eq!(read(unsafe { soyokaze_headers_get_all_bytes(headers, name, name_len, 1) }), Some(second));
+    assert_eq!(read(unsafe { soyokaze_headers_value(headers, 0) }), Some(first));
+    unsafe { soyokaze_headers_free(headers) };
+
+    let (target, target_len) = text("/");
+    let request = unsafe { soyokaze_message_request(Method::GET as i32, target, target_len, Version::V1_1 as i32) };
+    assert!(unsafe { soyokaze_message_append_header(request, name, name_len, first.as_ptr(), first.len()) });
+    assert!(unsafe { soyokaze_message_header(request, name, name_len) }.is_absent());
+    assert_eq!(read(unsafe { soyokaze_message_header_bytes(request, name, name_len) }), Some(first));
+    unsafe { soyokaze_message_free(request) };
+}
+
+#[test]
+fn a_field_line_carrying_cr_lf_or_nul_is_refused_from_c_while_obs_text_is_written() {
+    // RFC 9110 §5.5: CR, LF and NUL are never valid in a field value; obs-text
+    // is, and goes out as the octets it is.
+    use crate::c::types::HeaderCase;
+    use crate::c::versions::h1::soyokaze_h1_field_encode;
+
+    let (name, name_len) = text("x-opaque");
+    for value in [&b"a\rb"[..], b"a\nb", b"a\0b", b"\xff\r\n"] {
+        let line = take(unsafe { soyokaze_h1_field_encode(name, name_len, value.as_ptr(), value.len(), HeaderCase::Lower as i32) });
+        assert!(line.is_empty(), "{value:?} was written");
+    }
+
+    let value: &[u8] = b"caf\xe9";
+    let line = take(unsafe { soyokaze_h1_field_encode(name, name_len, value.as_ptr(), value.len(), HeaderCase::Lower as i32) });
+    assert_eq!(line, b"x-opaque: caf\xe9\r\n");
+}
+
+#[test]
+fn octets_from_c_keep_any_octets_and_tell_distinct_ones_apart() {
+    use crate::c::helpers::octets::{
+        soyokaze_octets_bytes, soyokaze_octets_compare, soyokaze_octets_equals, soyokaze_octets_free,
+        soyokaze_octets_from_slice, soyokaze_octets_inline, soyokaze_octets_is_inline, soyokaze_octets_len,
+        soyokaze_octets_to_str,
+    };
+
+    let long = vec![0xffu8; soyokaze_octets_inline() + 1];
+    let cases: [&[u8]; 4] = [b"\xe9", b"\xe8", b"plain", &long];
+    let handles: Vec<_> = cases.iter().map(|case| unsafe { soyokaze_octets_from_slice(case.as_ptr(), case.len()) }).collect();
+
+    for (case, &handle) in cases.iter().zip(&handles) {
+        assert_eq!(read(unsafe { soyokaze_octets_bytes(handle) }), Some(*case));
+        assert_eq!(unsafe { soyokaze_octets_len(handle) }, case.len());
+        assert_eq!(unsafe { soyokaze_octets_is_inline(handle) }, case.len() <= soyokaze_octets_inline());
+        assert_eq!(read(unsafe { soyokaze_octets_to_str(handle) }), std::str::from_utf8(case).ok().map(str::as_bytes));
+    }
+    assert!(!unsafe { soyokaze_octets_equals(handles[0], handles[1]) }, "octets one apart compared equal");
+    assert_eq!(unsafe { soyokaze_octets_compare(handles[1], handles[0]) }, -1);
+    assert!(unsafe { soyokaze_octets_equals(ptr::null(), ptr::null()) });
+
+    for handle in handles {
+        unsafe { soyokaze_octets_free(handle) };
+    }
+}
+
+/// Answers with the octets of the request's `x-opaque` field copied into the
+/// response's, so a round trip shows both directions keep them.
+extern "C" fn reflect_opaque(_context: *mut c_void, request: *mut Message) -> *mut Message {
+    use crate::c::types::soyokaze_message_header_bytes;
+
+    let (name, name_len) = text("x-opaque");
+    let value = read(unsafe { soyokaze_message_header_bytes(request, name, name_len) }).unwrap_or_default().to_vec();
+    unsafe { soyokaze_message_free(request) };
+
+    let response = unsafe { soyokaze_response_new(200, ptr::null(), 0) };
+    unsafe { soyokaze_message_append_header(response, name, name_len, value.as_ptr(), value.len()) };
+    response
+}
+
+#[test]
+fn an_obs_text_value_crosses_a_c_client_and_server_octet_for_octet() {
+    // RFC 9110 §5.5: obs-text is opaque, so the octets the client sends are the
+    // octets the handler reads, and the ones it answers are the ones that come back.
+    use crate::c::types::soyokaze_message_header_bytes;
+
+    let runtime = soyokaze_runtime_new(0);
+    let (server, handle, origin) = serve(runtime, reflect_opaque, ptr::null_mut());
+    let client = unsafe { soyokaze_client_new(ptr::null()) };
+    let (name, name_len) = text("x-opaque");
+
+    for value in [&b"caf\xe9"[..], b"caf\xe8", b"\x80\xff \xfe\t\xa0"] {
+        let url = format!("{origin}/");
+        let (url_data, url_len) = text(&url);
+        let request = unsafe { soyokaze_message_request(Method::GET as i32, url_data, url_len, Version::V1_1 as i32) };
+        assert!(unsafe { soyokaze_message_append_header(request, name, name_len, value.as_ptr(), value.len()) });
+
+        let mut response = ptr::null_mut();
+        let status = unsafe { soyokaze_client_send(runtime, client, request, &mut response, ptr::null_mut()) };
+        assert_eq!(status, Status::Ok, "the exchange failed");
+
+        assert_eq!(read(unsafe { soyokaze_message_header_bytes(response, name, name_len) }), Some(value));
+        assert!(unsafe { soyokaze_message_header(response, name, name_len) }.is_absent());
+        unsafe { soyokaze_message_free(response) };
+    }
+
+    unsafe { soyokaze_client_free(client) };
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) }, Status::Ok);
+    unsafe { soyokaze_server_free(server) };
+    unsafe { soyokaze_runtime_free(runtime) };
+}
+
+#[test]
+fn the_encoder_settings_cross_with_zero_taking_the_default() {
+    use soyokaze::codecs::compression::EncoderSettings as Settings;
+    use crate::c::codecs::compression::{EncoderSettings, soyokaze_encoder_settings_compact, soyokaze_encoder_settings_default};
+
+    let defaults = soyokaze_encoder_settings_default();
+    assert_eq!(defaults.parse_with(&Settings::default()), Settings::default());
+    assert_eq!(soyokaze_encoder_settings_compact().parse_with(&Settings::default()), Settings::compact());
+
+    let zeroed = EncoderSettings { zstd_level: 0, brotli_quality: 0, brotli_window: 0, deflate_level: 0 };
+    assert_eq!(zeroed.parse_with(&Settings::default()), Settings::default(), "zero takes the default, as in every configuration struct");
+
+    let negative = EncoderSettings { zstd_level: -3, brotli_quality: -1, brotli_window: 18, deflate_level: -1 };
+    let parsed = negative.parse_with(&Settings::default());
+    assert_eq!((parsed.zstd_level, parsed.brotli_quality, parsed.brotli_window, parsed.deflate_level), (-3, 0, 18, 0), "a negative quality or level is the Rust zero; a negative zstd level is itself");
+    assert_eq!(EncoderSettings::build(&parsed).parse_with(&Settings::default()), parsed, "the round trip through C loses nothing");
+}
+
+#[test]
+fn compression_encodes_with_settings_across_the_boundary() {
+    use crate::c::codecs::compression::{EncoderSettings, soyokaze_compression_encode_with};
+
+    let body: Vec<u8> = (0..64 * 1024u32).map(|index| (index % 251) as u8).collect();
+
+    for coding in [Compression::Zstd, Compression::Brotli, Compression::Gzip, Compression::Deflate] {
+        let settings = EncoderSettings { zstd_level: 1, brotli_quality: 1, brotli_window: 16, deflate_level: -1 };
+        let mut coded = Buffer::EMPTY;
+        let status = unsafe { soyokaze_compression_encode_with(coding as i32, body.as_ptr(), body.len(), &settings, &mut coded, ptr::null_mut()) };
+        assert_eq!(status, Status::Ok, "{coding} encodes with settings");
+
+        let held = take(coded);
+        let mut plain = Buffer::EMPTY;
+        let status = unsafe { soyokaze_compression_decode(coding as i32, held.as_ptr(), held.len(), 1 << 20, &mut plain, ptr::null_mut()) };
+        assert_eq!(status, Status::Ok, "{coding} coded with settings decodes");
+        assert_eq!(take(plain), body);
+
+        let mut defaulted = Buffer::EMPTY;
+        let mut plain = Buffer::EMPTY;
+        unsafe { soyokaze_compression_encode_with(coding as i32, body.as_ptr(), body.len(), ptr::null(), &mut defaulted, ptr::null_mut()) };
+        unsafe { soyokaze_compression_encode(coding as i32, body.as_ptr(), body.len(), &mut plain, ptr::null_mut()) };
+        assert_eq!(take(defaulted), take(plain), "null settings are the defaults {coding} encodes with");
+    }
+
+    let status = unsafe { soyokaze_compression_encode_with(Compression::Auto as i32, body.as_ptr(), body.len(), ptr::null(), ptr::null_mut(), ptr::null_mut()) };
+    assert_eq!(status, Status::Protocol, "Auto names no coding to code in");
+}
+
+#[test]
+fn the_compact_limits_cross_field_for_field() {
+    use crate::c::types::soyokaze_limits_compact;
+    use crate::c::api::client::soyokaze_client_limits_compact;
+    use crate::c::api::server::soyokaze_server_limits_compact;
+
+    assert_eq!(soyokaze_limits_compact().parse(), soyokaze::Limits::compact());
+    assert_eq!(soyokaze_client_limits_compact().parse().message, soyokaze::ClientLimits::compact().message);
+
+    let server = soyokaze_server_limits_compact();
+    let reference = soyokaze::ServerLimits::compact();
+    assert_eq!(server.message.parse(), reference.message);
+    assert_eq!((server.backlog, server.max_connections, server.max_connections_per_ip), (reference.backlog, reference.max_connections, reference.max_connections_per_ip));
+
+    let mut zero_level = soyokaze::Limits { deflate_level: 0, brotli_quality: 0, ..soyokaze::Limits::default() };
+    zero_level.zstd_level = -5;
+    assert_eq!(crate::c::types::Limits::build(&zero_level).parse(), zero_level, "a level of zero crosses as itself, not as the default");
+}
+
+#[test]
+fn a_message_compresses_with_settings_across_the_boundary() {
+    use crate::c::codecs::compression::EncoderSettings;
+
+    let message = soyokaze_message_response(200, Version::V1_1 as i32);
+    let body = vec![b'a'; 4096];
+    assert!(unsafe { soyokaze_message_set_body_data(message, body.as_ptr(), body.len()) });
+    assert!(unsafe { soyokaze_message_set_compression(message, Compression::Brotli as i32) });
+
+    let settings = EncoderSettings { zstd_level: 0, brotli_quality: 1, brotli_window: 10, deflate_level: 0 };
+    let status = unsafe { soyokaze_message_compress_with(message, -1, &settings, ptr::null_mut()) };
+    assert_eq!(status, Status::Ok);
+    assert_eq!(unsafe { soyokaze_message_compression(message) }, Compression::Brotli as i32);
+
+    let status = unsafe { soyokaze_message_compress_with(ptr::null_mut(), -1, ptr::null(), ptr::null_mut()) };
+    assert_eq!(status, Status::Invalid, "a null message is refused");
+
+    unsafe { soyokaze_message_free(message) };
+}
+
+/// The hashes, authentication, proxies, Alt-Svc, server-sent events and the
+/// built-in Public Suffix List, declared and driven as C sees them.
+#[allow(improper_ctypes)]
+mod parsers {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use soyokaze::altsvc::{AltService, AltSvc, AltSvcCache};
+    use soyokaze::auth::{Challenge, Credentials, Digest};
+    use soyokaze::ffi::altsvc::AltSvcLimits;
+    use soyokaze::ffi::errors::{ErrorHandle, Status};
+    use soyokaze::ffi::sse::EventLimits;
+    use soyokaze::ffi::{Buffer, Slice};
+    use soyokaze::proxy::{NoProxy, Proxy, ProxyEnvironment};
+    use soyokaze::sse::{Event, EventStream};
+
+    use super::{read, take, text};
+
+    unsafe extern "C" {
+        fn soyokaze_md5(data: *const u8, data_len: usize) -> Buffer;
+        fn soyokaze_sha256(data: *const u8, data_len: usize) -> Buffer;
+        fn soyokaze_challenges_parse(value: *const u8, value_len: usize) -> *mut c_void;
+        fn soyokaze_challenges_count(list: *const c_void) -> usize;
+        fn soyokaze_challenges_get(list: *const c_void, index: usize) -> *mut Challenge;
+        fn soyokaze_challenges_free(list: *mut c_void);
+        fn soyokaze_challenge_free(challenge: *mut Challenge);
+        fn soyokaze_challenge_scheme(challenge: *const Challenge) -> Slice;
+        fn soyokaze_challenge_token68(challenge: *const Challenge) -> Slice;
+        fn soyokaze_challenge_preferred(challenges: *const *const Challenge, count: usize, index: *mut usize) -> bool;
+        fn soyokaze_credentials_new(username: *const u8, username_len: usize, password: *const u8, password_len: usize) -> *mut Credentials;
+        fn soyokaze_credentials_free(credentials: *mut Credentials);
+        fn soyokaze_credentials_basic(credentials: *const Credentials, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
+        fn soyokaze_digest_from_challenge(challenge: *const Challenge, out: *mut *mut Digest, error: *mut *mut ErrorHandle) -> Status;
+        fn soyokaze_digest_algorithm(digest: *const Digest) -> i32;
+        fn soyokaze_digest_algorithm_name(algorithm: i32) -> Slice;
+        fn soyokaze_digest_cnonce(out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
+        fn soyokaze_proxy_parse(url: *const u8, url_len: usize, out: *mut *mut Proxy, error: *mut *mut ErrorHandle) -> Status;
+        fn soyokaze_proxy_free(proxy: *mut Proxy);
+        fn soyokaze_proxy_host(proxy: *const Proxy) -> Slice;
+        fn soyokaze_proxy_authorization(proxy: *const Proxy) -> Buffer;
+        fn soyokaze_proxy_environment_new(http: *const Proxy, https: *const Proxy, all: *const Proxy, no_proxy: *const NoProxy) -> *mut ProxyEnvironment;
+        fn soyokaze_proxy_environment_free(environment: *mut ProxyEnvironment);
+        fn soyokaze_proxy_environment_select(environment: *const ProxyEnvironment, scheme: *const u8, scheme_len: usize, host: *const u8, host_len: usize, port: u16) -> *const Proxy;
+        fn soyokaze_proxy_environment_from_lookup(lookup: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut Slice) -> bool>, context: *mut c_void, out: *mut *mut ProxyEnvironment, error: *mut *mut ErrorHandle) -> Status;
+        fn soyokaze_altsvc_parse(value: *const u8, value_len: usize, out: *mut *mut AltSvc, error: *mut *mut ErrorHandle) -> Status;
+        fn soyokaze_altsvc_free(field: *mut AltSvc);
+        fn soyokaze_altsvc_count(field: *const AltSvc) -> usize;
+        fn soyokaze_altsvc_get(field: *const AltSvc, index: usize) -> *const AltService;
+        fn soyokaze_altsvc_new_services(services: *const *const AltService, count: usize) -> *mut AltSvc;
+        fn soyokaze_alt_service_port(service: *const AltService) -> u16;
+        fn soyokaze_altsvc_cache_new(limits: *const AltSvcLimits) -> *mut AltSvcCache;
+        fn soyokaze_altsvc_cache_free(cache: *mut AltSvcCache);
+        fn soyokaze_altsvc_cache_learn(cache: *const AltSvcCache, origin: *const u8, origin_len: usize, field: *const AltSvc) -> bool;
+        fn soyokaze_altsvc_cache_len(cache: *const AltSvcCache) -> usize;
+        fn soyokaze_altsvc_limits_default() -> AltSvcLimits;
+        fn soyokaze_event_stream_new(limits: *const EventLimits) -> *mut EventStream;
+        fn soyokaze_event_stream_free(stream: *mut EventStream);
+        fn soyokaze_event_stream_push(stream: *mut EventStream, data: *const u8, data_len: usize, error: *mut *mut ErrorHandle) -> Status;
+        fn soyokaze_event_stream_next_event(stream: *mut EventStream, out: *mut *mut Event, error: *mut *mut ErrorHandle) -> Status;
+        fn soyokaze_event_free(event: *mut Event);
+        fn soyokaze_event_data(event: *const Event) -> Slice;
+        fn soyokaze_bundled_suffixes_public_suffix(domain: *const u8, domain_len: usize) -> Slice;
+    }
+
+    fn hex(octets: &[u8]) -> String {
+        octets.iter().map(|octet| format!("{octet:02x}")).collect()
+    }
+
+    #[test]
+    fn md5_and_sha256_match_their_specifications() {
+        let (abc, abc_len) = text("abc");
+        // RFC 1321 §A.5; FIPS 180-4's "abc" example.
+        assert_eq!(hex(&take(unsafe { soyokaze_md5(abc, abc_len) })), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hex(&take(unsafe { soyokaze_sha256(abc, abc_len) })), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(hex(&take(unsafe { soyokaze_md5(ptr::null(), 0) })), "d41d8cd98f00b204e9800998ecf8427e", "a null input is the empty one");
+    }
+
+    #[test]
+    fn a_null_handle_reads_as_absent_throughout_authentication() {
+        assert_eq!(unsafe { soyokaze_challenges_count(ptr::null()) }, 0);
+        assert!(unsafe { soyokaze_challenges_get(ptr::null(), 0) }.is_null());
+        assert!(read(unsafe { soyokaze_challenge_scheme(ptr::null()) }).is_none());
+        assert_eq!(unsafe { soyokaze_digest_algorithm(ptr::null()) }, -1);
+        assert!(read(unsafe { soyokaze_digest_algorithm_name(4) }).is_none(), "a number past the named algorithms names none");
+        assert!(read(unsafe { soyokaze_digest_algorithm_name(-1) }).is_none());
+
+        let mut out = Buffer::EMPTY;
+        assert_eq!(unsafe { soyokaze_credentials_basic(ptr::null(), &mut out, ptr::null_mut()) }, Status::Invalid);
+        assert_eq!(unsafe { soyokaze_digest_cnonce(ptr::null_mut(), ptr::null_mut()) }, Status::Invalid, "a null out parameter is refused");
+
+        let not_utf8 = [0xffu8, 0xfe];
+        assert!(unsafe { soyokaze_challenges_parse(not_utf8.as_ptr(), not_utf8.len()) }.is_null());
+        assert!(unsafe { soyokaze_credentials_new(not_utf8.as_ptr(), not_utf8.len(), ptr::null(), 0) }.is_null());
+    }
+
+    #[test]
+    fn a_challenge_outlives_the_list_it_was_copied_from() {
+        // RFC 9110 §11.2: a token68 challenge, then a parameter one.
+        let (value, value_len) = text("Negotiate abc==, Basic realm=\"x\"");
+        let list = unsafe { soyokaze_challenges_parse(value, value_len) };
+        assert_eq!(unsafe { soyokaze_challenges_count(list) }, 2);
+        let negotiate = unsafe { soyokaze_challenges_get(list, 0) };
+        let basic = unsafe { soyokaze_challenges_get(list, 1) };
+        unsafe { soyokaze_challenges_free(list) };
+
+        assert_eq!(read(unsafe { soyokaze_challenge_token68(negotiate) }), Some(&b"abc=="[..]));
+        assert_eq!(read(unsafe { soyokaze_challenge_scheme(basic) }), Some(&b"basic"[..]));
+
+        // Only Basic is answerable here.
+        let offered = [negotiate as *const Challenge, basic as *const Challenge];
+        let mut index = usize::MAX;
+        assert!(unsafe { soyokaze_challenge_preferred(offered.as_ptr(), offered.len(), &mut index) });
+        assert_eq!(index, 1);
+        let with_null = [basic as *const Challenge, ptr::null()];
+        assert!(!unsafe { soyokaze_challenge_preferred(with_null.as_ptr(), with_null.len(), &mut index) }, "a null entry is refused");
+
+        let mut digest = ptr::null_mut();
+        assert_eq!(unsafe { soyokaze_digest_from_challenge(basic, &mut digest, ptr::null_mut()) }, Status::Invalid);
+        assert!(digest.is_null());
+
+        unsafe { soyokaze_challenge_free(negotiate) };
+        unsafe { soyokaze_challenge_free(basic) };
+    }
+
+    #[test]
+    fn credentials_answer_basic_as_rfc_7617_writes_it() {
+        let ((user, user_len), (password, password_len)) = (text("Aladdin"), text("open sesame"));
+        let credentials = unsafe { soyokaze_credentials_new(user, user_len, password, password_len) };
+        let mut out = Buffer::EMPTY;
+        assert_eq!(unsafe { soyokaze_credentials_basic(credentials, &mut out, ptr::null_mut()) }, Status::Ok);
+        assert_eq!(take(out), b"Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+        unsafe { soyokaze_credentials_free(credentials) };
+    }
+
+    unsafe extern "C" fn lookup(context: *mut c_void, name: *const u8, name_len: usize, value: *mut Slice) -> bool {
+        let pairs = unsafe { &*(context as *const Vec<(&str, &str)>) };
+        let name = unsafe { std::slice::from_raw_parts(name, name_len) };
+        match pairs.iter().find(|(held, _)| held.as_bytes() == name) {
+            Some((_, found)) => {
+                unsafe { value.write(Slice::text(found)) };
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[test]
+    fn a_proxy_environment_is_read_through_a_callers_lookup() {
+        // httpoxy (CVE-2016-5385): `HTTP_PROXY` is never read.
+        let pairs: Vec<(&str, &str)> = vec![("HTTP_PROXY", "http://attacker.example"), ("all_proxy", "socks5h://all.example"), ("NO_PROXY", "direct.example")];
+        let mut environment = ptr::null_mut();
+        let context = &pairs as *const Vec<(&str, &str)> as *mut c_void;
+        assert_eq!(unsafe { soyokaze_proxy_environment_from_lookup(Some(lookup), context, &mut environment, ptr::null_mut()) }, Status::Ok);
+
+        let ((scheme, scheme_len), (host, host_len)) = (text("http"), text("www.example"));
+        let chosen = unsafe { soyokaze_proxy_environment_select(environment, scheme, scheme_len, host, host_len, 80) };
+        assert_eq!(read(unsafe { soyokaze_proxy_host(chosen) }), Some(&b"all.example"[..]), "http falls back to all_proxy");
+        let (direct, direct_len) = text("direct.example");
+        assert!(unsafe { soyokaze_proxy_environment_select(environment, scheme, scheme_len, direct, direct_len, 80) }.is_null());
+        unsafe { soyokaze_proxy_environment_free(environment) };
+
+        assert_eq!(unsafe { soyokaze_proxy_environment_from_lookup(None, ptr::null_mut(), &mut environment, ptr::null_mut()) }, Status::Invalid);
+
+        let empty = unsafe { soyokaze_proxy_environment_new(ptr::null(), ptr::null(), ptr::null(), ptr::null()) };
+        assert!(unsafe { soyokaze_proxy_environment_select(empty, scheme, scheme_len, host, host_len, 80) }.is_null(), "no proxy set goes direct");
+        unsafe { soyokaze_proxy_environment_free(empty) };
+    }
+
+    #[test]
+    fn a_proxy_without_credentials_has_no_authorization() {
+        let (url, url_len) = text("http://proxy.example");
+        let mut proxy = ptr::null_mut();
+        assert_eq!(unsafe { soyokaze_proxy_parse(url, url_len, &mut proxy, ptr::null_mut()) }, Status::Ok);
+        let authorization = unsafe { soyokaze_proxy_authorization(proxy) };
+        assert!(authorization.data.is_null(), "absent rather than empty");
+        unsafe { soyokaze_proxy_free(proxy) };
+    }
+
+    #[test]
+    fn an_alt_svc_field_is_rebuilt_from_its_alternatives_and_learned() {
+        let (value, value_len) = text("h3=\":443\"; ma=60, h2=\"alt.example:8443\"");
+        let mut field = ptr::null_mut();
+        assert_eq!(unsafe { soyokaze_altsvc_parse(value, value_len, &mut field, ptr::null_mut()) }, Status::Ok);
+        let services = [unsafe { soyokaze_altsvc_get(field, 1) }, unsafe { soyokaze_altsvc_get(field, 0) }];
+        let rebuilt = unsafe { soyokaze_altsvc_new_services(services.as_ptr(), services.len()) };
+        unsafe { soyokaze_altsvc_free(field) };
+
+        assert_eq!(unsafe { soyokaze_altsvc_count(rebuilt) }, 2);
+        assert_eq!(unsafe { soyokaze_alt_service_port(soyokaze_altsvc_get(rebuilt, 0)) }, 8443, "the order given is kept");
+        assert!(unsafe { soyokaze_altsvc_new_services(ptr::null(), 0) }.is_null(), "a field names at least one alternative");
+
+        let limits = unsafe { soyokaze_altsvc_limits_default() };
+        let cache = unsafe { soyokaze_altsvc_cache_new(&limits) };
+        let (origin, origin_len) = text("https://example.com:443");
+        assert!(unsafe { soyokaze_altsvc_cache_learn(cache, origin, origin_len, rebuilt) });
+        assert!(!unsafe { soyokaze_altsvc_cache_learn(cache, origin, origin_len, ptr::null()) });
+        assert_eq!(unsafe { soyokaze_altsvc_cache_len(cache) }, 1);
+        unsafe { soyokaze_altsvc_cache_free(cache) };
+        unsafe { soyokaze_altsvc_free(rebuilt) };
+    }
+
+    #[test]
+    fn an_event_stream_hands_events_over_as_their_blank_line_arrives() {
+        let stream = unsafe { soyokaze_event_stream_new(ptr::null()) };
+        let mut event = ptr::null_mut();
+        // HTML §9.2.6: the data lines are joined with a line feed.
+        let (first, first_len) = text("data: YHOO\ndata: +2\n");
+        assert_eq!(unsafe { soyokaze_event_stream_push(stream, first, first_len, ptr::null_mut()) }, Status::Ok);
+        assert_eq!(unsafe { soyokaze_event_stream_next_event(stream, &mut event, ptr::null_mut()) }, Status::Ok);
+        assert!(event.is_null(), "no blank line yet");
+        let (rest, rest_len) = text("data: 10\n\n");
+        assert_eq!(unsafe { soyokaze_event_stream_push(stream, rest, rest_len, ptr::null_mut()) }, Status::Ok);
+        assert_eq!(unsafe { soyokaze_event_stream_next_event(stream, &mut event, ptr::null_mut()) }, Status::Ok);
+        assert_eq!(read(unsafe { soyokaze_event_data(event) }), Some(&b"YHOO\n+2\n10"[..]));
+        unsafe { soyokaze_event_free(event) };
+        unsafe { soyokaze_event_stream_free(stream) };
+
+        assert_eq!(unsafe { soyokaze_event_stream_push(ptr::null_mut(), first, first_len, ptr::null_mut()) }, Status::Invalid);
+    }
+
+    #[test]
+    fn a_public_suffix_is_borrowed_from_the_domain_given() {
+        let domain = "www.example.co.uk";
+        let suffix = unsafe { soyokaze_bundled_suffixes_public_suffix(domain.as_ptr(), domain.len()) };
+        assert_eq!(read(suffix), Some(&b"co.uk"[..]));
+        assert_eq!(suffix.data, domain[domain.len() - 5..].as_ptr(), "the slice points into the caller's own octets");
+    }
 }

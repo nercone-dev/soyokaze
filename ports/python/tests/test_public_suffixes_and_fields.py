@@ -4,7 +4,9 @@ RFC 9204."""
 
 from typing import List
 
-from soyokaze.cookies import CookieJar
+import pytest
+
+from soyokaze.cookies import BundledSuffixes, CookieJar
 from soyokaze.codecs import hpack, qpack
 from soyokaze.codecs.fields import HeaderField
 from soyokaze.types import URL
@@ -38,7 +40,8 @@ def test_a_public_suffix_host_gets_a_host_only_cookie() -> None:
 
 def test_the_list_follows_its_wildcard_and_exception_rules() -> None:
     jar = CookieJar()
-    assert jar.is_public_suffix("com") and not jar.is_public_suffix("co.uk"), "with no list only a single label is"
+    assert jar.is_public_suffix("com")
+    assert jar.is_public_suffix("co.uk") == BundledSuffixes.AVAILABLE, "a new jar starts from the built-in list, or a single label without it"
 
     jar.set_public_suffixes(LIST)
     assert jar.is_public_suffix("co.uk")
@@ -65,3 +68,33 @@ def test_an_unmarked_field_carries_no_mark() -> None:
     encoder = hpack.Encoder()
     fields = [HeaderField("x-plain", "v")]
     assert hpack.Decoder().decode(encoder.encode(fields)) == fields
+
+# ----------------------------------------------- the built-in suffix list
+
+def test_the_built_in_list_says_which_copy_it_is() -> None:
+    if not BundledSuffixes.AVAILABLE:
+        assert (BundledSuffixes.SOURCE, BundledSuffixes.DATE, BundledSuffixes.SHA256) == ("", "", "")
+        return
+    assert len(BundledSuffixes.DATE) == len("YYYY-MM-DD")
+    assert len(BundledSuffixes.SHA256) == 64 and all(digit in "0123456789abcdef" for digit in BundledSuffixes.SHA256)
+    assert BundledSuffixes.SOURCE
+
+@pytest.mark.skipif(not BundledSuffixes.AVAILABLE, reason="the library was built without the list")
+@pytest.mark.parametrize("domain, suffix", [
+    # The Public Suffix List's own algorithm (https://publicsuffix.org/list/):
+    # the longest matching rule, a wildcard, and an exception to it.
+    ("www.example.co.uk", "co.uk"),
+    ("example.com", "com"),
+    ("a.b.test.ck", "test.ck"),
+    ("www.ck", "ck"),
+    ("unlisted", "unlisted"),
+])
+def test_the_built_in_list_finds_the_public_suffix(domain: str, suffix: str) -> None:
+    assert BundledSuffixes.public_suffix(domain) == suffix
+    assert BundledSuffixes.is_public_suffix(suffix)
+
+@pytest.mark.skipif(not BundledSuffixes.AVAILABLE, reason="the library was built without the list")
+def test_a_registrable_domain_is_not_a_public_suffix() -> None:
+    assert not BundledSuffixes.is_public_suffix("example.co.uk")
+    assert not BundledSuffixes.is_public_suffix("www.ck")
+    assert not BundledSuffixes.is_public_suffix("")

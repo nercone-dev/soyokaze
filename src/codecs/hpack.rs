@@ -212,6 +212,14 @@ pub enum Error {
     Incomplete,
     /// A Huffman string would not decode.
     Huffman(huffman::DecodeError),
+    /// A field name is not UTF-8, so it cannot be a token (RFC 9110 §5.1).
+    ///
+    /// Refused here rather than altered, since altering it would change the
+    /// size the dynamic table charges for it and leave the two ends' tables
+    /// apart. A message carrying it would be malformed anyway (RFC 9113
+    /// §8.2.1, RFC 9114 §4.2), and RFC 9113 §5.4.1 and RFC 9114 §8 let an
+    /// endpoint treat that as fatal to the connection.
+    InvalidName,
     /// The decoded fields exceed what the decoder was told to accept.
     DecodedSizeExceeded,
 }
@@ -226,6 +234,7 @@ impl fmt::Display for Error {
             Self::MissingCapacityUpdate => write!(f, "block does not open with the dynamic table capacity update the reduced limit requires"),
             Self::Incomplete => write!(f, "representation ends before the block does"),
             Self::Huffman(err) => write!(f, "huffman error: {err}"),
+            Self::InvalidName => write!(f, "field name is not UTF-8"),
             Self::DecodedSizeExceeded => write!(f, "decoded header list exceeds the permitted size"),
         }
     }
@@ -245,6 +254,7 @@ impl From<fields::Error> for Error {
             fields::Error::IntegerOverflow => Self::IntegerOverflow,
             fields::Error::Incomplete => Self::Incomplete,
             fields::Error::Huffman(err) => Self::Huffman(err),
+            fields::Error::Name => Self::InvalidName,
         }
     }
 }
@@ -580,8 +590,9 @@ impl Decoder {
     /// # Errors
     ///
     /// Returns [`Error::IndexOutOfRange`] when a name index addresses nothing,
-    /// and otherwise as [`Integer::decode`] and
-    /// [`StringLiteral::decode_text_into`].
+    /// [`Error::InvalidName`] when a literal name is not UTF-8, and otherwise
+    /// as [`Integer::decode`] and [`StringLiteral::decode_into`]. The value is
+    /// read as the octets that were sent ([`StringLiteral::decode_octets_into`]).
     pub fn decode_literal(&self, input: &[u8], prefix_bits: u8, scratch: &mut Vec<u8>) -> Result<(usize, HeaderField), Error> {
         let (mut consumed, index) = Integer::decode(input, prefix_bits)?;
 
@@ -593,7 +604,7 @@ impl Decoder {
             self.resolve(index)?.name.clone()
         };
 
-        let (taken, value) = StringLiteral::decode_text_into(&input[consumed..], 7, scratch)?;
+        let (taken, value) = StringLiteral::decode_octets_into(&input[consumed..], 7, scratch)?;
         consumed += taken;
 
         Ok((consumed, HeaderField::new(name, value)))

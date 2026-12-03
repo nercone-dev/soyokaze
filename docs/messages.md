@@ -16,11 +16,13 @@ let request = Request::new(Method::POST, "/items?x=1")
 | `path()` | The target without the query |
 | `query()` | The raw query string, if any |
 | `params()` / `param(name)` | Decoded query parameters |
+| `with_params(&[(name, value)])` / `add_params` | Add query parameters after the target's own, encoded |
 | `cookies()` | The parsed `Cookie` field |
 | `is_websocket()` | Whether it asks for a WebSocket upgrade |
 | `client` | The peer's socket address, when it has one |
 | `security` | What TLS settled for the connection; see [TLS](tls.md) |
 | `bytes().await` / `text().await` | Read the whole body |
+| `chunk().await` | Read the next piece of the body |
 
 When a request is sent through `Client::send`, `target` is the absolute URL. On
 a server, `target` is what the peer sent, and `path()` and `query()` are what you
@@ -67,6 +69,16 @@ RedirectResponse::new("/new").with_status_code(308)
   replace the field: `response.headers.set("content-type", "text/csv; charset=utf-8")`.
   `with_header` would add a second one. (The Python `headers=` argument of a
   ready-made response does the replacing for you.)
+- In Python, every ready-made response also takes `status_code=`:
+  `JSONResponse({"error": "not found"}, status_code=404)`. A constructor given
+  an argument of the wrong type (a `dict` body on `Response`, a non-`int`
+  status code) raises `TypeError` at once rather than when the response is sent.
+- In Python, `Method`, `Version`, `Compression` and `SameSite` members equal the
+  text they are written as (`Method.GET == "GET"`, `Version.V1_1 == "HTTP/1.1"`)
+  and hash as it, so a member and its text find each other in a set or a
+  dictionary. The comparison is exact (methods are case-sensitive, RFC 9110
+  §9.1); `Method.parse` reads other spellings. A member no longer equals its
+  number, since equality must agree with the hash; `int(member)` still gives it.
 
 ## Headers
 
@@ -76,13 +88,55 @@ together).
 
 | Call | Behavior |
 |---|---|
-| `get(name)` | The first value |
-| `get_all(name)` | Every value, in order |
-| `append(name, value)` | Adds a field |
+| `get(name)` | The first value as `&str`; `None` when absent **or** when that value is not UTF-8 |
+| `get_bytes(name)` / `first(name)` | The first value as its exact octets |
+| `get_all(name)` | Every value that is UTF-8, in order (others are passed over) |
+| `get_all_bytes(name)` | Every value, as its exact octets, in order |
+| `get_all_utf8(name)` | Every value as `&str`, or `None` if any of them is not UTF-8 |
+| `append(name, value)` | Adds a field; `value` is `&str`, `String`, `&[u8]`, `Vec<u8>`, `Octets`, ... |
 | `set(name, value)` | Replaces every field of that name |
 | `remove(name)` | Removes every field of that name |
 | `contains(name)` / `absent(name)` | Presence |
-| `iter()` | `(name, value)` pairs |
+| `iter()` | `(name, value)` pairs whose value is UTF-8 |
+| `iter_bytes()` | Every `(name, value)` pair, the value as its exact octets |
+
+### Field values are octets
+
+A field value is held as the octets that were received or given, in an
+[`Octets`](../src/helpers/octets.rs): up to 30 octets inline, longer ones
+behind a shared pointer. RFC 9110 §5.5 allows `obs-text` (octets 0x80 to 0xFF)
+in a value and asks a recipient to treat it as opaque, so nothing is decoded,
+replaced or normalised. A value carrying `caf\xe9` (Latin-1) arrives, is handed
+to a handler, and is sent on as exactly those four octets, over HTTP/1.1, HTTP/2
+and HTTP/3 alike; two values differing in one octet stay different.
+
+The `&str` accessors are a convenience for the common case and are never
+lossy: a value that is not UTF-8 has no string view, so `get` answers `None`
+for it rather than a replacement character, and `get_all` and `iter` pass it
+over. `get` never falls through to a later field with the same name. Code that
+must see every value (a proxy, a logger, anything security-relevant) reads
+`get_bytes`, `get_all_bytes` or `iter_bytes`.
+
+```rust
+use soyokaze::Headers;
+
+let mut headers = Headers::new();
+headers.append("x-legacy", &b"caf\xe9"[..]);
+assert_eq!(headers.get("x-legacy"), None);
+assert_eq!(headers.get_bytes("x-legacy"), Some(&b"caf\xe9"[..]));
+```
+
+Field **names** are tokens (RFC 9110 §5.1) and so always ASCII; they stay
+`Text`, a string. An HPACK or QPACK block whose literal name is not UTF-8 is
+refused (`Error::InvalidName`) rather than altered.
+
+What a value may not carry is unchanged: CR, LF and NUL are refused (RFC 9110
+§5.5), as is leading or trailing whitespace. Appending such a value is not an
+error by itself; a message carrying one is refused when it is written, so it
+never reaches the wire. The fields the library itself acts on
+(`Content-Length`, `Transfer-Encoding`, `Connection`, `Host`, `Expect`,
+`Origin`, `Sec-WebSocket-Protocol`, `Content-Encoding`, `If-Range`) are read as
+octets, so a value there that is not UTF-8 is refused, never ignored.
 
 On the wire, HTTP/1.x writes names in title case (`Content-Type`) and HTTP/2 and
 HTTP/3 in lowercase, as the versions require (`HeaderCase::from_version`).
@@ -146,12 +200,48 @@ Response::new(200)
 
 ### Reading a received body
 
-`response.bytes().await` and `.text().await` read the whole body. To process
-large bodies incrementally use `BodyReader`. On HTTP/2 and HTTP/3, a stream's
-flow-control credit is returned only as its body is read, so a reader that stops
-reading stops the peer instead of the connection buffering everything it sends.
-Dropping the body tells the connection so the stream can be stopped rather than
-drained into nowhere.
+`response.bytes().await` and `.text().await` read the whole body, bounded by
+the limits. To process a large body as it arrives, read it with `chunk()`,
+which hands over one piece at a time and `None` at the end:
+
+```rust
+let mut response = client.get("https://example.com/large").await?;
+let mut total = 0;
+while let Some(piece) = response.chunk().await? {
+    total += piece.len();
+}
+```
+
+```python
+while (piece := await response.chunk()) is not None:
+    total += len(piece)
+```
+
+A body held in memory (`Body::Data`, `Body::Text`, a file) comes whole, as one
+piece. Once a body arriving from the peer has ended, the trailer section it
+ended with is in `trailers`. The body is used up as it is read, so `bytes()`
+after `chunk()` finds only what is left. In C, `soyokaze_message_next_body_piece`
+does the same.
+
+On HTTP/2 and HTTP/3, a stream's flow-control credit is returned only as its
+body is read, so a reader that stops reading stops the peer instead of the
+connection buffering everything it sends. Dropping the body tells the
+connection so the stream can be stopped rather than drained into nowhere.
+`BodyReader` adapts a body to `AsyncRead` for code that wants one.
+
+`bytes()`, `text()` and `chunk()` take `&mut self`, because a body still
+arriving is read into the message. So the result must be bound before the
+message is read from again in the same expression:
+
+```rust
+// error[E0502]: `response` is borrowed mutably and immutably at once
+// println!("{} {}", response.status_code, response.text().await?);
+let text = response.text().await?;
+println!("{} {text}", response.status_code);
+```
+
+A `text(self)` that consumed the response would not help here either: it
+would move the response while `status_code` is still to be read (E0505).
 
 ## Serving files
 

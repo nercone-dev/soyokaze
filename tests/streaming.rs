@@ -497,7 +497,8 @@ mod serve {
             assert_eq!(beyond.headers.get("content-range"), Some("bytes */10000"), "{version}");
 
             // §14.2: a server may ignore Range; one it cannot parse is ignored.
-            for ignored in ["bytes=0-1,5-6", "bytes=abc", "lines=1-2", "bytes=5-1"] {
+            // (Several ranges are answered; tests/serving.rs checks how.)
+            for ignored in ["bytes=abc", "lines=1-2", "bytes=5-1"] {
                 let response = ask(&served, Method::GET, &[("range", ignored)]).await;
                 assert_eq!(response.status_code, 200, "{version} {ignored}");
                 assert!(inline(&response)[..] == content[..], "{version} {ignored}");
@@ -857,4 +858,78 @@ async fn an_http_1_send_cut_off_part_way_leaves_the_connection_unusable() {
     // else may follow on this connection.
     assert!(!connection.reusable(), "a half-written body left the connection usable");
     drop(sender);
+}
+
+/// A floor on the rate a body arrives at, as a server holds a request body
+/// to (`Limits::min_body_rate`).
+mod pace {
+    use bytes::Bytes;
+    use soyokaze::body::{BodyFeed, BodySignal};
+    use soyokaze::helpers::sync::Pace;
+    use soyokaze::{Error, StreamID};
+
+    /// A body that stops arriving is ended with a timeout once its wait
+    /// runs past the grace plus what the octets so far earned, and the
+    /// connection's half learns that nobody will read the rest.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_stalls_is_ended_with_a_timeout() {
+        let (feed, mut body) = BodyFeed::channel(StreamID(0), BodySignal::new(), None);
+        body.pace(Pace::new(100, 1.0));
+
+        assert!(feed.push(Bytes::from_static(&[0; 10])));
+        let piece = body.next().await.expect("the piece did not arrive").expect("the piece failed");
+        assert_eq!(piece.len(), 10);
+
+        // 1 s of grace and 0.1 s earned by 10 octets at 100 a second.
+        let start = tokio::time::Instant::now();
+        let error = body.next().await.expect("the body ended whole").expect_err("a stalled body was waited on for ever");
+        assert!(matches!(error, Error::Timeout(_)), "{error:?}");
+        let waited = start.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(1100) && waited < std::time::Duration::from_millis(1200), "waited {waited:?}");
+
+        assert!(feed.abandoned(), "the connection was not told the body is no longer read");
+        assert!(body.next().await.is_none(), "the body went on after its timeout");
+    }
+
+    /// A body that keeps up with the floor is read whole, however long it
+    /// takes in all.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_keeps_up_is_read_whole() {
+        let (feed, mut body) = BodyFeed::channel(StreamID(0), BodySignal::new(), None);
+        body.pace(Pace::new(100, 1.0));
+
+        let sender = tokio::spawn(async move {
+            // 100 octets every 0.9 s: always a little ahead of the floor,
+            // for 30 s in all.
+            for _ in 0..33 {
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                assert!(feed.push(Bytes::from_static(&[0; 100])));
+            }
+            feed.finish(None);
+        });
+
+        let mut read = 0;
+        while let Some(piece) = body.next().await {
+            read += piece.expect("a body that kept up was cut off").len();
+        }
+        assert_eq!(read, 3300);
+        sender.await.expect("the sender panicked");
+    }
+
+    /// Without a pace a body may wait as long as it likes.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_without_a_pace_is_waited_on() {
+        let (feed, mut body) = BodyFeed::channel(StreamID(0), BodySignal::new(), None);
+        body.pace(Pace::new(0, 1.0));
+
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            assert!(feed.push(Bytes::from_static(b"late")));
+            feed.finish(None);
+        });
+
+        let piece = body.next().await.expect("the piece did not arrive").expect("an unpaced body timed out");
+        assert_eq!(&piece[..], b"late");
+        sender.await.expect("the sender panicked");
+    }
 }

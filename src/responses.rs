@@ -40,7 +40,7 @@
 #![allow(clippy::new_ret_no_self)]
 
 use crate::codecs::date::HTTPDate;
-use crate::helpers::text::Text;
+use crate::helpers::octets::Octets;
 use crate::types::{Body, BodyStream, Headers, Message, Method, Request, Response, Version};
 
 /// HTTP status code semantics every version shares.
@@ -132,7 +132,7 @@ pub struct TextResponse;
 
 impl TextResponse {
     /// A response carrying `content`, labelled `content_type`.
-    pub fn new(content_type: impl Into<Text>, content: impl Into<String>) -> Response {
+    pub fn new(content_type: impl Into<Octets>, content: impl Into<String>) -> Response {
         Response::new(200).with_header("content-type", content_type).with_body(Body::Text(content.into()))
     }
 }
@@ -236,11 +236,29 @@ impl FileResponse {
     ///   matches, in which case the whole file is sent. A range that starts
     ///   past the end is `416` with `Content-Range: bytes */length`. A `412`
     ///   or `416` carries no content, and so, like a `304`, no
-    ///   `Content-Type`. A `Range`
-    ///   that does not parse, or that asks for several ranges, is ignored and
-    ///   the whole file is sent, as §14.2 allows; that keeps a request for
-    ///   many small ranges from costing more than the file itself.
+    ///   `Content-Type`. A `Range` that does not parse is ignored and the
+    ///   whole file is sent, as §14.2 allows.
+    /// - Several ranges are sorted, and those that overlap or nearly touch
+    ///   are merged ([`ByteRange::parse_set`]); what is left is answered as
+    ///   `multipart/byteranges` (§14.6), or as a single range when only one
+    ///   is. More than [`FileResponse::MAX_RANGES`] ranges is ignored and
+    ///   the whole file sent instead, so a request for many small or
+    ///   overlapping ranges never costs more than the file itself.
     pub async fn serve(request: &Request, path: impl Into<String>) -> Response {
+        Self::serve_ranges(request, path, Self::MAX_RANGES).await
+    }
+
+    /// The most ranges [`FileResponse::serve`] answers in one response.
+    ///
+    /// Apache httpd's `MaxRanges` defaults to 200; a browser or a download
+    /// manager asks for one or a handful, and each range costs a part
+    /// header and a seek, so 16 leaves room for real clients and none for
+    /// a request built to multiply the work.
+    pub const MAX_RANGES: usize = 16;
+
+    /// [`FileResponse::serve`], answering at most `max_ranges` ranges in one
+    /// response; zero answers no multi-range request.
+    pub async fn serve_ranges(request: &Request, path: impl Into<String>, max_ranges: usize) -> Response {
         let path = path.into();
 
         if !matches!(request.method, Method::GET | Method::HEAD) {
@@ -308,20 +326,35 @@ impl FileResponse {
         // alone, and only while If-Range still names this version.
         let ranged = request.method == Method::GET
             && fields.contains("range")
-            && fields.get("if-range").is_none_or(|validator| EntityTag::still(validator.trim(), tag.as_deref(), last_modified, now));
+            // A validator that is not UTF-8 is still a validator, and one that
+            // cannot name this version.
+            && fields
+                .first("if-range")
+                .is_none_or(|validator| validator.to_str().is_some_and(|validator| EntityTag::still(validator.trim(), tag.as_deref(), last_modified, now)));
 
-        let range = match fields.get("range").filter(|_| ranged).map(|value| ByteRange::parse(value, size)) {
-            Some(ByteRange::Unsatisfiable) => {
+        let ranges = match fields.get("range").filter(|_| ranged).map(|value| ByteRange::parse_set(value, size, max_ranges.max(1))) {
+            Some(ByteRanges::Unsatisfiable) => {
                 headers.remove("content-type");
                 headers.append_lowercase("content-range", format!("bytes */{size}"));
                 return Response { headers, ..Response::new(416) };
             }
-            Some(ByteRange::Satisfiable(start, end)) => Some((start, end)),
-            Some(ByteRange::Ignored) | None => None,
+            Some(ByteRanges::Satisfiable(ranges)) if ranges.len() == 1 || max_ranges > 1 => ranges,
+            Some(_) | None => Vec::new(),
         };
 
-        let (status_code, start, length) = match range {
-            Some((start, end)) => {
+        if ranges.len() > 1 {
+            let media = headers.get("content-type").unwrap_or("application/octet-stream").to_string();
+            let body = match ByteRangesBody::new(file, &ranges, size, &media) {
+                Ok(body) => body,
+                Err(error) => return Response::new(Self::failure(&error)),
+            };
+            headers.set("content-type", format!("multipart/byteranges; boundary={}", body.boundary()));
+            let length = body.length();
+            return Response { headers, body: Some(Body::Stream(BodyStream::new(body, Some(length)))), ..Response::new(206) };
+        }
+
+        let (status_code, start, length) = match ranges.first() {
+            Some(&(start, end)) => {
                 headers.append_lowercase("content-range", format!("bytes {start}-{end}/{size}"));
                 (206, start, end - start + 1)
             }
@@ -559,6 +592,216 @@ impl ByteRange {
     }
 }
 
+/// What a `Range` field asks of a representation when several ranges may
+/// be answered; see [`ByteRange::parse_set`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ByteRanges {
+    /// The ranges to send, as first and last octet offsets, both inclusive:
+    /// sorted, and with none overlapping or nearly touching another.
+    Satisfiable(Vec<(u64, u64)>),
+    /// A well-formed set none of whose ranges asks for octets that exist.
+    Unsatisfiable,
+    /// Something to ignore and send the whole representation instead.
+    Ignored,
+}
+
+impl ByteRange {
+    /// How close two ranges may come before [`ByteRange::parse_set`] merges
+    /// them: a part header costs about this much, so sending the gap is
+    /// cheaper than starting another part (RFC 9110 §14.2 suggests merging
+    /// ranges separated by small gaps).
+    pub const COALESCE_GAP: u64 = 80;
+
+    /// Reads a `Range` field value that may hold several ranges, against a
+    /// representation of `size` octets.
+    ///
+    /// Each range is read as [`ByteRange::parse`] reads one; those that ask
+    /// for nothing that exists are dropped, and the set is unsatisfiable
+    /// only when all of them are (RFC 9110 §14.1.1). The rest are sorted and
+    /// merged where they overlap or lie within
+    /// [`ByteRange::COALESCE_GAP`] of each other, which is what keeps a
+    /// request for the same octets many times over from costing more than
+    /// the representation. A set of more than `max` ranges as sent, or one
+    /// with any range that does not parse, is [`ByteRanges::Ignored`]
+    /// (§14.2).
+    pub fn parse_set(value: &str, size: u64, max: usize) -> ByteRanges {
+        let Some((unit, set)) = value.trim().split_once('=') else {
+            return ByteRanges::Ignored;
+        };
+
+        if !unit.trim().eq_ignore_ascii_case("bytes") {
+            return ByteRanges::Ignored;
+        }
+
+        let mut ranges = Vec::new();
+        let mut count = 0;
+
+        for range in set.split(',').map(str::trim).filter(|range| !range.is_empty()) {
+            count += 1;
+            if count > max {
+                return ByteRanges::Ignored;
+            }
+
+            match Self::parse(&format!("bytes={range}"), size) {
+                Self::Satisfiable(first, last) => ranges.push((first, last)),
+                Self::Unsatisfiable => {}
+                Self::Ignored => return ByteRanges::Ignored,
+            }
+        }
+
+        if count == 0 {
+            return ByteRanges::Ignored;
+        }
+
+        if ranges.is_empty() {
+            return ByteRanges::Unsatisfiable;
+        }
+
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (first, last) in ranges {
+            match merged.last_mut() {
+                Some(previous) if first <= previous.1.saturating_add(Self::COALESCE_GAP + 1) => previous.1 = previous.1.max(last),
+                _ => merged.push((first, last)),
+            }
+        }
+
+        ByteRanges::Satisfiable(merged)
+    }
+}
+
+/// A `multipart/byteranges` body (RFC 9110 §14.6): several ranges of one
+/// file, each a part with its own `Content-Type` and `Content-Range`, read
+/// from the file a piece at a time as it is sent.
+pub struct ByteRangesBody {
+    file: tokio::fs::File,
+    segments: std::collections::VecDeque<Segment>,
+    boundary: String,
+    length: u64,
+    seek: Seek,
+}
+
+/// One stretch of a [`ByteRangesBody`].
+enum Segment {
+    /// Octets of the multipart framing.
+    Framing(bytes::Bytes),
+    /// A range of the file, as its offset and how many octets are left.
+    File(u64, u64),
+}
+
+impl ByteRangesBody {
+    /// The body answering `ranges` of `file`, which is `size` octets of
+    /// `media`, under a fresh random boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`std::io::Error`] the random source failed with.
+    pub fn new(file: tokio::fs::File, ranges: &[(u64, u64)], size: u64, media: &str) -> Result<Self, std::io::Error> {
+        let mut random = [0u8; 12];
+        crate::helpers::random::Random::fill(&mut random)?;
+        let boundary: String = random.iter().map(|octet| format!("{octet:02x}")).collect();
+
+        let mut segments = std::collections::VecDeque::with_capacity(ranges.len() * 2 + 1);
+        let mut length = 0u64;
+
+        for (index, (first, last)) in ranges.iter().enumerate() {
+            let lead = if index == 0 { "" } else { "\r\n" };
+            let head = format!("{lead}--{boundary}\r\ncontent-type: {media}\r\ncontent-range: bytes {first}-{last}/{size}\r\n\r\n");
+            length += head.len() as u64 + (last - first + 1);
+            segments.push_back(Segment::Framing(bytes::Bytes::from(head)));
+            segments.push_back(Segment::File(*first, last - first + 1));
+        }
+
+        let tail = format!("\r\n--{boundary}--\r\n");
+        length += tail.len() as u64;
+        segments.push_back(Segment::Framing(bytes::Bytes::from(tail)));
+
+        Ok(Self { file, segments, boundary, length, seek: Seek::Needed })
+    }
+
+    /// The boundary between the parts.
+    pub fn boundary(&self) -> &str {
+        &self.boundary
+    }
+
+    /// The body's whole length, framing included.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+}
+
+impl tokio::io::AsyncRead for ByteRangesBody {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, buffer: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        use tokio::io::AsyncSeek;
+
+        let this = &mut *self;
+
+        loop {
+            match this.segments.front_mut() {
+                None => return Poll::Ready(Ok(())),
+                Some(Segment::Framing(octets)) => {
+                    let length = octets.len().min(buffer.remaining());
+                    buffer.put_slice(&octets.split_to(length));
+                    if octets.is_empty() {
+                        this.segments.pop_front();
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Some(Segment::File(_, 0)) => {
+                    this.segments.pop_front();
+                }
+                Some(Segment::File(offset, left)) => {
+                    // The file is positioned once per range: seeking is
+                    // started, completed, and then reads follow on.
+                    if this.seek == Seek::Needed {
+                        std::pin::Pin::new(&mut this.file).start_seek(std::io::SeekFrom::Start(*offset))?;
+                        this.seek = Seek::Started;
+                    }
+
+                    if this.seek == Seek::Started {
+                        match std::pin::Pin::new(&mut this.file).poll_complete(context) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                            Poll::Ready(Ok(_)) => this.seek = Seek::Done,
+                        }
+                    }
+
+                    let want = usize::try_from(*left).unwrap_or(usize::MAX).min(buffer.remaining());
+                    let mut window = tokio::io::ReadBuf::new(buffer.initialize_unfilled_to(want));
+                    match std::pin::Pin::new(&mut this.file).poll_read(context, &mut window) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                        Poll::Ready(Ok(())) => {}
+                    }
+
+                    let read = window.filled().len();
+                    if read == 0 {
+                        return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the file is shorter than it was when its ranges were chosen")));
+                    }
+
+                    buffer.advance(read);
+                    *offset += read as u64;
+                    *left -= read as u64;
+                    if *left == 0 {
+                        this.segments.pop_front();
+                        this.seek = Seek::Needed;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+    }
+}
+
+/// Where a [`ByteRangesBody`] is in positioning its file for a range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seek {
+    Needed,
+    Started,
+    Done,
+}
+
 /// A redirect, `307 Temporary Redirect` by default, which keeps the method.
 ///
 /// `301`, `302`, `303` and `308` are the other redirect codes (RFC 9110
@@ -567,7 +810,7 @@ pub struct RedirectResponse;
 
 impl RedirectResponse {
     /// A redirect to `location`.
-    pub fn new(location: impl Into<Text>) -> Response {
+    pub fn new(location: impl Into<Octets>) -> Response {
         Response::new(307).with_header("location", location)
     }
 }

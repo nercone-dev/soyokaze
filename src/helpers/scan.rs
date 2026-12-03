@@ -215,6 +215,20 @@ pub fn is_field_value(text: &[u8]) -> bool {
     classify_field_value(text) & VALUE_CONTROL == 0
 }
 
+/// `text` without the spaces and tabs at either end.
+///
+/// `OWS` of RFC 9110 §5.6.3, which is all the whitespace a field value's
+/// list members are separated by. Narrower than [`<[u8]>::trim_ascii`],
+/// which would also take a form feed or a CR off a member and so read a
+/// value a peer could not have meant.
+#[inline]
+pub fn trim_whitespace(text: &[u8]) -> &[u8] {
+    let whitespace = |octet: &u8| matches!(octet, b' ' | b'\t');
+    let start = text.iter().position(|octet| !whitespace(octet)).unwrap_or(text.len());
+    let end = text.iter().rposition(|octet| !whitespace(octet)).map_or(start, |index| index + 1);
+    &text[start..end]
+}
+
 /// Whether every octet of `text` is visible: above `SP` and not `DEL`.
 ///
 /// `VCHAR` and `obs-text` together, which is the set a request target and an

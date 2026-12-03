@@ -1,0 +1,33 @@
+name: Fuzz
+
+# A short cargo-fuzz run of every target in fuzz/, weekly and on demand,
+# through nercone-dev/workflows. Not part of test.yml: a fuzz run finds new
+# inputs rather than checking known ones, so it would make pull requests fail
+# on bugs they did not bring. The seeds run on every push already, as
+# `cargo test` (tests/fuzz.rs). See .docs/ci.md.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to fuzz each target for
+        type: number
+        default: 120
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Fuzz
+    uses: nercone-dev/workflows/.github/workflows/fuzz.yml@main
+    with:
+      # BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
+      apt-packages: cmake clang libclang-dev golang-go perl
+      fuzz-seconds: ${{ inputs.seconds || 120 }}

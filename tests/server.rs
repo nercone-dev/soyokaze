@@ -35,7 +35,7 @@ impl Handler for Recorder {
 }
 
 async fn probe(port: u16) -> String {
-    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = tokio::net::TcpStream::connect(address).await.expect("the worker refused a connection");
 
     stream
@@ -180,6 +180,7 @@ async fn sniff(versions: Vec<soyokaze::Version>, first: &[u8]) -> Result<AnyConn
         limits: soyokaze::Limits::default(),
         acceptor: None,
         response_finalizer: soyokaze::finalizer::ResponseFinalizer::default(),
+        proxy_protocol: None,
     };
 
     let (mut peer, port) = tokio::io::duplex(4096);
@@ -379,7 +380,7 @@ fn a_served_request_carries_the_address_it_came_from() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
 
     runtime.block_on(async move {
-        let address = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
         let mut stream = tokio::net::TcpStream::connect(address).await.expect("the worker refused a connection");
         let dialled = stream.local_addr().expect("the socket has no local address");
 
@@ -580,7 +581,7 @@ fn patient(limits: soyokaze::ServerLimits) -> soyokaze::ServerLimits {
 
 /// Opens a connection and says nothing on it, as a flood does.
 async fn silent(port: u16) -> tokio::net::TcpStream {
-    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
     tokio::net::TcpStream::connect(address).await.expect("the port would not take a connection")
 }
 
@@ -588,7 +589,7 @@ async fn silent(port: u16) -> tokio::net::TcpStream {
 /// at all. A connection left open and waiting is neither, and is what a gate
 /// that failed to refuse looks like.
 async fn refused(port: u16) -> bool {
-    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
     let Ok(mut stream) = tokio::net::TcpStream::connect(address).await else {
         return true;
     };
@@ -910,7 +911,7 @@ async fn closing_a_server_handle_stops_accepting() {
 
     tokio::time::timeout(std::time::Duration::from_secs(5), handle.close(Some(1.0))).await.expect("closing did not finish");
 
-    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
     assert!(tokio::net::TcpStream::connect(address).await.is_err(), "a closed server must not accept");
 }
 
@@ -928,11 +929,25 @@ async fn a_port_binds_the_configured_address() {
     assert!(other.is_err(), "an IPv4 port must not answer on IPv6");
 }
 
-/// The default binds the IPv6 unspecified address with `IPV6_V6ONLY`
-/// cleared, so IPv4 peers reach it as well, whatever the system default is.
+/// With no address named, a port is bound to the IPv4 loopback address: a
+/// server is reachable from this machine alone until it is told otherwise.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_default_address_serves_both_families() {
+async fn the_default_address_is_loopback() {
+    assert!(ServerConfig::default().address.is_loopback());
+
     let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let listener = server.bind(Port::TCP(0)).await.expect("the port did not bind");
+    let address = listener.address().expect("the port has no address");
+
+    assert!(address.ip().is_loopback(), "the default port must be bound to loopback: {address}");
+    assert!(tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], address.port()))).await.is_ok(), "a local peer must reach the default port");
+}
+
+/// The unspecified IPv6 address, named, binds with `IPV6_V6ONLY` cleared, so
+/// IPv4 peers reach it as well, whatever the system default is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_unspecified_ipv6_address_serves_both_families() {
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], address: std::net::IpAddr::from(Ipv6Addr::UNSPECIFIED), ..ServerConfig::default() });
     let listener = server.bind(Port::TCP(0)).await.expect("the port did not bind");
     let port = listener.address().expect("the port has no address").port();
 
@@ -941,8 +956,8 @@ async fn the_default_address_serves_both_families() {
     };
     assert!(!socket2::SockRef::from(tcp).only_v6().expect("the option did not read"), "IPV6_V6ONLY must be cleared");
 
-    assert!(tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.is_ok(), "an IPv4 peer must reach the default port");
-    assert!(tokio::net::TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await.is_ok(), "an IPv6 peer must reach the default port");
+    assert!(tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.is_ok(), "an IPv4 peer must reach the port");
+    assert!(tokio::net::TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await.is_ok(), "an IPv6 peer must reach the port");
 }
 
 /// A port that is alone on its socket is not opened with `SO_REUSEPORT`:
@@ -1202,7 +1217,7 @@ async fn closing_without_a_timeout_ends_idle_keep_alive_connections() {
     let handle = server.serve(Default, &[Port::TCP(0)]).await.expect("the server did not start");
     let port = handle.address().expect("no address").port();
 
-    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await.expect("no connection");
+    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.expect("no connection");
     stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("the request did not go out");
     let mut first = [0u8; 12];
     stream.read_exact(&mut first).await.expect("no response");
@@ -1233,7 +1248,7 @@ async fn an_exchange_in_progress_finishes_with_connection_close() {
     let handle = server.serve(Slow, &[Port::TCP(0)]).await.expect("the server did not start");
     let port = handle.address().expect("no address").port();
 
-    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await.expect("no connection");
+    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.expect("no connection");
     stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("the request did not go out");
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -1267,7 +1282,7 @@ async fn a_success_to_connect_is_never_sent_by_the_default_loop() {
     let handle = server.serve(always_ok, &[Port::TCP(0)]).await.expect("the server did not start");
     let port = handle.address().expect("no address").port();
 
-    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await.expect("no connection");
+    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.expect("no connection");
     stream.write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n").await.expect("the request did not go out");
 
     let mut head = [0u8; 12];
@@ -1389,4 +1404,134 @@ async fn a_message_that_is_not_a_request_is_answered_with_400() {
         // RFC 9112 §9.6: the client is told the connection closes after it.
         assert!(String::from_utf8_lossy(&answer).to_ascii_lowercase().contains("\r\nconnection: close\r\n"), "{:?}", String::from_utf8_lossy(&answer));
     }
+}
+
+/// An `on_connection` override that ignores the shutdown signal cannot hold
+/// a close open: what is still running when `shutdown_timeout` passes is
+/// aborted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_connection_loop_cannot_hold_a_close_open() {
+    struct Stubborn;
+    impl Handler for Stubborn {
+        async fn on_request(&self, _request: Request) -> Response {
+            Response::new(200)
+        }
+
+        async fn on_connection(self: Arc<Self>, connection: AnyConnection) {
+            let _held = connection;
+            std::future::pending::<()>().await;
+        }
+    }
+
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], shutdown_timeout: 0.5, ..ServerConfig::default() });
+    let handle = server.serve(Stubborn, &[Port::TCP(0)]).await.expect("the server did not start");
+    let port = handle.address().expect("no address").port();
+
+    let _stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.expect("no connection");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), handle.close(None)).await.expect("close(None) was held open past shutdown_timeout");
+}
+
+#[test]
+fn a_close_is_bounded_by_default() {
+    let config = ServerConfig::default();
+    assert!(config.shutdown_timeout > 0.0 && config.shutdown_timeout.is_finite());
+    assert_eq!(config.shutdown_timeout, ServerConfig::SHUTDOWN_TIMEOUT);
+}
+
+/// An override answers with `respond`, and learns of the close through the
+/// signal `Shutdown::receive` watches; the handle's own signal reads the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_connection_loop_responds_and_sees_the_close() {
+    struct Raw;
+    impl Handler for Raw {
+        async fn on_request(&self, _request: Request) -> Response {
+            Response::new(500)
+        }
+
+        async fn on_connection(self: Arc<Self>, connection: AnyConnection) {
+            let mut connection = connection;
+            let mut shutdown = soyokaze::Shutdown::current();
+
+            while let Some(Ok(request)) = soyokaze::Shutdown::receive(&mut shutdown, &mut connection).await {
+                if connection.respond(&request, Response::new(200).with_body(Bytes::from_static(b"raw"))).await.is_err() || !connection.reusable() {
+                    break;
+                }
+            }
+
+            connection.close().await;
+        }
+    }
+
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let handle = server.serve(Raw, &[Port::TCP(0)]).await.expect("the server did not start");
+    let port = handle.address().expect("no address").port();
+    let signal = handle.signal();
+    assert!(!signal.signalled());
+
+    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.expect("no connection");
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("the request did not go out");
+    let mut head = vec![0u8; 12];
+    stream.read_exact(&mut head).await.expect("no response");
+    assert_eq!(&head, b"HTTP/1.1 200");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle.close(None)).await.expect("the override did not stop on the signal");
+    assert!(signal.signalled(), "the signal outlives the handle and reads raised");
+
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
+    assert!(read.is_ok(), "the connection must be closed by the server");
+    assert!(String::from_utf8_lossy(&rest).ends_with("raw"), "{rest:?}");
+}
+
+/// RFC 6455 §7.4.1: 1001 "indicates that an endpoint is going away, such as
+/// a server going down". A WebSocket open when the server closes is sent a
+/// close frame with that code, even while its handler is not reading.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_websocket_is_closed_with_1001_when_the_server_closes() {
+    struct Idle;
+    impl Handler for Idle {
+        async fn on_request(&self, _request: Request) -> Response {
+            Response::new(404)
+        }
+
+        async fn accept_websocket(&self, _request: &Request) -> bool {
+            true
+        }
+
+        async fn on_websocket(&self, _websocket: soyokaze::websocket::WebSocketConnection, _request: Request) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], shutdown_timeout: 1.0, ..ServerConfig::default() });
+    let handle = server.serve(Idle, &[Port::TCP(0)]).await.expect("the server did not start");
+    let port = handle.address().expect("no address").port();
+
+    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.expect("no connection");
+    stream
+        .write_all(b"GET /chat HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        .await
+        .expect("the handshake did not go out");
+
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await.expect("the handshake was not answered");
+        head.push(byte[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"), "{:?}", String::from_utf8_lossy(&head));
+
+    let closing = tokio::spawn(handle.close(None));
+
+    // RFC 6455 §5.5.1: FIN and opcode 0x8, unmasked from a server, with the
+    // status code in the first two octets of the payload.
+    let mut frame = [0u8; 4];
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_exact(&mut frame)).await.expect("no close frame arrived").expect("unreadable");
+    assert_eq!(frame[0], 0x88, "a close frame: {frame:?}");
+    assert!(frame[1] & 0x80 == 0 && frame[1] & 0x7f >= 2, "an unmasked close with a code: {frame:?}");
+    assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 1001);
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), closing).await.expect("close did not finish").expect("close panicked");
 }

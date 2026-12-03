@@ -14,6 +14,7 @@ use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::codecs::fields::HeaderField;
+use crate::helpers::scan;
 use crate::helpers::sync::Timeout;
 use crate::helpers::text::Text;
 use crate::codecs::{hpack, qpack};
@@ -101,6 +102,13 @@ impl Buffer {
     /// a refused allocation ends the process rather than the read. Above this
     /// the ask is taken as this.
     pub const MAXIMUM_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+    /// The most a read takes in while the buffer has nothing allocated; see
+    /// [`Buffer::poll_read`].
+    ///
+    /// This much room is set aside on the stack of whatever polls the read,
+    /// for the length of one poll. [`Buffer::DEFAULT_CHUNK_SIZE`], so a
+    /// connection with the default read size never reads less for it.
+    pub const IDLE_READ_SIZE: usize = Self::DEFAULT_CHUNK_SIZE;
 
     /// Whether a buffer has grown past `idle_capacity` and since emptied out
     /// enough to be worth rebuilding.
@@ -231,9 +239,7 @@ impl Buffer {
             return Ok(false);
         }
 
-        self.data.reserve(self.chunk);
-
-        let read = Timeout::within(timeout, transport.read_buf(&mut self.data)).await??;
+        let read = Timeout::within(timeout, std::future::poll_fn(|context| self.poll_read(transport, context))).await??;
         if read == 0 {
             self.eof = true;
             return Ok(false);
@@ -244,6 +250,66 @@ impl Buffer {
         }
 
         Ok(true)
+    }
+
+    /// Reads once into the buffer, without holding memory while the read
+    /// waits on an empty buffer.
+    ///
+    /// A connection waiting for its next request (or an HTTP/2 connection
+    /// waiting for its next frame) usually has nothing buffered, and a read
+    /// needs its room set aside before it waits. Kept for the whole wait,
+    /// that room is what every idle connection costs. So a read that finds
+    /// the buffer empty and would wait gives the buffer's memory back, and
+    /// while nothing is allocated a read goes into room on the stack
+    /// ([`Buffer::IDLE_READ_SIZE`] at most) and only what arrived is copied
+    /// into a freshly allocated buffer; when that room came back full, the
+    /// read goes on into the new buffer up to its usual room, so a large
+    /// read is not cut short by the stack. A buffer that is never left empty
+    /// and waiting (a body arriving faster than it is read) keeps its
+    /// memory and reads straight into it.
+    ///
+    /// Returns the number of octets read, zero at end of file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport's error.
+    pub fn poll_read<T>(&mut self, transport: &mut T, context: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<usize>>
+    where
+        T: AsyncRead + Unpin,
+    {
+        if self.data.capacity() == 0 {
+            let mut room = [std::mem::MaybeUninit::<u8>::uninit(); Self::IDLE_READ_SIZE];
+            let room = &mut room[..self.chunk.min(Self::IDLE_READ_SIZE)];
+            let mut read = tokio::io::ReadBuf::uninit(room);
+            std::task::ready!(std::pin::Pin::new(&mut *transport).poll_read(context, &mut read))?;
+
+            let arrived = read.filled();
+            let filled = read.remaining() == 0;
+            if !arrived.is_empty() {
+                self.data.reserve(self.chunk.max(arrived.len()));
+                self.data.extend_from_slice(arrived);
+            }
+            let mut count = arrived.len();
+
+            // The room on the stack was full, so more is likely waiting: give
+            // the read the rest of its room in the buffer just allocated, as
+            // a read into an allocated buffer would have had. What is not
+            // there yet is left for the next read.
+            if filled && count < self.chunk {
+                self.data.reserve(self.chunk - count);
+                if let std::task::Poll::Ready(Ok(more)) = std::pin::pin!(transport.read_buf(&mut self.data)).poll(context) {
+                    count += more;
+                }
+            }
+            return std::task::Poll::Ready(Ok(count));
+        }
+
+        self.data.reserve(self.chunk);
+        let polled = std::pin::pin!(transport.read_buf(&mut self.data)).poll(context);
+        if polled.is_pending() && self.data.is_empty() {
+            self.data = BytesMut::new();
+        }
+        polled
     }
 
     /// Reads until at least `count` octets are buffered, and returns them.
@@ -463,8 +529,10 @@ impl Fields {
     pub fn content_length(headers: &Headers) -> Result<Option<u64>, Error> {
         let mut length: Option<u64> = None;
 
-        for member in headers.get_all("content-length").flat_map(|value| value.split(',')) {
-            let parsed = Self::content_length_value(member.trim_matches([' ', '\t']))?;
+        // Read as octets: a value that is not UTF-8 is not a number either,
+        // and must be refused rather than passed over as a string view would.
+        for member in headers.get_all_bytes("content-length").flat_map(|value| value.split(|octet| *octet == b',')) {
+            let parsed = Self::content_length_value(scan::trim_whitespace(member))?;
 
             if length.is_some_and(|seen| seen != parsed) {
                 return Err(Error::Protocol("Content-Length values disagree".into()));
@@ -485,12 +553,17 @@ impl Fields {
     ///
     /// Returns [`Error::Protocol`] when the value is not a run of digits, or
     /// does not fit in a `u64`.
-    pub fn content_length_value(value: &str) -> Result<u64, Error> {
-        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(Error::Protocol(format!("Content-Length {value:?} is not a number")));
+    pub fn content_length_value(value: impl AsRef<[u8]>) -> Result<u64, Error> {
+        let value = value.as_ref();
+
+        if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+            return Err(Error::Protocol(format!("Content-Length \"{}\" is not a number", value.escape_ascii())));
         }
 
-        value.parse().map_err(|_| Error::Protocol(format!("Content-Length {value:?} does not fit")))
+        value
+            .iter()
+            .try_fold(0u64, |length, digit| length.checked_mul(10)?.checked_add(u64::from(digit - b'0')))
+            .ok_or_else(|| Error::Protocol(format!("Content-Length \"{}\" does not fit", value.escape_ascii())))
     }
 
     /// Brings the length of a streamed body and the `Content-Length` of the
@@ -641,7 +714,9 @@ impl Fields {
 
             fields.push(HeaderField::new(":method", method.as_str()));
 
-            let protocol = headers.get(":protocol");
+            // Read as held: a value that is not UTF-8 is still there, and
+            // must not be taken for an absent one.
+            let protocol = headers.first(":protocol");
             if method == Method::CONNECT && protocol.is_none() {
                 if !URL::is_authority(target) {
                     return Err(Error::Protocol(format!("authority {target:?} is malformed")));
@@ -655,18 +730,18 @@ impl Fields {
 
                 fields.push(HeaderField::new(":scheme", if message.security.secure { "https" } else { "http" }));
 
-                if let Some(authority) = headers.get("host") {
-                    if !URL::is_authority(authority) {
+                if let Some(authority) = headers.first("host") {
+                    if !authority.to_str().is_some_and(URL::is_authority) {
                         return Err(Error::Protocol(format!("authority {authority:?} is malformed")));
                     }
 
-                    fields.push(HeaderField::new(":authority", authority));
+                    fields.push(HeaderField::new(":authority", authority.clone()));
                 }
 
                 fields.push(HeaderField::new(":path", target));
 
                 if let Some(protocol) = protocol {
-                    fields.push(HeaderField::new(":protocol", protocol));
+                    fields.push(HeaderField::new(":protocol", protocol.clone()));
                 }
             }
         } else if let Some(status_code) = message.status_code {
@@ -796,39 +871,48 @@ impl Fields {
             }
             seen |= pseudo;
 
+            // Every pseudo-header carries text — a method token, three
+            // digits, a scheme, an authority, a path — so a value that is not
+            // UTF-8 cannot be any of them.
+            let Some(value) = field.value.to_str() else {
+                return Err(Error::Protocol(format!("pseudo-header {:?} carries a value that is not UTF-8", field.name)));
+            };
+            // The value as `Text`, sharing its octets rather than copying them.
+            let text = || Text::from_octets(field.value.clone()).unwrap_or_default();
+
             match pseudo {
                 PSEUDO_METHOD => {
-                    let method = field.value.parse().map_err(|_| Error::Protocol(format!("method {:?} is not recognised", field.value)))?;
+                    let method = value.parse().map_err(|_| Error::Protocol(format!("method {value:?} is not recognised")))?;
                     message.method = Some(method);
                 }
                 PSEUDO_STATUS => {
-                    if field.value.len() != 3 || !field.value.bytes().all(|byte| byte.is_ascii_digit()) {
-                        return Err(Error::Protocol(format!("status {:?} is not three digits", field.value)));
+                    if value.len() != 3 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(Error::Protocol(format!("status {value:?} is not three digits")));
                     }
-                    let status_code = field.value.parse().map_err(|_| Error::Protocol(format!("status {:?} is not three digits", field.value)))?;
+                    let status_code = value.parse().map_err(|_| Error::Protocol(format!("status {value:?} is not three digits")))?;
                     message.status_code = Some(status_code);
                 }
                 PSEUDO_SCHEME => {
-                    if !Self::is_scheme(&field.value) {
-                        return Err(Error::Protocol(format!("scheme {:?} is malformed", field.value)));
+                    if !Self::is_scheme(value) {
+                        return Err(Error::Protocol(format!("scheme {value:?} is malformed")));
                     }
-                    message.security.secure = field.value == "https";
-                    scheme = Some(field.value.clone());
+                    message.security.secure = value == "https";
+                    scheme = Some(text());
                 }
                 PSEUDO_AUTHORITY => {
-                    if !Authority::split(&field.value).is_some() {
-                        return Err(Error::Protocol(format!("authority {:?} is malformed", field.value)));
+                    if !Authority::split(value).is_some() {
+                        return Err(Error::Protocol(format!("authority {value:?} is malformed")));
                     }
-                    authority = Some(field.value.clone());
+                    authority = Some(text());
                 }
                 PSEUDO_PATH => {
                     // A path carrying a space or a CRLF would write a second
                     // request line if this message were forwarded over
                     // HTTP/1.1, so it is refused here rather than there.
-                    if !URL::is_target(&field.value) {
-                        return Err(Error::Protocol(format!("path {:?} is malformed", field.value)));
+                    if !URL::is_target(value) {
+                        return Err(Error::Protocol(format!("path {value:?} is malformed")));
                     }
-                    path = Some(field.value.clone());
+                    path = Some(text());
                 }
                 _ => {}
             }
@@ -913,18 +997,22 @@ impl Fields {
     ///
     /// Returns [`Error::Protocol`] for any of the above.
     pub fn check_host(scheme: Option<&str>, authority: Option<&str>, headers: &Headers) -> Result<(), Error> {
-        let mut hosts = headers.get_all("host");
+        // Counted and read as held, so a `Host` that is not UTF-8 is a
+        // `Host` that is not an authority, not one that is not there.
+        let mut hosts = headers.get_all_bytes("host");
         let host = hosts.next();
 
         if hosts.next().is_some() {
             return Err(Error::Protocol("Host is repeated".into()));
         }
 
-        if let Some(host) = host
-            && Authority::split(host).is_none()
-        {
-            return Err(Error::Protocol(format!("Host {host:?} is not an authority")));
-        }
+        let host = match host {
+            Some(host) => match std::str::from_utf8(host).ok().filter(|host| Authority::split(host).is_some()) {
+                Some(host) => Some(host),
+                None => return Err(Error::Protocol(format!("Host \"{}\" is not an authority", host.escape_ascii()))),
+            },
+            None => None,
+        };
 
         match (authority, host) {
             (Some(authority), Some(host)) if !Self::same_authority(scheme, authority, host) => {

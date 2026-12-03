@@ -41,7 +41,7 @@ class StaticTable:
         name = library.soyokaze_qpack_static_name(index).text()
         if name is None:
             return None
-        return HeaderField(name, library.soyokaze_qpack_static_value(index).text() or "")
+        return HeaderField(name, library.soyokaze_qpack_static_value(index).bytes() or b"")
 
     @classmethod
     def index(cls) -> StaticIndex:
@@ -98,7 +98,7 @@ class DynamicTable:
         name = library.soyokaze_qpack_table_name(self.handle, absolute_index).text()
         if name is None:
             return None
-        return HeaderField(name, library.soyokaze_qpack_table_value(self.handle, absolute_index).text() or "")
+        return HeaderField(name, library.soyokaze_qpack_table_value(self.handle, absolute_index).bytes() or b"")
 
     def fits(self, field: HeaderField) -> bool:
         """Whether the field would fit in the table as it is sized now."""
@@ -218,7 +218,7 @@ class EncoderInstruction:
         data = ffi.Library.encoded(data)
         out, read, error = ctypes.c_void_p(), ctypes.c_size_t(), Error.out()
         Error.raise_for(library.soyokaze_qpack_encoder_instruction_decode(data, len(data), ctypes.byref(out), ctypes.byref(read), ctypes.byref(error)), error)
-        return read.value, cls(out)
+        return read.value, cls(out.value)
 
     def kind(self) -> EncoderInstructionKind:
         """Which instruction this is."""
@@ -297,7 +297,7 @@ class DecoderInstruction:
         data = ffi.Library.encoded(data)
         out, read, error = ctypes.c_void_p(), ctypes.c_size_t(), Error.out()
         Error.raise_for(library.soyokaze_qpack_decoder_instruction_decode(data, len(data), ctypes.byref(out), ctypes.byref(read), ctypes.byref(error)), error)
-        return read.value, cls(out)
+        return read.value, cls(out.value)
 
     def kind(self) -> DecoderInstructionKind:
         """Which instruction this is."""
@@ -568,7 +568,7 @@ class Decoder:
         name, value = ffi.Buffer(), ffi.Buffer()
         if not library.soyokaze_qpack_decoder_resolve(self.handle, from_static, base, index, ctypes.byref(name), ctypes.byref(value)):
             raise ProtocolError(f"qpack: index {index} is out of range")
-        return HeaderField(name.take().decode(), value.take().decode())
+        return HeaderField(name.take().decode(), value.take())
 
     def resolve_name(self, from_static: bool, base: int, index: int) -> str:
         """The name a block's reference names, across both tables.
@@ -612,7 +612,7 @@ class Decoder:
         """
         out, error = ctypes.c_void_p(), Error.out()
         Error.raise_for(library.soyokaze_qpack_decoder_on_encoder_instruction(self.handle, instruction.release(), ctypes.byref(out), ctypes.byref(error)), error)
-        return DecoderInstruction(out) if out else None
+        return DecoderInstruction(out.value) if out.value else None
 
     def decode(self, stream_id: int, block: Union[str, bytes]) -> Tuple[List[HeaderField], bytes]:
         """Decodes one block that arrived on ``stream_id``.

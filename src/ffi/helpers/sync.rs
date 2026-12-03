@@ -22,7 +22,9 @@
 /// [`Limits`]: crate::types::Limits
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_timeout_armed(seconds: f64) -> bool {
-    crate::helpers::sync::Timeout::armed(seconds)
+    crate::ffi::Guard::run(move || {
+        crate::helpers::sync::Timeout::armed(seconds)
+    })
 }
 
 /// How long a timeout in seconds is, in nanoseconds, or `-1` when it arms no
@@ -31,10 +33,12 @@ pub extern "C" fn soyokaze_timeout_armed(seconds: f64) -> bool {
 /// A value too large to hold saturates rather than wrapping.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_timeout_nanos(seconds: f64) -> i64 {
-    match crate::helpers::sync::Timeout::duration(seconds) {
-        Some(duration) => duration.as_nanos().min(i64::MAX as u128) as i64,
-        None => -1,
-    }
+    crate::ffi::Guard::run(move || {
+        match crate::helpers::sync::Timeout::duration(seconds) {
+            Some(duration) => duration.as_nanos().min(i64::MAX as u128) as i64,
+            None => -1,
+        }
+    })
 }
 
 /// How an elapsed deadline reads, as [`Elapsed`] renders it.
@@ -44,7 +48,9 @@ pub extern "C" fn soyokaze_timeout_nanos(seconds: f64) -> i64 {
 /// [`Elapsed`]: crate::helpers::sync::Elapsed
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_elapsed_message(seconds: f64) -> crate::ffi::Buffer {
-    crate::ffi::Buffer::new(crate::helpers::sync::Elapsed { seconds }.to_string().into_bytes())
+    crate::ffi::Guard::run(move || {
+        crate::ffi::Buffer::new(crate::helpers::sync::Elapsed { seconds }.to_string().into_bytes())
+    })
 }
 
 /// The status an elapsed deadline is reported as.
@@ -57,5 +63,7 @@ pub extern "C" fn soyokaze_elapsed_message(seconds: f64) -> crate::ffi::Buffer {
 /// [`Error::Timeout`]: crate::errors::Error::Timeout
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_elapsed_status() -> crate::ffi::Status {
-    crate::ffi::Status::Timeout
+    crate::ffi::Guard::run(move || {
+        crate::ffi::Status::Timeout
+    })
 }

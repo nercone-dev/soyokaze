@@ -19,7 +19,9 @@ keep running for as long as the server does — which is what awaiting
 """
 
 import asyncio
+import concurrent.futures
 import ctypes
+import enum
 import inspect
 import traceback
 
@@ -31,9 +33,12 @@ from ..errors import Error, InvalidError
 from ..ffi import library
 from ..hsts import HSTSPolicy
 from ..tls import ECHKeys, Identity, TLSConfig
-from ..types import Limits, Message, Port, Request, Response, Version
+from ..proxyprotocol import ProxyProtocol
+from ..types import Limits, Message, Method, Port, Request, Response, Version
 from ..runtime import Handle, Runtime, resolved
 from ..websocket import CloseCode, WebSocketConnection
+from ..connectudp import UDPProxyRequest, UDPTemplate
+from .client import Connection
 from .cluster import Callbacks, Cluster
 from .gate import Gate
 
@@ -55,6 +60,17 @@ class ServerLimits:
         self.max_connection_rate: Sequence[Tuple[float, int]] = max_connection_rate if max_connection_rate is not None else []
         self.max_connection_history: int = max_connection_history if max_connection_history is not None else defaults.max_connection_history
         self.worker_stack_size: int = worker_stack_size if worker_stack_size is not None else defaults.worker_stack_size
+
+    @classmethod
+    def compact(cls) -> "ServerLimits":
+        """Server limits for small memory: the crate's ``ServerLimits::compact``.
+
+        :meth:`Limits.compact <soyokaze.types.Limits.compact>` for each
+        connection, and fewer connections held; ``docs/limits.md`` lists the
+        values and why.
+        """
+        defaults = library.soyokaze_server_limits_compact()
+        return cls(Limits.taken(defaults.message), defaults.backlog, defaults.max_connections, defaults.max_connections_per_ip, None, defaults.max_connection_history, defaults.worker_stack_size)
 
     def gate(self) -> Gate:
         """The admission gate these limits describe.
@@ -86,6 +102,66 @@ class ServerLimits:
 
         return struct
 
+class EventKind(enum.IntEnum):
+    """What a :class:`ServerEvent` tells of: the crate's ``EventKind``."""
+
+    CONNECTION_OPENED = 1
+    """A connection finished negotiating and was handed to the handler."""
+    CONNECTION_CLOSED = 2
+    """The handler let go of a connection."""
+    REQUEST_STARTED = 3
+    """A request arrived and is about to be handed to the handler."""
+    REQUEST_FINISHED = 4
+    """A request was answered, or failed to be."""
+
+class ServerEvent:
+    """One thing a server tells its observer: the crate's ``ServerEvent``.
+
+    Fields that do not apply to the :class:`EventKind` are ``None`` or zero:
+    a connection event carries no method, and only
+    :attr:`EventKind.REQUEST_FINISHED` a status. ``client`` is the peer after
+    any PROXY protocol header replaced it; ``status_code`` is ``None`` when
+    no final status was sent, and for an exchange a WebSocket took over;
+    ``response_bytes`` counts the body octets sent as coded, ``None`` when
+    none was; ``duration`` is in seconds, how long a closed connection was
+    open or a finished exchange took.
+    """
+
+    def __init__(self, kind: EventKind, connection_id: bytes, client: Optional[str], version: Version, stream_id: Optional[int] = None, method: Optional[Method] = None, target: Optional[str] = None, status_code: Optional[int] = None, request_bytes: int = 0, response_bytes: Optional[int] = None, duration: float = 0.0, error: Optional[str] = None) -> None:
+        self.kind: EventKind = kind
+        self.connection_id: bytes = connection_id
+        self.client: Optional[str] = client
+        self.version: Version = version
+        self.stream_id: Optional[int] = stream_id
+        self.method: Optional[Method] = method
+        self.target: Optional[str] = target
+        self.status_code: Optional[int] = status_code
+        self.request_bytes: int = request_bytes
+        self.response_bytes: Optional[int] = response_bytes
+        self.duration: float = duration
+        self.error: Optional[str] = error
+
+    @classmethod
+    def taken(cls, struct: ffi.ServerEvent) -> "ServerEvent":
+        """The event a ``soyokaze_server_event_t`` lends, copied out of it."""
+        return cls(
+            EventKind(struct.kind),
+            struct.connection_id.bytes() or b"",
+            struct.client.text(),
+            Version(struct.version),
+            None if struct.stream_id < 0 else struct.stream_id,
+            None if struct.method < 0 else Method(struct.method),
+            struct.target.text(),
+            None if struct.status_code == 0 else struct.status_code,
+            struct.request_bytes,
+            None if struct.response_bytes < 0 else struct.response_bytes,
+            struct.duration,
+            None if struct.error.bytes() is None else (struct.error.bytes() or b"").decode("utf-8", "replace"),
+        )
+
+    def __repr__(self) -> str:
+        return f"ServerEvent({self.kind.name}, client={self.client!r}, method={self.method!r}, target={self.target!r}, status_code={self.status_code!r})"
+
 class ServerConfig:
     """How a :class:`Server` is configured.
 
@@ -105,7 +181,10 @@ class ServerConfig:
     chain entry.
 
     ``address`` is the address TCP and QUIC ports bind to, as text
-    (``"127.0.0.1"``, ``"::1"``); ``None`` binds every interface, dual stack.
+    (``"127.0.0.1"``, ``"::1"``); ``None`` takes ``127.0.0.1``, so a server
+    is reachable from this machine alone until it is told otherwise. Name
+    ``"::"`` to serve every interface over both IPv4 and IPv6, or
+    ``"0.0.0.0"`` for every IPv4 one.
     ``ipv6_prefix`` is how many leading bits of an IPv6 address name one peer
     for the per-address limits (64 by default). ``accept_backoff`` is the
     ``(initial, maximum)`` pause in seconds after an accept fails for want of
@@ -115,7 +194,34 @@ class ServerConfig:
     says whether a QUIC port validates each client's address with a Retry
     before it starts a handshake (on by default): it costs every new QUIC
     connection a round trip, and saves the server a handshake for every
-    datagram from a spoofed address.
+    datagram from a spoofed address. ``shutdown_timeout`` is how long, in
+    seconds, :meth:`ServerHandle.close` lets connections finish before it
+    aborts them (30 by default; zero waits as long as they take).
+    ``accept_backoff`` and ``shutdown_timeout`` read zero as the crate does:
+    no pause, and no bound.
+
+    ``client_auth_roots`` turns on mutual TLS: the server asks every client
+    for a certificate and accepts one that chains to these (DER or PEM); the
+    certificate a client presented is :attr:`Security.peer_certificate
+    <soyokaze.tls.Security.peer_certificate>` on its requests.
+    ``client_auth_required`` refuses a client that presents none, and needs
+    roots to check against.
+
+    ``server_names`` are ``(name, identity)`` pairs served by the name a
+    client asks for (SNI): exactly, or as ``"*.example.com"`` any name one
+    label longer. A client that names none of them is served ``identity``,
+    or refused when there is none. :meth:`Server.reload` replaces both while
+    the server runs.
+
+    ``proxy_protocol`` reads a PROXY protocol header off every TCP and Unix
+    socket connection (:class:`ProxyProtocol
+    <soyokaze.proxyprotocol.ProxyProtocol>`), whose client address then
+    stands in for the load balancer's.
+
+    ``observer`` is called with a :class:`ServerEvent` as each connection
+    opens and closes and each request starts and finishes. It is called on
+    the library's own threads, holding up the connection it reports on, so
+    it should hand the event on (to a queue, say) and return at once.
 
     :class:`Identity`: soyokaze.tls.Identity
     :class:`TLSConfig`: soyokaze.tls.TLSConfig
@@ -123,7 +229,7 @@ class ServerConfig:
     :class:`HSTSPolicy`: soyokaze.hsts.HSTSPolicy
     """
 
-    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ServerLimits] = None, identity: Optional[Identity] = None, certificate: Optional[Union[str, bytes]] = None, key: Optional[Union[str, bytes]] = None, tls: Optional[TLSConfig] = None, ech: Optional[ECHKeys] = None, hsts: Optional[HSTSPolicy] = None, reuseport: bool = True, uds_mode: int = 0o660, address: Optional[str] = None, ipv6_prefix: Optional[int] = None, accept_backoff: Optional[Tuple[float, float]] = None, ticket_rotation: Optional[float] = None, quic_retry: bool = True) -> None:
+    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ServerLimits] = None, identity: Optional[Identity] = None, certificate: Optional[Union[str, bytes]] = None, key: Optional[Union[str, bytes]] = None, tls: Optional[TLSConfig] = None, ech: Optional[ECHKeys] = None, hsts: Optional[HSTSPolicy] = None, reuseport: bool = True, uds_mode: int = 0o660, address: Optional[str] = None, ipv6_prefix: Optional[int] = None, accept_backoff: Optional[Tuple[float, float]] = None, ticket_rotation: Optional[float] = None, quic_retry: bool = True, shutdown_timeout: Optional[float] = None, client_auth_roots: Optional[Sequence[Union[str, bytes]]] = None, client_auth_required: bool = False, server_names: Optional[Sequence[Tuple[str, Identity]]] = None, proxy_protocol: Optional[ProxyProtocol] = None, observer: Optional[Callable[[ServerEvent], None]] = None) -> None:
         self.versions: Optional[Sequence[Union[Version, int]]] = versions
         self.limits: Optional[ServerLimits] = limits
         self.identity: Optional[Identity] = identity
@@ -139,6 +245,17 @@ class ServerConfig:
         self.accept_backoff: Optional[Tuple[float, float]] = accept_backoff
         self.ticket_rotation: Optional[float] = ticket_rotation
         self.quic_retry: bool = quic_retry
+        self.shutdown_timeout: Optional[float] = shutdown_timeout
+        self.client_auth_roots: Optional[Sequence[Union[str, bytes]]] = client_auth_roots
+        self.client_auth_required: bool = client_auth_required
+        self.server_names: Sequence[Tuple[str, Identity]] = server_names if server_names is not None else []
+        self.proxy_protocol: Optional[ProxyProtocol] = proxy_protocol
+        self.observer: Optional[Callable[[ServerEvent], None]] = observer
+
+    @classmethod
+    def compact(cls) -> "ServerConfig":
+        """A configuration for small memory: the defaults with :meth:`ServerLimits.compact`."""
+        return cls(limits=ServerLimits.compact())
 
     def build(self) -> ffi.ServerConfig:
         """The ``soyokaze_server_config_t`` this stands for.
@@ -161,12 +278,26 @@ class ServerConfig:
             struct.ipv6_prefix = self.ipv6_prefix
 
         if self.accept_backoff is not None:
-            struct.accept_backoff_initial, struct.accept_backoff_maximum = self.accept_backoff
+            initial, maximum = self.accept_backoff
+            struct.accept_backoff_initial, struct.accept_backoff_maximum = ffi.Double.build(initial), ffi.Double.build(maximum)
+
+        if self.shutdown_timeout is not None:
+            struct.shutdown_timeout = ffi.Double.build(self.shutdown_timeout)
 
         if self.ticket_rotation is not None:
             struct.ticket_rotation = self.ticket_rotation
 
         struct.disable_quic_retry = not self.quic_retry
+
+        if self.client_auth_roots is not None:
+            roots = [ffi.Slice.of(ffi.Library.encoded(root)) for root in self.client_auth_roots]
+            array = (ffi.Slice * max(len(roots), 1))(*roots)
+            keepalive.extend((roots, array))
+            struct.client_auth_roots = array
+            struct.client_auth_root_count = len(roots)
+        elif self.client_auth_required:
+            raise InvalidError("client_auth_required needs client_auth_roots to check certificates against")
+        struct.client_auth_required = self.client_auth_required
 
         if self.versions is not None:
             versions = (ctypes.c_int32 * len(self.versions))(*[int(Version(version)) for version in self.versions])
@@ -205,10 +336,84 @@ class ServerConfig:
             keepalive.append(hsts)
             struct.hsts = ctypes.pointer(hsts)
 
+        if self.server_names:
+            names = ServerConfig.named(self.server_names)
+            keepalive.append(names)
+            struct.server_names = names
+            struct.server_name_count = len(self.server_names)
+
+        if self.proxy_protocol is not None:
+            proxy_protocol = self.proxy_protocol.build()
+            keepalive.extend((proxy_protocol, self.proxy_protocol.sources))
+            struct.proxy_protocol = ctypes.pointer(proxy_protocol)
+
+        struct.observer_callback = None
+        if self.observer is not None:
+            callback = ServerConfig.observing(self.observer)
+            struct.observer = ffi.Observer(None, callback)
+            struct.observer_callback = callback
+
         struct.reuseport = self.reuseport
         struct.uds_mode = self.uds_mode
         struct.keepalive = keepalive
         return struct
+
+    @classmethod
+    def named(cls, server_names: Sequence[Tuple[str, Identity]]) -> Any:
+        """The ``soyokaze_named_identity_t`` array for ``(name, identity)``
+        pairs, keeping the names alive on itself; the identities are
+        borrowed. Typed ``Any``: a ctypes array type is made at run time."""
+        entries = []
+        names = []
+        for name, identity in server_names:
+            encoded = ffi.Slice.of(ffi.Library.encoded(name))
+            names.append(encoded)
+            entries.append(ffi.NamedIdentity(encoded, identity.handle))
+        array = (ffi.NamedIdentity * max(len(entries), 1))(*entries)
+        array.keepalive = (names, list(server_names))
+        return array
+
+    @classmethod
+    def observing(cls, observer: Callable[[ServerEvent], None]) -> Any:
+        """The ``soyokaze_on_event_t`` that hands each event to ``observer``.
+
+        Typed ``Any``: a ``CFUNCTYPE`` instance. An observer that raises has
+        its traceback printed to stderr; the server carries on.
+        """
+
+        def on_event(context: Optional[int], pointer: Any) -> None:
+            try:
+                observer(ServerEvent.taken(pointer.contents))
+            except BaseException:
+                traceback.print_exc()
+
+        return ffi.ON_EVENT(on_event)
+
+class Shutdown:
+    """The signal a server gives its connections when it starts closing: the
+    crate's ``Shutdown``, as :meth:`ServerHandle.signal` and
+    :meth:`Cluster.signal <soyokaze.api.cluster.Cluster.signal>` hand it out.
+
+    A handle of its own, so it stays readable after the server is gone.
+    """
+
+    def __init__(self, handle: Union[int, ctypes.c_void_p, None]) -> None:
+        pointer = handle.value if isinstance(handle, ctypes.c_void_p) else handle
+        if not pointer:
+            raise InvalidError("there is no server to watch")
+        self.handle: Optional[int] = pointer
+
+    def __del__(self) -> None:
+        if getattr(self, "handle", None):
+            library.soyokaze_shutdown_free(self.handle)
+            self.handle = None
+
+    def signalled(self) -> bool:
+        """Whether the server has started closing."""
+        return library.soyokaze_shutdown_signalled(self.handle)
+
+    def __repr__(self) -> str:
+        return f"Shutdown(signalled={self.signalled()})"
 
 class ServerHandle:
     """A running server, as :meth:`Server.serve` returns it.
@@ -255,15 +460,25 @@ class ServerHandle:
         count = library.soyokaze_server_handle_address_count(self.handle)
         return [library.soyokaze_server_handle_address_at(self.handle, index).take().decode() for index in range(count)]
 
+    def signal(self) -> "Shutdown":
+        """The signal the server gives its connections when it starts closing.
+
+        It outlives this handle, so a handler can keep it and poll
+        :meth:`Shutdown.signalled` — say, a long-running WebSocket handler
+        that does not read.
+        """
+        return Shutdown(library.soyokaze_server_handle_signal(self.handle))
+
     async def close(self, timeout: Optional[float]) -> None:
         """Stops accepting and waits for connections to finish.
 
-        ``timeout`` bounds the wait in seconds; connections still running
-        when it passes are aborted. ``None`` waits as long as it takes —
-        which with a handler that ignores the shutdown signal lasts as long
-        as its peers keep their connections open, so pass a timeout unless
-        every handler is known to finish. Leaving an ``async with`` block
-        closes with ``None``.
+        Every connection is told the server is closing: the request in
+        progress is answered (over HTTP/1.x with ``Connection: close``) and
+        the connection closes, and every WebSocket is closed with ``1001``
+        Going Away. ``timeout`` bounds the wait in seconds, after which what
+        is still running is aborted. ``None`` takes the server's
+        ``shutdown_timeout`` (30 seconds by default), and zero waits as long
+        as it takes. Leaving an ``async with`` block closes with ``None``.
 
         The event loop keeps running throughout, which is what lets a
         coroutine handler still in flight finish rather than deadlock against
@@ -287,7 +502,7 @@ class ServerHandle:
         server is still answering requests through them.
         """
         try:
-            status = library.soyokaze_server_handle_close(runtime.native.current(), handle, -1.0 if timeout is None else timeout)
+            status = library.soyokaze_server_handle_close(runtime.native.current(), handle, ffi.Double.optional(timeout))
             if status != 0:
                 raise InvalidError("the server could not be closed")
         finally:
@@ -325,7 +540,7 @@ class RawSocket:
     """
 
     def __init__(self, handle: Union[int, ctypes.c_void_p, None]) -> None:
-        self.handle: Optional[int] = getattr(handle, "value", handle)
+        self.handle: Optional[int] = handle.value if isinstance(handle, ctypes.c_void_p) else handle
 
     def __del__(self) -> None:
         if getattr(self, "handle", None):
@@ -427,6 +642,51 @@ class Handler:
         """
         return websocket.close(CloseCode.INTERNAL_ERROR, "WebSocket is not configured")
 
+    def on_connection(self, connection: Connection) -> Union[None, Awaitable[None]]:
+        """Runs one connection, in place of the library's own loop.
+
+        Overriding this is what serves a protocol the default loop does not:
+        a ``CONNECT`` tunnel (:meth:`Connection.tunnel
+        <soyokaze.api.client.Connection.tunnel>`), say. Receive each request
+        with :meth:`Connection.receive
+        <soyokaze.api.client.Connection.receive>` and answer it with
+        :meth:`Connection.send <soyokaze.api.client.Connection.send>`, on
+        HTTP/2 and HTTP/3 with the request's ``stream_id`` set on the answer.
+        The connection is closed when this returns. A handler that does not
+        override it is served by the default loop, which calls
+        :meth:`on_request`; that loop is also what sends ``100 Continue``
+        when a body is read and tells an observer of each request, so a
+        handler that runs its own loop does both itself.
+        """
+        raise NotImplementedError("the default connection loop is the library's")
+
+    udp_proxy_template: Optional[str] = None
+    """The URI template, from its path on, a request to proxy UDP is read
+    against (RFC 9298 §2); ``None`` takes
+    :meth:`UDPTemplate.default <soyokaze.connectudp.UDPTemplate.default>`.
+    A request that does not fit it is answered ``400``."""
+
+    def accept_udp_proxy(self, request: Request) -> Union[bool, Awaitable[bool]]:
+        """Whether to take on this request to proxy UDP (RFC 9298);
+        ``False`` by default.
+
+        One taken on is handed to :meth:`on_udp_proxy`; one refused goes to
+        :meth:`on_request` like any other.
+        """
+        return False
+
+    def on_udp_proxy(self, proxy: UDPProxyRequest) -> Union[None, Awaitable[None]]:
+        """Answers one request to proxy UDP that :meth:`accept_udp_proxy`
+        took on, its target already read against :attr:`udp_proxy_template`.
+
+        Accept it (:meth:`UDPProxyRequest.accept
+        <soyokaze.connectudp.UDPProxyRequest.accept>`) and relay the session
+        however you like, hand it to :meth:`UDPForwarder.serve
+        <soyokaze.connectudp.UDPForwarder.serve>`, or refuse it. The default
+        refuses with ``501``.
+        """
+        return proxy.refuse(501)
+
 class FunctionHandler(Handler):
     """A :class:`Handler` that answers every request by calling a function.
 
@@ -446,12 +706,20 @@ class Server:
     Holds the :class:`ServerConfig` a listener is built from.
     """
 
+    CANCELLED: Tuple[Type[BaseException], ...] = (concurrent.futures.CancelledError, asyncio.CancelledError)
+    """What a handler's coroutine raises in the library's thread when it was
+    cancelled rather than failed."""
+
     def __init__(self, config: Optional[ServerConfig] = None) -> None:
         struct = config.build() if config is not None else None
         pointer = library.soyokaze_server_new(ctypes.byref(struct) if struct is not None else None)
         if not pointer:
             raise InvalidError("the configuration was refused")
         self.native: Handle = Handle(pointer, library.soyokaze_server_free, "server")
+        self.observer: Any = getattr(struct, "observer_callback", None)
+        """The observer's C callback, which the server calls for as long as
+        it, or anything it served, runs. Typed ``Any``: a ``CFUNCTYPE``
+        instance."""
 
     def __del__(self) -> None:
         native = getattr(self, "native", None)
@@ -463,6 +731,21 @@ class Server:
         """The native pointer, for a call made on the caller's own thread."""
         return self.native.peek()
 
+    def reload(self, identity: Optional[Identity] = None, server_names: Sequence[Tuple[str, Identity]] = ()) -> None:
+        """Replaces the identities the server presents, on every port and
+        worker it serves: the crate's ``Server::reload``.
+
+        Handshakes that start afterwards see the new ones; connections
+        already established keep theirs. For a renewed certificate, or a
+        fresh OCSP response (:meth:`Identity.set_ocsp
+        <soyokaze.tls.Identity.set_ocsp>`). Raises :class:`InvalidError` for
+        a server configured without TLS, and nothing is replaced on any
+        error.
+        """
+        names = ServerConfig.named(server_names)
+        error = Error.out()
+        Error.raise_for(library.soyokaze_server_reload(self.handle, None if identity is None else identity.handle, names, len(server_names), ctypes.byref(error)), error)
+
     @classmethod
     def handler_of(cls, handler: Union[Handler, Callable[[Request], Union[Response, Awaitable[Response]]]]) -> Handler:
         """``handler`` itself, or a :class:`FunctionHandler` around a function."""
@@ -473,7 +756,7 @@ class Server:
         raise InvalidError("a handler is a Handler or a function taking a request")
 
     @classmethod
-    def callbacks(cls, handler: Handler, loop: asyncio.AbstractEventLoop) -> Tuple[Any, Any, Any]:
+    def callbacks(cls, handler: Handler, loop: asyncio.AbstractEventLoop, runtime: Runtime) -> Tuple[Any, Any, Any, Any, Any, Any]:
         """The C callbacks that hand requests and WebSockets to ``handler``.
 
         Typed ``Any``: they are ``CFUNCTYPE`` instances, whose classes ctypes
@@ -486,7 +769,9 @@ class Server:
 
         A raising ``on_request`` answers with a bare ``500``, as a null
         response does, and a raising ``accept_websocket`` refuses the upgrade;
-        the traceback goes to stderr rather than vanishing.
+        the traceback goes to stderr rather than vanishing. A coroutine
+        cancelled underneath the call — the event loop shutting down, say — is
+        not a failure of the handler, so it is let go of without one.
         """
 
         def answer(context: Optional[int], pointer: int) -> Optional[int]:
@@ -496,6 +781,8 @@ class Server:
                 if not isinstance(response, Response):
                     raise InvalidError(f"on_request returned {type(response).__name__}, not a Response")
                 return Message.from_response(response).take()
+            except Server.CANCELLED:
+                return None
             except BaseException:
                 traceback.print_exc()
                 return None
@@ -511,6 +798,8 @@ class Server:
                 finally:
                     borrowed.take()
                 return bool(resolved(handler.accept_websocket(request), loop))
+            except Server.CANCELLED:
+                return False
             except BaseException:
                 traceback.print_exc()
                 return False
@@ -520,25 +809,80 @@ class Server:
             try:
                 request = Request.from_message(Message.adopt(pointer))
                 resolved(handler.on_websocket(connection, request), loop)
+            except Server.CANCELLED:
+                pass
             except BaseException:
                 traceback.print_exc()
             finally:
                 connection.finish()
 
-        return (ffi.ON_REQUEST(answer), ffi.ACCEPT_WEBSOCKET(accept), ffi.ON_WEBSOCKET(run))
+        def connect(context: Optional[int], pointer: int) -> None:
+            connection = Connection(pointer, runtime)
+            try:
+                resolved(handler.on_connection(connection), loop)
+            except Server.CANCELLED:
+                pass
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                try:
+                    resolved(connection.close(), loop)
+                except BaseException:
+                    pass
+
+        def accept_udp(context: Optional[int], pointer: int) -> bool:
+            try:
+                borrowed = Message.adopt(pointer)
+                try:
+                    request = Request.from_message(borrowed)
+                finally:
+                    borrowed.take()
+                return bool(resolved(handler.accept_udp_proxy(request), loop))
+            except Server.CANCELLED:
+                return False
+            except BaseException:
+                traceback.print_exc()
+                return False
+
+        def proxy_udp(context: Optional[int], pointer: int) -> None:
+            proxy = UDPProxyRequest(pointer)
+            try:
+                resolved(handler.on_udp_proxy(proxy), loop)
+            except Server.CANCELLED:
+                pass
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                # One left unanswered is refused with 500 as it is freed.
+                proxy.native.release()
+
+        return (ffi.ON_REQUEST(answer), ffi.ACCEPT_WEBSOCKET(accept), ffi.ON_WEBSOCKET(run), ffi.ON_CONNECTION(connect), ffi.ACCEPT_UDP_PROXY(accept_udp), ffi.ON_UDP_PROXY(proxy_udp))
 
     @classmethod
-    def struct(cls, handler: Handler, callbacks: Tuple[Any, Any, Any]) -> ffi.HandlerCallbacks:
+    def struct(cls, handler: Handler, callbacks: Tuple[Any, Any, Any, Any, Any, Any]) -> ffi.HandlerCallbacks:
         """The ``soyokaze_handler_t`` the callbacks make.
 
         A handler that keeps the default :meth:`Handler.accept_websocket`
         accepts no upgrade, so its WebSocket callbacks are left null and the
-        library refuses upgrades without a call into Python.
+        library refuses upgrades without a call into Python; one that keeps
+        the default :meth:`Handler.on_connection` leaves that null too, and
+        is served by the library's own loop. So, likewise, does one that
+        keeps the default :meth:`Handler.accept_udp_proxy`. A
+        :attr:`Handler.udp_proxy_template` that is not one raises
+        :class:`InvalidError`.
         """
         any_origin = bool(getattr(handler, "websocket_any_origin", False))
-        if type(handler).accept_websocket is Handler.accept_websocket:
-            return ffi.HandlerCallbacks(None, callbacks[0], ffi.ACCEPT_WEBSOCKET(), ffi.ON_WEBSOCKET(), any_origin)
-        return ffi.HandlerCallbacks(None, callbacks[0], callbacks[1], callbacks[2], any_origin)
+        on_connection = ffi.ON_CONNECTION() if type(handler).on_connection is Handler.on_connection else callbacks[3]
+        websocket = (ffi.ACCEPT_WEBSOCKET(), ffi.ON_WEBSOCKET()) if type(handler).accept_websocket is Handler.accept_websocket else (callbacks[1], callbacks[2])
+        udp_proxy = (ffi.ACCEPT_UDP_PROXY(), ffi.ON_UDP_PROXY()) if type(handler).accept_udp_proxy is Handler.accept_udp_proxy else (callbacks[4], callbacks[5])
+
+        text = handler.udp_proxy_template
+        template = ffi.Slice.of(None) if text is None else ffi.Slice.of(UDPTemplate(text).as_str().encode())
+        struct = ffi.HandlerCallbacks(None, callbacks[0], websocket[0], websocket[1], any_origin, on_connection, udp_proxy[0], udp_proxy[1], template)
+        # The template's octets are copied when the server starts; until
+        # then the struct points into this copy.
+        struct.keepalive = template
+        return struct
 
     def versions(self) -> List[Version]:
         """The versions this server accepts, in the order it accepts them."""
@@ -586,7 +930,7 @@ class Server:
         runtime = runtime if runtime is not None else Runtime.default()
         loop = asyncio.get_running_loop()
         handler = self.handler_of(handler)
-        callbacks = self.callbacks(handler, loop)
+        callbacks = self.callbacks(handler, loop, runtime)
         struct = self.struct(handler, callbacks)
         array, structs = Port.array(ports)
         count = len(ports)
@@ -595,7 +939,7 @@ class Server:
         # the runtime they are called on — until the server can no longer:
         # ctypes frees a callback's code the moment its object is collected,
         # and a server calling one after that jumps into freed memory.
-        token = Callbacks.register((callbacks, runtime))
+        token = Callbacks.register((callbacks, runtime, self.observer))
 
         def serve() -> ServerHandle:
             # The handle is wrapped here, on the worker, so a server that
@@ -626,13 +970,16 @@ class Server:
         """
         loop = asyncio.get_running_loop()
         handler = self.handler_of(handler)
-        callbacks = self.callbacks(handler, loop)
+        # A connection handed to `Handler.on_connection` is driven from the
+        # default runtime: each worker's own is not reachable from here.
+        runtime = Runtime.default()
+        callbacks = self.callbacks(handler, loop, runtime)
         struct = self.struct(handler, callbacks)
         array, structs = Port.array(ports)
         count = len(ports)
 
         # As in serve: held until the workers can no longer call them.
-        token = Callbacks.register((callbacks,))
+        token = Callbacks.register((callbacks, runtime, self.observer))
 
         def run() -> Cluster:
             # As in serve: wrapped on the worker, and closed by

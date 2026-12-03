@@ -236,7 +236,10 @@ fn refuses_a_request_target_that_is_not_text() {
     }
 
     assert_eq!(h1::StartLine::error_status_bytes(b"\xff / HTTP/1.1"), 501, "a method that is not text is not recognised");
-    assert_eq!(h1::StartLine::error_status_bytes(b"GET / HTTP/\xff.1"), 505, "a version that is not text is not spoken");
+    // RFC 9112 §3: a request-line that does not match the grammar is invalid
+    // and SHOULD be answered with 400; 505 (RFC 9110 §15.6.6) is for a major
+    // version that is well formed but not supported.
+    assert_eq!(h1::StartLine::error_status_bytes(b"GET / HTTP/\xff.1"), 400, "a version that is not text is not a version at all");
 }
 
 #[test]
@@ -1775,15 +1778,20 @@ async fn a_continue_expectation_is_answered_before_the_content_is_read() {
         .await
         .expect("the head did not send");
 
-    let receiving = tokio::spawn(async move {
-        let request = server.receive().await.expect("the request did not arrive");
-        (request, server)
-    });
+    // RFC 9110 10.1.1: the server answers before the content arrives, so
+    // taking the request in must not wait for the content. Whether to send
+    // `100 Continue` or a final status is the receiver's choice.
+    let request = tokio::time::timeout(std::time::Duration::from_millis(500), server.receive())
+        .await
+        .expect("RFC 9110 10.1.1: the head must be handed over without waiting for the content")
+        .expect("the request did not arrive");
+
+    server.send(Message::response(100, Version::V1_1)).await.expect("the interim response did not send");
 
     let mut out = vec![0u8; 128];
     let read = tokio::time::timeout(std::time::Duration::from_millis(500), client.read(&mut out))
         .await
-        .expect("RFC 9110 10.1.1: the expectation must be answered before the content arrives")
+        .expect("the interim response did not arrive")
         .expect("the interim response could not be read");
 
     let interim = String::from_utf8_lossy(&out[..read]).into_owned();
@@ -1792,8 +1800,10 @@ async fn a_continue_expectation_is_answered_before_the_content_is_read() {
 
     client.write_all(b"hello").await.expect("the content did not send");
 
-    let (request, _server) = receiving.await.expect("the receive task failed");
-    assert_eq!(request.body.and_then(|body| body.len()), Some(5));
+    let mut request = request;
+    request.collect_body(64).await.expect("the content could not be read");
+    let content = request.body.take().expect("the request has a body").into_bytes().await.expect("the content is held");
+    assert_eq!(&content[..], b"hello");
 }
 
 #[test]
@@ -2463,10 +2473,50 @@ fn a_higher_minor_version_is_read_as_http_1_1() {
         assert_eq!(h1::StartLine::parse(&status).expect("a higher minor version must parse").version, Version::V1_1);
     }
 
-    for line in ["GET / HTTP/2.0", "GET / HTTP/1.10", "GET / HTTP/1.x", "GET / HTTP/1."] {
+    // RFC 9110 §15.6.6: 505 names a major version the server does not
+    // support, so it answers only a well-formed HTTP-version (RFC 9112 §2.3).
+    for line in ["GET / HTTP/2.0", "GET / HTTP/3.0", "GET / HTTP/0.9"] {
         assert!(h1::StartLine::parse(line).is_err(), "{line:?} should not parse");
         assert_eq!(h1::StartLine::error_status(line), 505, "{line:?}");
     }
+
+    // RFC 9112 §3: anything else in the version's place makes the request
+    // line invalid, which SHOULD be answered with 400.
+    for line in ["GET / HTTP/1.10", "GET / HTTP/1.x", "GET / HTTP/1.", "GET / http/1.1", "GET / FOO"] {
+        assert!(h1::StartLine::parse(line).is_err(), "{line:?} should not parse");
+        assert_eq!(h1::StartLine::error_status(line), 400, "{line:?}");
+    }
+}
+
+/// RFC 9112 §3: a request-line is method SP request-target SP HTTP-version,
+/// with exactly one space between each, and one that does not match is
+/// answered with 400 — whatever follows the second space, a request-target
+/// holding a space included.
+#[test]
+fn a_request_line_with_a_third_space_is_answered_with_400() {
+    for line in ["GET /a b HTTP/1.1", "GET / HTTP/1.1 ", "GET  / HTTP/1.1"] {
+        assert!(h1::StartLine::parse(line).is_err(), "{line:?} should not parse");
+        assert_eq!(h1::StartLine::error_status(line), 400, "{line:?}");
+    }
+}
+
+/// RFC 9112 §3: a server that receives a request-target longer than any
+/// URI it wishes to parse MUST respond with 414 (URI Too Long).
+#[tokio::test]
+async fn a_request_line_longer_than_the_server_parses_is_answered_with_414() {
+    let limits = Limits { max_start_line_size: 1024, ..limits() };
+    let request = format!("GET /{} HTTP/1.1\r\nHost: example.test\r\n\r\n", "a".repeat(9 * 1024));
+
+    let answer = refused(request.as_bytes(), limits).await;
+    assert!(answer.starts_with("HTTP/1.1 414 "), "answered {answer:?}");
+}
+
+/// The same request line, sent whole, is answered with 400 rather than taken
+/// for an unsupported version.
+#[tokio::test]
+async fn a_request_line_with_a_space_in_its_target_is_answered_with_400() {
+    let answer = refused(b"GET /a b HTTP/1.1\r\nHost: example.test\r\n\r\n", limits()).await;
+    assert!(answer.starts_with("HTTP/1.1 400 "), "answered {answer:?}");
 }
 
 /// A request line of a higher minor version is served, not answered with 505.
@@ -2529,4 +2579,140 @@ async fn an_unmeasured_http_1_0_request_body_is_bounded() {
     let sent = String::from_utf8(sent).expect("the request was not UTF-8").to_ascii_lowercase();
     assert!(sent.contains("content-length: 10\r\n"), "the measured length must be declared: {sent:?}");
     assert!(sent.ends_with("\r\n\r\nten octets"), "{sent:?}");
+}
+
+/// Limits with a floor of 1000 octets a second after 0.3 s of grace.
+fn paced() -> Limits {
+    Limits { min_body_rate: 1000, body_rate_grace: 0.3, ..limits() }
+}
+
+/// A request body that stalls is ended with a timeout once its wait runs
+/// past the grace plus what it earned, and the connection is not used for
+/// another request: the rest of the stalled body would be read as one.
+#[tokio::test]
+async fn a_request_body_slower_than_the_floor_is_cut_off_and_the_connection_closed() {
+    let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), paced());
+
+    client_pipe.write_all(b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 100000\r\n\r\n0123456789").await.expect("the fixture did not write");
+
+    let mut request = server.receive().await.expect("the request head did not arrive");
+    let start = std::time::Instant::now();
+    let error = request.collect_body(u64::MAX).await.expect_err("a stalled body was waited on for ever");
+    let waited = start.elapsed();
+
+    assert!(matches!(error, Error::Timeout(_)), "{error:?}");
+    assert!(waited < std::time::Duration::from_secs(2), "the floor was not held: waited {waited:?}");
+
+    let next = tokio::time::timeout(std::time::Duration::from_secs(2), server.receive()).await;
+    assert!(matches!(next, Ok(Err(_))), "the connection was used again after a body was cut off: {next:?}");
+}
+
+/// A request body that keeps up with the floor arrives whole, however long
+/// it takes in all, and the connection carries on.
+#[tokio::test]
+async fn a_request_body_at_the_floor_arrives_whole() {
+    let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), paced());
+
+    let sender = tokio::spawn(async move {
+        client_pipe.write_all(b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 2000\r\n\r\n").await.expect("the fixture did not write");
+        // 100 octets every 50 ms is 2000 a second, twice the floor, for 1 s.
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            client_pipe.write_all(&[b'x'; 100]).await.expect("the fixture did not write");
+        }
+        client_pipe.write_all(b"GET /next HTTP/1.1\r\nHost: example.test\r\n\r\n").await.expect("the fixture did not write");
+        client_pipe
+    });
+
+    let mut request = server.receive().await.expect("the request head did not arrive");
+    request.collect_body(u64::MAX).await.expect("a body that kept up was cut off");
+    assert_eq!(request.body, Some(Body::Data(Bytes::from(vec![b'x'; 2000]))));
+
+    let mut response = Message::from(soyokaze::PlainTextResponse::new("ok"));
+    response.version = Version::V1_1;
+    server.send(response).await.expect("the response did not send");
+
+    let next = server.receive().await.expect("the connection did not carry on");
+    assert_eq!(next.target.as_deref(), Some("/next"));
+    drop(sender.await.expect("the sender panicked"));
+}
+
+/// RFC 9110 §5.5: a value may carry obs-text, which a recipient SHOULD treat
+/// as opaque; RFC 9112 §5 writes it on the line as it is. What crosses the
+/// connection in either direction is the octets that were set.
+#[tokio::test]
+async fn an_obs_text_value_crosses_a_connection_octet_for_octet() {
+    let (client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
+
+    let mut client = dialled(client_pipe, limits());
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    let long: Vec<u8> = (0x80..=0xffu8).collect();
+    let values: [&[u8]; 4] = [b"caf\xe9", b"caf\xc3\xa9", b"\xff", &long];
+
+    let mut request = Message::request(Method::GET, "/", Version::V1_1);
+    for value in values {
+        request.headers.append("x-opaque", value);
+    }
+    client.send(request).await.expect("the request did not send");
+
+    let received = server.receive().await.expect("the request did not arrive");
+    assert_eq!(received.headers.get_all_bytes("x-opaque").collect::<Vec<_>>(), values, "the server read different octets");
+
+    let mut response = Message::response(200, Version::V1_1);
+    for value in received.headers.get_all_bytes("x-opaque") {
+        response.headers.append("x-opaque", value);
+    }
+    server.send(response).await.expect("the response did not send");
+
+    let answer = client.receive().await.expect("the response did not arrive");
+    assert_eq!(answer.headers.get_all_bytes("x-opaque").collect::<Vec<_>>(), values, "the client read different octets");
+}
+
+#[test]
+fn a_field_line_keeps_obs_text_and_writes_it_back_unchanged() {
+    let (name, value) = h1::Field::parse_bytes(b"X-Opaque: \t caf\xe9\xff \t").expect("obs-text is allowed in a value");
+    assert_eq!(name.as_str(), "x-opaque");
+    assert_eq!(value.as_bytes(), b"caf\xe9\xff", "RFC 9112 §5.1: only the whitespace around the value goes");
+
+    assert_eq!(h1::Field::encode("x-opaque", &value, HeaderCase::Lower).ok().as_deref(), Some(&b"x-opaque: caf\xe9\xff\r\n"[..]));
+}
+
+#[test]
+fn a_value_carrying_cr_lf_or_nul_is_refused_beside_obs_text() {
+    // RFC 9110 §5.5: CR, LF and NUL are invalid and dangerous, obs-text or no.
+    for value in [&b"\xff\r\nx-injected: 1"[..], b"\xff\r", b"\xff\n", b"\xff\x00"] {
+        assert!(h1::Field::encode("x-opaque", value, HeaderCase::Lower).is_err(), "{value:02x?} was written");
+    }
+
+    for line in [&b"x-opaque: \xff\x00"[..], b"x-opaque: \xff\r\xff"] {
+        assert!(h1::Field::parse_bytes(line).is_err(), "{line:02x?} was read");
+    }
+}
+
+#[test]
+fn a_framing_field_that_is_not_utf_8_is_refused_rather_than_ignored() {
+    // A Content-Length or Transfer-Encoding that a string view passed over
+    // would leave a body framed by nothing: RFC 9112 §6.3 makes both errors.
+    let mut length = Message::request(Method::POST, "/", Version::V1_1);
+    length.headers.append("content-length", &b"5\xff"[..]);
+    assert!(refuses_framing(&length), "RFC 9110 §8.6: Content-Length is 1*DIGIT");
+
+    let mut coding = Message::request(Method::POST, "/", Version::V1_1);
+    coding.headers.append("transfer-encoding", "chunked");
+    coding.headers.append("transfer-encoding", &b"gzip\xff"[..]);
+    assert!(refuses_framing(&coding), "RFC 9112 §6.3: a request whose last coding is not chunked is refused");
+}
+
+#[tokio::test]
+async fn a_host_that_is_not_utf_8_is_refused() {
+    // RFC 9112 §3.2: a Host that is not a valid authority gets a 400; one a
+    // string view passed over would leave the request with no Host at all.
+    let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    client_pipe.write_all(b"GET / HTTP/1.1\r\nHost: ex\xffample.test\r\n\r\n").await.expect("the request did not write");
+    assert!(server.receive().await.is_err(), "a Host that is not an authority was accepted");
 }

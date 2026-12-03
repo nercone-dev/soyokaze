@@ -13,6 +13,7 @@
 //! [`Message::decompress`]: crate::types::Message::decompress
 
 use std::fmt;
+#[cfg(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate"))]
 use std::io::Write;
 use std::str::FromStr;
 
@@ -39,25 +40,112 @@ pub enum Compression {
 }
 
 impl Compression {
-    /// Every coding that names something, in the order one is preferred over the next.
-    pub const CODINGS: &[Self] = &[Self::Zstd, Self::Brotli, Self::Gzip, Self::Deflate];
-    /// The number of codings, [`Compression::Auto`] included.
-    pub const COUNT: usize = Self::CODINGS.len() + 1;
-    /// [`Compression::CODINGS`] written as an `Accept-Encoding` field value.
-    pub const ACCEPTED: &str = "zstd, br, gzip, deflate";
+    /// Which codecs this build carries, one bit each: `zstd` 8, `br` 4,
+    /// `gzip` 2, `deflate` 1 (the `zstd`, `brotli`, `gzip` and `deflate`
+    /// Cargo features).
+    const BUILT: usize = (cfg!(feature = "zstd") as usize) << 3 | (cfg!(feature = "brotli") as usize) << 2 | (cfg!(feature = "gzip") as usize) << 1 | cfg!(feature = "deflate") as usize;
+    /// [`Compression::CODINGS`] for each value of [`Compression::BUILT`].
+    const BUILT_CODINGS: [&'static [Self]; 16] = [
+        &[],
+        &[Self::Deflate],
+        &[Self::Gzip],
+        &[Self::Gzip, Self::Deflate],
+        &[Self::Brotli],
+        &[Self::Brotli, Self::Deflate],
+        &[Self::Brotli, Self::Gzip],
+        &[Self::Brotli, Self::Gzip, Self::Deflate],
+        &[Self::Zstd],
+        &[Self::Zstd, Self::Deflate],
+        &[Self::Zstd, Self::Gzip],
+        &[Self::Zstd, Self::Gzip, Self::Deflate],
+        &[Self::Zstd, Self::Brotli],
+        &[Self::Zstd, Self::Brotli, Self::Deflate],
+        &[Self::Zstd, Self::Brotli, Self::Gzip],
+        &[Self::Zstd, Self::Brotli, Self::Gzip, Self::Deflate],
+    ];
+    /// [`Compression::ACCEPTED`] for each value of [`Compression::BUILT`].
+    const BUILT_ACCEPTED: [&'static str; 16] = [
+        "",
+        "deflate",
+        "gzip",
+        "gzip, deflate",
+        "br",
+        "br, deflate",
+        "br, gzip",
+        "br, gzip, deflate",
+        "zstd",
+        "zstd, deflate",
+        "zstd, gzip",
+        "zstd, gzip, deflate",
+        "zstd, br",
+        "zstd, br, deflate",
+        "zstd, br, gzip",
+        "zstd, br, gzip, deflate",
+    ];
+
+    /// Every coding that names something and that this build can code, in
+    /// the order one is preferred over the next.
+    ///
+    /// All four (`zstd`, `br`, `gzip`, `deflate`) with the default features.
+    /// A coding whose feature was left out (see [`Compression::available`])
+    /// is missing, and so is never offered or chosen.
+    pub const CODINGS: &'static [Self] = Self::BUILT_CODINGS[Self::BUILT];
+    /// The number of variants, [`Compression::Auto`] included, whether or not
+    /// this build can code them: the length of a table indexed by coding.
+    pub const COUNT: usize = 5;
+    /// [`Compression::CODINGS`] written as an `Accept-Encoding` field value;
+    /// empty when no codec was built in.
+    pub const ACCEPTED: &'static str = Self::BUILT_ACCEPTED[Self::BUILT];
     /// The token for a body that was not coded at all.
     pub const IDENTITY: &str = "identity";
     /// The deprecated token RFC 9110 §8.4.1 says must be read as `gzip`.
     pub const GZIP_ALIAS: &str = "x-gzip";
 
-    /// The zstd level bodies are encoded at.
+    /// The zstd level bodies are encoded at by default; see
+    /// [`EncoderSettings::zstd_level`].
     pub const ZSTD_LEVEL: i32 = 3;
-    /// The brotli quality bodies are encoded at.
+    /// The brotli quality bodies are encoded at by default; see
+    /// [`EncoderSettings::brotli_quality`].
     pub const BROTLI_QUALITY: i32 = 5;
-    /// The log of the brotli window size bodies are encoded with.
+    /// The log of the brotli window size bodies are encoded with by default;
+    /// see [`EncoderSettings::brotli_window`].
     pub const BROTLI_WINDOW: i32 = 22;
+    /// The gzip and deflate level bodies are encoded at by default (zlib's
+    /// own default); see [`EncoderSettings::deflate_level`].
+    pub const DEFLATE_LEVEL: u32 = 6;
     /// In bytes, the room a streaming codec is given to work in.
     pub const BUFFER: usize = 8192;
+
+    /// Whether this build can code in this coding.
+    ///
+    /// Each coding's codec is a Cargo feature (`zstd`, `brotli`, `gzip`,
+    /// `deflate`, all on by default). A coding left out is still known by
+    /// name, so a field naming it is read correctly, but it is never offered
+    /// in `Accept-Encoding`, a body arriving in it is handed on as it came
+    /// (as one in a coding this crate does not implement is), and asking to
+    /// code in it is [`Error::Unavailable`]. [`Compression::Auto`] names no
+    /// codec and is always available.
+    pub fn available(&self) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Zstd => cfg!(feature = "zstd"),
+            Self::Brotli => cfg!(feature = "brotli"),
+            Self::Gzip => cfg!(feature = "gzip"),
+            Self::Deflate => cfg!(feature = "deflate"),
+        }
+    }
+
+    /// The Cargo feature that carries this coding's codec; `None` for
+    /// [`Compression::Auto`].
+    pub fn feature(&self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Zstd => Some("zstd"),
+            Self::Brotli => Some("brotli"),
+            Self::Gzip => Some("gzip"),
+            Self::Deflate => Some("deflate"),
+        }
+    }
 
     /// The coding's token, as `Content-Encoding` spells it.
     ///
@@ -134,7 +222,8 @@ impl Compression {
     /// The coding a `Content-Encoding` field says the body is already carried in.
     ///
     /// `None` when the field is absent, names only `identity`, names a coding
-    /// this crate does not implement, or names more than one — in each of those
+    /// this crate does not implement (or one this build left out, see
+    /// [`Compression::available`]), or names more than one — in each of those
     /// cases the body cannot be decoded and must be handed on as it arrived.
     pub fn applied<'a>(values: impl Iterator<Item = &'a str>) -> Option<Self> {
         let mut applied = None;
@@ -149,7 +238,7 @@ impl Compression {
                     return None;
                 }
 
-                applied = Some(coding.compression()?);
+                applied = Some(coding.compression().filter(Self::available)?);
             }
         }
 
@@ -187,14 +276,24 @@ impl Compression {
         }
     }
 
-    /// Encodes `input` in this coding.
+    /// Encodes `input` in this coding, with the default
+    /// [`EncoderSettings`].
     ///
     /// # Errors
     ///
     /// As [`Compression::encode_into`].
     pub fn encode(&self, input: &[u8]) -> Result<Bytes, Error> {
+        self.encode_with(input, &EncoderSettings::default())
+    }
+
+    /// Encodes `input` in this coding, with `settings`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Compression::encode_into`].
+    pub fn encode_with(&self, input: &[u8], settings: &EncoderSettings) -> Result<Bytes, Error> {
         let mut out = Vec::with_capacity(input.len() / 2 + Self::BUFFER.min(input.len() + 64));
-        self.encode_into(input, &mut out)?;
+        self.encode_into_with(input, &mut out, settings)?;
         Ok(Bytes::from(out))
     }
 
@@ -203,31 +302,62 @@ impl Compression {
     /// # Errors
     ///
     /// Returns [`Error::Settled`] for [`Compression::Auto`], which names no
-    /// coding to encode in, and [`Error::Coding`] when the encoder fails.
+    /// coding to encode in, [`Error::Unavailable`] for a coding this build
+    /// left out, and [`Error::Coding`] when the encoder fails.
     pub fn encode_into(&self, input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        self.encode_into_with(input, out, &EncoderSettings::default())
+    }
+
+    /// [`Compression::encode_with`], appending to a buffer the caller owns.
+    ///
+    /// The whole input is known here, so a codec is given no more room than
+    /// the input can use: the brotli window is narrowed to the smallest that
+    /// holds the input (as brotli's own one-shot encoder does), and zstd is
+    /// told the input's size, from which it sizes its window and tables.
+    /// Neither changes what a decoder reads; both keep a small body from
+    /// costing what [`EncoderSettings`] allows a large one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Compression::encode_into`].
+    #[allow(unused_variables)]
+    #[cfg_attr(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")), allow(clippy::ptr_arg))]
+    pub fn encode_into_with(&self, input: &[u8], out: &mut Vec<u8>, settings: &EncoderSettings) -> Result<(), Error> {
+        #[allow(unreachable_patterns)]
         match self {
             Self::Auto => Err(Error::Settled),
 
-            Self::Zstd => zstd::stream::copy_encode(input, out, Self::ZSTD_LEVEL).map_err(Error::coding),
+            #[cfg(feature = "zstd")]
+            Self::Zstd => {
+                let mut encoder = zstd::stream::write::Encoder::new(out, settings.zstd()).map_err(Error::coding)?;
+                encoder.set_pledged_src_size(Some(input.len() as u64)).map_err(Error::coding)?;
+                encoder.write_all(input).map_err(Error::coding)?;
+                encoder.finish().map(drop).map_err(Error::coding)
+            }
 
+            #[cfg(feature = "brotli")]
             Self::Brotli => {
-                let params = brotli::enc::BrotliEncoderParams { quality: Self::BROTLI_QUALITY, lgwin: Self::BROTLI_WINDOW, ..Default::default() };
+                let params = settings.brotli(Some(input.len()));
                 let mut source = input;
 
                 brotli::BrotliCompress(&mut source, out, &params).map(drop).map_err(Error::coding)
             }
 
+            #[cfg(feature = "gzip")]
             Self::Gzip => {
-                let mut encoder = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+                let mut encoder = flate2::write::GzEncoder::new(out, settings.deflate());
                 encoder.write_all(input).map_err(Error::coding)?;
                 encoder.finish().map(drop).map_err(Error::coding)
             }
 
+            #[cfg(feature = "deflate")]
             Self::Deflate => {
-                let mut encoder = flate2::write::ZlibEncoder::new(out, flate2::Compression::default());
+                let mut encoder = flate2::write::ZlibEncoder::new(out, settings.deflate());
                 encoder.write_all(input).map_err(Error::coding)?;
                 encoder.finish().map(drop).map_err(Error::coding)
             }
+
+            coding => Err(Error::Unavailable(*coding)),
         }
     }
 
@@ -262,6 +392,7 @@ impl Compression {
     /// # Errors
     ///
     /// Returns [`Error::Settled`] for [`Compression::Auto`],
+    /// [`Error::Unavailable`] for a coding this build left out,
     /// [`Error::TooLarge`] once the decoded body passes `max`, and
     /// [`Error::Coding`] when the body will not decode.
     pub fn decode_into(&self, input: &[u8], max: u64, out: &mut Vec<u8>) -> Result<(), Error> {
@@ -315,6 +446,142 @@ impl FromStr for Compression {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::parse(text).ok_or(())
+    }
+}
+
+/// How hard, and with how much memory, each codec encodes.
+///
+/// Decoding needs no settings: a decoder follows whatever the body was coded
+/// with, held to the ceilings [`Decoder`] documents. Encoding chooses, and
+/// what it chooses decides both how small a body comes out and how much
+/// memory each body being coded holds while it is coded. That memory is per
+/// body, so on a server it is multiplied by every response being coded at
+/// once. The figures docs/limits.md gives for each setting were measured;
+/// the window is the part that matters most.
+///
+/// A body held in memory and coded whole ([`Compression::encode_with`]) is
+/// coded with no more room than its size needs, so a small body costs far
+/// less than a streamed one ([`Encoder`]), which must be ready for any size.
+///
+/// Values outside a codec's range are brought into it rather than refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderSettings {
+    /// The zstd compression level, from [`EncoderSettings::ZSTD_LEVEL_MIN`]
+    /// (fastest) to [`EncoderSettings::ZSTD_LEVEL_MAX`] (smallest); 0 is
+    /// zstd's own default, 3. [`Compression::ZSTD_LEVEL`] by default.
+    pub zstd_level: i32,
+    /// The brotli quality, 0 (fastest) to 11 (smallest).
+    /// [`Compression::BROTLI_QUALITY`] by default.
+    pub brotli_quality: u32,
+    /// The base-2 logarithm of the brotli window, 10 (1 KiB) to 24 (16 MiB).
+    /// [`Compression::BROTLI_WINDOW`] by default.
+    ///
+    /// The window is most of what a brotli encoder holds; a smaller one costs
+    /// compression only on bodies larger than it.
+    pub brotli_window: u32,
+    /// The gzip and deflate level, 0 (stored, no compression) to 9
+    /// (smallest). [`Compression::DEFLATE_LEVEL`] by default.
+    pub deflate_level: u32,
+}
+
+impl EncoderSettings {
+    /// The fastest zstd level this accepts.
+    pub const ZSTD_LEVEL_MIN: i32 = -7;
+    /// The smallest-output zstd level this accepts.
+    ///
+    /// Levels above 19 are zstd's "ultra" levels, whose window passes the
+    /// 8 MiB RFC 9659 §3 allows the `zstd` content coding; a decoder that
+    /// keeps to the RFC (as [`Decoder`] does) would refuse their output.
+    pub const ZSTD_LEVEL_MAX: i32 = 19;
+    /// The smallest brotli window this accepts, as a logarithm (RFC 7932 §9.1).
+    pub const BROTLI_WINDOW_MIN: u32 = 10;
+    /// The largest brotli window this accepts, as a logarithm (RFC 7932 §9.1).
+    pub const BROTLI_WINDOW_MAX: u32 = 24;
+    /// The highest brotli quality.
+    pub const BROTLI_QUALITY_MAX: u32 = 11;
+    /// The smallest window [`EncoderSettings::brotli_window_for`] narrows
+    /// to at qualities 5 to 9; see there.
+    pub const BROTLI_WINDOW_HASHED: u32 = 17;
+    /// The highest gzip and deflate level.
+    pub const DEFLATE_LEVEL_MAX: u32 = 9;
+
+    /// Settings for small memory: zstd at level 1, brotli at quality 4 with a
+    /// 256 KiB window (18), and gzip and deflate at the default level 6.
+    ///
+    /// What [`Limits::compact`](crate::types::Limits::compact) uses; see
+    /// docs/limits.md for what each costs.
+    pub const fn compact() -> Self {
+        Self { zstd_level: 1, brotli_quality: 4, brotli_window: 18, deflate_level: Compression::DEFLATE_LEVEL }
+    }
+
+    /// The zstd level to use, brought into range.
+    pub fn zstd(&self) -> i32 {
+        self.zstd_level.clamp(Self::ZSTD_LEVEL_MIN, Self::ZSTD_LEVEL_MAX)
+    }
+
+    /// The brotli quality to use, brought into range.
+    pub fn brotli_quality(&self) -> u32 {
+        self.brotli_quality.min(Self::BROTLI_QUALITY_MAX)
+    }
+
+    /// The brotli window to use, brought into range and, where the input's
+    /// `size` is known, narrowed to the smallest window that holds it.
+    ///
+    /// A window of `2^w` holds `2^w - 16` octets (RFC 7932 §9.1); this picks
+    /// the window the same way brotli's own one-shot encoder does, except at
+    /// qualities 5 to 9, where it never goes below
+    /// [`EncoderSettings::BROTLI_WINDOW_HASHED`]. There the encoder picks
+    /// its match finder by window, and the one it uses for a window of 64 KiB
+    /// or less holds some 32 MiB whatever the body's size, where a window of
+    /// 128 KiB costs 1 to 17 MiB less than that (measured with brotli 9.1).
+    pub fn brotli_window_for(&self, size: Option<usize>) -> u32 {
+        let window = self.brotli_window.clamp(Self::BROTLI_WINDOW_MIN, Self::BROTLI_WINDOW_MAX);
+
+        let Some(size) = size else {
+            return window;
+        };
+
+        let floor = match self.brotli_quality() {
+            5..=9 => Self::BROTLI_WINDOW_HASHED.min(window),
+            _ => Self::BROTLI_WINDOW_MIN,
+        };
+        let mut needed = floor;
+
+        while needed < window && (1usize << needed) - 16 < size {
+            needed += 1;
+        }
+
+        needed
+    }
+
+    /// The gzip and deflate level to use, brought into range.
+    pub fn deflate_level(&self) -> u32 {
+        self.deflate_level.min(Self::DEFLATE_LEVEL_MAX)
+    }
+
+    /// The brotli parameters these settings stand for; see
+    /// [`EncoderSettings::brotli_window_for`] for `size`.
+    #[cfg(feature = "brotli")]
+    fn brotli(&self, size: Option<usize>) -> brotli::enc::BrotliEncoderParams {
+        let mut params = brotli::enc::BrotliEncoderParams { quality: self.brotli_quality() as i32, lgwin: self.brotli_window_for(size) as i32, ..Default::default() };
+
+        if let Some(size) = size {
+            params.size_hint = size;
+        }
+
+        params
+    }
+
+    /// The gzip and deflate level these settings stand for.
+    #[cfg(any(feature = "gzip", feature = "deflate"))]
+    fn deflate(&self) -> flate2::Compression {
+        flate2::Compression::new(self.deflate_level())
+    }
+}
+
+impl Default for EncoderSettings {
+    fn default() -> Self {
+        Self { zstd_level: Compression::ZSTD_LEVEL, brotli_quality: Compression::BROTLI_QUALITY as u32, brotli_window: Compression::BROTLI_WINDOW as u32, deflate_level: Compression::DEFLATE_LEVEL }
     }
 }
 
@@ -517,30 +784,56 @@ pub struct Encoder {
 }
 
 /// The codec underneath an [`Encoder`].
+#[cfg_attr(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")), allow(unreachable_code, unused_variables, dead_code))]
 enum EncoderState {
+    #[cfg(feature = "zstd")]
     Zstd(zstd::stream::write::Encoder<'static, Vec<u8>>),
+    #[cfg(feature = "brotli")]
     Brotli(Box<brotli::CompressorWriter<Vec<u8>>>),
+    #[cfg(feature = "gzip")]
     Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    #[cfg(feature = "deflate")]
     Deflate(flate2::write::ZlibEncoder<Vec<u8>>),
+    /// What a build with no codec at all has instead: never made.
+    #[cfg(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")))]
+    None(std::convert::Infallible),
 }
 
+#[cfg_attr(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")), allow(unreachable_code, unused_variables, dead_code))]
 impl Encoder {
-    /// An encoder for `coding`, at the levels [`Compression::encode`] uses.
+    /// An encoder for `coding`, with the default [`EncoderSettings`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Settled`] for [`Compression::Auto`], and
-    /// [`Error::Coding`] when the codec cannot be set up.
+    /// As [`Encoder::with_settings`].
     pub fn new(coding: Compression) -> Result<Self, Error> {
+        Self::with_settings(coding, &EncoderSettings::default())
+    }
+
+    /// An encoder for `coding`, with `settings`.
+    ///
+    /// The body's size is not known, so the brotli window is the one the
+    /// settings name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Settled`] for [`Compression::Auto`],
+    /// [`Error::Unavailable`] for a coding this build left out, and
+    /// [`Error::Coding`] when the codec cannot be set up.
+    #[allow(unused_variables)]
+    pub fn with_settings(coding: Compression, settings: &EncoderSettings) -> Result<Self, Error> {
+        #[allow(unreachable_patterns)]
         let state = match coding {
             Compression::Auto => return Err(Error::Settled),
-            Compression::Zstd => EncoderState::Zstd(zstd::stream::write::Encoder::new(Vec::new(), Compression::ZSTD_LEVEL).map_err(Error::coding)?),
-            Compression::Brotli => {
-                let params = brotli::enc::BrotliEncoderParams { quality: Compression::BROTLI_QUALITY, lgwin: Compression::BROTLI_WINDOW, ..Default::default() };
-                EncoderState::Brotli(Box::new(brotli::CompressorWriter::with_params(Vec::new(), Compression::BUFFER, &params)))
-            }
-            Compression::Gzip => EncoderState::Gzip(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default())),
-            Compression::Deflate => EncoderState::Deflate(flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default())),
+            #[cfg(feature = "zstd")]
+            Compression::Zstd => EncoderState::Zstd(zstd::stream::write::Encoder::new(Vec::new(), settings.zstd()).map_err(Error::coding)?),
+            #[cfg(feature = "brotli")]
+            Compression::Brotli => EncoderState::Brotli(Box::new(brotli::CompressorWriter::with_params(Vec::new(), Compression::BUFFER, &settings.brotli(None)))),
+            #[cfg(feature = "gzip")]
+            Compression::Gzip => EncoderState::Gzip(flate2::write::GzEncoder::new(Vec::new(), settings.deflate())),
+            #[cfg(feature = "deflate")]
+            Compression::Deflate => EncoderState::Deflate(flate2::write::ZlibEncoder::new(Vec::new(), settings.deflate())),
+            coding => return Err(Error::Unavailable(coding)),
         };
 
         Ok(Self { coding, state })
@@ -560,13 +853,19 @@ impl Encoder {
     ///
     /// Returns [`Error::Coding`] when the codec fails.
     pub fn write(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-        match &mut self.state {
+        let result: std::io::Result<()> = match &mut self.state {
+            #[cfg(feature = "zstd")]
             EncoderState::Zstd(encoder) => encoder.write_all(input),
+            #[cfg(feature = "brotli")]
             EncoderState::Brotli(encoder) => encoder.write_all(input),
+            #[cfg(feature = "gzip")]
             EncoderState::Gzip(encoder) => encoder.write_all(input),
+            #[cfg(feature = "deflate")]
             EncoderState::Deflate(encoder) => encoder.write_all(input),
-        }
-        .map_err(Error::coding)?;
+            #[cfg(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")))]
+            EncoderState::None(never) => match *never {},
+        };
+        result.map_err(Error::coding)?;
 
         self.take(out);
         Ok(())
@@ -584,13 +883,19 @@ impl Encoder {
     ///
     /// Returns [`Error::Coding`] when the codec fails.
     pub fn flush(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
-        match &mut self.state {
+        let result: std::io::Result<()> = match &mut self.state {
+            #[cfg(feature = "zstd")]
             EncoderState::Zstd(encoder) => encoder.flush(),
+            #[cfg(feature = "brotli")]
             EncoderState::Brotli(encoder) => encoder.flush(),
+            #[cfg(feature = "gzip")]
             EncoderState::Gzip(encoder) => encoder.flush(),
+            #[cfg(feature = "deflate")]
             EncoderState::Deflate(encoder) => encoder.flush(),
-        }
-        .map_err(Error::coding)?;
+            #[cfg(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")))]
+            EncoderState::None(never) => match *never {},
+        };
+        result.map_err(Error::coding)?;
 
         self.take(out);
         Ok(())
@@ -602,11 +907,17 @@ impl Encoder {
     ///
     /// Returns [`Error::Coding`] when the codec fails.
     pub fn finish(self, out: &mut Vec<u8>) -> Result<(), Error> {
-        let rest = match self.state {
+        let rest: Vec<u8> = match self.state {
+            #[cfg(feature = "zstd")]
             EncoderState::Zstd(encoder) => encoder.finish().map_err(Error::coding)?,
+            #[cfg(feature = "brotli")]
             EncoderState::Brotli(encoder) => encoder.into_inner(),
+            #[cfg(feature = "gzip")]
             EncoderState::Gzip(encoder) => encoder.finish().map_err(Error::coding)?,
+            #[cfg(feature = "deflate")]
             EncoderState::Deflate(encoder) => encoder.finish().map_err(Error::coding)?,
+            #[cfg(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")))]
+            EncoderState::None(never) => match never {},
         };
 
         out.extend_from_slice(&rest);
@@ -618,11 +929,17 @@ impl Encoder {
     /// The codec only ever appends to the buffer it writes into, so taking
     /// what it holds is the same as a sink passing the octets along.
     fn take(&mut self, out: &mut Vec<u8>) {
-        let written = match &mut self.state {
+        let written: &mut Vec<u8> = match &mut self.state {
+            #[cfg(feature = "zstd")]
             EncoderState::Zstd(encoder) => encoder.get_mut(),
+            #[cfg(feature = "brotli")]
             EncoderState::Brotli(encoder) => encoder.get_mut(),
+            #[cfg(feature = "gzip")]
             EncoderState::Gzip(encoder) => encoder.get_mut(),
+            #[cfg(feature = "deflate")]
             EncoderState::Deflate(encoder) => encoder.get_mut(),
+            #[cfg(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")))]
+            EncoderState::None(never) => match *never {},
         };
 
         if out.is_empty() {
@@ -679,17 +996,26 @@ pub struct Decoder {
 }
 
 /// The codec underneath a [`Decoder`].
+#[cfg_attr(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")), allow(unreachable_code, unused_variables, dead_code))]
 enum DecoderState {
     /// `ended` is whether the last octets taken in completed a frame.
+    #[cfg(feature = "zstd")]
     Zstd { decoder: zstd::stream::raw::Decoder<'static>, ended: bool },
     /// Large: the state carries its Huffman tables and ring buffer inline.
+    #[cfg(feature = "brotli")]
     Brotli { state: Box<brotli::BrotliState<brotli::enc::StandardAlloc, brotli::enc::StandardAlloc, brotli::enc::StandardAlloc>>, ended: bool },
+    #[cfg(feature = "gzip")]
     Gzip(Box<GzipMembers>),
+    #[cfg(feature = "deflate")]
     Deflate(DeflateStream),
+    /// What a build with no codec at all has instead: never made.
+    #[cfg(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")))]
+    None(std::convert::Infallible),
 }
 
 /// A `deflate` body, which is zlib or raw deflate depending on its first two
 /// octets.
+#[cfg(feature = "deflate")]
 struct DeflateStream {
     /// The first octets, held until there are two to judge the header by.
     head: [u8; 2],
@@ -701,6 +1027,7 @@ struct DeflateStream {
 }
 
 /// Where a `gzip` body is within its members (RFC 1952 §2.3).
+#[cfg(feature = "gzip")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GzipPhase {
     /// The fixed ten octets that open a member; `got` of them so far.
@@ -724,6 +1051,7 @@ enum GzipPhase {
 }
 
 /// A `gzip` body being decoded, a member at a time.
+#[cfg(feature = "gzip")]
 struct GzipMembers {
     phase: GzipPhase,
     /// The octets of a fixed part being gathered: the header, a length, a
@@ -737,13 +1065,19 @@ struct GzipMembers {
     inflater: flate2::Decompress,
 }
 
+#[cfg_attr(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")), allow(unreachable_code, unused_variables, dead_code))]
 impl Decoder {
     /// `FTEXT` and the other flags RFC 1952 §2.3.1 defines.
+    #[cfg(feature = "gzip")]
     const GZIP_FHCRC: u8 = 0x02;
+    #[cfg(feature = "gzip")]
     const GZIP_FEXTRA: u8 = 0x04;
+    #[cfg(feature = "gzip")]
     const GZIP_FNAME: u8 = 0x08;
+    #[cfg(feature = "gzip")]
     const GZIP_FCOMMENT: u8 = 0x10;
     /// The flag bits RFC 1952 §2.3.1.2 reserves, which must be zero.
+    #[cfg(feature = "gzip")]
     const GZIP_RESERVED: u8 = 0xe0;
 
     /// A decoder for a body carried in `coding`, refusing to produce more than
@@ -751,22 +1085,28 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Settled`] for [`Compression::Auto`], and
+    /// Returns [`Error::Settled`] for [`Compression::Auto`],
+    /// [`Error::Unavailable`] for a coding this build left out, and
     /// [`Error::Coding`] when the codec cannot be set up.
+    #[allow(unused_variables)]
     pub fn new(coding: Compression, max: u64) -> Result<Self, Error> {
-        use brotli::enc::StandardAlloc;
-
+        #[allow(unreachable_patterns)]
         let state = match coding {
             Compression::Auto => return Err(Error::Settled),
+            #[cfg(feature = "zstd")]
             Compression::Zstd => {
                 let mut decoder = zstd::stream::raw::Decoder::new().map_err(Error::coding)?;
                 decoder.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(Compression::ZSTD_WINDOW_LOG)).map_err(Error::coding)?;
                 DecoderState::Zstd { decoder, ended: false }
             }
+            #[cfg(feature = "brotli")]
             Compression::Brotli => {
+                use brotli::enc::StandardAlloc;
+
                 let state = brotli::BrotliState::new_strict(StandardAlloc::default(), StandardAlloc::default(), StandardAlloc::default());
                 DecoderState::Brotli { state: Box::new(state), ended: false }
             }
+            #[cfg(feature = "gzip")]
             Compression::Gzip => DecoderState::Gzip(Box::new(GzipMembers {
                 phase: GzipPhase::Header { got: 0 },
                 fixed: [0; 10],
@@ -775,7 +1115,9 @@ impl Decoder {
                 content: flate2::Crc::new(),
                 inflater: flate2::Decompress::new(false),
             })),
+            #[cfg(feature = "deflate")]
             Compression::Deflate => DecoderState::Deflate(DeflateStream { head: [0; 2], held: 0, fed: 0, inflater: None, ended: false }),
+            coding => return Err(Error::Unavailable(coding)),
         };
 
         Ok(Self { coding, state, max, produced: 0 })
@@ -815,10 +1157,16 @@ impl Decoder {
         let out = &mut out[..room];
 
         let (used, written) = match &mut self.state {
+            #[cfg(feature = "zstd")]
             DecoderState::Zstd { decoder, ended } => Self::zstd(decoder, ended, input, out)?,
+            #[cfg(feature = "brotli")]
             DecoderState::Brotli { state, ended } => Self::brotli(state, ended, input, out)?,
+            #[cfg(feature = "gzip")]
             DecoderState::Gzip(members) => members.decode(input, out)?,
+            #[cfg(feature = "deflate")]
             DecoderState::Deflate(stream) => stream.decode(input, out)?,
+            #[cfg(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")))]
+            DecoderState::None(never) => match *never {},
         };
 
         self.produced += written as u64;
@@ -841,19 +1189,28 @@ impl Decoder {
     /// began.
     pub fn finish(&self) -> Result<(), Error> {
         let ended = match &self.state {
-            DecoderState::Zstd { ended, .. } | DecoderState::Brotli { ended, .. } => *ended,
+            #[cfg(feature = "zstd")]
+            DecoderState::Zstd { ended, .. } => *ended,
+            #[cfg(feature = "brotli")]
+            DecoderState::Brotli { ended, .. } => *ended,
+            #[cfg(feature = "gzip")]
             DecoderState::Gzip(members) => members.phase == GzipPhase::Between,
+            #[cfg(feature = "deflate")]
             DecoderState::Deflate(stream) => stream.ended,
+            #[cfg(not(any(feature = "zstd", feature = "brotli", feature = "gzip", feature = "deflate")))]
+            DecoderState::None(never) => match *never {},
         };
 
         if ended { Ok(()) } else { Err(Error::coding("the coded body ends short of its end")) }
     }
 
     /// The error for octets that follow the end of a single-stream body.
+    #[cfg(any(feature = "brotli", feature = "deflate"))]
     fn trailing(count: usize) -> Error {
         Error::coding(format_args!("{count} octets follow the end of the stream"))
     }
 
+    #[cfg(feature = "zstd")]
     fn zstd(decoder: &mut zstd::stream::raw::Decoder<'static>, ended: &mut bool, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Error> {
         use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
 
@@ -884,6 +1241,7 @@ impl Decoder {
         }
     }
 
+    #[cfg(feature = "brotli")]
     fn brotli(
         state: &mut brotli::BrotliState<brotli::enc::StandardAlloc, brotli::enc::StandardAlloc, brotli::enc::StandardAlloc>,
         ended: &mut bool,
@@ -914,6 +1272,7 @@ impl Decoder {
 
     /// Inflates from `input` into `out`, and says how much input it used,
     /// how much output it wrote, and whether the deflate stream ended.
+    #[cfg(any(feature = "gzip", feature = "deflate"))]
     fn inflate(inflater: &mut flate2::Decompress, input: &[u8], out: &mut [u8]) -> Result<(usize, usize, bool), Error> {
         let (mut used, mut written) = (0, 0);
 
@@ -938,6 +1297,7 @@ impl Decoder {
     }
 }
 
+#[cfg(feature = "deflate")]
 impl DeflateStream {
     fn decode(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Error> {
         if self.ended {
@@ -994,6 +1354,7 @@ impl DeflateStream {
     }
 }
 
+#[cfg(feature = "gzip")]
 impl GzipMembers {
     /// The two octets every member opens with (RFC 1952 §2.3.1).
     const MAGIC: [u8; 2] = [0x1f, 0x8b];
@@ -1167,6 +1528,9 @@ impl fmt::Debug for Decoder {
 pub enum Error {
     /// The coding was [`Compression::Auto`], which names nothing to code in.
     Settled,
+    /// The coding's codec was left out of this build: its Cargo feature
+    /// ([`Compression::feature`]) is off.
+    Unavailable(Compression),
     /// The decoded body would pass the ceiling it was given.
     TooLarge(u64),
     /// The stream will not decode, or the encoder failed.
@@ -1184,6 +1548,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Settled => write!(f, "the content coding was never settled"),
+            Self::Unavailable(coding) => write!(f, "the {coding} coding is not built in (enable the `{}` feature)", coding.feature().unwrap_or_default()),
             Self::TooLarge(max) => write!(f, "the decoded body exceeds {max} octets"),
             Self::Coding(reason) => write!(f, "the content coding failed: {reason}"),
         }

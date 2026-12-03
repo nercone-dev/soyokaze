@@ -7,6 +7,7 @@ through the accessors, since each kind carries different fields.
 """
 
 import ctypes
+import builtins
 import enum
 
 from typing import ClassVar, List, Optional, Sequence, Tuple, Union
@@ -44,6 +45,14 @@ class H2Limits:
     send_timeout: float
     progress_octets: int
     linger_timeout: float
+    min_body_rate: int
+    body_rate_grace: float
+    zstd_level: int
+    brotli_quality: int
+    brotli_window: int
+    deflate_level: int
+    keepalive_interval: float
+    keepalive_timeout: float
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         defaults = library.soyokaze_h2_limits_default()
@@ -159,7 +168,7 @@ class FrameHeader:
         self.flags = flags
         self.stream_id = stream_id
 
-    def encode(self) -> bytes:
+    def encode(self) -> builtins.bytes:
         """The header as it sits on the wire. Always :data:`SIZE` octets."""
         struct = ffi.H2FrameHeader(self.length, int(self.kind), self.flags, self.stream_id)
         encoded = library.soyokaze_h2_header_encode(struct).take()
@@ -410,7 +419,7 @@ class Frame:
         if Status(status) == Status.CLOSED:
             return read.value, None
         Error.raise_for(status, error)
-        return read.value, cls(out)
+        return read.value, cls(out.value)
 
     def kind(self) -> FrameType:
         """Which frame this is."""
@@ -463,11 +472,11 @@ class Frame:
 
         return pairs
 
-    def encode(self) -> bytes:
+    def encode(self) -> builtins.bytes:
         """The frame as it sits on the wire, header and payload."""
         return library.soyokaze_h2_frame_encode(self.handle).take()
 
-    def payload(self) -> bytes:
+    def payload(self) -> builtins.bytes:
         """The frame's payload alone."""
         return library.soyokaze_h2_frame_payload(self.handle).take()
 

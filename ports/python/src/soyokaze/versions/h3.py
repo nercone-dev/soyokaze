@@ -7,6 +7,7 @@ versions are kept interchangeable here on purpose.
 """
 
 import ctypes
+import builtins
 import enum
 
 from typing import ClassVar, List, Optional, Sequence, Tuple, Union
@@ -43,6 +44,14 @@ class H3Limits:
     idle_capacity: int
     receive_timeout: float
     send_timeout: float
+    min_body_rate: int
+    body_rate_grace: float
+    zstd_level: int
+    brotli_quality: int
+    brotli_window: int
+    deflate_level: int
+    keepalive_interval: float
+    keepalive_timeout: float
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         defaults = library.soyokaze_h3_limits_default()
@@ -321,7 +330,7 @@ class Frame:
         if Status(status) == Status.CLOSED:
             return read.value, None
         Error.raise_for(status, error)
-        return read.value, cls(out)
+        return read.value, cls(out.value)
 
     def kind(self) -> FrameType:
         """Which frame this is."""
@@ -351,11 +360,11 @@ class Frame:
         """How long the frame's payload is."""
         return library.soyokaze_h3_frame_payload_len(self.handle)
 
-    def encode(self) -> bytes:
+    def encode(self) -> builtins.bytes:
         """The frame as it sits on the wire, type and length included."""
         return library.soyokaze_h3_frame_encode(self.handle).take()
 
-    def payload(self) -> bytes:
+    def payload(self) -> builtins.bytes:
         """The frame's payload alone."""
         return library.soyokaze_h3_frame_payload(self.handle).take()
 

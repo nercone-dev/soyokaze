@@ -485,6 +485,8 @@ fn quic_listener(config: QUICConfig) -> (std::net::SocketAddr, soyokaze::version
         ech: None,
         tls: soyokaze::tls::TLSConfig::default(),
         tickets: None,
+        client_auth: None,
+        identities: None,
     };
 
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("no UDP socket");
@@ -712,7 +714,7 @@ fn a_dial_that_hears_nothing_times_out_at_its_handshake_deadline() {
         udp.connect(silent.local_addr().unwrap()).await.expect("no route");
 
         let store = std::sync::Arc::new(boring::x509::store::X509StoreBuilder::new().expect("no store").build());
-        let tls = QUICClientTLS { store, tls: soyokaze::tls::TLSConfig::default(), ip: None };
+        let tls = QUICClientTLS { store, tls: soyokaze::tls::TLSConfig::default(), ip: None, identity: None, session: None, sessions: None };
         let config = QUICConfig { handshake_timeout: 0.3, ..QUICConfig::default() };
 
         let started = std::time::Instant::now();
@@ -876,7 +878,7 @@ mod stateless_resets {
 
     fn listener(resets: Option<Arc<StatelessResets>>, idle_timeout: f64) -> (std::net::SocketAddr, soyokaze::versions::quic::QUICIncomingStream) {
         let certificate = certificate();
-        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None };
+        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
         let config = QUICConfig { address_validation: false, handshake_timeout: 10.0, idle_timeout, stateless_resets: resets, ..QUICConfig::default() };
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("no UDP socket");
         let (incoming, address) = QUICListener::bind(udp, &config, &tls).expect("the listener did not bind");
@@ -1480,7 +1482,7 @@ mod early_data {
     }
 
     fn early(fields: &[HeaderField]) -> Option<String> {
-        fields.iter().find(|field| field.name == "x-early").map(|field| field.value.to_string())
+        fields.iter().find(|field| field.name == "x-early").map(|field| field.value.to_str().unwrap_or_default().to_owned())
     }
 
     /// A first connection, which leaves a session behind to resume.

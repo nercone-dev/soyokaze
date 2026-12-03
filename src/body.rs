@@ -25,7 +25,7 @@ use bytes::Bytes;
 
 use crate::codecs::compression::{Compression, Decoder};
 use crate::errors::Error;
-use crate::helpers::sync::Lock;
+use crate::helpers::sync::{Lock, Pace};
 use crate::types::{Headers, StreamID};
 
 /// How the readers of one connection's bodies wake the connection.
@@ -93,6 +93,10 @@ struct State {
     waker: Option<Waker>,
     /// The reader has let go of the body.
     abandoned: bool,
+    /// The reader has asked for a piece at least once.
+    demanded: bool,
+    /// Octets pushed in all.
+    received: u64,
 }
 
 #[derive(Debug)]
@@ -100,6 +104,46 @@ struct Shared {
     state: Mutex<State>,
     signal: Arc<BodySignal>,
     stream_id: StreamID,
+    /// Woken the first time the reader asks for a piece.
+    demand: tokio::sync::Notify,
+}
+
+/// A view of one body being received that outlives the body itself: whether
+/// its reader has started reading, and how many octets have arrived.
+///
+/// What a server needs to answer `Expect: 100-continue` only once a handler
+/// actually reads the body (RFC 9110 §10.1.1), and to tell how much of one
+/// arrived. Cheap to clone; holding one keeps nothing of the body's pieces
+/// alive past their being read.
+#[derive(Debug, Clone)]
+pub struct BodyProgress {
+    shared: Arc<Shared>,
+}
+
+impl BodyProgress {
+    /// Whether the reader has asked for a piece.
+    pub fn demanded(&self) -> bool {
+        Lock::on(&self.shared.state).demanded
+    }
+
+    /// Waits until the reader asks for a piece; at once if it already has.
+    ///
+    /// A reader that lets go without asking never ends the wait.
+    pub async fn wait_demand(&self) {
+        loop {
+            let notified = self.shared.demand.notified();
+            if self.demanded() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// The octets of the body that have arrived so far, as they arrived:
+    /// before any decoding, whether or not they were read.
+    pub fn received(&self) -> u64 {
+        Lock::on(&self.shared.state).received
+    }
 }
 
 /// The connection's half of a body being received.
@@ -116,10 +160,10 @@ pub struct BodyFeed {
 impl BodyFeed {
     /// A new body for `stream_id`, as the connection's half and the reader's.
     pub fn channel(stream_id: StreamID, signal: Arc<BodySignal>, length: Option<u64>) -> (Self, IncomingBody) {
-        let state = State { pieces: VecDeque::new(), queued: 0, taken: 0, ending: Ending::Open, waker: None, abandoned: false };
-        let shared = Arc::new(Shared { state: Mutex::new(state), signal, stream_id });
+        let state = State { pieces: VecDeque::new(), queued: 0, taken: 0, ending: Ending::Open, waker: None, abandoned: false, demanded: false, received: 0 };
+        let shared = Arc::new(Shared { state: Mutex::new(state), signal, stream_id, demand: tokio::sync::Notify::new() });
 
-        (Self { shared: shared.clone() }, IncomingBody { shared, length, keep_alive: None, decoding: None })
+        (Self { shared: shared.clone() }, IncomingBody { shared, length, keep_alive: None, decoding: None, pacing: None, deadline: None })
     }
 
     /// The stream the body arrives on.
@@ -143,6 +187,7 @@ impl BodyFeed {
         }
 
         state.queued += data.len() as u64;
+        state.received += data.len() as u64;
         state.pieces.push_back(data);
         Self::wake(&mut state);
         true
@@ -183,6 +228,11 @@ impl BodyFeed {
         Lock::on(&self.shared.state).abandoned
     }
 
+    /// What the reader has done with the body so far; see [`BodyProgress`].
+    pub fn progress(&self) -> BodyProgress {
+        BodyProgress { shared: self.shared.clone() }
+    }
+
     /// Whether the body has ended, whole or short.
     pub fn ended(&self) -> bool {
         !matches!(Lock::on(&self.shared.state).ending, Ending::Open)
@@ -221,13 +271,139 @@ impl std::fmt::Debug for KeepAlive {
 /// that nobody will read the rest.
 ///
 /// A body that arrives in a content coding can be decoded on the way with
-/// [`IncomingBody::decode`]; its pieces are then the decoded octets.
+/// [`IncomingBody::decode`]; its pieces are then the decoded octets. A body
+/// can be held to a minimum rate of arrival with [`IncomingBody::pace`].
 #[derive(Debug)]
 pub struct IncomingBody {
     shared: Arc<Shared>,
     length: Option<u64>,
     keep_alive: Option<KeepAlive>,
     decoding: Option<Box<Decoding>>,
+    pacing: Option<Box<Pacing>>,
+    deadline: Option<Box<Deadline>>,
+}
+
+/// The moment by which an [`IncomingBody`] must have been read, and the
+/// timer that ends a wait running past it.
+#[derive(Debug)]
+struct Deadline {
+    at: std::time::Instant,
+    /// Armed while the reader waits.
+    timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    /// The reader has been told the body ran past it.
+    passed: bool,
+}
+
+impl Deadline {
+    /// `Ready` with the error to hand the reader once the deadline has
+    /// passed, ending the body short as [`Pacing::poll`] does; `Pending`
+    /// while there is time left, with the timer armed to wake the reader
+    /// when there is not.
+    fn poll(&mut self, shared: &Shared, context: &mut Context<'_>) -> Poll<Error> {
+        if self.passed {
+            return Poll::Pending;
+        }
+
+        let now = tokio::time::Instant::now().into_std();
+        if now < self.at {
+            // Without a runtime there is no timer to arm; the deadline is
+            // then checked whenever the reader is woken.
+            if tokio::runtime::Handle::try_current().is_err() {
+                return Poll::Pending;
+            }
+
+            let at = tokio::time::Instant::from_std(self.at);
+            let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+            if timer.as_mut().poll(context).is_pending() {
+                return Poll::Pending;
+            }
+        }
+
+        self.passed = true;
+        self.timer = None;
+
+        let mut state = Lock::on(&shared.state);
+        if matches!(state.ending, Ending::Open) {
+            state.ending = Ending::Failed(None);
+        }
+        drop(state);
+        IncomingBody::let_go(shared);
+
+        Poll::Ready(Error::Timeout("the body was not read in full before its deadline".into()))
+    }
+}
+
+/// The minimum rate an [`IncomingBody`] is held to, and the timer that ends
+/// a wait once it is overdue.
+#[derive(Debug)]
+struct Pacing {
+    pace: Pace,
+    /// Armed while the reader waits; made on the first wait and reset after.
+    timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Pacing {
+    /// Polls for the next piece as it arrived, holding the wait for it to
+    /// the pace.
+    ///
+    /// A wait that runs past its allowance ends the body short with
+    /// [`Error::Timeout`]: the reader is told once, and the connection is
+    /// told nobody will read the rest, as a dropped body would tell it.
+    fn poll(&mut self, shared: &Shared, context: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+        let polled = IncomingBody::poll_arrived(shared, context);
+        // The runtime's clock, which the timer below keeps too; outside a
+        // runtime it is the system's.
+        let now = tokio::time::Instant::now().into_std();
+
+        match &polled {
+            Poll::Ready(Some(Ok(piece))) => {
+                self.pace.arrived(piece.len() as u64, now);
+                return polled;
+            }
+            Poll::Ready(_) => {
+                self.timer = None;
+                return polled;
+            }
+            Poll::Pending => {}
+        }
+
+        let deadline = self.pace.wait(now);
+
+        if !self.pace.overdue(now) {
+            // Without a runtime there is no timer to arm; the pace is then
+            // checked whenever the reader is woken, which is still a bound.
+            let Some(deadline) = deadline.filter(|_| tokio::runtime::Handle::try_current().is_ok()) else {
+                return Poll::Pending;
+            };
+
+            let deadline = tokio::time::Instant::from_std(deadline);
+            let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+            if timer.deadline() != deadline {
+                timer.as_mut().reset(deadline);
+            }
+
+            if timer.as_mut().poll(context).is_pending() {
+                return Poll::Pending;
+            }
+        }
+
+        self.timer = None;
+        let reason = format!(
+            "the body arrived slower than {} octets a second ({} octets in {:.1} seconds of waiting)",
+            self.pace.rate(),
+            self.pace.moved(),
+            self.pace.allowance().as_secs_f64()
+        );
+
+        let mut state = Lock::on(&shared.state);
+        if matches!(state.ending, Ending::Open) {
+            state.ending = Ending::Failed(None);
+        }
+        drop(state);
+        IncomingBody::let_go(shared);
+
+        Poll::Ready(Some(Err(Error::Timeout(reason))))
+    }
 }
 
 /// A content coding being undone as an [`IncomingBody`] is read.
@@ -279,6 +455,31 @@ impl IncomingBody {
         Ok(())
     }
 
+    /// Holds the body to a minimum rate of arrival: `pace`, or none at all
+    /// when it is `None`.
+    ///
+    /// Only the time the reader spends waiting for the next piece counts, so
+    /// a reader that is slow to ask is never blamed on the peer. A body that
+    /// falls behind ends short with [`Error::Timeout`] and is let go of as
+    /// though it had been dropped; the connection decides what that costs
+    /// (an HTTP/1.x connection is closed, since the rest of the body cannot
+    /// be read past at the pace it arrives; an HTTP/2 or HTTP/3 stream is
+    /// stopped).
+    pub fn pace(&mut self, pace: Option<Pace>) {
+        self.pacing = pace.map(|pace| Box::new(Pacing { pace, timer: None }));
+    }
+
+    /// Holds the body to a deadline: by `at` it must have been read in full,
+    /// or with `None`, it has no deadline.
+    ///
+    /// A read made once `at` has passed, or a wait that runs past it, ends
+    /// the body short with [`Error::Timeout`], and the rest is let go of as
+    /// though the body had been dropped. This is how a client holds a whole
+    /// exchange, body included, to one total timeout.
+    pub fn deadline(&mut self, at: Option<std::time::Instant>) {
+        self.deadline = at.map(|at| Box::new(Deadline { at, timer: None, passed: false }));
+    }
+
     /// The content coding the body is being decoded from, if it is.
     pub fn decoding(&self) -> Option<Compression> {
         self.decoding.as_ref().map(|decoding| decoding.decoder.coding())
@@ -312,7 +513,7 @@ impl IncomingBody {
     /// [`IncomingBody::next`], as a poll.
     pub fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
         let Some(decoding) = &mut self.decoding else {
-            return Self::poll_arrived(&self.shared, context);
+            return Self::poll_piece(&self.shared, &mut self.pacing, &mut self.deadline, context);
         };
 
         if decoding.over {
@@ -343,7 +544,7 @@ impl IncomingBody {
                 }
             }
 
-            match Self::poll_arrived(&self.shared, context) {
+            match Self::poll_piece(&self.shared, &mut self.pacing, &mut self.deadline, context) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(piece))) => {
                     decoding.fed = true;
@@ -386,9 +587,29 @@ impl IncomingBody {
     }
 
     /// Takes the next piece as it arrived from the connection, before any
+    /// decoding, held to the pace if there is one.
+    fn poll_piece(shared: &Shared, pacing: &mut Option<Box<Pacing>>, deadline: &mut Option<Box<Deadline>>, context: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+        if let Some(deadline) = deadline
+            && let Poll::Ready(error) = deadline.poll(shared, context)
+        {
+            return Poll::Ready(Some(Err(error)));
+        }
+
+        match pacing {
+            Some(pacing) => pacing.poll(shared, context),
+            None => Self::poll_arrived(shared, context),
+        }
+    }
+
+    /// Takes the next piece as it arrived from the connection, before any
     /// decoding.
     fn poll_arrived(shared: &Shared, context: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
         let mut state = Lock::on(&shared.state);
+
+        if !state.demanded {
+            state.demanded = true;
+            shared.demand.notify_one();
+        }
 
         if let Some(piece) = state.pieces.pop_front() {
             let length = piece.len() as u64;
@@ -415,6 +636,11 @@ impl IncomingBody {
             Ending::Finished(_) => Poll::Ready(None),
             Ending::Failed(error) => Poll::Ready(error.take().map(Err)),
         }
+    }
+
+    /// What the reader has done with the body so far; see [`BodyProgress`].
+    pub fn progress(&self) -> BodyProgress {
+        BodyProgress { shared: self.shared.clone() }
     }
 
     /// The trailer section, once the body has ended whole and one came.

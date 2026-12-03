@@ -8,10 +8,25 @@ can do, and the Python test suite doubles as a test of the ABI.
 
 User-facing description: [docs/c.md](../docs/c.md), [docs/python.md](../docs/python.md).
 
+## Cargo features
+
+`src/ffi/` is the `ffi` feature, which turns on `full` (every protocol and coding)
+and tokio's multi-thread runtime, the one the C and Python layers drive their calls
+on. The default features are `full` and `ffi`, so `cargo build` produces the library
+C and Python expect, and **C and Python are built and tested with the default
+features**. A build that leaves a feature out cannot leave out `ffi`'s code for it:
+the header and the ctypes layouts are fixed, so every function and every struct field
+stays, and what the feature would have done is refused at run time as
+`SOYOKAZE_ERROR_INVALID` (`Error::without`), exactly as in Rust. Building the
+library with fewer features is therefore ABI-compatible, but not supported or tested:
+`ffi` asks for `full`. Rejected: an `ffi` that follows the features, which would make
+the same header mean different things in different builds.
+
 ## Layout
 
 `src/ffi/` mirrors the crate module for module: `types`, `errors`, `cookies`, `hsts`,
-`responses`, `finalizer`, `websocket`, `tls`, `api/{client,server,common,gate,cluster}`,
+`responses`, `finalizer`, `websocket`, `tls`, `auth`, `proxy`, `altsvc`, `sse`,
+`api/{client,server,common,gate,cluster}`,
 `versions/*`, `codecs/*`, `helpers/*`. What every module shares is in `ffi/mod.rs`:
 
 - `Slice` (borrowed octets; `data == NULL` means **absent**, non-NULL with length 0
@@ -33,9 +48,10 @@ of this page records why they are what they are.
 **Status plus out parameter, with an optional `error`.** A status is a small enum
 that fits any return slot; the richer message is an opt-in handle so a caller that
 only branches on status pays nothing. `Status::Ok` is zero and every failure
-non-zero, so `if (call())` works. `_INVALID` (an argument the boundary refuses) and
-`_RUNTIME` (raised by the boundary itself, before the crate is reached) are the two
-statuses with no crate `Error` variant behind them.
+non-zero, so `if (call())` works. `_INVALID` (an argument the boundary refuses),
+`_RUNTIME` (raised by the boundary itself, before the crate is reached, or for a
+blocking call made inside the runtime) and `_PANIC` (a panic caught at the
+boundary) are the statuses with no crate `Error` variant behind them.
 
 **Pointer plus length, never NUL-terminated.** HTTP values may hold NUL; making the
 caller copy to terminate would cost every call.
@@ -81,6 +97,72 @@ memory still means "default". A field is occasionally widened in place (the head
 records `websocket_max_fragments` going from `uint16_t` to `uint32_t`), which moves
 every field after it: that is an ABI break the header calls out.
 
+**One rule for every number: zero is the default, negative is the Rust zero
+(`ffi::Double`).** A `double` passed in through a struct (every timeout, delay
+and rate) reads `0` as the documented default, a negative value (or NaN) as the
+Rust zero (no bound, at once, no floor), and anything else as itself;
+`Double::build` writes a Rust zero back as `-1`, so a struct from `_default()`
+round-trips. A timeout argument whose Rust form is `Option<f64>`
+(`soyokaze_server_handle_close`, `soyokaze_cluster_close`,
+`soyokaze_request_options_t`) reads `0` as `None` (the configured value) and a
+negative value as `Some(0.0)` (`Double::optional`). Booleans are named for the
+non-default state (`disable_pool`, `disable_quic_retry`) so that zero is the
+default. Counts mean what Rust means unless a field says "0 takes N". Structs that
+only carry values out (`soyokaze_websocket_limits_t`, `soyokaze_h*_limits_t`)
+hold the Rust values as they are, since nothing reads a default into them.
+
+Before this rule, each field had its own: a `soyokaze_limits_t` timeout of 0 meant
+"wait forever", `quic_ack_hold` of 0 meant the default, `pool_idle_timeout` used
+infinity for the Rust zero, and `soyokaze_cluster_close(0)` was documented as
+closing at once while it waited forever. A caller had to read every field's
+comment and still could not tell which zeros were safe to leave. Alternatives
+considered:
+
+- *Zero means the Rust zero everywhere, and a separate `has_` flag or sentinel
+  marks "default".* Doubles the fields, and a zeroed struct from an older caller
+  would turn every timeout off, the unsafe direction.
+- *NaN or infinity as the marker for the Rust zero.* Infinity already reads
+  naturally as "no bound" for a timeout but not for a delay or a rate ("send after
+  an infinite delay" is not "at once"), and NaN is easy to produce by accident.
+  One sign rule covers every kind of number.
+- *Keep per-field rules and document them better.* That was the state it replaced.
+
+The change made the `soyokaze_limits_t` timeouts read 0 as the default instead of
+"forever": a C caller that zeroed a timeout to turn it off now writes `-1`. The
+Python binding hides the encoding: its numbers keep the Rust meaning, and
+`ffi.Double` translates in both directions, so Python and Rust read the same.
+
+## Panics and blocking inside a runtime
+
+A panic that unwinds out of an `extern "C"` function is undefined behavior, and
+since Rust 1.81 aborts the process: one bug in the library, or one misuse a Rust
+caller would get a panic for, takes the host program down with it. So **every**
+`extern "C"` function runs its body under `Guard::run` (`src/ffi/mod.rs`), which is
+`catch_unwind`, and answers a panic the way the function answers an absent argument:
+the `Fallback` value of its return type (false, zero, -1 for a signed count, an
+absent slice, an empty buffer, NULL, a zeroed plain struct). A function that returns
+a status and takes an `error` out parameter runs under `Guard::status` instead, which
+returns `SOYOKAZE_PANIC` and fills `error` with the panic's message. A new ABI
+function is wrapped the same way; the `Fallback` impls are the list of what a
+function may return.
+
+- `AssertUnwindSafe` is sound here because nothing observes a broken invariant
+  afterwards without being told: the caller learns of the panic, and the handles the
+  call was given are documented as fit only to be freed.
+- **Blocking inside the library's runtime.** tokio refuses `block_on` on a thread
+  that is already driving a runtime (a handler or callback running on it) with a
+  panic. `Runtime::block_on` re-raises that panic as `InsideRuntime`, which
+  `Guard::status` maps to `SOYOKAZE_RUNTIME`, so the caller learns *what* it did
+  wrong; a panic in the future being run is passed through unchanged and reported as
+  `SOYOKAZE_PANIC`. Checking `Handle::try_current()` before the call was considered
+  and not taken: blocking threads (`spawn_blocking`, where C callbacks run) carry a
+  runtime context yet may call `block_on` legitimately, so the check would refuse
+  calls that work.
+- **Freeing a runtime inside a runtime.** Dropping a tokio runtime from async
+  context panics. `soyokaze_runtime_free` there calls `shutdown_background`, which
+  stops the runtime without waiting for its tasks, rather than refusing the free and
+  leaking it.
+
 ## Callbacks (the handler)
 
 `soyokaze_handler_t` is the C form of the `Handler` trait: `on_request` required;
@@ -103,11 +185,146 @@ is accepted).
   `accept_websocket` with `soyokaze_websocket_origin_allowed`/`same_origin`. It is
   `false` by default so a new binding is safe without being asked.
 
+## Client callbacks and the fields added after 0.8.1
+
+`soyokaze_client_config_t` grew by appending fields after `total_timeout`, and
+`soyokaze_server_config_t` after `shutdown_timeout`, so a caller compiled against
+the 0.8.1 header that starts from `_config_default()` keeps working. Zero keeps
+every default, which is why the switches that are on by default are named
+`disable_tls_resumption` and `disable_alt_svc` rather than `tls_resumption` and
+`alt_svc`, and why retries are `retry_non_idempotent` (the Rust
+`idempotent_only` inverted).
+
+- `soyokaze_resolve_t` runs on a **blocking thread** (`spawn_blocking`), since a C
+  resolver is most likely a blocking `getaddrinfo`-style call. It writes IP
+  literals, one per line, into a buffer of `CallbackResolver::CAPACITY` (4096)
+  octets: text rather than an array of `sockaddr` so the caller needs no
+  platform-specific address structs (an IPv6 zone such as `%eth0` is not read). A
+  negative return, a count past the buffer, or a line that is not an IP address
+  fails the name.
+- `soyokaze_redirect_policy_t` runs **on the runtime**, inside `send`, so it must
+  not block; it gets the URLs borrowed for the call only.
+- Both contexts travel in `api::client::Context`, `Send + Sync` by `unsafe impl`
+  for the same reason as `CallbackHandler`.
+- `soyokaze_client_websocket_with` takes a borrowed `soyokaze_headers_t` and an
+  array of slices rather than a `soyokaze_websocket_options_t` handle: the
+  options are two plain values, and a handle would need its own new/free pair.
+- `soyokaze_message_informational_at` hands out a **borrowed** `const
+  soyokaze_message_t *`, valid while the final response lives, so reading the
+  interim responses allocates nothing.
+- An invalid `proxy` URL makes `soyokaze_client_new` return NULL rather than going
+  direct, which would silently bypass a proxy the caller relied on.
+
+## Serving callbacks and structs beyond `on_request`
+
+The server features described in [architecture.md](architecture.md) ("Serving
+features beyond `on_request`") reach C and Python through these decisions.
+
+- `on_connection` was appended to `soyokaze_handler_t`. NULL keeps the default loop
+  (`Exchange::run`), so a 0.8.1 caller is unchanged. When set, it runs on a
+  **blocking thread** for as long as the connection lives and takes ownership of the
+  connection handle: it receives, answers, tunnels, then closes and frees it, like any
+  connection handle a client opened. Ownership rather than a borrow, so the callback
+  is the one place that decides when the connection ends. It exists so a C program can take over a
+  `CONNECT` stream (`soyokaze_connection_tunnel`). A connection taken over this way
+  skips what the default loop does: the deferred `100 Continue` and the observer's
+  request events. That is documented in docs/c.md rather than half-emulated.
+- `soyokaze_connection_tunnel` over HTTP/1.x **consumes** the connection handle (the
+  socket becomes the tunnel), and over HTTP/2 and HTTP/3 borrows it (the tunnel is a
+  stream). The asymmetry is the protocols': the alternative, always consuming, would
+  end every other stream of an HTTP/2 connection to tunnel one.
+- `soyokaze_observer_t` is `{context, on_event}`, one callback for every kind of
+  event, with a `soyokaze_server_event_t` whose fields are zero when an event does
+  not carry them. One callback per kind was rejected: every new kind would grow the
+  struct and every binding. The callback runs on the connection's own runtime thread,
+  synchronously, so it must return quickly and must not block; the borrowed strings in the event live only for the call.
+- `soyokaze_named_identity_t` is a `{name, identity}` pair in an array with a count,
+  appended to `soyokaze_server_config_t` together with `proxy_protocol` and
+  `observer`. The identities are borrowed; the server copies them into credentials.
+- `soyokaze_proxy_protocol_t` names its switches `disable_v1` and `disable_v2`, since
+  both versions are accepted by default. `sources` is a borrowed
+  `soyokaze_trusted_proxies_t` handle; NULL takes a header from any peer, as the Rust
+  `None` does, which is only safe on a port nothing but the load balancer can reach.
+  The config field `proxy_protocol` is a pointer, NULL for no PROXY protocol, so that
+  zero keeps the 0.8.1 behaviour.
+- `soyokaze_multipart_parser_next_event` is named so rather than `_next` to match the
+  Rust `MultipartParser::next_event`, which avoids clippy's `should_implement_trait`
+  and the suggestion that the parser is an `Iterator` (it is not: it needs `push` and
+  `finish` between events).
+
+In Python, `Handler.on_connection` is only wired to C when a subclass overrides it,
+so the default loop (and its 100-continue and observer events) stays the default.
+The observer's `CFUNCTYPE` is kept alive by the `Server`, like the handler's
+callbacks; it runs Python on a library thread and takes the GIL for each event, so a
+slow observer slows the server (docs/python.md says so).
+
+## Priorities, capsules and UDP proxying
+
+- `soyokaze_priority_t` is a two-octet plain struct passed **by value**, like
+  `soyokaze_slice_t`: it is smaller than a pointer, and by value it needs no
+  free and cannot dangle. `urgency` past 7 is taken as 7, as
+  `Priority::new` does, rather than refused: RFC 9218 §4.1 has a receiver
+  ignore an out-of-range value, and the C caller is the sender, so
+  clamping gives what it most likely meant.
+- `soyokaze_connection_prioritize` takes the connection handle any client or
+  `on_connection` callback holds, so one call serves both roles, as
+  `AnyConnection::prioritize` does.
+- `soyokaze_capsule_decode` hands the value out as a slice **into the
+  caller's buffer** with how many octets it read, so a capsule costs no
+  allocation and no free. It answers `SOYOKAZE_CLOSED` while a capsule is
+  incomplete, the same status the frame decoders use for "more octets".
+- The handler gained three fields, appended: `accept_udp_proxy`,
+  `on_udp_proxy` and `udp_proxy_template`. Zero keeps 0.8.1's behaviour
+  (nothing is proxied). `accept_udp_proxy` gets a borrowed **copy** of the
+  request's head, like `accept_websocket`, because the callback runs on a
+  blocking thread while the request stays with the connection. A
+  `soyokaze_udp_request_t` handed to `on_udp_proxy` is owned by the
+  callback. Its `Drop` refuses it with 500 on the connection's runtime, so a
+  callback that returns without answering does not leave the client
+  waiting. `soyokaze_udp_request_message` lends the request **without** a
+  way to take its body, since the body is the tunnel over HTTP/2 and HTTP/3.
+- The server's limits reach the tunnel through `CallbackHandler`, which
+  keeps `server.config.limits.message` for `udp_proxy_limits`. A Rust
+  `Handler` has no view of its server's config, but a C or Python caller
+  should not have to say the same limits twice.
+- `soyokaze_udp_session_t` carries its runtime handle and an `Interrupt`,
+  like a WebSocket, so `_send` and `_receive` take no runtime and one thread
+  may block in `_receive` while another sends or interrupts.
+- `soyokaze_udp_policy_t` is a builder handle (`_new`, `_internet`, `_add`,
+  `_set_allow_internal`) rather than a struct of arrays. Networks cross as
+  text (`"10.0.0.0/8"`), which spares C callers `sockaddr` and prefix
+  structs. `soyokaze_udp_forwarder_new` copies the policy, so the policy can
+  be freed at once.
+- `soyokaze_udp_forwarder_new`'s `idle_timeout` follows the ABI's zero and
+  negative rule. NaN is refused with NULL rather than taken as a value
+  `Duration` would panic on.
+
 ## The Python binding
 
 `ports/python/src/soyokaze/` mirrors the crate's modules (`api/`, `codecs/`, `versions/`,
 `cookies.py`, `tls.py`, ...), with `ffi.py` as the single place the ABI is declared
 (mirroring `soyokaze.h`) and `library` as the loaded library.
+
+### Finding the library (`Library.locate`)
+
+The binding loads exactly one library, chosen in this order:
+
+1. `SOYOKAZE_LIBRARY`, if set, and nothing else: a path the user named is never
+   second-guessed by a fallback.
+2. The copy bundled in the package (what a wheel ships).
+3. Only when the package is imported from a checkout of this repository
+   (`Library.checkout` finds `Cargo.toml` and `include/soyokaze.h` above it): the
+   builds under `ports/python/target` and `target`, release and debug, **newest
+   first** by modification time, so the build a developer just made is the one
+   tested rather than a stale release build.
+
+The system loader's search path (`ctypes.util.find_library`, `LD_LIBRARY_PATH`, the
+current directory) is **not** searched. An installed package that picks up whatever
+`libsoyokaze` happens to be on the path (another version, or a file planted in a
+directory the process runs from) loads native code the user never chose; an ABI
+mismatch there is memory corruption, not an error. Searching the checkout builds
+only from a checkout keeps the developer convenience without giving an installed
+package a path outside itself.
 
 ### Making blocking calls async (`runtime.py`)
 
@@ -156,8 +373,79 @@ Where Python intentionally differs from Rust (and why):
 | WebSocket has no `split()` | `split()` into reader/writer | The Python socket is full duplex already: per-direction ordering is built in |
 | `websocket_any_origin: bool` | `WebSocketLimits::origins: Option<Origins>` | The ABI carries a boolean; a list of `'static` strings does not cross it |
 | `ClientConfig` pool as three arguments | `pool: PoolLimits` | Flattened for the keyword-argument style |
+| `client.get(url, headers=, params=, timeout=, total_timeout=)`; `send(request, timeout=, total_timeout=)` | `client.get(url).header(..).params(..).timeout(..)`, `RequestBuilder`; `send_with(request, RequestOptions)` | Keyword arguments are Python's builder. A builder object would need its own awaitable class for no gain |
+| `status_code=` on every ready-made response | `.with_status_code(..)` | As `headers=`: Python adjusts a constructor with keywords. `with_status_code` works too |
+| `Method`, `Version`, `Compression`, `SameSite` equal and hash as their text, not their number | Distinct types | A handler compares `request.method == "POST"`; Python requires equal objects to hash alike, so a member cannot equal both its text and its number. The number is still `int(member)` |
+| Constructors raise `TypeError` for a wrong argument type | Refused at compile time | The nearest equivalent of the compiler's check, raised where the mistake is made rather than when the message is sent |
+| `AnyConnection` is `Connection` | `AnyConnection` (enum) and `Connection` (trait) | Python's `Connection` already is a connection of any version; both names are exported |
+| `Headers` has no `first(name)`; `get_bytes(name)` answers it | `first` returns `&Octets` | A borrowed `Octets` cannot be handed out of a copied Python section; `get_bytes` gives the same octets as `bytes` |
+| `headers[name]` raises `UnicodeDecodeError` for a value that is not UTF-8 | `get` returns `None` | `KeyError` would claim the field is missing; a mapping lookup has no `None` to return |
+| `Compression.encode(input, settings=None)` and `Message.compress(accepted, settings=None)` | `encode` and `encode_with(input, &settings)`; `compress` and `compress_with(accepted, &settings)` | A keyword with a default is Python's overload; the C functions are the `_with` forms, with a null `settings` taking the defaults |
+| `ClientConfig.compact()` keeps the pool's figures in `ClientConfig.POOL_COMPACT` | `ClientConfig::compact()` uses `PoolLimits::compact()` | The ABI flattens the pool into `soyokaze_client_config_t`, whose `limits` is a pointer, so there is no C struct for a compact config to come back in. `test_compact.py` reads `PoolLimits::compact` from `src/api/pool.rs` so the two cannot drift |
+| `ServerHandle.close(timeout)` and `Cluster.close(timeout)` keep `timeout` required | `close(timeout: Option<f64>)` | Kept as the crate has it; `None` is the usual value and `async with` passes it |
+| `Challenge`, `Credentials`, `ProxyCredentials`, `AltService`, `AltSvc`, `Event` are plain Python values | Owned Rust values | Each is small and read whole. A Python value needs no free, compares and prints as data, and is turned into a short-lived library object only for the call that needs one |
+| `Challenge.preferred` returns one of the objects it was given | `Challenge::preferred` returns a reference into the slice | The same identity a reference has |
+| `ProxyEnvironment.from_lookup(callable)` | `from_lookup(impl Fn(&str) -> Option<String>)` | The ABI takes a C callback (`soyokaze_proxy_lookup_t`). The Python function's exception is kept and re-raised after the call, since it cannot unwind through C |
+| `priority=` keyword on `fetch` and the verbs | `RequestBuilder::priority` | As `headers=`: keywords are Python's builder |
+| `Connection.prioritize(stream_id, priority)` takes a plain `int` | `StreamID` | Python has no newtype for it; the other stream IDs it hands out are `int` too |
+| `UDPProxyRequest.request` has no body | `UDPProxyRequest::request` is the `Message` | Over HTTP/2 and HTTP/3 the body is the tunnel. Building a Python `Request` moves a stream body off the message (`Message.read_body`), which would end the tunnel before it opened, so the binding copies the head only |
+| `UDPForwarder(policy, idle_timeout=None)` waits forever with `None` | `idle_timeout: f64`, 0 waits forever | `None` is the package's "no bound" for an optional timeout (as for `close`), and the C call takes a negative number for it |
+| No `soyokaze.blocking` | `soyokaze::blocking` | The package is `asyncio` throughout, and C calls already block; a second, synchronous Python API would double the surface for what `asyncio.run` gives |
+
+Names the crate exports at its root and the package does not are listed, with
+the reason, in `NOT_EXPORTED` in `test_rust_parity.py`; the test fails when the
+crate gains a root name the package neither exports nor lists.
 
 Anything else that differs is a bug in the binding; fix the binding.
+
+## Standalone parsers for a client
+
+The ABI binds the crate's parsers that a client built on its own sockets needs:
+`helpers::md5` and `helpers::sha256` (shaped like `sha1`), `auth`, `proxy`,
+`altsvc`, `sse`, and `cookies::BundledSuffixes`. In Python they are
+`soyokaze.helpers.md5`, `soyokaze.helpers.sha256`, `soyokaze.auth`,
+`soyokaze.proxy`, `soyokaze.altsvc`, `soyokaze.sse`, and
+`soyokaze.cookies.BundledSuffixes`.
+
+Choices made, and why:
+
+- **`ProxyTunnel` is not bound.** Its `open`/`http`/`socks5` methods are `async`
+  and work on a Rust `AsyncRead + AsyncWrite` stream. Binding them would mean
+  either a second callback-driven I/O layer over a C socket or handing C a Rust
+  stream type, and both are larger than what they would save. A C or Python
+  client owns its socket; it needs the octets. `soyokaze_proxy_target_authority`
+  and `soyokaze_proxy_authorization` give the pieces of a `CONNECT` request. The
+  SOCKS5 encoding was considered too, but the crate exposes it only inside
+  `ProxyTunnel`, and binding it would need new Rust API, which is out of the
+  ABI's scope.
+- **`EventStream::next_from` is not bound.** It reads from a Rust `Response`'s body. A C
+  caller pushes octets with `soyokaze_event_stream_push` and pulls events with
+  `soyokaze_event_stream_next_event`, which is the same loop.
+- **`NoProxy` exposes only its count and `matches`.** Its entries are a Rust enum
+  of names, addresses and CIDR blocks that no caller needs to walk. If one does,
+  it can be added later.
+- **A `Digest` comes only from `soyokaze_digest_from_challenge`.** Its fields are
+  what the server sent; building one by hand has no use for a client.
+- **Copies versus borrows.** Accessors on a handle return slices borrowed from it,
+  as elsewhere in the ABI. `soyokaze_challenges_get` and
+  `soyokaze_altsvc_cache_lookup` return owned copies: a challenge list is usually
+  read once and freed, and a cache entry can be evicted by the next call.
+  `soyokaze_proxy_environment_select` returns a borrow because the environment is
+  not changed after it is built.
+- **The lookup callback fills a borrowed slice.** It does not return an owned
+  buffer, so the caller does not need the library's allocator. The value only has
+  to stay valid until the callback returns, because the library copies it. A
+  value that is not UTF-8 is read lossily, as `ProxyEnvironment::read` does with
+  `var_os` and `to_string_lossy`. That way a stray byte reads as an unparsable proxy
+  URL, which is then reported by name, rather than as an unset variable that
+  would silently send the request direct.
+- **The Alt-Svc cache reads `Instant::now()`.** The crate's `learn`, `lookup` and
+  `prune` take a `now: Instant`, which has no C representation. A caller-supplied clock was not
+  worth a second time type in the ABI.
+- **Passwords cross the ABI.** `soyokaze_credentials_password` and
+  `soyokaze_proxy_credentials_password` return them, since C has no other way to
+  read a parsed proxy URL's password. They are kept out of every `Debug` and
+  error rendering, and the Python `repr()` hides them.
 
 ## Adding or changing an ABI function
 

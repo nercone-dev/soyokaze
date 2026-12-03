@@ -17,9 +17,9 @@ library holds and Python does not, such as the opened file a
 import ctypes
 import enum
 import pathlib
-import urllib.parse
 
 import asyncio
+import builtins
 import json
 import threading
 import traceback
@@ -29,19 +29,22 @@ from typing import TYPE_CHECKING, Any, AsyncIterable, AsyncIterator, BinaryIO, C
 from . import ffi
 from .errors import ClosedError, Error, InvalidError, ProtocolError
 from .ffi import library
-from .codecs.compression import Compression
+from .codecs.compression import Compression, EncoderSettings
+from .codecs.percent import Form
+from .helpers.text import Token
 from .runtime import Handle, Runtime, offload
 
 if TYPE_CHECKING:
     # These modules import this one, so they are imported for type checking only.
     from .cookies import Cookie, SetCookie
+    from .multipart import Form as SubmittedForm, MultipartLimits
     from .finalizer import DateCache
     from .hsts import HSTSPolicy
     from .tls import Security
 
 T = TypeVar("T")
 
-class Version(enum.IntEnum):
+class Version(Token):
     """An HTTP version."""
 
     V1_0 = 0
@@ -79,10 +82,7 @@ class Version(enum.IntEnum):
         version = library.soyokaze_version_parse(name, len(name))
         return None if version < 0 else cls(version)
 
-    def __str__(self) -> str:
-        return self.as_str()
-
-class Method(enum.IntEnum):
+class Method(Token):
     """A request method."""
 
     GET = 0
@@ -113,9 +113,6 @@ class Method(enum.IntEnum):
     def is_idempotent(self) -> bool:
         """Whether repeating the method has the same effect as issuing it once."""
         return library.soyokaze_method_is_idempotent(int(self))
-
-    def __str__(self) -> str:
-        return self.as_str()
 
 class Role(enum.IntEnum):
     """What one end of a connection is doing on it."""
@@ -368,12 +365,23 @@ class Headers:
     """A field section: an ordered list of name and value pairs.
 
     The Python form of the crate's ``Headers``, with the same methods —
-    :meth:`get`, :meth:`get_all`, :meth:`set`, :meth:`append`,
-    :meth:`remove`, :meth:`contains` — and the mapping operators on top.
-    Order is preserved, and a name may repeat: HTTP allows several fields with
-    the same name, and ``set-cookie`` in particular must never be folded
-    together. Names are stored with ASCII letters lowercased and compared
-    case-insensitively, as HTTP/2 and HTTP/3 require on the wire.
+    :meth:`get`, :meth:`get_bytes`, :meth:`get_all`, :meth:`get_all_bytes`,
+    :meth:`set`, :meth:`append`, :meth:`remove`, :meth:`contains` — and the
+    mapping operators on top. Order is preserved, and a name may repeat: HTTP
+    allows several fields with the same name, and ``set-cookie`` in particular
+    must never be folded together. Names are stored with ASCII letters
+    lowercased and compared case-insensitively, as HTTP/2 and HTTP/3 require
+    on the wire.
+
+    Values are held as ``bytes``, exactly as given or received: RFC 9110 §5.5
+    allows ``obs-text`` (0x80 to 0xFF) in a value and has a recipient treat it
+    as opaque, so two values that differ on the wire stay different here. A
+    value may be given as ``str``, which is encoded as UTF-8, or as ``bytes``.
+    The ``str`` accessors (:meth:`get`, :meth:`get_all`, :meth:`iter`, and
+    iteration) decode strictly as UTF-8, as the crate's ``&str`` views do: a
+    value that is not UTF-8 has no ``str`` form, and reads as ``None`` from
+    :meth:`get` and is passed over by :meth:`get_all` and :meth:`iter`. The
+    ``_bytes`` accessors read every value as it is.
 
     A section is plain Python data. It crosses into the library only where a
     call needs it, through :meth:`build`, and comes back through
@@ -382,13 +390,13 @@ class Headers:
 
     LOWERCASE: Dict[int, int] = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
-    def __init__(self, fields: Optional[Union[Mapping[str, str], Iterable[Tuple[str, str]]]] = None) -> None:
+    def __init__(self, fields: Optional[Union[Mapping[str, Union[str, bytes]], Iterable[Tuple[str, Union[str, bytes]]]]] = None) -> None:
         """A section holding ``fields`` in order, as :meth:`append` adds them.
 
         ``fields`` is a mapping or an iterable of name and value pairs; none
         makes an empty section.
         """
-        self.fields: List[Tuple[str, str]] = []
+        self.fields: List[Tuple[str, bytes]] = []
         if fields is not None:
             self.extend(fields)
 
@@ -396,6 +404,17 @@ class Headers:
     def lowercase(cls, name: str) -> str:
         """``name`` with its ASCII letters lowercased, and nothing else touched."""
         return name.translate(cls.LOWERCASE)
+
+    @classmethod
+    def decoded(cls, value: bytes) -> Optional[str]:
+        """``value`` decoded as UTF-8, or ``None`` when it is not UTF-8.
+
+        Strict, as the crate's ``Octets::to_str``: nothing is replaced.
+        """
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
 
     def len(self) -> int:
         """The number of fields, counting repeats separately."""
@@ -411,27 +430,76 @@ class Headers:
         return any(stored == name for stored, _ in self.fields)
 
     def get(self, name: str) -> Optional[str]:
-        """The value of the first field with this name, or ``None``."""
+        """The value of the first field with this name, as ``str``.
+
+        ``None`` when no field carries the name, and also when the first
+        one's value is not UTF-8 (:meth:`get_bytes` reads it); never a later
+        field's value in its place.
+        """
+        value = self.get_bytes(name)
+        return None if value is None else self.decoded(value)
+
+    def get_bytes(self, name: str) -> Optional[bytes]:
+        """The value of the first field with this name, exactly as held, or ``None``."""
         name = self.lowercase(name)
         return next((value for stored, value in self.fields if stored == name), None)
 
     def get_all(self, name: str) -> List[str]:
-        """The values of every field with this name, in order."""
+        """The values of every field with this name that is UTF-8, in order.
+
+        A value that is not UTF-8 is passed over; code that must see every
+        field reads :meth:`get_all_bytes`.
+        """
+        return [text for text in map(self.decoded, self.get_all_bytes(name)) if text is not None]
+
+    def get_all_bytes(self, name: str) -> List[bytes]:
+        """The values of every field with this name, exactly as held, in order."""
         name = self.lowercase(name)
         return [value for stored, value in self.fields if stored == name]
 
-    def append(self, name: str, value: str) -> None:
-        """Adds a field, keeping any field that already carries this name."""
-        self.fields.append((self.lowercase(name), value))
+    def get_all_utf8(self, name: str) -> Optional[List[str]]:
+        """The values of every field with this name as ``str``, or ``None``
+        when any of them is not UTF-8."""
+        values = [self.decoded(value) for value in self.get_all_bytes(name)]
+        if any(value is None for value in values):
+            return None
+        return cast(List[str], values)
 
-    def set(self, name: str, value: str) -> None:
+    def append(self, name: str, value: Union[str, bytes]) -> None:
+        """Adds a field, keeping any field that already carries this name.
+
+        Raises :class:`TypeError` for a name that is not a ``str`` or a value
+        that is neither ``str`` nor ``bytes``.
+        """
+        self.fields.append((self.lowercase(self.checked(name, "name")), self.octets(value)))
+
+    @classmethod
+    def checked(cls, text: object, what: str) -> str:
+        """``text`` itself when it is a ``str``; :class:`TypeError` otherwise."""
+        if not isinstance(text, str):
+            raise TypeError(f"a field {what} is a str, not {type(text).__name__}")
+        return text
+
+    @classmethod
+    def octets(cls, value: object) -> bytes:
+        """A value as the octets it is held as: ``str`` encoded as UTF-8,
+        ``bytes`` (or ``bytearray``) as they are; :class:`TypeError`
+        otherwise."""
+        if isinstance(value, str):
+            return value.encode("utf-8")
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value)
+        raise TypeError(f"a field value is a str or bytes, not {type(value).__name__}")
+
+    def set(self, name: str, value: Union[str, bytes]) -> None:
         """Adds a field, dropping every field that already carries this name.
 
         The new field goes at the end.
         """
-        name = self.lowercase(name)
+        name = self.lowercase(self.checked(name, "name"))
+        octets = self.octets(value)
         self.fields = [(stored, kept) for stored, kept in self.fields if stored != name]
-        self.fields.append((name, value))
+        self.fields.append((name, octets))
 
     def remove(self, name: str) -> bool:
         """Drops every field with this name, reporting whether any were there."""
@@ -441,14 +509,29 @@ class Headers:
         self.fields = kept
         return removed
 
-    def extend(self, fields: Union[Mapping[str, str], Iterable[Tuple[str, str]]]) -> None:
+    def extend(self, fields: Union[Mapping[str, Union[str, bytes]], Iterable[Tuple[str, Union[str, bytes]]]]) -> None:
         """Appends these fields in order, as :meth:`append` does."""
+        if isinstance(fields, (str, bytes)):
+            raise TypeError("fields are a mapping or an iterable of (name, value) pairs, not text")
+        if isinstance(fields, Headers):
+            self.fields.extend(fields.fields)
+            return
         pairs = fields.items() if isinstance(fields, Mapping) else fields
-        for name, value in pairs:
-            self.append(name, value)
+        for pair in pairs:
+            if not (isinstance(pair, (tuple, list)) and len(pair) == 2):
+                raise TypeError(f"a field is a (name, value) pair, not {pair!r}")
+            self.append(pair[0], pair[1])
 
     def iter(self) -> Iterator[Tuple[str, str]]:
-        """Every field in order, as name and value pairs."""
+        """Every field whose value is UTF-8, in order, as name and value pairs.
+
+        A field whose value is not UTF-8 is passed over, as :meth:`get_all`
+        passes it over; :meth:`iter_bytes` yields every field.
+        """
+        return iter([(name, text) for name, text in ((name, self.decoded(value)) for name, value in self.fields) if text is not None])
+
+    def iter_bytes(self) -> Iterator[Tuple[str, bytes]]:
+        """Every field in order, with each value exactly as held."""
         return iter(list(self.fields))
 
     def copy(self) -> "Headers":
@@ -470,15 +553,15 @@ class Headers:
         """
         handle = Handle(library.soyokaze_headers_new(), library.soyokaze_headers_free, "headers")
         for name, value in self.fields:
-            encoded_name, encoded_value = ffi.Library.encoded(name), ffi.Library.encoded(value)
-            if not library.soyokaze_headers_append(handle.peek(), encoded_name, len(encoded_name), encoded_value, len(encoded_value)):
+            encoded_name = ffi.Library.encoded(name)
+            if not library.soyokaze_headers_append(handle.peek(), encoded_name, len(encoded_name), value, len(value)):
                 handle.release()
                 raise InvalidError(f"the field {name!r} was refused")
         return handle
 
     @classmethod
     def read(cls, pointer: int) -> "Headers":
-        """The fields of a native section, copied out of it.
+        """The fields of a native section, copied out of it, values exactly as held.
 
         ``pointer`` is borrowed and left as it is; a null reads as an empty
         section.
@@ -486,7 +569,7 @@ class Headers:
         headers = cls()
         if pointer:
             count = library.soyokaze_headers_len(pointer)
-            headers.fields = [(library.soyokaze_headers_name(pointer, index).text() or "", library.soyokaze_headers_value(pointer, index).text() or "") for index in range(count)]
+            headers.fields = [(library.soyokaze_headers_name(pointer, index).text() or "", library.soyokaze_headers_value(pointer, index).bytes() or b"") for index in range(count)]
         return headers
 
     def __iter__(self) -> Iterator[Tuple[str, str]]:
@@ -499,13 +582,18 @@ class Headers:
         return isinstance(name, str) and self.contains(name)
 
     def __getitem__(self, name: str) -> str:
-        """The first value under ``name``; :class:`KeyError` when there is none."""
-        value = self.get(name)
+        """The first value under ``name``, as :meth:`get` reads it.
+
+        :class:`KeyError` when no field carries the name, and
+        :class:`UnicodeDecodeError` when the first one's value is not UTF-8,
+        so a value that is there is never mistaken for one that is not.
+        """
+        value = self.get_bytes(name)
         if value is None:
             raise KeyError(name)
-        return value
+        return value.decode("utf-8")
 
-    def __setitem__(self, name: str, value: str) -> None:
+    def __setitem__(self, name: str, value: Union[str, bytes]) -> None:
         """:meth:`set`."""
         self.set(name, value)
 
@@ -736,8 +824,8 @@ class Message:
         status = await self.offload(lambda runtime, message: library.soyokaze_message_materialize(runtime, message, ctypes.byref(error)), runtime)
         Error.raise_for(status, error)
 
-    def compress(self, accepted: Optional[Compression] = None) -> None:
-        """Codes the body in :attr:`compression`.
+    def compress(self, accepted: Optional[Compression] = None, settings: Optional[EncoderSettings] = None) -> None:
+        """Codes the body in :attr:`compression`, with ``settings`` (the defaults when ``None``).
 
         ``accepted`` is the coding the exchange permits, which is what
         :attr:`Compression.AUTO` settles on; ``None`` permits none, so an
@@ -745,7 +833,8 @@ class Message:
         in memory — see :meth:`materialize`.
         """
         error = Error.out()
-        status = library.soyokaze_message_compress(self.handle, -1 if accepted is None else int(accepted), ctypes.byref(error))
+        native = settings.build() if settings is not None else None
+        status = library.soyokaze_message_compress_with(self.handle, -1 if accepted is None else int(accepted), ctypes.byref(native) if native is not None else None, ctypes.byref(error))
         Error.raise_for(status, error)
 
     def decompress(self, max: int) -> None:
@@ -799,6 +888,34 @@ class Message:
         return None if version < 0 else version
 
     @property
+    def peer_certificate(self) -> Optional[bytes]:
+        """The certificate the peer presented, as DER, or ``None``.
+
+        The server's on a response a client received; a client's on a
+        request a server received, when the server asked for one (mutual TLS).
+        """
+        return library.soyokaze_message_peer_certificate(self.handle).bytes()
+
+    def informational(self) -> List["Response"]:
+        """The interim (1xx) responses that came before this final one, in order.
+
+        :meth:`Client.send <soyokaze.api.client.Client.send>` keeps up to 16
+        of them (``100 Continue``, ``103 Early Hints`` and the like) rather
+        than throwing them away.
+        """
+        responses: List["Response"] = []
+        for index in range(library.soyokaze_message_informational_count(self.handle)):
+            pointer = library.soyokaze_message_informational_at(self.handle, index)
+            if not pointer:
+                break
+            # Borrowed from this message for the length of the copy only, so
+            # the view frees nothing.
+            view = Message.__new__(Message)
+            view.native = Handle(pointer, None, "message")
+            responses.append(Response.from_message(view))
+        return responses
+
+    @property
     def headers(self) -> Headers:
         """A copy of the message's field section.
 
@@ -810,15 +927,24 @@ class Message:
 
     @headers.setter
     def headers(self, headers: Headers) -> None:
-        for name in {name for name, _ in self.headers}:
+        for name in {name for name, _ in self.headers.iter_bytes()}:
             self.remove_header(name)
-        for name, value in headers:
+        for name, value in headers.iter_bytes():
             self.append_header(name, value)
 
     def header(self, name: str) -> Optional[str]:
-        """The first header value stored under ``name``, or ``None``."""
+        """The first header value stored under ``name``, or ``None``.
+
+        ``None`` too when that value is not UTF-8, as :meth:`Headers.get`;
+        :meth:`header_bytes` reads it.
+        """
         encoded = ffi.Library.encoded(name)
         return library.soyokaze_message_header(self.handle, encoded, len(encoded)).text()
+
+    def header_bytes(self, name: str) -> Optional[bytes]:
+        """The first header value stored under ``name``, exactly as held, or ``None``."""
+        encoded = ffi.Library.encoded(name)
+        return library.soyokaze_message_header_bytes(self.handle, encoded, len(encoded)).bytes()
 
     def append_header(self, name: Union[str, bytes], value: Union[str, bytes]) -> None:
         """Adds a header field, keeping any already stored under the same name."""
@@ -849,15 +975,21 @@ class Message:
 
     @trailers.setter
     def trailers(self, trailers: Optional[Headers]) -> None:
-        for name in {name for name, _ in (self.trailers or Headers())}:
+        for name in {name for name, _ in (self.trailers or Headers()).iter_bytes()}:
             self.remove_trailer(name)
-        for name, value in trailers or Headers():
+        for name, value in (trailers or Headers()).iter_bytes():
             self.append_trailer(name, value)
 
     def trailer(self, name: str) -> Optional[str]:
-        """The first trailer value stored under ``name``, or ``None``."""
+        """The first trailer value stored under ``name``, or ``None``; ``None``
+        too when it is not UTF-8, as :meth:`header`."""
         encoded = ffi.Library.encoded(name)
         return library.soyokaze_message_trailer(self.handle, encoded, len(encoded)).text()
+
+    def trailer_bytes(self, name: str) -> Optional[bytes]:
+        """The first trailer value stored under ``name``, exactly as held, or ``None``."""
+        encoded = ffi.Library.encoded(name)
+        return library.soyokaze_message_trailer_bytes(self.handle, encoded, len(encoded)).bytes()
 
     def append_trailer(self, name: Union[str, bytes], value: Union[str, bytes]) -> None:
         """Adds a trailer field, keeping any already stored under the same name."""
@@ -929,11 +1061,11 @@ class Message:
 
     def fill(self, headers: Headers, body: "Body", trailers: Optional[Headers], compression: Optional[Compression]) -> None:
         """Sets the parts a request and a response have in common."""
-        for name, value in headers:
+        for name, value in headers.iter_bytes():
             self.append_header(name, value)
         if body is not None:
             self.set_body(body)
-        for name, value in trailers or Headers():
+        for name, value in (trailers or Headers()).iter_bytes():
             self.append_trailer(name, value)
         self.compression = compression
 
@@ -971,6 +1103,7 @@ class Message:
             tls_cipher=None if self.tls_cipher is None else TLSCipher(self.tls_cipher),
             quic=self.quic,
             quic_version=self.quic_version,
+            peer_certificate=self.peer_certificate,
         )
 
     def set_body(self, body: "Union[bytes, str, pathlib.Path, BodyStream, NativeBody]") -> None:
@@ -1070,7 +1203,7 @@ class Message:
 
     def __repr__(self) -> str:
         if self.is_request():
-            return f"Message({self.method.name} {self.target} {self.version})"
+            return f"Message({self.method.name if self.method is not None else '?'} {self.target} {self.version})"
         if self.is_response():
             return f"Message({self.status_code} {self.version})"
         return f"Message({self.version})"
@@ -1125,27 +1258,73 @@ class Limits:
     max_cookies_per_domain: int
     max_hsts_entries: int
     quic_ack_hold: float
+    min_body_rate: int
+    body_rate_grace: float
+    zstd_level: int
+    brotli_quality: int
+    brotli_window: int
+    deflate_level: int
+    keepalive_interval: float
+    keepalive_timeout: float
+    h2_fair_share: int
+    max_queued_datagrams: int
+    max_datagram_size: int
+    max_capsule_size: int
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
-        defaults = library.soyokaze_limits_default()
-
-        for name in self.FIELDS:
-            setattr(self, name, getattr(defaults, name))
+        self.load(library.soyokaze_limits_default())
 
         for name, value in ceilings.items():
             if name not in self.FIELDS:
                 raise TypeError(f"{name!r} is not a limit")
             setattr(self, name, value)
 
+    def load(self, struct: ffi.Limits) -> None:
+        """Takes every ceiling from a ``soyokaze_limits_t``.
+
+        The ABI writes a number whose zero means something in the crate (no
+        bound, at once, no floor) as a negative number, since its own zero
+        takes the default; :class:`ffi.Double <soyokaze.ffi.Double>` reads it back.
+        """
+        for name, kind in ffi.Limits._fields_:
+            value = getattr(struct, name)
+            setattr(self, name, ffi.Double.load(value) if kind is ctypes.c_double else value)
+        self.min_body_rate = int(self.min_body_rate)
+        # The ABI's zero takes the default share, so the crate's zero (off)
+        # crosses as a negative number.
+        self.h2_fair_share = max(self.h2_fair_share, 0)
+        for name in EncoderSettings.LEVELS:
+            setattr(self, name, EncoderSettings.load_level(getattr(self, name)))
+
+    @classmethod
+    def compact(cls) -> "Limits":
+        """Limits for small memory: the crate's ``Limits::compact``.
+
+        ``docs/limits.md`` lists what each changes and why.
+        """
+        return cls.taken(library.soyokaze_limits_compact())
+
+    def encoder(self) -> EncoderSettings:
+        """How a body this end codes is encoded: the four coding settings together."""
+        return EncoderSettings(self.zstd_level, self.brotli_quality, self.brotli_window, self.deflate_level)
+
+    @classmethod
+    def taken(cls, struct: ffi.Limits) -> "Limits":
+        """The :class:`Limits` a ``soyokaze_limits_t`` stands for."""
+        limits = cls.__new__(cls)
+        limits.load(struct)
+        return limits
+
     def build(self) -> ffi.Limits:
         """The ``soyokaze_limits_t`` this stands for."""
         struct = ffi.Limits()
-        for name in self.FIELDS:
-            setattr(struct, name, getattr(self, name))
-        # Zero means "send at once" here, as in the crate; the ABI reads its
-        # own zero as the default, and a negative value as "at once".
-        if self.quic_ack_hold <= 0:
-            struct.quic_ack_hold = -1.0
+        for name, kind in ffi.Limits._fields_:
+            value = getattr(self, name)
+            if name in EncoderSettings.LEVELS:
+                value = EncoderSettings.build_level(value)
+            if name == "h2_fair_share" and value == 0:
+                value = -1
+            setattr(struct, name, ffi.Double.build(value) if kind is ctypes.c_double else value)
         return struct
 
     @classmethod
@@ -1464,6 +1643,26 @@ class Payload:
     """Reading a body, which a :class:`Request` and a :class:`Response` share."""
 
     body: Body
+    trailers: Optional[Headers]
+
+    @classmethod
+    def checked(cls, body: object, version: object, trailers: object, compression: object) -> None:
+        """Raises :class:`TypeError` for an argument a message cannot hold.
+
+        What the crate's types refuse at compile time is refused here when
+        the message is built, rather than when it is sent, far from the
+        mistake: a ``dict`` body (serialize it, or use :class:`JSONResponse
+        <soyokaze.responses.JSONResponse>`), a version that is not one, and
+        trailers or a coding of the wrong kind.
+        """
+        if body is not None and not isinstance(body, (bytes, bytearray, memoryview, str, pathlib.Path, BodyStream, NativeBody)):
+            raise TypeError(f"a body is bytes, str, a pathlib.Path, a BodyStream or None, not {type(body).__name__}")
+        if version is not None and (isinstance(version, bool) or not isinstance(version, (Version, int))):
+            raise TypeError(f"a version is a Version, not {type(version).__name__}")
+        if trailers is not None and not isinstance(trailers, Headers):
+            raise TypeError(f"trailers are Headers, not {type(trailers).__name__}")
+        if compression is not None and not isinstance(compression, Compression):
+            raise TypeError(f"a compression is a Compression, not {type(compression).__name__}")
 
     async def bytes(self) -> bytes:
         """The body as octets, empty when there is none, reading a file body.
@@ -1490,6 +1689,41 @@ class Payload:
             self.body = data
             return data
         return bytes(body)
+
+    async def chunk(self) -> Optional[builtins.bytes]:
+        """The next piece of the body, or ``None`` once there is no more.
+
+        For reading a body as it arrives without holding all of it: a body
+        arriving from the peer comes a piece at a time, and once it has ended
+        the trailer section it ended with is put in ``trailers``. Any other
+        body comes whole, as one piece, and an empty one gives no piece at
+        all. The body is used up as it is read, so :meth:`bytes` and
+        :meth:`text` find only what is left::
+
+            while (piece := await response.chunk()) is not None:
+                total += len(piece)
+        """
+        body = self.body
+        if isinstance(body, NativeBody):
+            piece = await body.read()
+            if piece is None:
+                self.body = None
+                if body.trailers is not None:
+                    self.trailers = body.trailers
+            return piece
+
+        self.body = None
+        if body is None:
+            return None
+        if isinstance(body, str):
+            data = body.encode()
+        elif isinstance(body, pathlib.Path):
+            data = await asyncio.get_running_loop().run_in_executor(None, body.read_bytes)
+        elif isinstance(body, BodyStream):
+            data = await body.collect()
+        else:
+            data = bytes(body)
+        return data if data else None
 
     async def text(self) -> str:
         """The body as UTF-8 text, empty when there is none.
@@ -1527,14 +1761,19 @@ class Request(Payload):
     :meth:`from_message`.
     """
 
-    def __init__(self, method: Union["Method", str], target: str, *, headers: Optional[Union[Headers, Mapping[str, str], Iterable[Tuple[str, str]]]] = None, body: Body = None, version: Optional["Version"] = None, trailers: Optional[Headers] = None, compression: Optional[Compression] = None) -> None:
+    def __init__(self, method: Union["Method", str], target: str, *, headers: Optional[Union[Headers, Mapping[str, Union[str, bytes]], Iterable[Tuple[str, Union[str, bytes]]]]] = None, body: Body = None, version: Optional["Version"] = None, trailers: Optional[Headers] = None, compression: Optional[Compression] = None) -> None:
         """A request for ``target``, framed as HTTP/1.1 until a connection says otherwise.
 
         ``method`` is a :class:`Method` or its name; a name that spells out
         no method raises :class:`InvalidError`, since the crate's ``Request``
         always holds one.
         """
-        if isinstance(method, str):
+        if not isinstance(target, str):
+            raise TypeError(f"a target is a str, not {type(target).__name__}")
+        if not isinstance(method, (Method, str)):
+            raise TypeError(f"a method is a Method or its name, not {type(method).__name__}")
+        Payload.checked(body, version, trailers, compression)
+        if isinstance(method, str) and not isinstance(method, Method):
             parsed = Method.parse(method)
             if parsed is None:
                 raise InvalidError(f"{method!r} is not a method")
@@ -1548,6 +1787,11 @@ class Request(Payload):
         self.compression: Optional[Compression] = compression
         self.connection_id: Optional[bytes] = None
         self.client: Optional[str] = None
+        self.message: Optional[Message] = None
+        """The message a server received this request as, when it was; what
+        :meth:`send_interim` answers on and what
+        :meth:`TrustedProxies.resolve <soyokaze.forwarded.TrustedProxies.resolve>`
+        reads the peer from. ``None`` on a request built here."""
         from .tls import Security
 
         self.security: Security = Security()
@@ -1589,18 +1833,37 @@ class Request(Payload):
 
         Read as ``application/x-www-form-urlencoded`` (WHATWG URL §5.1): ``+``
         is a space, ``%XX`` is decoded, a piece without ``=`` has an empty
-        value, and every pair is kept.
+        value, and every pair is kept; see :meth:`Form.parse
+        <soyokaze.codecs.percent.Form.parse>`.
         """
         query = self.query()
-        if not query:
-            return []
-        pairs = []
-        for piece in query.split("&"):
-            if not piece:
-                continue
-            name, _, value = piece.partition("=")
-            pairs.append((urllib.parse.unquote(name.replace("+", " ")), urllib.parse.unquote(value.replace("+", " "))))
-        return pairs
+        return Form.parse(query) if query else []
+
+    def with_params(self, pairs: Union[Mapping[str, str], Iterable[Tuple[str, str]]]) -> "Request":
+        """This request with ``pairs`` added to the query of its target; see :meth:`add_params`."""
+        self.add_params(pairs)
+        return self
+
+    def add_params(self, pairs: Union[Mapping[str, str], Iterable[Tuple[str, str]]]) -> None:
+        """Adds ``pairs`` to the end of the target's query, encoded as
+        ``application/x-www-form-urlencoded``, keeping what the query already
+        held; see :meth:`Form.extend <soyokaze.codecs.percent.Form.extend>`.
+        :meth:`params` reads them back."""
+        listed = Request.pairs(pairs)
+        if listed:
+            self.target = Form.extend(self.target, listed)
+
+    @classmethod
+    def pairs(cls, pairs: Union[Mapping[str, str], Iterable[Tuple[str, str]]]) -> List[Tuple[str, str]]:
+        """``pairs`` as a list of name and value strings, raising
+        :class:`TypeError` for anything else."""
+        items = pairs.items() if isinstance(pairs, Mapping) else pairs
+        listed: List[Tuple[str, str]] = []
+        for item in items:
+            if not (isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], str)):
+                raise TypeError(f"a query parameter is a (name, value) pair of strings, not {item!r}")
+            listed.append((item[0], item[1]))
+        return listed
 
     def param(self, name: str) -> Optional[str]:
         """The decoded value of the first query parameter called ``name``."""
@@ -1638,13 +1901,79 @@ class Request(Payload):
         The message is read, not consumed. Raises :class:`InvalidError` when
         it is not a request.
         """
-        if not message.is_request():
+        method = message.method
+        if not message.is_request() or method is None:
             raise InvalidError("the message is not a request")
-        request = cls(message.method, message.target or "/", version=message.version, headers=message.headers, body=message.read_body(), trailers=message.trailers, compression=message.compression)
+        request = cls(method, message.target or "/", version=message.version, headers=message.headers, body=message.read_body(), trailers=message.trailers, compression=message.compression)
         request.connection_id = message.connection_id
         request.client = message.client
         request.security = message.read_security()
+        request.message = message
         return request
+
+    async def send_interim(self, response: "Response", runtime: Optional[Runtime] = None) -> bool:
+        """Sends ``response``, an informational (1xx) response other than
+        ``101``, ahead of the final one, and waits until it is written: the
+        crate's ``Request::send_interim``.
+
+        For ``103 Early Hints`` (RFC 8297) and the like. ``False`` when there
+        is nowhere to send it: an HTTP/1.0 request, which cannot carry one
+        (RFC 9110 §15.2), and a request that a server did not receive.
+        A ``100 Continue`` is sent at most once, and without one the server
+        sends it itself when the body is first read; a handler that answers
+        without reading the body so never invites it (RFC 9110 §10.1.1).
+
+        Raises :class:`InvalidError` for a status that is not 1xx, or is
+        ``101``, and :class:`ClosedError` once the final response is on its
+        way.
+        """
+        if not 100 <= response.status_code <= 199 or response.status_code == 101:
+            raise InvalidError("an interim response is a 1xx other than 101")
+        message = self.message
+        if message is None or message.consumed():
+            return False
+
+        runtime = runtime if runtime is not None else Runtime.default()
+        owned = Handle(Message.from_response(response).take(), library.soyokaze_message_free, "message")
+
+        def send() -> bool:
+            sent, error = ctypes.c_bool(False), Error.out()
+            Error.raise_for(library.soyokaze_message_send_interim(runtime.native.current(), message.native.current(), owned.consume(), ctypes.byref(sent), ctypes.byref(error)), error)
+            return sent.value
+
+        return await Handle.offload(send, exclusive=message.native, shared=(runtime.native,), owned=(owned,))
+
+    async def form(self, limits: Optional["MultipartLimits"] = None) -> "SubmittedForm":
+        """Reads the form the request carries: the crate's ``Request::form``.
+
+        An ``application/x-www-form-urlencoded`` body or a
+        ``multipart/form-data`` one (RFC 7578), as ``Content-Type`` says. The
+        body is used up. Raises :class:`ProtocolError` for a body that is
+        neither or does not parse, and :class:`LimitError
+        <soyokaze.errors.LimitError>` past ``limits``.
+        """
+        from .errors import LimitError
+        from .multipart import Form as SubmittedForm, MultipartLimits, MultipartParser
+
+        limits = limits if limits is not None else MultipartLimits()
+        content_type = self.headers.get("content-type") or ""
+        media = content_type.split(";", 1)[0].strip().lower()
+
+        boundary = None
+        if media != SubmittedForm.URLENCODED:
+            boundary = MultipartParser.boundary(content_type, "form-data")
+            if boundary is None:
+                raise ProtocolError("the request body is not a form")
+
+        collected = bytearray()
+        while (piece := await self.chunk()) is not None:
+            if len(collected) + len(piece) > limits.max_size:
+                raise LimitError(f"a form is longer than {limits.max_size}")
+            collected += piece
+
+        if boundary is None:
+            return SubmittedForm.urlencoded(bytes(collected), limits)
+        return SubmittedForm.multipart(boundary, bytes(collected), limits)
 
     def __repr__(self) -> str:
         return f"Request({self.method.as_str()} {self.target} {self.version})"
@@ -1660,13 +1989,16 @@ class Response(Payload):
         return Response(204)
     """
 
-    def __init__(self, status_code: int, *, headers: Optional[Union[Headers, Mapping[str, str], Iterable[Tuple[str, str]]]] = None, body: Body = None, version: Optional["Version"] = None, trailers: Optional[Headers] = None, compression: Optional[Compression] = None) -> None:
+    def __init__(self, status_code: int, *, headers: Optional[Union[Headers, Mapping[str, Union[str, bytes]], Iterable[Tuple[str, Union[str, bytes]]]]] = None, body: Body = None, version: Optional["Version"] = None, trailers: Optional[Headers] = None, compression: Optional[Compression] = None) -> None:
         """A response with this status code.
 
         ``compression`` is ``None`` by default, which sends the body as it
         is; :attr:`Compression.AUTO` picks the best coding the request's
         ``Accept-Encoding`` allows.
         """
+        if isinstance(status_code, bool) or not isinstance(status_code, int):
+            raise TypeError(f"a status code is an int, not {type(status_code).__name__}")
+        Payload.checked(body, version, trailers, compression)
         self.status_code: int = status_code
         self.version: Version = Version.V1_1 if version is None else Version(version)
         self.headers: Headers = headers.copy() if isinstance(headers, Headers) else Headers(headers)
@@ -1676,6 +2008,8 @@ class Response(Payload):
         from .tls import Security
 
         self.security: Security = Security()
+        self.informational: List["Response"] = []
+        """The interim (1xx) responses received before this one; see :meth:`Message.informational`."""
 
     def with_status_code(self, status_code: int) -> "Response":
         """This response with another status code."""
@@ -1748,6 +2082,7 @@ class Response(Payload):
             raise InvalidError("the message is not a response")
         response = cls(status_code, version=message.version, headers=message.headers, body=message.read_body(), trailers=message.trailers, compression=message.compression)
         response.security = message.read_security()
+        response.informational = message.informational()
         return response
 
     def __repr__(self) -> str:

@@ -18,6 +18,9 @@ the C library and the Python package expose the same names and shape.
 | Build requests and responses, send files and streams | [Messages](messages.md) |
 | Use WebSockets | [WebSocket](websocket.md) |
 | Serve or dial over TLS, use ECH or QUIC | [TLS and QUIC](tls.md) |
+| Prioritize responses (RFC 9218) | [Client](client.md#priorities), [Server](server.md#priorities) |
+| Proxy UDP over HTTP (RFC 9298) | [Client](client.md#proxying-udp), [Server](server.md#proxying-udp) |
+| Use the client or server without `async` | [Client](client.md#blocking-api) |
 | Tune ceilings and timeouts | [Limits](limits.md) |
 | Use the Python package | [Python](python.md) |
 | Use the C library | [C](c.md) |
@@ -30,6 +33,9 @@ the C library and the Python package expose the same names and shape.
   returns a `Response`; the connection frames it as HTTP/1.1, HTTP/2 or HTTP/3.
 - **Client and server**, WebSocket over all three versions, cookies, HSTS, and
   zstd, Brotli, gzip and deflate content codings.
+- **Priorities and UDP proxying.** RFC 9218 priorities over HTTP/2 and
+  HTTP/3, and HTTP Datagrams, capsules and `connect-udp` (RFC 9297, RFC 9298)
+  over all three versions, with QUIC datagrams on HTTP/3.
 - **Bodies are not held whole.** Files and produced bodies are sent a piece at a
   time. `FileResponse::serve` answers `Range` and conditional requests like a
   static file server.

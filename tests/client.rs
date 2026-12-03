@@ -882,4 +882,90 @@ mod pooling_and_redirects {
         let kept = following.send(Request::new(Method::PUT, origin.url("/keep")).with_body(Body::Stream(stream))).await.expect("the request failed");
         assert_eq!(kept.status_code, 307, "a streamed body cannot be sent to where a 307 points");
     }
+
+    /// The verbs hand back a builder: what it adds to the request arrives,
+    /// query parameters encoded as application/x-www-form-urlencoded (WHATWG
+    /// URL §5.2) after any query the URL already had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_builder_adds_fields_parameters_and_a_body() {
+        let origin = Origin::start(Arc::new(|_, _| (ok("done"), false))).await;
+        let client = client(ClientConfig::default());
+
+        let mut response = client.post(&origin.url("/search?page=2"), "payload").header("x-probe", "value").params(&[("q", "a b&c")]).await.expect("the request failed");
+        assert_eq!(response.text().await.expect("no body"), "done");
+
+        let seen = origin.seen();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].target, "/search?page=2&q=a+b%26c");
+        assert_eq!(seen[0].header("x-probe"), Some("value"));
+        assert_eq!(seen[0].body, b"payload");
+
+        let built = client.get("http://example.test/").params(&[("k", "v")]).timeout(1.0).total_timeout(2.0);
+        assert_eq!(built.request().target, "http://example.test/?k=v");
+        assert_eq!(built.options(), soyokaze::RequestOptions { timeout: Some(1.0), total_timeout: Some(2.0) });
+    }
+
+    /// A per-request timeout overrides the client's for that one request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_timeout_overrides_the_clients() {
+        let origin = Origin::start(Arc::new(|_, _| (Vec::new(), false))).await;
+        let client = client(ClientConfig { request_timeout: 60.0, ..ClientConfig::default() });
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), client.get(&origin.url("/")).timeout(0.3)).await.expect("the request outlived its own timeout");
+        assert!(matches!(result, Err(soyokaze::Error::Timeout(_))), "{result:?}");
+    }
+
+    /// The total timeout bounds the request up to the last octet of its
+    /// body: a body that stops arriving fails to read once it has passed,
+    /// even though the head came in time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_total_timeout_covers_the_body() {
+        let origin = Origin::start(Arc::new(|_, _| (b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\nab".to_vec(), false))).await;
+        let client = client(ClientConfig::default());
+
+        let started = std::time::Instant::now();
+        let mut response = client.get(&origin.url("/")).total_timeout(0.5).await.expect("the head came in time");
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), response.bytes()).await.expect("the body outlived the total timeout");
+        assert!(matches!(read, Err(soyokaze::Error::Timeout(_))), "{read:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let configured = super::plaintext(ClientConfig { total_timeout: 0.5, ..ClientConfig::default() });
+        let mut response = configured.get(&origin.url("/")).await.expect("the head came in time");
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), response.bytes()).await.expect("the body outlived the configured total timeout");
+        assert!(matches!(read, Err(soyokaze::Error::Timeout(_))), "{read:?}");
+    }
+
+    /// A body that arrives in time is unaffected by the total timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_body_within_the_total_timeout_reads_in_full() {
+        let origin = Origin::start(Arc::new(|_, _| (ok("complete"), false))).await;
+        let client = client(ClientConfig::default());
+
+        let mut response = client.get(&origin.url("/")).total_timeout(10.0).await.expect("the request failed");
+        assert_eq!(response.text().await.expect("the body was cut short"), "complete");
+    }
+
+    #[test]
+    fn there_is_no_total_timeout_by_default() {
+        assert_eq!(ClientConfig::default().total_timeout, 0.0);
+        assert_eq!(soyokaze::RequestOptions::default(), soyokaze::RequestOptions { timeout: None, total_timeout: None });
+    }
+
+    /// `chunk` hands the body over a piece at a time, in order, and then
+    /// `None`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunk_reads_a_body_in_order_to_its_end() {
+        let large = "0123456789".repeat(40_000);
+        let answer = ok(&large);
+        let origin = Origin::start(Arc::new(move |_, _| (answer.clone(), false))).await;
+        let client = client(ClientConfig::default());
+
+        let mut response = client.get(&origin.url("/")).await.expect("the request failed");
+        let mut read = Vec::new();
+        while let Some(piece) = response.chunk().await.expect("a piece failed") {
+            read.extend_from_slice(&piece);
+        }
+        assert_eq!(read, large.as_bytes());
+        assert!(response.chunk().await.expect("the end repeats").is_none());
+    }
 }

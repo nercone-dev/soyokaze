@@ -16,11 +16,12 @@ from . import ffi
 from .types import Limits, URL
 from .errors import Error, InvalidError
 from .ffi import library
+from .helpers.text import Token
 
 if TYPE_CHECKING:
     from .api.client import Client
 
-class SameSite(enum.IntEnum):
+class SameSite(Token):
     """The ``SameSite`` attribute of a cookie, as the C ABI numbers it."""
 
     STRICT = 0
@@ -40,9 +41,6 @@ class SameSite(enum.IntEnum):
         encoded = ffi.Library.encoded(value)
         same_site: int = library.soyokaze_samesite_parse(encoded, len(encoded))
         return None if same_site < 0 else cls(same_site)
-
-    def __str__(self) -> str:
-        return self.as_str()
 
 class CookieLimits:
     """What one :class:`CookieJar` may hold.
@@ -334,6 +332,46 @@ class SetCookie:
     def __repr__(self) -> str:
         return f"SetCookie({self.name!r})"
 
+class BundledSuffixes:
+    """The copy of the Public Suffix List built into the library, which a
+    :class:`CookieJar` uses by default.
+
+    :attr:`DATE` and :attr:`SOURCE` say which copy it is; the list goes
+    stale, so a caller that keeps a fresher copy hands it to
+    :meth:`CookieJar.set_public_suffixes`. Built without the list (the
+    crate's ``psl`` feature), :attr:`AVAILABLE` is false, the strings are
+    empty, and the rules are the list's default ``*`` alone.
+    """
+
+    SOURCE: str = library.soyokaze_bundled_suffixes_source().text() or ""
+    """Where the list was taken from."""
+
+    DATE: str = library.soyokaze_bundled_suffixes_date().text() or ""
+    """The date of the copy."""
+
+    SHA256: str = library.soyokaze_bundled_suffixes_sha256().text() or ""
+    """The SHA-256 of the copy, in lowercase hex."""
+
+    AVAILABLE: bool = bool(library.soyokaze_bundled_suffixes_available())
+    """Whether the library was built with the list."""
+
+    @classmethod
+    def public_suffix(cls, domain: str) -> str:
+        """The public suffix of ``domain`` (lowercase, no dots around it) by
+        the built-in rules: the rightmost labels the list makes a suffix."""
+        encoded = ffi.Library.encoded(domain)
+        suffix: Optional[bytes] = library.soyokaze_bundled_suffixes_public_suffix(encoded, len(encoded)).bytes()
+        if suffix is None:
+            raise InvalidError("the domain is not UTF-8")
+        return suffix.decode()
+
+    @classmethod
+    def is_public_suffix(cls, domain: str) -> bool:
+        """Whether ``domain`` (lowercase, no dots around it) is itself a
+        public suffix by the built-in rules."""
+        encoded = ffi.Library.encoded(domain)
+        return bool(library.soyokaze_bundled_suffixes_is_public_suffix(encoded, len(encoded)))
+
 class CookieJar:
     """A client-side cookie store.
 
@@ -432,11 +470,11 @@ class CookieJar:
         """Refuses ``Domain`` attributes the given Public Suffix List names.
 
         ``text`` is the list in its own format (https://publicsuffix.org/list/).
-        No list is bundled: supply and refresh your own copy. A cookie whose
+        A jar starts with :class:`BundledSuffixes`, which goes stale; this
+        replaces it with a fresher copy. A cookie whose
         ``Domain`` is a public suffix is ignored, unless it is the host that
         set it, which then gets a host-only cookie (RFC 6265 §5.3 step 5).
-        Cookies already stored are kept. Without a list, only a single label
-        (``com``) counts as a public suffix.
+        Cookies already stored are kept.
         """
         octets = ffi.Library.encoded(text)
         if not library.soyokaze_cookiejar_set_public_suffixes(self.handle, octets, len(octets)):

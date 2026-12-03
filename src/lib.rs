@@ -27,7 +27,7 @@
 //! ```no_run
 //! # async fn example() -> Result<(), soyokaze::Error> {
 //! let client = soyokaze::Client::default();
-//! let mut response = client.get("https://example.com/").await?;
+//! let mut response = client.get("https://example.com/search").params(&[("q", "soyokaze")]).timeout(10.0).await?;
 //!
 //! let text = response.text().await?;
 //! println!("{} {text}", response.status_code);
@@ -46,7 +46,9 @@
 //!   [`TextResponse`], [`FileResponse`] and [`RedirectResponse`];
 //! - [`Handler`], which answers requests and runs WebSockets, and [`Server`],
 //!   which serves one; any `async fn(Request) -> Response` is a handler too;
-//! - [`Client`], which sends a [`Request`] and returns the [`Response`];
+//! - [`Client`], which sends a [`Request`] and returns the [`Response`] —
+//!   [`Client::get`] and its siblings take fields, query parameters and
+//!   timeouts on the way ([`RequestBuilder`]);
 //! - [`WebSocketConnection`], read and written a whole
 //!   [`WebSocketMessage`] at a time.
 //!
@@ -95,11 +97,11 @@
 //! its transport, per [`Port::carries`], so a new version slots in without
 //! touching the routing.
 //!
-//! [`AnyConnection`]: versions::connection::AnyConnection
 
 // Every `unsafe` block says why it is sound; see `.docs/security/unsafe.md`.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(feature = "ffi")]
 pub mod ffi;
 pub mod types;
 pub mod body;
@@ -110,6 +112,19 @@ pub mod responses;
 pub mod finalizer;
 pub mod websocket;
 pub mod tls;
+pub mod auth;
+pub mod proxy;
+pub mod altsvc;
+pub mod sse;
+pub mod forwarded;
+pub mod proxyprotocol;
+pub mod multipart;
+pub mod priority;
+pub mod tunnel;
+pub mod capsule;
+pub mod datagram;
+pub mod connectudp;
+pub mod blocking;
 
 pub mod api {
     //! The entry points a user of the crate reaches for first.
@@ -117,8 +132,9 @@ pub mod api {
     //! [`client`] dials an origin, keeping idle connections in a [`pool`],
     //! [`server`] binds ports and accepts connections, and [`common`] holds
     //! what the two configure in common.
-    //! [`gate`] is the server's admission control, and [`cluster`] runs it
-    //! across worker threads.
+    //! [`gate`] is the server's admission control, [`cluster`] runs it
+    //! across worker threads, and [`observer`] is what it tells of the
+    //! connections and exchanges it runs.
 
     pub mod common;
     pub mod client;
@@ -126,6 +142,7 @@ pub mod api {
     pub mod server;
     pub mod gate;
     pub mod cluster;
+    pub mod observer;
 }
 
 pub mod versions {
@@ -139,17 +156,21 @@ pub mod versions {
 
     pub mod common;
     pub mod connection;
+    #[cfg(feature = "http3")]
     pub mod quic;
     pub mod negotiation;
     pub mod h1;
     pub mod h2;
+    #[cfg(feature = "http3")]
     pub mod h3;
 
     pub use connection::{AnyConnection, Connection, Stream, Transport};
     pub use negotiation::{Incoming, Negotiation};
+    #[cfg(feature = "http3")]
     pub use quic::{QUICDialer, QUICListener, QUICTransport};
     pub use h1::{H1Connection, H1Limits};
     pub use h2::{H2Connection, H2Limits};
+    #[cfg(feature = "http3")]
     pub use h3::{H3Connection, H3Limits};
 }
 
@@ -160,7 +181,10 @@ pub mod codecs {
     //! over the field vocabulary in [`fields`]; [`compression`] holds the
     //! content codings a body is carried in; [`base64`], [`percent`] and
     //! [`punycode`] are the text encodings URLs and the WebSocket handshake
-    //! use; and [`date`] reads and writes the HTTP date format.
+    //! use; [`date`] reads and writes the HTTP date format; [`varint`] is
+    //! the QUIC variable-length integer HTTP/3 frames and capsules count in;
+    //! and [`structured`] reads and writes Structured Field Values (RFC
+    //! 9651), the syntax `Priority` and `Capsule-Protocol` are written in.
 
     pub mod base64;
     pub mod percent;
@@ -172,33 +196,52 @@ pub mod codecs {
     pub mod qpack;
     pub mod compression;
     pub mod date;
+    pub mod varint;
+    pub mod structured;
 }
 
 pub mod helpers {
     //! Small general-purpose pieces the rest of the crate leans on.
     //!
-    //! [`text`] is the string type fields are held in, [`scan`] searches and
+    //! [`octets`] is the byte string field values are held in, [`text`] the
+    //! string type built on it that field names are held in, [`scan`] searches and
     //! checks octets a word at a time, [`sync`] holds locking and deadline
-    //! utilities, and [`sha1`] is the digest the WebSocket handshake needs.
+    //! utilities, [`sha1`] is the digest the WebSocket handshake needs,
+    //! [`md5`] and [`sha256`] are the digests HTTP Digest authentication
+    //! needs, and [`random`] is the source of random octets.
 
     pub mod scan;
+    pub mod octets;
     pub mod text;
     pub mod sync;
     pub mod sha1;
+    pub mod md5;
+    pub mod sha256;
+    pub mod random;
 }
 
 pub use errors::Error;
-pub use types::{ALPN, Body, BodyReader, BodySender, BodyStream, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Port, Request, Response, Role, StreamID, TransportKind, URL, Version};
-pub use cookies::{Cookie, CookieJar, CookieLimits, PublicSuffixList, PublicSuffixes, SameSite, SetCookie, SingleLabel};
+pub use types::{ALPN, Body, BodyReader, BodySender, BodyStream, ConnectionID, HeaderCase, Headers, Interim, InterimReceiver, Limits, Message, Method, Piece, Port, Request, Response, Role, StreamID, TransportKind, URL, Version};
+pub use cookies::{BundledSuffixes, Cookie, CookieJar, CookieLimits, PublicSuffixList, PublicSuffixes, SameSite, SetCookie, SingleLabel, StoredCookie};
 pub use finalizer::{DateCache, RequestFinalizer, ResponseFinalizer};
-pub use responses::{ByteRange, EntityTag, FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status, TextResponse};
+pub use responses::{ByteRange, ByteRanges, ByteRangesBody, EntityTag, FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status, TextResponse};
 pub use api::common::VERSIONS;
-pub use api::client::{Client, ClientConfig, ClientLimits};
-pub use api::server::{Handler, RawSocket, Server, ServerConfig, ServerHandle, ServerLimits};
+pub use api::client::{Client, ClientConfig, ClientLimits, Redirect, RequestBuilder, RequestOptions, Resolver, RetryPolicy, SystemResolver};
+pub use api::pool::PoolLimits;
+pub use api::server::{AcceptBackoff, Handler, RawSocket, Server, ServerConfig, ServerHandle, ServerLimits, Shutdown};
 pub use api::gate::{Gate, Permit};
 pub use api::cluster::Cluster;
-pub use tls::{ECHConfig, ECHConfigList, ECHKeys, ECHStatus, Format, Identity, Security, TLSCipher, TLSGroup, TLSVersion};
+pub use api::observer::{EventKind, Observation, Observer, ServerEvent};
+pub use tls::{ECHConfig, ECHConfigList, ECHKeys, ECHStatus, Format, Identity, IdentityStore, NamedIdentity, Security, TLSCipher, TLSConfig, TLSGroup, TLSVersion};
 pub use hsts::{HSTSLimits, HSTSPolicy, HSTSStore};
 pub use codecs::compression::Compression;
+pub use helpers::octets::Octets;
 pub use helpers::text::Text;
-pub use websocket::{WebSocketConnection, WebSocketLimits, WebSocketMessage};
+pub use versions::connection::{AnyConnection, Connection};
+pub use forwarded::{Forwarded, ForwardedClient, ForwardedElement, ForwardedNode, IPNetwork, TrustedProxies};
+pub use proxyprotocol::{ProxyHeader, ProxyProtocol};
+pub use priority::Priority;
+pub use capsule::{Capsule, CapsuleProtocol};
+pub use connectudp::{UDPForwarder, UDPProxyPolicy, UDPProxyRequest, UDPProxySession, UDPTarget, UDPTemplate};
+pub use multipart::{Form, FormField, MultipartEvent, MultipartLimits, MultipartParser};
+pub use websocket::{CloseCode, Connect, Frame, FrameHead, Handshake, Opcode, Upgrade, WebSocketConnection, WebSocketLimits, WebSocketMessage};

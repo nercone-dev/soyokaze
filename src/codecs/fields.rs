@@ -15,6 +15,7 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::codecs::huffman;
+use crate::helpers::octets::Octets;
 use crate::helpers::scan;
 use crate::helpers::text::Text;
 
@@ -26,9 +27,16 @@ use crate::helpers::text::Text;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeaderField {
     /// The field name, lowercase.
+    ///
+    /// A name is a token (RFC 9110 §5.1), and so ASCII, which is why it is a
+    /// [`Text`].
     pub name: Text,
-    /// The field value.
-    pub value: Text,
+    /// The field value, exactly as sent or received.
+    ///
+    /// RFC 9110 §5.5 lets a value carry `obs-text` (0x80 to 0xFF), which a
+    /// recipient SHOULD treat as opaque data, so a value is held as the
+    /// octets themselves and never decoded.
+    pub value: Octets,
     /// Whether the field arrived, or must leave, in a never-indexed
     /// representation: HPACK's "Literal Header Field Never Indexed" (RFC 7541
     /// §6.2.3) or a QPACK literal with the `N` bit (RFC 9204 §4.5.4).
@@ -75,7 +83,7 @@ impl HeaderField {
 
     /// A field with this name and value, which an encoder may index unless
     /// its name is [`HeaderField::SENSITIVE`].
-    pub fn new(name: impl Into<Text>, value: impl Into<Text>) -> Self {
+    pub fn new(name: impl Into<Text>, value: impl Into<Octets>) -> Self {
         Self { name: name.into(), value: value.into(), never_indexed: false }
     }
 
@@ -192,10 +200,11 @@ impl HeaderField {
     ///
     /// `field-value` of RFC 9110 §5.5: no control octet other than a tab, and
     /// no leading or trailing whitespace, which a receiver would strip and so
-    /// could read two ways.
+    /// could read two ways. `obs-text` (0x80 to 0xFF) is allowed, whether or
+    /// not the octets are UTF-8; CR, LF and NUL never are.
     #[inline]
-    pub fn is_value(value: &str) -> bool {
-        let octets = value.as_bytes();
+    pub fn is_value(value: impl AsRef<[u8]>) -> bool {
+        let octets = value.as_ref();
 
         if matches!(octets.first(), Some(b' ' | b'\t')) || matches!(octets.last(), Some(b' ' | b'\t')) {
             return false;
@@ -397,7 +406,7 @@ pub struct NameEntry {
     /// The lowest index carrying this name, for a name-only reference.
     pub first: usize,
     /// Each value stored under this name, with its index.
-    pub values: Vec<(&'static str, usize)>,
+    pub values: Vec<(&'static [u8], usize)>,
 }
 
 /// A reverse index over a static table: field to index.
@@ -425,7 +434,7 @@ impl StaticIndex {
                 .entry(Mark::of(name))
                 .or_insert_with(|| NameEntry { name, first: index, values: Vec::new() })
                 .values
-                .push((entry.value.as_str(), index));
+                .push((entry.value.as_bytes(), index));
         }
 
         Self { by_name }
@@ -435,7 +444,7 @@ impl StaticIndex {
     ///
     /// Returns the lowest index carrying the name, and the index carrying both
     /// name and value if there is one.
-    pub fn lookup(&self, name: &str, value: &str) -> (Option<usize>, Option<usize>) {
+    pub fn lookup(&self, name: &str, value: &[u8]) -> (Option<usize>, Option<usize>) {
         // Keyed by the mark rather than by the name, so a name that is not in
         // the table — which is most of what a connection sends — is turned
         // away on a word comparison, and one that is costs only the single
@@ -444,7 +453,7 @@ impl StaticIndex {
             return (None, None);
         };
 
-        let exact = entry.values.iter().find(|(candidate, _)| scan::same(candidate.as_bytes(), value.as_bytes())).map(|(_, index)| *index);
+        let exact = entry.values.iter().find(|(candidate, _)| scan::same(candidate, value)).map(|(_, index)| *index);
         (Some(entry.first), exact)
     }
 }
@@ -458,6 +467,9 @@ pub enum Error {
     Incomplete,
     /// A Huffman string would not decode.
     Huffman(huffman::DecodeError),
+    /// A field name is not UTF-8, and so cannot be the token RFC 9110 §5.1
+    /// makes it.
+    Name,
 }
 
 impl fmt::Display for Error {
@@ -466,6 +478,7 @@ impl fmt::Display for Error {
             Self::IntegerOverflow => write!(f, "integer representation overflowed"),
             Self::Incomplete => write!(f, "representation ends before the input does"),
             Self::Huffman(err) => write!(f, "huffman error: {err}"),
+            Self::Name => write!(f, "field name is not UTF-8"),
         }
     }
 }
@@ -697,11 +710,45 @@ impl StringLiteral {
         Ok(end)
     }
 
-    /// Reads a string straight into a [`Text`].
+    /// Reads a string straight into [`Octets`], exactly as it was sent.
+    ///
+    /// This is what a field value goes through: RFC 7541 and RFC 9204 carry
+    /// any octets at all, and RFC 9110 §5.5 has a recipient treat `obs-text`
+    /// as opaque, so nothing is decoded or replaced.
     ///
     /// # Errors
     ///
     /// As [`StringLiteral::decode_into`].
+    pub fn decode_octets(input: &[u8], prefix_bits: u8) -> Result<(usize, Octets), Error> {
+        let mut scratch = Vec::new();
+        Self::decode_octets_into(input, prefix_bits, &mut scratch)
+    }
+
+    /// [`StringLiteral::decode_octets`], decoding through a buffer the caller
+    /// reuses.
+    ///
+    /// # Errors
+    ///
+    /// As [`StringLiteral::decode_into`].
+    pub fn decode_octets_into(input: &[u8], prefix_bits: u8, scratch: &mut Vec<u8>) -> Result<(usize, Octets), Error> {
+        let consumed = Self::decode_into(input, prefix_bits, scratch)?;
+        Ok((consumed, Octets::from_slice(scratch)))
+    }
+
+    /// Reads a string straight into a [`Text`], refusing octets that are not
+    /// UTF-8.
+    ///
+    /// This is what a field name goes through. A name is a token (RFC 9110
+    /// §5.1), so one that is not even UTF-8 can never be valid, and it is
+    /// refused here rather than altered: replacing its octets would change
+    /// its length, and with it the size a dynamic table charges for the
+    /// entry (RFC 7541 §4.1, RFC 9204 §3.2.1), leaving this end's table out
+    /// of step with the peer's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Name`] when the octets are not UTF-8, and otherwise
+    /// as [`StringLiteral::decode_into`].
     pub fn decode_text(input: &[u8], prefix_bits: u8) -> Result<(usize, Text), Error> {
         let mut scratch = Vec::new();
         Self::decode_text_into(input, prefix_bits, &mut scratch)
@@ -712,9 +759,10 @@ impl StringLiteral {
     ///
     /// # Errors
     ///
-    /// As [`StringLiteral::decode_into`].
+    /// As [`StringLiteral::decode_text`].
     pub fn decode_text_into(input: &[u8], prefix_bits: u8, scratch: &mut Vec<u8>) -> Result<(usize, Text), Error> {
         let consumed = Self::decode_into(input, prefix_bits, scratch)?;
-        Ok((consumed, Text::from_utf8_lossy(scratch)))
+        let text = Text::from_utf8(scratch).ok_or(Error::Name)?;
+        Ok((consumed, text))
     }
 }

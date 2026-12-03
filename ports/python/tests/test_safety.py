@@ -405,9 +405,9 @@ async def test_a_response_that_arrives_after_its_send_was_cancelled_is_freed(mon
     server = Server()
     handle = await server.serve(lambda request: PlainTextResponse("late"), [Port.TCP(0)])
     library = soyokaze.ffi.library
-    delayed = Delayed(library.soyokaze_client_send, 3)
+    delayed = Delayed(library.soyokaze_client_send_with, 4)
     freed = Freed(library.soyokaze_message_free)
-    monkeypatch.setattr(library, "soyokaze_client_send", delayed)
+    monkeypatch.setattr(library, "soyokaze_client_send_with", delayed)
     monkeypatch.setattr(library, "soyokaze_message_free", freed)
     try:
         task = asyncio.create_task(Client().get(f"http://127.0.0.1:{handle.port}/"))

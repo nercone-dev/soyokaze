@@ -34,6 +34,7 @@ use bytes::BytesMut;
 use crate::codecs::fields::{self, HeaderField, Integer, Mark, StaticIndex, StringLiteral};
 use crate::codecs::huffman;
 use crate::codecs::table::Table;
+use crate::helpers::octets::Octets;
 use crate::helpers::text::Text;
 
 /// The static table, and the reverse index over it.
@@ -420,6 +421,14 @@ pub enum Error {
     Blocked,
     /// A Huffman string would not decode.
     Huffman(huffman::DecodeError),
+    /// A field name is not UTF-8, so it cannot be a token (RFC 9110 §5.1).
+    ///
+    /// Refused here rather than altered, since altering it would change the
+    /// size the dynamic table charges for it and leave the two ends' tables
+    /// apart. A message carrying it would be malformed anyway (RFC 9113
+    /// §8.2.1, RFC 9114 §4.2), and RFC 9113 §5.4.1 and RFC 9114 §8 let an
+    /// endpoint treat that as fatal to the connection.
+    InvalidName,
     /// The decoded fields exceed what the decoder was told to accept.
     DecodedSizeExceeded,
     /// An Insert Count Increment of zero, or one that acknowledges more
@@ -445,6 +454,7 @@ impl fmt::Display for Error {
             Self::Incomplete => write!(f, "representation ends before the block does"),
             Self::Blocked => write!(f, "decoding is blocked on a pending dynamic table insertion"),
             Self::Huffman(err) => write!(f, "huffman error: {err}"),
+            Self::InvalidName => write!(f, "field name is not UTF-8"),
             Self::InvalidIncrement => write!(f, "insert count increment is zero or exceeds the insertions made"),
             Self::UnexpectedAcknowledgment => write!(f, "section acknowledgment for a stream with no outstanding section"),
         }
@@ -465,6 +475,7 @@ impl From<fields::Error> for Error {
             fields::Error::IntegerOverflow => Self::IntegerOverflow,
             fields::Error::Incomplete => Self::Incomplete,
             fields::Error::Huffman(err) => Self::Huffman(err),
+            fields::Error::Name => Self::InvalidName,
         }
     }
 }
@@ -1534,11 +1545,11 @@ impl Decoder {
                     self.dynamic_table.get(absolute).ok_or(Error::IndexOutOfRange(absolute))?.name.clone()
                 };
 
-                HeaderField::new(name, Text::from_utf8_lossy(&value))
+                HeaderField::new(name, Octets::from_vec(value))
             }
 
             EncoderInstruction::InsertWithLiteralName { name, value } => {
-                HeaderField::new(Text::from_utf8_lossy(&name), Text::from_utf8_lossy(&value))
+                HeaderField::new(Text::from_utf8(&name).ok_or(Error::InvalidName)?, Octets::from_vec(value))
             }
 
             EncoderInstruction::Duplicate { index } => {
@@ -1615,7 +1626,7 @@ impl Decoder {
                     let (mut consumed, index) = Integer::decode(rest, 4)?;
                     let name = self.resolve(first & 0x10 != 0, base, index, required)?.name.clone();
 
-                    let (taken, value) = StringLiteral::decode_text_into(&rest[consumed..], 7, scratch)?;
+                    let (taken, value) = StringLiteral::decode_octets_into(&rest[consumed..], 7, scratch)?;
                     consumed += taken;
 
                     // `01NT`: the N bit is kept on the field, so whoever
@@ -1626,7 +1637,7 @@ impl Decoder {
 
                 _ if first & 0x20 != 0 => {
                     let (mut consumed, name) = StringLiteral::decode_text_into(rest, 3, scratch)?;
-                    let (taken, value) = StringLiteral::decode_text_into(&rest[consumed..], 7, scratch)?;
+                    let (taken, value) = StringLiteral::decode_octets_into(&rest[consumed..], 7, scratch)?;
                     consumed += taken;
 
                     (consumed, HeaderField::new(name, value).with_never_indexed(first & 0x10 != 0))
@@ -1646,7 +1657,7 @@ impl Decoder {
                     Self::within(absolute, required)?;
                     let name = self.dynamic_table.get(absolute).ok_or(Error::IndexOutOfRange(absolute))?.name.clone();
 
-                    let (taken, value) = StringLiteral::decode_text_into(&rest[consumed..], 7, scratch)?;
+                    let (taken, value) = StringLiteral::decode_octets_into(&rest[consumed..], 7, scratch)?;
                     consumed += taken;
 
                     (consumed, HeaderField::new(name, value).with_never_indexed(first & 0x08 != 0))

@@ -150,82 +150,7 @@ pub trait QUICApplication: Send + 'static {
     fn process_writes(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()>;
 }
 
-/// A QUIC variable-length integer.
-pub struct Varint;
-
-impl Varint {
-    /// The largest value a variable-length integer can hold.
-    pub const MAXIMUM: u64 = (1 << 62) - 1;
-    /// The largest a variable-length integer can be, in octets.
-    pub const MAX_SIZE: usize = 8;
-
-    /// How many octets a variable-length integer takes: 1, 2, 4 or 8.
-    pub fn len(value: u64) -> usize {
-        match value {
-            0..=0x3f => 1,
-            0x40..=0x3fff => 2,
-            0x4000..=0x3fff_ffff => 4,
-            _ => 8,
-        }
-    }
-
-    /// Appends a variable-length integer, in the shortest form that holds it.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `value` goes past [`Varint::MAXIMUM`], in every build:
-    /// anything larger does not fit the encoding, and the two high bits that
-    /// carry the length would overwrite it, so a release build would
-    /// otherwise write a different number than it was given.
-    pub fn encode(out: &mut impl bytes::BufMut, value: u64) {
-        assert!(value <= Varint::MAXIMUM, "{value} does not fit a variable-length integer");
-
-        match Varint::len(value) {
-            1 => out.put_u8(value as u8),
-            2 => out.put_slice(&(value as u16 | 0x4000).to_be_bytes()),
-            4 => out.put_slice(&(value as u32 | 0x8000_0000).to_be_bytes()),
-            _ => out.put_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes()),
-        }
-    }
-
-    /// Reads a variable-length integer, returning how many octets it took.
-    ///
-    /// A consumed count of zero means the integer has not fully arrived; the
-    /// caller should wait for more of the stream.
-    pub fn decode(input: &[u8]) -> (usize, u64) {
-        let Some(first) = input.first() else {
-            return (0, 0);
-        };
-
-        let length = 1 << (first >> 6);
-        if input.len() < length {
-            return (0, 0);
-        }
-
-        let mut value = (first & 0x3f) as u64;
-        for octet in &input[1..length] {
-            value = value << 8 | *octet as u64;
-        }
-
-        (length, value)
-    }
-
-    /// Reads a payload that must be exactly one variable-length integer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Protocol`] when the integer is incomplete or anything
-    /// follows it.
-    pub fn only(payload: &[u8], name: &str) -> Result<u64, Error> {
-        let (consumed, value) = Varint::decode(payload);
-
-        if consumed == 0 || consumed != payload.len() {
-            return Err(Error::Protocol(format!("{name} payload is not a single variable-length integer")));
-        }
-
-        Ok(value)
-    }
-}
+pub use crate::codecs::varint::Varint;
 
 /// The stream identifier arithmetic of RFC 9000 §2.1.
 ///
@@ -350,6 +275,59 @@ pub trait QUICTransport {
 
     /// The QUIC wire version the connection speaks.
     fn version(&self) -> u32;
+
+    /// The certificate the peer presented in the handshake, DER, leaf only;
+    /// `None` when it presented none, and by default for a transport that
+    /// has no handshake to report.
+    fn peer_certificate(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Sets the order a stream's octets are sent in against other streams:
+    /// `urgency` lower first, `incremental` streams of one urgency taking
+    /// turns, the rest one after another (RFC 9218 §4, as QUIC stacks
+    /// schedule it). A stream that has closed is not an error. By default
+    /// nothing is reordered, for a transport that schedules nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IO`] when the connection has failed.
+    fn prioritize(&mut self, stream_id: u64, urgency: u8, incremental: bool) -> Result<(), Error> {
+        let _ = (stream_id, urgency, incremental);
+        Ok(())
+    }
+
+    /// Queues one QUIC DATAGRAM frame (RFC 9221). Returns whether it was
+    /// queued: a datagram the peer does not take, that is too large for a
+    /// packet or that finds the queue full is dropped, as datagrams may be.
+    /// By default every datagram is dropped, for a transport without them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IO`] when the connection has failed.
+    fn send_datagram(&mut self, data: &[u8]) -> Result<bool, Error> {
+        let _ = data;
+        Ok(false)
+    }
+
+    /// Takes the oldest QUIC DATAGRAM frame received into `out`, returning
+    /// its length, or `None` when there is none. A datagram longer than
+    /// `out` is dropped and the next one tried. By default there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IO`] when the connection has failed.
+    fn receive_datagram(&mut self, out: &mut [u8]) -> Result<Option<usize>, Error> {
+        let _ = out;
+        Ok(None)
+    }
+
+    /// The largest DATAGRAM payload that fits a packet now, or `None` when
+    /// the peer did not advertise `max_datagram_frame_size` (RFC 9221 §3),
+    /// and by default.
+    fn datagram_room(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl QUICTransport for QUICConnection {
@@ -400,6 +378,41 @@ impl QUICTransport for QUICConnection {
         self.application_proto()
     }
 
+    fn peer_certificate(&self) -> Option<&[u8]> {
+        self.peer_cert()
+    }
+
+    fn prioritize(&mut self, stream_id: u64, urgency: u8, incremental: bool) -> Result<(), Error> {
+        match self.stream_priority(stream_id, urgency, incremental) {
+            Ok(()) | Err(quiche::Error::Done | quiche::Error::InvalidStreamState(_)) => Ok(()),
+            Err(err) => Err(Error::quic(err)),
+        }
+    }
+
+    fn send_datagram(&mut self, data: &[u8]) -> Result<bool, Error> {
+        match self.dgram_send(data) {
+            Ok(()) => Ok(true),
+            Err(quiche::Error::Done | quiche::Error::InvalidState | quiche::Error::BufferTooShort) => Ok(false),
+            Err(err) => Err(Error::quic(err)),
+        }
+    }
+
+    fn receive_datagram(&mut self, out: &mut [u8]) -> Result<Option<usize>, Error> {
+        loop {
+            match self.dgram_recv(out) {
+                Ok(len) => return Ok(Some(len)),
+                Err(quiche::Error::Done) => return Ok(None),
+                // Popped already: the oversized datagram is gone.
+                Err(quiche::Error::BufferTooShort) => continue,
+                Err(err) => return Err(Error::quic(err)),
+            }
+        }
+    }
+
+    fn datagram_room(&self) -> Option<usize> {
+        self.dgram_max_writable_len()
+    }
+
     /// `quiche` exposes no accessor for the negotiated wire version, and the
     /// version it links speaks QUIC version 1 only, so for an established
     /// connection the compile-time [`quiche::PROTOCOL_VERSION`] is exact.
@@ -417,12 +430,14 @@ pub struct QUICNegotiated {
     pub alpn: Vec<u8>,
     /// The QUIC wire version the connection speaks.
     pub version: u32,
+    /// The certificate the peer presented, DER, leaf only.
+    pub peer_certificate: Option<Arc<[u8]>>,
 }
 
 impl QUICNegotiated {
     /// Reads the handshake facts off an established connection.
     pub fn of(transport: &impl QUICTransport) -> Self {
-        Self { alpn: transport.application_protocol().to_vec(), version: transport.version() }
+        Self { alpn: transport.application_protocol().to_vec(), version: transport.version(), peer_certificate: transport.peer_certificate().map(Arc::from) }
     }
 
     /// The HTTP version the handshake settled on.
@@ -438,7 +453,7 @@ impl QUICNegotiated {
 
     /// The [`Security`] this connection stands for.
     pub fn security(&self) -> Security {
-        Security::quic(Some(self.version))
+        Security { peer_certificate: self.peer_certificate.clone(), ..Security::quic(Some(self.version)) }
     }
 }
 
@@ -480,8 +495,12 @@ pub struct QUICConfig {
     /// How many bidirectional streams the peer may open, when bounded;
     /// [`QUICConfig::MAX_STREAMS`] otherwise.
     pub max_streams_bidi: Option<u64>,
-    /// Whether QUIC datagrams are offered.
+    /// Whether QUIC datagrams are offered (RFC 9221), which HTTP Datagrams
+    /// travel in over HTTP/3 (RFC 9297 §2.1).
     pub enable_dgram: bool,
+    /// How many QUIC datagrams are queued each way, when datagrams are
+    /// offered; one past that is dropped, as datagrams may be.
+    pub dgram_queue: usize,
     /// How many connections a listener holds that have arrived but not yet
     /// been accepted. One arriving past that is dropped unanswered, as a TCP
     /// connection past a full listen backlog is.
@@ -533,7 +552,10 @@ impl Default for QUICConfig {
             idle_timeout: Limits::default().read_timeout,
             handshake_timeout: Limits::default().handshake_timeout,
             max_streams_bidi: None,
-            enable_dgram: false,
+            // On by default: HTTP/3 advertises SETTINGS_H3_DATAGRAM, which
+            // RFC 9297 §2.1.1 makes an error without this.
+            enable_dgram: true,
+            dgram_queue: Self::DGRAM_QUEUE,
             backlog: Self::BACKLOG,
             datagram_backlog: Self::DATAGRAM_BACKLOG,
             address_validation: true,
@@ -563,8 +585,10 @@ impl QUICConfig {
     pub const MAX_STREAM_WINDOW: u64 = 16 * 1024 * 1024;
     /// How many connection IDs this end keeps active towards the peer.
     pub const ACTIVE_CONNECTION_ID_LIMIT: u64 = 2;
-    /// How many QUIC datagrams are queued each way, when datagrams are offered.
-    pub const DGRAM_QUEUE: usize = 65536;
+    /// The default for [`QUICConfig::dgram_queue`]: as many as
+    /// [`Limits::max_queued_datagrams`] holds for one stream, since the queue
+    /// is emptied on every pass that reads the connection.
+    pub const DGRAM_QUEUE: usize = 32;
     /// The longest [`QUICConfig::ack_hold`] is honoured for: a fifth of the
     /// 25 ms `max_ack_delay` `quiche` advertises, so a held acknowledgement
     /// is never what makes the peer think a packet was lost.
@@ -615,7 +639,7 @@ impl QUICConfig {
         // Pacing only shapes the send time `quiche` suggests, which the
         // driver does not honour: it sends as soon as a packet is ready.
         config.enable_pacing(false);
-        config.enable_dgram(self.enable_dgram, Self::DGRAM_QUEUE, Self::DGRAM_QUEUE);
+        config.enable_dgram(self.enable_dgram, self.dgram_queue.max(1), self.dgram_queue.max(1));
 
         Ok(config)
     }
@@ -648,6 +672,14 @@ pub struct QUICServerTLS {
     /// per worker builds one context per worker; handing each the same keys
     /// is what lets a ticket one worker issued resume on another.
     pub tickets: Option<Arc<TicketKeys>>,
+    /// Whether clients are asked for a certificate, as over TCP; see
+    /// [`ClientAuth`](crate::tls::ClientAuth).
+    pub client_auth: Option<crate::tls::ClientAuth>,
+    /// Identities chosen per handshake by server name, served instead of
+    /// [`QUICServerTLS::identity`] when given; see
+    /// [`IdentityStore`](crate::tls::IdentityStore). A server shares one
+    /// with its TCP ports, which is what lets one reload reach both.
+    pub identities: Option<Arc<crate::tls::IdentityStore>>,
 }
 
 impl QUICServerTLS {
@@ -657,7 +689,10 @@ impl QUICServerTLS {
     ///
     /// As [`TLSConfig::quic_server`].
     pub fn context(&self) -> Result<SslContextBuilder, Error> {
-        self.tls.quic_server(&self.identity, self.ech.as_ref(), self.tickets.as_ref())
+        match &self.identities {
+            Some(identities) => self.tls.quic_server_selecting(identities, self.ech.as_ref(), self.tickets.as_ref(), self.client_auth.as_ref()),
+            None => self.tls.quic_server(&self.identity, self.ech.as_ref(), self.tickets.as_ref(), self.client_auth.as_ref()),
+        }
     }
 }
 
@@ -678,6 +713,17 @@ pub struct QUICClientTLS {
     /// sent as SNI, so it is checked here instead, against the certificate's
     /// IP subject alternative names.
     pub ip: Option<std::net::IpAddr>,
+    /// The certificate and key to present when the server asks for one
+    /// (mutual TLS); see [`TLSConfig::client`].
+    pub identity: Option<Identity>,
+    /// A session kept from an earlier connection to the same server, in
+    /// the serialized form [`QUICClientTLS::sessions`] was handed, to
+    /// resume with; `None` makes a full handshake.
+    pub session: Option<crate::tls::SessionTicket>,
+    /// Where the session the server issues on this connection goes, to
+    /// resume a later one with; `None` keeps nothing. Called at most once,
+    /// with the first session ticket the server sends.
+    pub sessions: Option<Arc<dyn Fn(crate::tls::SessionTicket) + Send + Sync>>,
 }
 
 impl QUICClientTLS {
@@ -688,7 +734,7 @@ impl QUICClientTLS {
     /// As [`TLSConfig::quic_client`], and [`Error::TLS`] when the expected
     /// address cannot be set.
     pub fn context(&self) -> Result<SslContextBuilder, Error> {
-        let builder = self.tls.quic_client(&self.store)?;
+        let builder = self.tls.quic_client(&self.store, self.identity.as_ref())?;
 
         if let Some(ip) = self.ip {
             use foreign_types::ForeignTypeRef;

@@ -87,7 +87,10 @@ int main(void) {
     soyokaze_server_handle_t *handle = NULL;
     soyokaze_error_t *error = NULL;
 
-    soyokaze_handler_t handler = {NULL, decline, accept_echo, echo};
+    soyokaze_handler_t handler = soyokaze_handler_default();
+    handler.on_request = decline;
+    handler.accept_websocket = accept_echo;
+    handler.on_websocket = echo;
 
     if (soyokaze_server_serve(runtime, server, &handler, &port, 1, &handle, &error) != SOYOKAZE_OK) {
         return fail("serve", error);

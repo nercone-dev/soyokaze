@@ -127,6 +127,61 @@ with `h2load` and `oha` where installed, and always with the crate's own client
 platform. In CI, nginx runs under identical load on the same runner (Linux and
 macOS), configured by `.github/scripts/nginx.conf`.
 
+### Measuring by hand: CPU per request and memory per connection
+
+Requests a second say how fast a machine was, not what a request cost. Two
+figures compare across machines and against other servers far better, and
+both need only `ps`:
+
+- **CPU per request**: the server's CPU time (user plus system, summed over
+  its threads) spent during a run, divided by the requests the run completed.
+  Read the server's CPU time with `ps -o time= -p PID` just before and just
+  after the run. The load generator's own CPU does not count, so it may run
+  on the same machine.
+- **Memory per idle connection**: the server's resident size (`ps -o rss=`)
+  with N connections open and idle, less its size before they opened,
+  divided by N. Open enough (10 000 is a good number; raise `ulimit -n` on
+  both ends) that the allocator's own slack is lost in the average, and wait a
+  few seconds after the last one opens, so every connection has finished its
+  first exchange and given its read buffer back.
+
+To compare with nginx:
+
+1. Start the comparison server with **one worker**, so the figure is one
+   core's work and nothing is shared between workers:
+
+   ```bash
+   cargo run --release --example bench_server -- 8080 1 13 /tmp/bench
+   ```
+
+2. Start nginx with `.github/scripts/nginx.conf`, `worker_processes 1` and the
+   certificate the comparison server wrote, on its own ports, with the same
+   13-octet body. Stop the other server while one is measured, so they do not
+   compete for cores.
+
+3. Drive each in turn for ten seconds, reading the server's CPU time around
+   each run:
+
+   ```bash
+   h2load --h1 -c 64 -D 10 http://127.0.0.1:8080/      # HTTP/1.1
+   h2load -c 64 -m 10 -D 10 http://127.0.0.1:8080/     # h2c, 10 streams each
+   cargo run --release --example bench_client -- https://localhost:8081/ 3 64 10 /tmp/bench/cert.pem   # HTTP/3
+   ```
+
+   `h2load` has HTTP/3 only when built with ngtcp2, so HTTP/3 goes through
+   `bench_client` for both servers. Being the same client either way keeps the
+   comparison fair, but its requests run one at a time per connection, so its
+   rates are lower than h2load's.
+
+4. For memory, open idle connections (an HTTP/1.1 request answered and the
+   connection kept, or an HTTP/2 preface and SETTINGS exchanged with no
+   stream), and read the resident size as above.
+
+Repeat each run a few times and take the median; a run on a laptop moves by
+ten percent with its temperature. When a second worker is added, compare
+`reuseport` (one socket per worker) with a shared socket, since they behave
+differently: workers on one socket wake for the same connections.
+
 ### Where the results are
 
 The `Bench` workflow runs by hand and on release, on Linux and macOS (x86_64 and
@@ -140,6 +195,9 @@ what it exercises) fails its job.
   time, however large it is.
 - HTTP/2 and HTTP/3 return flow-control credit only as a body is read, so a slow
   consumer slows the peer rather than growing a buffer.
-- An idle connection gives buffers above `idle_capacity` back.
+- An idle connection gives its read buffer back while it waits, and buffers
+  above `idle_capacity` back once it is idle.
+- What compressing one body may hold is bounded by the content-coding settings;
+  see [Limits](limits.md#what-an-encoder-holds).
 - Memory per connection is bounded by [`Limits`](limits.md), and total connections by
   `ServerLimits`.

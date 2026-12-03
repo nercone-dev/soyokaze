@@ -64,6 +64,17 @@ New configuration fields:
   Python;
 - have a documented default in [docs/limits.md](../docs/limits.md) or the relevant
   page.
+- follow the C number rule in [ffi.md](ffi.md#why-the-conventions-are-what-they-are):
+  a `double` reads zero as the default and a negative value as the Rust zero
+  (through `ffi::Double`), a boolean is named for its non-default state, and a
+  count means what Rust means unless its comment says "0 takes N". A number whose
+  Rust zero is meaningful is a `double` in C for this reason (`min_body_rate`).
+
+A default may differ between a client and a server when the two face different
+peers, and the difference is set in `ClientLimits::default()` or
+`ServerLimits::default()` with its reason, not in the code that uses the value.
+`min_body_rate` is one: a server holds request bodies to a floor, a client does not
+(see [security/README.md](security/README.md#slow-bodies-and-message-deadlines)).
 
 ## No reliance on undocumented behavior
 

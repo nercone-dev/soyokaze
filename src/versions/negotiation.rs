@@ -11,15 +11,23 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "http3")]
 use bytes::Bytes;
 
-use crate::types::{ALPN, ConnectionID, Limits, Role, Version};
+#[cfg(feature = "tls")]
+use crate::types::ALPN;
+use crate::types::{ConnectionID, Limits, Role, Version};
+#[cfg(feature = "tls")]
 use crate::tls::Security;
-use crate::versions::connection::{AnyConnection, Connection, Transport};
+#[cfg(feature = "http3")]
+use crate::versions::connection::Connection;
+use crate::versions::connection::{AnyConnection, Transport};
 use crate::versions::common::{Buffer, Error};
 use crate::versions::h1::H1Connection;
 use crate::versions::h2::{self, H2Connection};
+#[cfg(feature = "http3")]
 use crate::versions::h3::{H3Connection, H3Session};
+#[cfg(feature = "http3")]
 use crate::versions::quic::{QUICNegotiated, QUICApplication, QUICConnection, QUICError, QUICHandshake, QUICIncoming, QUICOutcome};
 use crate::helpers::sync;
 
@@ -44,6 +52,7 @@ use crate::helpers::sync;
 /// a worker at all.
 ///
 /// [`Client::connect_quic`]: crate::api::client::Client::connect_quic
+#[cfg(feature = "http3")]
 pub struct ALPNCheckedApplication<W> {
     /// The versions on offer, already narrowed to what the port can carry.
     pub versions: Vec<Version>,
@@ -53,6 +62,7 @@ pub struct ALPNCheckedApplication<W> {
     pub worker: W,
 }
 
+#[cfg(feature = "http3")]
 impl<W: QUICApplication> ALPNCheckedApplication<W> {
     /// An application driving `worker`, which speaks `version`.
     pub fn new(versions: Vec<Version>, version: Version, worker: W) -> Self {
@@ -60,6 +70,7 @@ impl<W: QUICApplication> ALPNCheckedApplication<W> {
     }
 }
 
+#[cfg(feature = "http3")]
 impl<W: QUICApplication> QUICApplication for ALPNCheckedApplication<W> {
     fn on_conn_established(&mut self, qconn: &mut QUICConnection, handshake: &QUICHandshake) -> QUICOutcome<()> {
         let negotiated = QUICNegotiated::of(qconn).negotiated(&self.versions).map_err(|error| Box::new(error) as QUICError)?;
@@ -110,6 +121,7 @@ pub enum Incoming {
         client: Option<std::net::SocketAddr>,
     },
     /// A QUIC connection.
+    #[cfg(feature = "http3")]
     QUIC(QUICIncoming),
 }
 
@@ -123,6 +135,7 @@ impl Incoming {
     pub fn client(&self) -> Option<std::net::SocketAddr> {
         match self {
             Self::Stream { client, .. } => *client,
+            #[cfg(feature = "http3")]
             Self::QUIC(incoming) => Some(incoming.peer_addr()),
         }
     }
@@ -141,13 +154,21 @@ pub struct Negotiation {
     /// The limits each connection will hold itself to.
     pub limits: Limits,
     /// The TLS acceptor, when the port is secure.
-    pub acceptor: Option<Arc<boring::ssl::SslAcceptor>>,
+    pub acceptor: Option<Arc<crate::tls::Acceptor>>,
     /// The finalisation each connection applies to the responses it sends.
     pub response_finalizer: crate::finalizer::ResponseFinalizer,
+    /// The PROXY protocol header a stream transport is read with before
+    /// anything else, when the port expects one; see
+    /// [`ProxyProtocol`](crate::proxyprotocol::ProxyProtocol).
+    pub proxy_protocol: Option<crate::proxyprotocol::ProxyProtocol>,
 }
 
 impl Negotiation {
     /// Negotiates a version and builds the connection.
+    ///
+    /// A stream transport on a port that expects a PROXY protocol header has
+    /// it read first, and the address it relays becomes the connection's
+    /// client; one without a valid header is closed.
     ///
     /// A stream transport is held to [`Limits::handshake_timeout`], so a peer
     /// that connects and then says nothing gives its slot back promptly rather
@@ -160,10 +181,24 @@ impl Negotiation {
     pub async fn accept(&self, incoming: Incoming) -> Result<AnyConnection, Error> {
         match incoming {
             Incoming::Stream { transport, id, client } => {
-                let assembling = std::pin::pin!(self.assemble(transport, id, client));
+                let assembling = std::pin::pin!(async move {
+                    let (transport, id, client) = match &self.proxy_protocol {
+                        Some(proxy_protocol) => {
+                            let (transport, relayed, _) = proxy_protocol.read(transport, client).await?;
+                            let id = match relayed {
+                                Some(address) if relayed != client => ConnectionID(bytes::Bytes::from(address.to_string())),
+                                _ => id,
+                            };
+                            (transport, id, relayed)
+                        }
+                        None => (transport, id, client),
+                    };
+                    self.assemble(transport, id, client).await
+                });
                 sync::Timeout::within(self.limits.handshake_timeout, assembling).await?
             }
 
+            #[cfg(feature = "http3")]
             Incoming::QUIC(incoming) => self.assemble_quic(incoming),
         }
     }
@@ -185,13 +220,15 @@ impl Negotiation {
     /// takes is the price, and admission saves the serving rather than the
     /// handshake on a QUIC port for that reason.
     pub fn refuse(&self, incoming: Incoming) {
-        let Incoming::QUIC(incoming) = incoming else {
-            return;
-        };
-
-        if let Ok(mut connection) = self.assemble_quic(incoming) {
+        #[cfg(feature = "http3")]
+        if let Incoming::QUIC(incoming) = incoming
+            && let Ok(mut connection) = self.assemble_quic(incoming)
+        {
             tokio::spawn(async move { connection.close().await });
         }
+
+        #[cfg(not(feature = "http3"))]
+        drop(incoming);
     }
 
     /// Builds the connection for a QUIC port.
@@ -212,6 +249,7 @@ impl Negotiation {
     ///
     /// Returns [`Error::Version`] when the port offers nothing, or offers a
     /// version that does not run over QUIC.
+#[cfg(feature = "http3")]
     pub fn assemble_quic(&self, incoming: QUICIncoming) -> Result<AnyConnection, Error> {
         let client = incoming.peer_addr();
         let id = ConnectionID(Bytes::from(client.to_string()));
@@ -222,7 +260,7 @@ impl Negotiation {
 
         match version {
             Version::V3_0 => {
-                let session = H3Session::new(Role::Origin, id, self.limits).with_client(Some(client));
+                let session = H3Session::new(Role::Origin, id, self.limits).with_client(Some(client)).with_datagrams(incoming.datagrams());
                 let (connection, worker) = H3Connection::pair(session);
                 let connection = connection.with_response_finalizer(self.response_finalizer);
 
@@ -251,6 +289,23 @@ impl Negotiation {
             return self.assemble_plain(transport, id, client).await;
         };
 
+        // Without the `tls` feature an acceptor cannot exist, so a port
+        // never has one.
+        #[cfg(not(feature = "tls"))]
+        match **acceptor {}
+
+        #[cfg(feature = "tls")]
+        return self.assemble_secure(acceptor, transport, id, client).await;
+    }
+
+    /// Runs the TLS handshake with `acceptor` and builds the negotiated
+    /// connection.
+    ///
+    /// # Errors
+    ///
+    /// As [`Negotiation::assemble`].
+    #[cfg(feature = "tls")]
+    pub async fn assemble_secure(&self, acceptor: &crate::tls::Acceptor, transport: Box<dyn Transport>, id: ConnectionID, client: Option<std::net::SocketAddr>) -> Result<AnyConnection, Error> {
         let stream = tokio_boring::accept(acceptor, transport).await.map_err(|err| Error::TLS(err.to_string()))?;
         let version = ALPN::negotiated(stream.ssl().selected_alpn_protocol(), &self.versions)?;
         let security = Security::of(stream.ssl());

@@ -33,6 +33,60 @@ is **not sent at all**; the connection is closed instead. That is what makes it 
 a handler to copy a request value into a response field: the worst outcome is a closed
 connection, never a split response. See `Handler::on_request`.
 
+## Field values are octets, not text
+
+A field value is stored as an `Octets`, the exact octets received or given, and
+written back as those octets on every version. Names stay `Text`.
+
+**What was wrong before.** Values were `Text`, a UTF-8 string, and HTTP/1 turned
+`obs-text` into U+FFFD on parse. That broke three things:
+
+- **Identity.** `caf\xe9` and `caf\xe8` both became `caf\u{FFFD}`; two values that
+  differ on the wire compared equal here, and a proxy forwarded neither as sent.
+  RFC 9110 §5.5 asks a recipient to treat `obs-text` as opaque.
+- **HPACK/QPACK table accounting.** An entry costs name length + value length + 32
+  (RFC 7541 §4.1, RFC 9204 §3.2.1). One invalid octet replaced by U+FFFD's three
+  changes the length, so a decoder that alters a value drifts from the encoder's
+  view of the table, and the next eviction differs between the two ends. This is
+  also why a literal **name** that is not UTF-8 is refused (`Error::InvalidName`)
+  rather than altered: a name is a token, so such a block is malformed anyway.
+- **Asymmetry.** HPACK and QPACK delivered arbitrary octets lossily too, but each
+  version did it at a different point.
+
+**Framing fields are read as octets.** Once a value may be non-UTF-8, any code that
+reads it through `get` would see `None` and could take that as "absent". For the
+fields the library acts on, that would be a smuggling hole (a `Transfer-Encoding`
+that one hop ignores and another honours). So `Content-Length`,
+`Transfer-Encoding`, `Connection`, `Expect`, `Host`, `:authority`, `:protocol`,
+`Origin`, `Sec-WebSocket-Protocol`, `Content-Encoding` and `If-Range` are read
+with the bytes accessors: a value that is not UTF-8 is refused or treated as not
+matching, never skipped. A message whose `Content-Encoding` is not UTF-8 counts
+as compressed, so it is never mistaken for an identity body.
+
+**Rejected alternatives.**
+
+- *Let `Text` hold any octets.* `Text::as_str` would then need to be fallible or
+  lossy everywhere, including for names and the many internal uses that rely on
+  UTF-8. A separate `Octets` keeps `Text`'s invariant and its zero-cost `&str`.
+- *`get` returning `Result<Option<&str>, _>`.* Every caller would pay for a case
+  that is rare and that the bytes accessors already answer. `None` plus a
+  documented bytes accessor is simpler; code that must see every value uses it.
+- *`get` falling through to the next UTF-8 value.* It would answer with a field
+  that is not the first one, which is a different reading of the section from a
+  peer that reads the first; `get` answers for the first field or nothing.
+- *Decoding `obs-text` as ISO-8859-1 (also in Python).* It is what the octets
+  historically meant, but it makes a `str` that re-encodes to different octets
+  when sent as UTF-8, so a round trip through `get` and `set` would change the
+  value. Strict UTF-8 plus explicit bytes accessors is never lossy.
+- *Lossy or substituted names (U+FFFD or DEL).* Both change the entry size and
+  desynchronise the dynamic tables; a non-token name is malformed and refused.
+- *Storing names as `Octets` too.* Names are tokens (RFC 9110 §5.1), always
+  ASCII; keeping them `Text` keeps lookups by `&str` and case folding simple.
+
+**Cost.** `Octets` has the same layout as the old `Text` (30 octets inline,
+`Arc<[u8]>` beyond), so a section allocates no more than before; see the
+allocation bench.
+
 ## Pseudo-headers (HTTP/2 and HTTP/3)
 
 Both versions carry the start line as pseudo-headers and must enforce the same

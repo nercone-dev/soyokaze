@@ -142,7 +142,7 @@ impl Section {
         let mut headers = Headers::with_capacity(self.fields.len());
 
         for field in self.fields.iter().filter(|field| !field.name.starts_with(':')) {
-            headers.append(field.name.as_str(), field.value.as_str());
+            headers.append(field.name.as_str(), field.value.clone());
         }
 
         headers
@@ -151,7 +151,7 @@ impl Section {
     /// The same fields as a whole message of this version.
     pub fn message(&self, version: Version) -> Message {
         let mut message = match self.fields.iter().find(|field| field.name == ":status") {
-            Some(status) => Message::response(status.value.as_str().parse().unwrap_or(200), version),
+            Some(status) => Message::response(status.value.to_str().unwrap_or_default().parse().unwrap_or(200), version),
             None => Message::request(Method::GET, "/assets/app.7f3c9a2b.module.js", version),
         };
 

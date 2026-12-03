@@ -6,7 +6,9 @@ to blunt floods, tears the connection down. The defaults are meant to be usable
 as they stand for a public-facing server.
 
 - Sizes are in bytes, timeouts are in **seconds** (`f64`), and **a timeout of zero
-  means wait forever.**
+  means wait forever** in Rust and Python. In C a zero takes the default and a
+  negative number means wait forever, since a C struct has no `Option`; see
+  [C](c.md#zero-and-negative-numbers).
 - `ServerLimits::message` and `ClientLimits::message` hold a `Limits`;
   `WebSocketLimits`, `CookieLimits` and `HSTSLimits` are built from one
   (`Limits` converts into each).
@@ -22,7 +24,7 @@ let config = ServerConfig { limits: ServerLimits { message: limits, ..ServerLimi
 |---|---|---|
 | `max_message_size` | 64 MiB | Total size of one received message |
 | `max_message_body_size` | 64 MiB | Body of one received message, as it arrived |
-| `max_decompressed_body_size` | 256 MiB | A received **response** body once its content coding is undone (only a client decodes what it receives; a server hands request bodies over still coded). Separate because a compressed body is small on the wire and enormous decoded |
+| `max_decompressed_body_size` | 64 MiB | A received **response** body once its content coding is undone (only a client decodes what it receives; a server hands request bodies over still coded). Separate because a compressed body is small on the wire and enormous decoded. See below |
 | `max_start_line_size` | 8 KiB | Request or status line |
 | `max_headers_size` | 64 KiB | The whole header (or trailer) block |
 | `max_header_count` | 100 | Header fields in one block |
@@ -45,11 +47,49 @@ let config = ServerConfig { limits: ServerLimits { message: limits, ..ServerLimi
 | `handshake_timeout` | 10 s | One connection's negotiation: the TLS handshake, or the wait for the first octets on a plaintext port. Shorter than `read_timeout` on purpose: a peer that has not begun speaking has not earned the patience of one that has |
 | `read_timeout` | 30 s | One read waiting for the peer to deliver more |
 | `write_timeout` | 30 s | One write waiting for the peer to accept more |
-| `receive_timeout` | 300 s | One whole message arriving, once begun |
+| `receive_timeout` | 60 s | One whole message head arriving (start line and fields, plus over HTTP/1.x a body small enough to arrive with them). Over HTTP/2 and HTTP/3 the wait for the next message counts too. 60 s is nginx's `client_header_timeout` |
 | `send_timeout` | 1800 s | One whole message being sent |
+| `min_body_rate` | 500 B/s (server), off (client) | Octets per second a body being received must keep up once its grace is spent; 0 sets no floor. See below |
+| `body_rate_grace` | 20 s | How long a body's reader may wait before `min_body_rate` applies |
+| `keepalive_interval` | off (0) | Seconds without hearing from the peer after which an HTTP/2 connection sends a `PING` and an HTTP/3 one a QUIC `PING`. HTTP/1.x has nothing to ask with |
+| `keepalive_timeout` | 20 s | How long the connection then waits to hear anything at all before closing as dead; 0 waits as long as it takes |
 
-`ClientConfig::request_timeout` (300 s) bounds the client's whole request; see
-[Client](client.md).
+### Slow bodies
+
+`read_timeout` alone does not bound a body: a peer that sends one octet just
+before each read would give up keeps the connection for as long as it likes.
+`min_body_rate` closes that gap. The body may be waited on for
+`body_rate_grace` seconds, and every octet that arrives earns `1 /
+min_body_rate` seconds more. Only time the reader spends **waiting** counts,
+so a handler that is slow to read is never blamed on the peer. A body that
+falls behind ends with `Error::Timeout`:
+
+- over HTTP/1.x the connection is closed, since the rest would arrive just as
+  slowly;
+- over HTTP/2 and HTTP/3 the rest is discarded and the peer is asked to stop
+  sending it once the response has gone, as when a handler drops a body.
+
+The defaults are Apache `mod_reqtimeout`'s (`body=20,MinRate=500`). Tunnels
+(`CONNECT`, WebSocket over HTTP/2 and HTTP/3) are not held to the floor.
+`ClientLimits` turns the floor off by default (`min_body_rate: 0`): a client
+chose its server, and responses that trickle on purpose (server-sent events,
+streamed generation) are common. Set it on a client that talks to servers it
+does not trust.
+
+### Compressed bodies
+
+A body is decoded as it is read, a piece at a time, so reading a body as a
+stream holds only one piece in memory, whatever its coding.
+`max_decompressed_body_size` is spent only by a reader that gathers the whole
+body (`bytes`, `text`). Its default equals `max_message_body_size`, so
+decoding never lets a body take more memory than one sent plain could. A
+coding can multiply what a peer sends by about a thousand (deflate's ceiling
+is 1032:1), so 64 MiB can still be forced with some 64 KiB. Lower it if you
+expect small bodies, or stream the body instead of gathering it.
+
+`ClientConfig::request_timeout` (300 s) bounds each exchange up to the response
+head, and `ClientConfig::total_timeout` (off by default) the whole request up to
+the last octet of the body; see [Client](client.md#timeouts).
 
 ## Flood protection
 
@@ -58,7 +98,7 @@ let config = ServerConfig { limits: ServerLimits { message: limits, ..ServerLimi
 | `max_pending_handshakes` | 256 | Connections a listener may negotiate at once (slow-handshake floods) |
 | `max_concurrent_streams` | 100 | Streams a peer may have open at once (HTTP/2, HTTP/3) |
 | `max_connection_buffer_size` | 64 MiB | Unread message data one connection may hold across all streams |
-| `max_premature_resets` | 1000 | Streams a peer may reset before a response was sent (rapid reset) |
+| `max_premature_resets` | 1000 | Streams that may end early: reset by the peer before a response was sent (rapid reset), or reset by this end over something the peer sent on them (MadeYouReset). Counted the same way on HTTP/2 and HTTP/3 |
 | `max_idle_frames` | 1000 | HTTP/2 frames a peer may send without advancing a stream (PING and SETTINGS floods) |
 | `h2_progress_octets` | 1024 | HTTP/2 payload that buys back one frame of `max_idle_frames` |
 | `h2_linger_timeout` | 1 s | HTTP/2: how long closing after a connection error keeps reading and discarding, so a reset cannot overtake the GOAWAY. 0 does not linger |
@@ -81,6 +121,131 @@ Per-address and total connection limits are `ServerLimits`; see [Server](server.
 | `tunnel_backlog` | 32 | Reads or writes a tunnel holds before applying back pressure |
 | `command_backlog` | 256 | Commands/events queued between a connection handle and its worker |
 
+## Priorities
+
+| Field | Default | Meaning |
+|---|---|---|
+| `h2_fair_share` | 8 | HTTP/2: one frame in this many goes to the stream that has waited longest, whatever its priority, so urgent responses cannot starve the rest (RFC 9218 §10). 0 leaves the order to priority alone. In C, 0 takes the default and a negative number turns it off |
+
+Each turn costs the urgent streams one frame in `h2_fair_share`. A lower
+number is fairer and follows the client's priorities less closely. HTTP/3
+leaves this to QUIC's own stream scheduler.
+
+## HTTP Datagrams and capsules
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_datagram_size` | 65 535 B | Largest HTTP Datagram payload sent or accepted (RFC 9297), in a QUIC DATAGRAM frame or a DATAGRAM capsule. One received that is larger is dropped, which RFC 9297 §5 permits for any datagram; one this end is asked to send is refused. 65 535 holds the largest UDP proxying datagram, a Context ID and a 65 527-octet payload |
+| `max_queued_datagrams` | 32 | Received datagrams one stream may hold unread before newer ones are dropped. Datagrams are unreliable by design, so dropping them is their back pressure, rather than flow control |
+| `max_capsule_size` | 65 600 B | Longest capsule accepted on a stream that uses the Capsule Protocol (RFC 9297 §3.2), type and length included. A capsule is read whole before it is acted on, so this bounds what one stream holds; a longer one fails the stream. The default fits a DATAGRAM capsule with the largest datagram |
+
+A server takes these for a UDP proxying tunnel from
+`Handler::udp_proxy_limits` (see [Server](server.md#proxying-udp)), and a
+client from `ClientLimits::message`.
+
+A UDP proxying payload has a ceiling of its own that no setting moves:
+65 527 octets, the most a UDP datagram carries (RFC 9298 §5). A longer one
+is refused when sent and aborts the stream when received, whatever
+`max_datagram_size` allows. A UDP proxying relay's idle timeout is
+`UDPForwarder::idle_timeout`, 120 s by default (see
+[Server](server.md#proxying-udp)).
+
+## Content codings
+
+How a body this end sends is compressed, when it is compressed at all (see
+[Messages](messages.md)). Each value is brought into range when it is used, so
+no setting can fail a message.
+
+| Field | Default | Range | Meaning |
+|---|---|---|---|
+| `zstd_level` | 3 | -7 to 19 | zstd level. Levels above 19 are not offered, since RFC 9659 caps the window a zstd body may need at 8 MiB |
+| `brotli_quality` | 5 | 0 to 11 | brotli quality |
+| `brotli_window` | 22 (4 MiB) | 10 to 24 | Base-2 log of the largest brotli window. A body whose size is known is given only the window it needs (but at least 17 at qualities 5 to 9; see below) |
+| `deflate_level` | 6 | 0 to 9 | gzip and deflate level; 0 stores without compressing |
+
+`Limits::encoder()` returns the four as an `EncoderSettings`, which
+`Compression::encode_with` and `Message::compress_with` also take directly.
+Without a setting, `Compression::encode` and `Message::compress` use
+`EncoderSettings::default()`, the values above.
+
+### What an encoder holds
+
+The encoder state is the largest per-message allocation compression makes,
+and it is spent once for every body being sent at once. Peak memory one
+encoder held, measured on macOS arm64 with brotli 9.1, zstd 0.14 (libzstd
+1.5) and flate2 over miniz_oxide; the figures move with those versions:
+
+| Setting | 4 KiB body | 64 KiB body | 1 MiB body | Streamed, any size |
+|---|---|---|---|---|
+| brotli quality 5, window 22 (default) | 1.2 MB | 2.4 MB | 10 MB | up to 44 MB |
+| brotli quality 4, window 18 (compact) | 0.6 MB | 1.9 MB | 7.8 MB | up to 3.7 MB |
+| brotli quality 9 | 34 MB | 35 MB | 44 MB | up to 74 MB |
+| brotli quality 11, window 24 | 0.9 MB | 7 MB | 54 MB | up to 218 MB |
+| zstd level 1 | 0.1 MB | 0.6 MB | 1.4 MB | 1.4 MB |
+| zstd level 3 (default) | 0.3 MB | 2 MB | 4 MB | 4.2 MB |
+| zstd level 9 | 0.3 MB | 2 MB | 15 MB | 15.5 MB |
+| zstd level 19 | 0.3 MB | 2 MB | 94 MB | 94 MB |
+| gzip or deflate, any level | 0.4 MB | 0.4 MB | 0.4 MB | 0.4 MB |
+
+A body held in memory is encoded whole (its size is known); a stream or file
+body is encoded a piece at a time, its size unknown, so the window is the
+whole of `brotli_window` and zstd sizes itself for its level.
+
+- At brotli qualities 5 to 9, a window of 64 KiB or less makes the encoder
+  choose a match finder that holds some 32 MiB whatever the body's size, so
+  a known size never narrows the window below 17 (128 KiB) there. Quality 9
+  costs about 32 MiB at any window.
+- Brotli above quality 9 roughly doubles its memory with each window bit.
+- zstd allocates through the C allocator, so a Rust allocator never sees it.
+
+To bound what compression can cost, multiply the worst figure for your
+settings by the bodies that may be sent at once: `max_concurrent_streams` per
+HTTP/2 or HTTP/3 connection, times the connections. A server short of memory
+lowers the levels, or uses `Limits::compact()`.
+
+## Compact limits
+
+`Limits::compact()` is a set of defaults for small memory: an embedded board,
+a container with a few hundred megabytes, many idle connections. It lowers
+ceilings and never raises one, and keeps every minimum a specification
+requires; the one recommendation it relaxes is explained below. The timeouts,
+the flood counters, the cookie and HSTS ceilings and the WebSocket limits
+keep their defaults, as does every field not in the table.
+
+| Field | `default()` | `compact()` |
+|---|---|---|
+| `max_message_size` | 64 MiB | 1 MiB |
+| `max_message_body_size` | 64 MiB | 1 MiB |
+| `max_decompressed_body_size` | 64 MiB | 1 MiB |
+| `max_headers_size` | 64 KiB | 16 KiB |
+| `read_chunk_size` | 16 KiB | 4 KiB |
+| `stream_chunk_size` | 64 KiB | 16 KiB |
+| `idle_capacity` | 64 KiB | 16 KiB |
+| `inline_body_size` | 64 KiB | 16 KiB |
+| `output_high_water` | 64 KiB | 16 KiB |
+| `max_pending_handshakes` | 256 | 64 |
+| `max_concurrent_streams` | 100 | 32 |
+| `max_connection_buffer_size` | 64 MiB | 1 MiB |
+| `max_encoder_table_size` | 64 KiB | 4 KiB |
+| `max_outstanding_sections` | 512 | 64 |
+| `tunnel_backlog` | 32 | 8 |
+| `command_backlog` | 256 | 32 |
+| `max_queued_datagrams` | 32 | 8 |
+| `zstd_level` | 3 | 1 |
+| `brotli_quality` | 5 | 4 |
+| `brotli_window` | 22 | 18 |
+
+RFC 9113 §5.1.2 recommends allowing at least 100 concurrent streams. 32 is
+below that on purpose: each stream can hold an encoder and a buffer, and the
+recommendation is a SHOULD, which a constrained server may weigh against its
+memory. A peer that needs more waits for a stream to finish.
+
+`ServerLimits::compact()`, `ServerConfig::compact()`,
+`ClientLimits::compact()` and `ClientConfig::compact()` build on it; see
+[Server](server.md#configuration) and [Client](client.md). All four are in C
+(`soyokaze_limits_compact`, `soyokaze_server_limits_compact`,
+`soyokaze_client_limits_compact`) and Python (`Limits.compact()` and so on).
+
 ## WebSocket and client state
 
 | Field | Default |
@@ -91,15 +256,69 @@ Per-address and total connection limits are `ServerLimits`; see [Server](server.
 | `max_cookies_per_domain` | 50 |
 | `max_hsts_entries` | 4096 |
 
+### What a client keeps
+
+These bound what a client remembers or reads past on the server's word. They
+are constants or fields of the types named, not part of `Limits`.
+
+| What | Bound | Where |
+|---|---|---|
+| Interim (1xx) responses kept on a final response | 16 (read past: `max_informational_responses`, 8) | `Message::MAX_INFORMATIONAL` |
+| TLS sessions kept to resume with | 64 in all, 2 per origin, each used once | `ClientConfig::max_tls_sessions` |
+| `Alt-Svc` origins remembered, alternatives per origin | 256, 8 | `AltSvcLimits` |
+| Alternatives read from one `Alt-Svc` field | 16 | `AltSvc::MAX_ALTERNATIVES` |
+| Freshness of an alternative | `ma`, 24 hours without one, at most 365 days | `AltService::MAX_AGE`, `AltSvcCache::MAX_AGE` |
+| Challenges, and parameters per challenge, read from `WWW-Authenticate` | 16, 32 | `Challenge::MAX_CHALLENGES`, `MAX_PARAMS` |
+| A proxy's answer to `CONNECT` | 16 KiB | `ProxyTunnel::MAX_HEAD` |
+| Entries in `no_proxy` | 1024 | `NoProxy::MAX_ENTRIES` |
+| An SSE line, and one event's data | 64 KiB, 1 MiB | `EventLimits` |
+| Addresses a C resolver callback may write | 4096 octets | `CallbackResolver::CAPACITY` |
+
+## The Public Suffix List
+
+With the `psl` feature (in `full` and the default) the Public Suffix List is
+built into the library as `BundledSuffixes` and is what a new `CookieJar`
+uses. It is stored compactly: three sorted, newline-joined blobs (rules,
+wildcards, exceptions) searched by binary search, about 150 KiB of read-only
+data and no allocation at start-up or per lookup.
+
+`BundledSuffixes::SOURCE`, `DATE` and `SHA256` (in C,
+`soyokaze_bundled_suffixes_*`; in Python, `BundledSuffixes`) say which copy
+was built in: the list from publicsuffix.org dated 2026-12-03 (its `VERSION`
+line, 2026-12-03_12-11-11_UTC). Suffixes registered after the copy are
+missing until it is refreshed: a cookie for one of them is still accepted, as
+it would be with no list at all. A program that must know newer suffixes
+before a release of Soyokaze carries them loads a current list itself:
+
+```rust
+jar.set_suffixes(Arc::new(PublicSuffixList::load("public_suffix_list.dat")?));
+```
+
+To refresh the bundled copy, download `https://publicsuffix.org/list/public_suffix_list.dat`
+(the only place the list's maintainers ask it to be taken from) and run
+
+```sh
+python3 -I tools/public_suffix_list.py public_suffix_list.dat --source "https://publicsuffix.org/list/public_suffix_list.dat (VERSION ...)" --date YYYY-MM-DD
+```
+
+which rewrites `src/data/public_suffix_list.rs`. The list is under the Mozilla
+Public License 2.0, so that file is too, whatever the license of the code
+around it. The crate's `license` in `Cargo.toml` stays `MIT`: the MPL applies
+file by file, and the file's own header says so. Without the `psl` feature nothing is built in, the default is
+`SingleLabel`, and `BundledSuffixes::AVAILABLE` is `false`.
+
 ## Choosing values
 
 - **Uploads:** raise `max_message_body_size` and `max_message_size` for the sizes
   you expect, and keep `max_decompressed_body_size` in proportion.
-- **Slow clients:** raise `read_timeout` and `receive_timeout`, but remember each
-  slow connection costs a slot of `ServerLimits::max_connections`.
-- **Tight memory:** lower `max_connection_buffer_size`, `max_concurrent_streams`
-  and `read_chunk_size`; an idle connection already shrinks buffers above
-  `idle_capacity`.
+- **Slow clients:** raise `read_timeout` and `receive_timeout`, or lower
+  `min_body_rate`, but remember each slow connection costs a slot of
+  `ServerLimits::max_connections`. A link slower than 500 B/s (4 kbit/s)
+  needs `min_body_rate` lowered to upload at all.
+- **Tight memory:** start from `Limits::compact()`, or lower
+  `max_connection_buffer_size`, `max_concurrent_streams`, `read_chunk_size` and
+  the content-coding levels yourself; an idle connection already shrinks
+  buffers above `idle_capacity`.
 - Lowering a ceiling is always safe for the server; raising a flood counter
   (`max_premature_resets`, `max_idle_frames`, `max_pending_handshakes`) makes it
   easier to exhaust.

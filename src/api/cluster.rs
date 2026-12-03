@@ -15,6 +15,7 @@
 /// [`Server::run`]: crate::api::server::Server::run
 pub struct Cluster {
     shutdown: tokio::sync::watch::Sender<Option<f64>>,
+    closing: tokio::sync::watch::Sender<bool>,
     threads: Vec<std::thread::JoinHandle<()>>,
     addresses: Vec<std::net::SocketAddr>,
 }
@@ -32,7 +33,18 @@ impl Cluster {
 
     /// A cluster over already-started workers.
     pub fn new(shutdown: tokio::sync::watch::Sender<Option<f64>>, threads: Vec<std::thread::JoinHandle<()>>, addresses: Vec<std::net::SocketAddr>) -> Self {
-        Self { shutdown, threads, addresses }
+        Self { shutdown, closing: tokio::sync::watch::channel(false).0, threads, addresses }
+    }
+
+    /// A signal raised when [`Cluster::close`] is called, as
+    /// [`ServerHandle::signal`] is for one server: for work the workers do
+    /// not run themselves to watch. The workers' own connections are told
+    /// through each worker's [`ServerHandle`].
+    ///
+    /// [`ServerHandle`]: crate::api::server::ServerHandle
+    /// [`ServerHandle::signal`]: crate::api::server::ServerHandle::signal
+    pub fn signal(&self) -> crate::api::server::Shutdown {
+        crate::api::server::Shutdown::new(self.closing.subscribe())
     }
 
     /// The first bound address, if any port has one.
@@ -58,6 +70,7 @@ impl Cluster {
     ///
     /// [`ServerHandle::close`]: crate::api::server::ServerHandle::close
     pub fn close(self, timeout: Option<f64>) {
+        self.closing.send_replace(true);
         let _ = self.shutdown.send(timeout);
         for thread in self.threads {
             let _ = thread.join();

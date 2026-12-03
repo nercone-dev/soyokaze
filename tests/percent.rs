@@ -71,3 +71,20 @@ fn an_octet_outside_ascii_is_always_encoded() {
     assert_eq!(Percent::encode(&[0x80, 0xff, b'a'], |_| true), "%80%FFa");
     assert!(Percent::encode(&(0u8..=255).collect::<Vec<_>>(), |_| true).is_ascii());
 }
+
+/// Pairs added to a target go after the query it already has, joined by `&`,
+/// and a fragment stays at the end (RFC 3986 §3: the fragment follows the
+/// query).
+#[test]
+fn pairs_are_added_after_the_query_and_before_the_fragment() {
+    assert_eq!(Form::extend("/a", &[("q", "1")]), "/a?q=1");
+    assert_eq!(Form::extend("/a?", &[("q", "1")]), "/a?q=1");
+    assert_eq!(Form::extend("/a?x=1", &[("q", "1")]), "/a?x=1&q=1");
+    assert_eq!(Form::extend("/a?x=1&", &[("q", "1")]), "/a?x=1&q=1");
+    assert_eq!(Form::extend("https://h.test/a#f", &[("q", "a b")]), "https://h.test/a?q=a+b#f");
+    assert_eq!(Form::extend("/a?x#f", &[] as &[(&str, &str)]), "/a?x#f");
+
+    let extended = Form::extend("/a?x=1", &[("k", "v&w=z"), ("k", "")]);
+    let query = extended.split_once('?').map(|(_, query)| query).expect("a query");
+    assert_eq!(Form::parse(query), vec![("x".to_owned(), "1".to_owned()), ("k".to_owned(), "v&w=z".to_owned()), ("k".to_owned(), String::new())]);
+}

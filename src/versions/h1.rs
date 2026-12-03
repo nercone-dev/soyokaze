@@ -23,14 +23,14 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 use crate::body::{BodyFeed, BodySignal};
 
-use crate::codecs::compression::Compression;
+use crate::codecs::compression::{Compression, EncoderSettings};
 use crate::helpers::scan;
 use crate::helpers::text::Text;
 use crate::types::{Body, BodyReader, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Piece, Role, Version};
 use crate::tls::Security;
 use crate::versions::connection::Connection;
 use crate::versions::common::{self, Authority, Buffer, Error};
-use crate::helpers::sync::{self, Lock};
+use crate::helpers::sync::{self, Lock, Pace};
 
 /// The ceilings an [`H1Connection`] holds itself to.
 ///
@@ -78,6 +78,12 @@ pub struct H1Limits {
     pub receive_timeout: f64,
     /// In seconds, how long one whole message may take to send (0 waits forever).
     pub send_timeout: f64,
+    /// Octets per second a body being received must keep up while its reader waits (0 sets no floor).
+    pub min_body_rate: u64,
+    /// In seconds, how long a body's reader may wait before [`H1Limits::min_body_rate`] applies.
+    pub body_rate_grace: f64,
+    /// How a body this connection codes is encoded; see [`Limits::encoder`].
+    pub encoder: EncoderSettings,
 }
 
 impl Default for H1Limits {
@@ -105,6 +111,9 @@ impl From<Limits> for H1Limits {
             write_timeout: limits.write_timeout,
             receive_timeout: limits.receive_timeout,
             send_timeout: limits.send_timeout,
+            min_body_rate: limits.min_body_rate,
+            body_rate_grace: limits.body_rate_grace,
+            encoder: limits.encoder(),
         }
     }
 }
@@ -176,13 +185,13 @@ impl Persistence {
         let mut keep = false;
 
         if let Some(headers) = headers {
-            for value in headers.get_all("connection") {
-                for token in value.split(',') {
-                    let token = token.trim();
+            for value in headers.get_all_bytes("connection") {
+                for token in value.split(|octet| *octet == b',') {
+                    let token = scan::trim_whitespace(token);
 
-                    if token.eq_ignore_ascii_case("close") {
+                    if token.eq_ignore_ascii_case(b"close") {
                         close = true;
-                    } else if token.eq_ignore_ascii_case("keep-alive") {
+                    } else if token.eq_ignore_ascii_case(b"keep-alive") {
                         keep = true;
                     }
                 }
@@ -227,9 +236,9 @@ impl Expectation {
 
         headers.is_some_and(|headers| {
             headers
-                .get_all("expect")
-                .flat_map(|value| value.split(','))
-                .any(|token| token.trim().eq_ignore_ascii_case(Self::CONTINUE))
+                .get_all_bytes("expect")
+                .flat_map(|value| value.split(|octet| *octet == b','))
+                .any(|token| scan::trim_whitespace(token).eq_ignore_ascii_case(Self::CONTINUE.as_bytes()))
         })
     }
 
@@ -246,11 +255,13 @@ impl Expectation {
         }
 
         headers.is_some_and(|headers| {
+            // Read as held, so an expectation that is not UTF-8 is one this
+            // end cannot meet rather than one it never saw.
             headers
-                .get_all("expect")
-                .flat_map(|value| value.split(','))
-                .map(str::trim)
-                .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case(Self::CONTINUE))
+                .get_all_bytes("expect")
+                .flat_map(|value| value.split(|octet| *octet == b','))
+                .map(scan::trim_whitespace)
+                .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case(Self::CONTINUE.as_bytes()))
         })
     }
 }
@@ -421,8 +432,8 @@ impl StartLine {
     /// The status a server should answer a request line it could not parse
     /// with.
     ///
-    /// 501 for a method that is not recognised, 505 for a version that is not
-    /// HTTP/1.x, and 400 for everything else — so the client is told which part
+    /// 501 for a method that is not recognised, 505 for a well-formed version
+    /// that is not HTTP/1.x, and 400 for everything else — so the client is told which part
     /// it got wrong rather than just that something was.
     #[inline]
     pub fn error_status(line: &str) -> u16 {
@@ -449,11 +460,22 @@ impl StartLine {
             return 400;
         }
 
-        if Self::version_bytes(version).is_err() {
+        // RFC 9110 §15.6.6: 505 is for a major version this end does not
+        // support, so only a version that is one — `HTTP/<digit>.<digit>`
+        // (RFC 9112 §2.3) — earns it. Anything else, a third space included
+        // (`GET /a b HTTP/1.1`), is a request line that does not match the
+        // grammar of RFC 9112 §3, and is answered with 400.
+        if Self::version_bytes(version).is_err() && Self::is_version_syntax(version) {
             return 505;
         }
 
         400
+    }
+
+    /// Whether `octets` has the shape of an HTTP-version, `HTTP/` and a digit
+    /// on each side of a dot (RFC 9112 §2.3), whichever version it names.
+    pub fn is_version_syntax(octets: &[u8]) -> bool {
+        matches!(octets, [b'H', b'T', b'T', b'P', b'/', major, b'.', minor] if major.is_ascii_digit() && minor.is_ascii_digit())
     }
 
     /// Reads an HTTP/1.x version from a start line.
@@ -753,13 +775,15 @@ impl Routing {
         let headers = &mut message.headers;
 
         {
-            let mut hosts = headers.get_all("host");
+            // Counted and read as held, so a `Host` that is not UTF-8 is one
+            // that is not an authority rather than one that is not there.
+            let mut hosts = headers.get_all_bytes("host");
 
             match (hosts.next(), hosts.next()) {
                 (Some(_), Some(_)) => return Err(Error::Protocol("request carries more than one Host".into())),
                 (None, _) if message.version != Version::V1_0 => return Err(Error::Protocol("an HTTP/1.1 request carries no Host".into())),
-                (Some(host), None) if !host.is_empty() && Authority::split(host).is_none() => {
-                    return Err(Error::Protocol(format!("Host {host:?} is not an authority")));
+                (Some(host), None) if !host.is_empty() && !std::str::from_utf8(host).is_ok_and(|host| Authority::split(host).is_some()) => {
+                    return Err(Error::Protocol(format!("Host \"{}\" is not an authority", host.escape_ascii())));
                 }
                 _ => {}
             }
@@ -851,19 +875,23 @@ impl Field {
     /// Returns [`Error::Protocol`] when the name is not a token or the value
     /// carries a control octet — either of which would let the field break out
     /// of its line and inject another.
-    pub fn write(name: &str, value: &str, case: HeaderCase, out: &mut BytesMut) -> Result<(), Error> {
+    /// The value is written exactly as given, `obs-text` included (RFC 9110
+    /// §5.5).
+    pub fn write(name: &str, value: impl AsRef<[u8]>, case: HeaderCase, out: &mut BytesMut) -> Result<(), Error> {
+        let value = value.as_ref();
+
         if !Octets::is_token(name) {
             return Err(Error::Protocol(format!("field name {name:?} is not a token")));
         }
 
-        if !scan::is_field_value(value.as_bytes()) {
+        if !scan::is_field_value(value) {
             return Err(Error::Protocol(format!("field value of {name:?} contains a control character")));
         }
 
         let start = out.len();
         out.extend_from_slice(name.as_bytes());
         case.apply_in_place(&mut out[start..]);
-        for part in [b": ", value.as_bytes(), b"\r\n"] {
+        for part in [b": ", value, b"\r\n"] {
             out.extend_from_slice(part);
         }
 
@@ -875,7 +903,7 @@ impl Field {
     /// # Errors
     ///
     /// As [`Field::write`].
-    pub fn encode(name: &str, value: &str, case: HeaderCase) -> Result<Vec<u8>, Error> {
+    pub fn encode(name: &str, value: impl AsRef<[u8]>, case: HeaderCase) -> Result<Vec<u8>, Error> {
         let mut out = BytesMut::new();
         Self::write(name, value, case, &mut out)?;
         Ok(out.into())
@@ -890,8 +918,8 @@ impl Field {
     pub fn write_all(headers: &Headers, case: HeaderCase, out: &mut BytesMut) -> Result<(), Error> {
         out.reserve(Self::size(headers) as usize);
 
-        for (name, value) in headers.iter() {
-            Self::write(name, value, case, out)?;
+        for field in headers.fields() {
+            Self::write(&field.name, &field.value, case, out)?;
         }
         Ok(())
     }
@@ -928,7 +956,7 @@ impl Field {
     /// How many octets a field section will take on the wire, terminators
     /// included.
     pub fn size(headers: &Headers) -> u64 {
-        headers.iter().map(|(name, value)| (name.len() + value.len() + 4) as u64).sum()
+        headers.fields().iter().map(|field| (field.name.len() + field.value.len() + 4) as u64).sum()
     }
 
     /// The offset of the colon that ends a field name.
@@ -998,15 +1026,22 @@ impl Field {
         Ok((name, value))
     }
 
-    /// [`Field::parse`] over raw octets, decoding straight into [`Text`].
+    /// [`Field::parse`] over raw octets: the name into [`Text`], lowercased,
+    /// and the value into [`crate::helpers::octets::Octets`] exactly as it
+    /// arrived.
+    ///
+    /// The name has been held to `token`, so it is ASCII. The value is not
+    /// decoded at all: RFC 9110 §5.5 allows `obs-text` in it and has a
+    /// recipient treat that as opaque, and decoding it would make two values
+    /// that differ on the wire the same one here.
     ///
     /// # Errors
     ///
     /// As [`Field::spans`].
-    pub fn parse_bytes(line: &[u8]) -> Result<(Text, Text), Error> {
+    pub fn parse_bytes(line: &[u8]) -> Result<(Text, crate::helpers::octets::Octets), Error> {
         let spans = Self::spans(line)?;
 
-        Ok((Text::from_ascii_lowercase(&line[spans.name]), Text::from_utf8_lossy(&line[spans.value])))
+        Ok((Text::from_ascii_lowercase(&line[spans.name]), crate::helpers::octets::Octets::from_slice(&line[spans.value])))
     }
 
     /// Parses a whole field section, without its terminating blank line.
@@ -1345,7 +1380,7 @@ impl BodyLength {
         }
 
         if encoded {
-            let applied = Self::codings(headers).filter(|coding| coding.eq_ignore_ascii_case(Self::CHUNKED)).count();
+            let applied = Self::codings(headers).filter(|coding| coding.eq_ignore_ascii_case(Self::CHUNKED.as_bytes())).count();
 
             if applied > 1 {
                 return Err(Error::Protocol("the chunked transfer coding is applied more than once".into()));
@@ -1353,7 +1388,7 @@ impl BodyLength {
 
             let last = Self::codings(headers).last().unwrap_or_default();
 
-            if !last.eq_ignore_ascii_case(Self::CHUNKED) {
+            if !last.eq_ignore_ascii_case(Self::CHUNKED.as_bytes()) {
                 // A coding applied before chunked would leave the body framed
                 // by something this end cannot read, which on a request is a
                 // length it must not guess at.
@@ -1378,12 +1413,15 @@ impl BodyLength {
     /// applied.
     ///
     /// Every `Transfer-Encoding` line is read as one list, each member
-    /// trimmed, and empty members skipped — RFC 9110 §5.6.1.
-    pub fn codings(headers: &Headers) -> impl Iterator<Item = &str> {
+    /// trimmed, and empty members skipped — RFC 9110 §5.6.1. The members are
+    /// the octets as they arrived: a line that is not UTF-8 still names
+    /// codings, which this end does not understand, and passing over it
+    /// would read a body framed by a coding nobody looked at.
+    pub fn codings(headers: &Headers) -> impl Iterator<Item = &[u8]> {
         headers
-            .get_all("transfer-encoding")
-            .flat_map(|value| value.split(','))
-            .map(str::trim)
+            .get_all_bytes("transfer-encoding")
+            .flat_map(|value| value.split(|octet| *octet == b','))
+            .map(scan::trim_whitespace)
             .filter(|coding| !coding.is_empty())
     }
 
@@ -1397,7 +1435,7 @@ impl BodyLength {
     /// a coding it does not understand with 501.
     pub fn understood(headers: &Headers) -> bool {
         let mut codings = Self::codings(headers);
-        codings.next().is_some_and(|coding| coding.eq_ignore_ascii_case(Self::CHUNKED)) && codings.next().is_none()
+        codings.next().is_some_and(|coding| coding.eq_ignore_ascii_case(Self::CHUNKED.as_bytes())) && codings.next().is_none()
     }
 }
 
@@ -1861,13 +1899,36 @@ where
         let mut discarded: u64 = 0;
 
         loop {
-            while feed.queued() >= ceiling && !feed.abandoned() {
+            // The reader marks the signal only on its first take after
+            // `take_consumed`, so that is called before each look: a mark
+            // that something else waiting on the signal (`cut_off`) took is
+            // then made again by the reader's next take, never lost.
+            loop {
+                feed.take_consumed();
+                if feed.queued() < ceiling || feed.abandoned() {
+                    break;
+                }
                 signal.marked().await;
                 signal.take(&mut marked);
-                feed.take_consumed();
             }
 
-            match self.piece(&mut framing, &mut budget, &mut received, &limits).await {
+            // The reader ended the body short — it arrived too slowly (see
+            // `IncomingBody::pace`) — so reading past the rest at the same
+            // pace would hold the connection just as long: give it up.
+            if feed.ended() {
+                return Ok(false);
+            }
+
+            // A read under way is given up too if the reader ends the body
+            // meanwhile, rather than holding the connection until the read
+            // times out; nothing more is read from it either way.
+            let piece = tokio::select! {
+                biased;
+                piece = self.piece(&mut framing, &mut budget, &mut received, &limits) => piece,
+                () = Self::cut_off(feed, &signal) => return Ok(false),
+            };
+
+            match piece {
                 Ok(Some(piece)) => {
                     // A body nobody reads any more is read past so the
                     // connection can carry the next message — but only so
@@ -1894,6 +1955,22 @@ where
 
         feed.finish(trailers);
         Ok(length != BodyLength::Close)
+    }
+
+    /// Waits until the reader has ended `feed` short, as it does when the
+    /// body arrives too slowly (see [`IncomingBody::pace`]).
+    ///
+    /// The reader marks the signal as it lets go of the body, whatever it
+    /// took before, so this is woken for it.
+    ///
+    /// [`IncomingBody::pace`]: crate::body::IncomingBody::pace
+    pub async fn cut_off(feed: &BodyFeed, signal: &BodySignal) {
+        let mut marked = Vec::new();
+
+        while !feed.ended() {
+            signal.marked().await;
+            signal.take(&mut marked);
+        }
     }
 }
 
@@ -2075,6 +2152,13 @@ pub struct H1Connection<T> {
     request_finalizer: crate::finalizer::RequestFinalizer,
     response_finalizer: crate::finalizer::ResponseFinalizer,
     security: Security,
+    /// In seconds, how long a client waits for `100 Continue` before it
+    /// sends the content of a request that asked for one; zero sends it at
+    /// once. See [`H1Connection::with_expect_timeout`].
+    expect_timeout: f64,
+    /// Responses read while a request was being sent — the answer to its
+    /// `Expect: 100-continue` — and handed out by the next receives.
+    stashed: VecDeque<Message>,
 }
 
 impl<T> H1Connection<T>
@@ -2116,6 +2200,8 @@ where
             request_finalizer: crate::finalizer::RequestFinalizer::default(),
             response_finalizer: crate::finalizer::ResponseFinalizer::new(None),
             security: Security::default(),
+            expect_timeout: 0.0,
+            stashed: VecDeque::new(),
         }
     }
 
@@ -2154,6 +2240,67 @@ where
     pub fn with_request_finalizer(mut self, finalizer: crate::finalizer::RequestFinalizer) -> Self {
         self.request_finalizer = finalizer;
         self
+    }
+
+    /// Sets how long, in seconds, a client waits for `100 Continue` before
+    /// it sends the content of a request carrying `Expect: 100-continue`
+    /// (RFC 9110 §10.1.1). Zero, the default, sends the content at once.
+    ///
+    /// While it waits, the head alone has gone out. A `100 Continue` sends
+    /// the content on; so does the wait running out, since the server may
+    /// not know `Expect` at all, and RFC 9110 lets a client go ahead after
+    /// waiting a while. A final response instead — a `401` or `413`, say —
+    /// means the server does not want the content, and it is never sent:
+    /// the response is what the next receive returns, and the connection is
+    /// marked for closing, since the server cannot tell where the request
+    /// it announced would have ended (RFC 9110 §10.1.1 leaves the client to
+    /// close or to send the content anyway; closing wastes nothing).
+    ///
+    /// The interim response, too, is handed out by the next receive, so a
+    /// caller sees every response the server sent, in order. The wait
+    /// happens only when nothing else is in flight on the connection and no
+    /// earlier body is still being read; otherwise the content goes at once.
+    pub fn with_expect_timeout(mut self, seconds: f64) -> Self {
+        self.expect_timeout = seconds;
+        self
+    }
+
+    /// Waits for the answer to an `Expect: 100-continue` whose head has
+    /// gone out: `true` to send the content, `false` when a final response
+    /// came instead, which is then stashed for the next receive.
+    ///
+    /// # Errors
+    ///
+    /// As [`H1Connection::receive_message`], and [`Error::Closed`] when the
+    /// server closes before answering.
+    pub async fn await_continue(&mut self) -> Result<bool, Error> {
+        let timeout = self.expect_timeout;
+        let input = self.input.as_mut().ok_or(Error::Closed)?;
+
+        // Only the arrival of the first octet is waited for under the
+        // timeout: a read cut off by it loses nothing, since what it read
+        // stays in the buffer. The response itself is then read whole, under
+        // the connection's own timeouts.
+        if input.buffer.is_empty() {
+            match input.buffer.fill(&mut input.reader, timeout).await {
+                Ok(true) => {}
+                Ok(false) => return Err(Error::Closed),
+                Err(Error::Timeout(_)) => return Ok(true),
+                Err(error) => return Err(error),
+            }
+        }
+
+        let response = self.receive_message().await?;
+        let go_on = response.is_informational() && response.status_code == Some(Expectation::STATUS);
+        let interim = response.is_informational();
+        self.stashed.push_back(response);
+
+        match (go_on, interim) {
+            (true, _) => Ok(true),
+            // Some other 1xx (a 103, say): the answer is still to come.
+            (false, true) => Box::pin(self.await_continue()).await,
+            (false, false) => Ok(false),
+        }
     }
 
     /// Attaches the finalisation applied to responses on the way out.
@@ -2395,7 +2542,7 @@ where
     /// §8.6), a `Content-Length` that is not the length of the body, and a
     /// trailer RFC 9110 §6.5.1 forbids. Otherwise as [`StartLine::write`],
     /// [`Field::write`] and [`H1Connection::write_flushed`].
-    pub async fn send_message(&mut self, message: Message) -> Result<(), Error> {
+    pub async fn send_message(&mut self, mut message: Message) -> Result<(), Error> {
         // RFC 9112 §9.6: a client that sent or received `close` sends no
         // further request on the connection, and one whose last body was cut
         // off cannot have its answer told apart from what is left of it.
@@ -2408,12 +2555,12 @@ where
             return Err(Error::Limit(reason));
         }
 
-        let mut message = self.owed(message);
+        message = self.owed(message);
         self.request_finalizer.finalize(self.role, &mut message);
         self.response_finalizer.finalize(self.role, self.security.secure, &mut message);
 
         message.open_body().await?;
-        message.compress(self.accepted(&message))?;
+        message.compress_with(self.accepted(&message), &self.limits.encoder)?;
 
         let mut stream = message.take_stream(self.limits.stream_chunk_size)?;
         let mut body = match message.body.take().map(Body::into_inline) {
@@ -2483,6 +2630,47 @@ where
         if let Err(error) = Self::write_head(&message, &framing, connection, case, &mut out) {
             self.scratch = out;
             return Err(error);
+        }
+
+        // A client that asked for `100 Continue` sends the head alone and
+        // waits; see `H1Connection::with_expect_timeout`.
+        let expecting = self.role.is_client()
+            && self.expect_timeout > 0.0
+            && message.is_request()
+            && framing.framed
+            && (body.as_ref().is_some_and(|body| !body.is_empty()) || stream.is_some())
+            && self.pending.is_empty()
+            && self.input.is_some()
+            && Expectation::requested(Some(&message.headers), message.version);
+
+        if expecting && let Some(method) = message.method {
+            self.closing = true;
+            let written = self.write_flushed(&out).await;
+            out.clear();
+            if let Err(error) = written {
+                self.scratch = out;
+                return Err(error);
+            }
+            self.pending.push_back(Exchange::new(method, None, message.version));
+
+            let go_on = match self.await_continue().await {
+                Ok(go_on) => go_on,
+                Err(error) => {
+                    self.scratch = out;
+                    return Err(error);
+                }
+            };
+
+            if !go_on {
+                // The content is never sent, so the server is left waiting
+                // for octets that will not come: the connection cannot carry
+                // another request.
+                self.scratch = out;
+                self.closing = true;
+                return Ok(());
+            }
+
+            self.closing = closing;
         }
 
         // What goes out after the head: `out` carries everything small
@@ -2569,6 +2757,8 @@ where
         self.closing = closing;
 
         match method {
+            // An exchange that waited for `100 Continue` was queued then.
+            Some(_) if expecting => {}
             Some(method) => self.pending.push_back(Exchange::new(method, None, version)),
             None if self.role.is_server() && !informational => {
                 self.pending.pop_front();
@@ -2732,6 +2922,10 @@ where
     ///
     /// The error of the step that failed.
     pub async fn receive_message(&mut self) -> Result<Message, Error> {
+        if let Some(stashed) = self.stashed.pop_front() {
+            return Ok(stashed);
+        }
+
         let received = async {
             let mut head = self.read_head().await?;
             let (length, budget) = self.admit(&mut head).await?;
@@ -2785,7 +2979,12 @@ where
             let timeout = self.limits.read_timeout;
             let server = self.role.is_server();
             let input = self.reclaim().await?;
-            let mut length = Line::end(&mut input.buffer, &mut input.reader, max, timeout).await?;
+
+            // RFC 9112 §3: a request line longer than this end will parse is
+            // answered with 414 (URI Too Long) — the request-target is what
+            // makes a request line long — and a malformed one with 400.
+            let refuse = |error: Error| Refused::of(error, 414);
+            let mut length = Line::end(&mut input.buffer, &mut input.reader, max, timeout).await.map_err(refuse)?;
 
             // RFC 9112 §2.2: a server reading a request line ignores at least
             // one empty line before it, which is what an older client leaves
@@ -2793,7 +2992,7 @@ where
             // connection sending them.
             if length == 0 && server {
                 input.buffer.consume(2);
-                length = Line::end(&mut input.buffer, &mut input.reader, max, timeout).await?;
+                length = Line::end(&mut input.buffer, &mut input.reader, max, timeout).await.map_err(refuse)?;
             }
 
             let line = &input.buffer.as_slice()[..length];
@@ -2831,7 +3030,7 @@ where
             let (headers, block) = self.reclaim().await?.header_block(&limits).await.map_err(|error| Refused::of(error, 431))?;
 
             message.headers = headers;
-            message.stamp(self.id.clone(), self.client, self.security);
+            message.stamp(self.id.clone(), self.client, self.security.clone());
 
             self.closing = self.closing || !Persistence::keep_alive(Some(&message.headers), message.version);
 
@@ -2851,7 +3050,8 @@ where
     ///
     /// A server settles the request's routing ([`Routing::settle`]), refuses
     /// content past [`H1Limits::max_message_body_size`] and an expectation it
-    /// cannot meet, and then answers a `100-continue` expectation, so that
+    /// cannot meet. A `100-continue` expectation is not answered here but
+    /// when the body is first read (see [`Exchange::answer`]), so that
     /// `100 Continue` invites only content that will be read (RFC 9110
     /// §10.1.1). Returns the framing and how much of
     /// [`Limits::max_message_size`] is left for the body and its trailers.
@@ -2873,7 +3073,8 @@ where
     /// refuses, 501 for a transfer coding other than `chunked` alone, 413 and
     /// 417 as above, and with [`Error::Limit`] and no status when more than
     /// [`H1Connection::pipeline_depth`] requests are already waiting.
-    /// Otherwise as [`H1Connection::send_message`] for the interim response.
+    ///
+    /// [`Exchange::answer`]: crate::api::server::Exchange::answer
     async fn admit(&mut self, head: &mut InboundHead) -> Result<(BodyLength, u64), Refused> {
         let admitted = async {
             let server = self.role.is_server();
@@ -2924,20 +3125,13 @@ where
                 return Err(Error::Limit(reason).into());
             }
 
-            // RFC 9110 §10.1.1: a server that reads a 100-continue
-            // expectation must answer it, with either the interim status or
-            // a final one, before the client will send what follows.
-            // Answering it here rather than leaving it to a handler is what
-            // keeps a client that waits for permission from waiting out its
-            // own deadline — and it is only sent once every check that could
-            // refuse the content has passed. Only when no earlier request is
-            // still unanswered, though: an interim response answers the
-            // oldest request outstanding (RFC 9112 §9.3), and a client not
-            // given one sends anyway once its own wait runs out.
-            if length != BodyLength::None && self.pending.is_empty() && Expectation::requested(Some(&message.headers), message.version) {
-                let interim = Message::response(Expectation::STATUS, self.version);
-                Box::pin(self.send_message(interim)).await?;
-            }
+            // RFC 9110 §10.1.1: a 100-continue expectation is answered with
+            // the interim status only once the content is going to be read.
+            // That is not known here: the handler may answer without reading
+            // it. The body is left to stream (see `attach_body`), and the
+            // server's exchange sends `100 Continue` when the handler first
+            // reads it — or a final response in its place, which the client
+            // takes as permission not to send it at all.
 
             Ok((length, budget))
         }
@@ -2985,9 +3179,13 @@ where
         let attached = async {
             let mut budget = budget;
             let limits = self.limits;
+            // A client waiting for `100 Continue` sends nothing until it is
+            // told to, so its body cannot be read in before the handler is
+            // asked; it streams, and asking for it is what sends the 100.
+            let expecting = self.role.is_server() && Expectation::requested(Some(&message.headers), message.version);
             let whole = match length {
                 BodyLength::None => true,
-                BodyLength::Fixed(size) => size <= limits.inline_body_size || self.input.as_ref().is_some_and(|input| input.buffer.len() as u64 >= size),
+                BodyLength::Fixed(size) => (size <= limits.inline_body_size && !expecting) || self.input.as_ref().is_some_and(|input| input.buffer.len() as u64 >= size),
                 BodyLength::Chunked => match self.input.as_mut() {
                     Some(input) => input.arrived_whole(limits.inline_body_size).await,
                     None => false,
@@ -3008,7 +3206,8 @@ where
                     _ => None,
                 };
 
-                let (feed, body) = BodyFeed::channel(crate::types::StreamID(0), self.signal.clone(), declared);
+                let (feed, mut body) = BodyFeed::channel(crate::types::StreamID(0), self.signal.clone(), declared);
+                body.pace(Pace::new(limits.min_body_rate, limits.body_rate_grace));
                 let signal = self.signal.clone();
                 let lent = self.lent.clone();
 
@@ -3088,7 +3287,7 @@ where
     }
 
     fn security(&self) -> Security {
-        self.security
+        self.security.clone()
     }
 
     fn client(&self) -> Option<std::net::SocketAddr> {

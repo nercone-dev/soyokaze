@@ -15,6 +15,8 @@ cargo-fuzz = true
 bytes = "1.12.1"
 libfuzzer-sys = "0.4"
 soyokaze = { path = ".." }
+# The HTTP/1.x and HTTP/2 session harnesses drive a connection, which needs a runtime.
+tokio = { version = "1.53.1", features = ["rt", "time"] }
 
 [profile.release]
 debug = true
@@ -50,6 +52,69 @@ bench = false
 [[bin]]
 name = "everything"
 path = "fuzz_targets/everything.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http1"
+path = "fuzz_targets/http1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "websocket"
+path = "fuzz_targets/websocket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decompression"
+path = "fuzz_targets/decompression.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "url"
+path = "fuzz_targets/url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cookies"
+path = "fuzz_targets/cookies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dates"
+path = "fuzz_targets/dates.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text"
+path = "fuzz_targets/text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capsules"
+path = "fuzz_targets/capsules.rs"
 test = false
 doc = false
 bench = false

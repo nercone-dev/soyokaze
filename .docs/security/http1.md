@@ -31,6 +31,9 @@ The code is `versions::h1`; the tests are `tests/h1.rs`.
 | `Host`: none on 1.1; more than one; a value that is not an authority | Refused (`400`) | `Routing::settle` |
 | Target form not allowed for the method (RFC 9112 §3.2) | Refused | `Routing`, `TargetForm` |
 | A version that is not `HTTP/<digit>.<digit>` | Refused. Any `HTTP/1.x` is read: `HTTP/1.0` as 1.0 and `HTTP/1.1` or any higher minor version as 1.1, as RFC 9110 §2.5 asks (refusing with 505 would lock out a future 1.2 for no benefit) | `StartLine` |
+| A request whose version is well formed but whose major version is not 1 (`HTTP/2.0`, `HTTP/0.9`) | Answered with `505` (RFC 9110 §15.6.6: the server does not support the **major** version) | `StartLine::error_status_bytes`, `StartLine::is_version_syntax` |
+| A request line that is not `method SP target SP HTTP/d.d` (a space in the target, a third space, a lowercase `http/`, `HTTP/1.10`) | Answered with `400` (RFC 9112 §3: an invalid request line). Not `505`: reading `GET /a b HTTP/1.1` as a request for version `b HTTP/1.1` and answering that the version is unsupported tells the client the wrong thing, and a proxy that splits differently may be lined up against it | `StartLine::error_status_bytes` |
+| A request line longer than `max_start_line_size` | Answered with `414` (RFC 9112 §3: a server that receives a request-target longer than it wishes to parse responds 414) | `H1Connection::read_head` |
 
 ### Why chunk extensions are parsed, not skipped
 

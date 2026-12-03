@@ -30,6 +30,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 use crate::helpers::sync::Timeout;
 use crate::codecs::base64;
+use crate::helpers::scan;
 use crate::helpers::sha1;
 use crate::types::{ConnectionID, Headers, Limits, Message, Method, Role, Version};
 use crate::versions::connection::{AnyConnection, Connection, Transport};
@@ -317,9 +318,10 @@ impl Frame {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TLS`] when BoringSSL cannot reach a source of randomness.
+    /// Returns [`Error::IO`] when no source of randomness can be reached;
+    /// see [`Random::fill`](crate::helpers::random::Random::fill).
     pub fn random(out: &mut [u8]) -> Result<(), Error> {
-        boring::rand::rand_bytes(out).map_err(|_| Error::TLS("BoringSSL has no source of randomness".into()))
+        crate::helpers::random::Random::fill(out).map_err(Error::IO)
     }
 
     /// A complete, unmasked frame.
@@ -719,7 +721,7 @@ impl Upgrade {
     /// `101`, does not confirm the upgrade, carries a `Sec-WebSocket-Accept`
     /// that does not match the nonce that was sent, or selects an extension
     /// or a subprotocol that was not offered.
-    pub fn verify_response(response: &Message, key: &str, offered: &[&'static str]) -> Result<Option<&'static str>, Error> {
+    pub fn verify_response<'a>(response: &Message, key: &str, offered: &[&'a str]) -> Result<Option<&'a str>, Error> {
         let headers = &response.headers;
 
         if response.status_code != Some(101) {
@@ -813,7 +815,7 @@ impl Connect {
     ///
     /// Returns [`Error::Protocol`] for any status outside 2xx, and for an
     /// extension or a subprotocol that was not offered.
-    pub fn verify_response(response: &Message, offered: &[&'static str]) -> Result<Option<&'static str>, Error> {
+    pub fn verify_response<'a>(response: &Message, offered: &[&'a str]) -> Result<Option<&'a str>, Error> {
         match response.status_code {
             Some(200..=299) => {}
             status_code => return Err(Error::Protocol(format!("the server answered {status_code:?} rather than 2xx"))),
@@ -884,8 +886,10 @@ impl Handshake {
     ///
     /// Returns [`Error::Protocol`] when the answer selects anything but one of
     /// `offered`.
-    pub fn selected_subprotocol(response: &Headers, offered: &[&'static str]) -> Result<Option<&'static str>, Error> {
-        let mut values = response.get_all("sec-websocket-protocol");
+    pub fn selected_subprotocol<'a>(response: &Headers, offered: &[&'a str]) -> Result<Option<&'a str>, Error> {
+        // Counted and compared as held: a value that is not UTF-8 is a
+        // selection that was not offered, not one that was not made.
+        let mut values = response.get_all_bytes("sec-websocket-protocol");
 
         let Some(selected) = values.next() else {
             return Ok(None);
@@ -895,12 +899,14 @@ impl Handshake {
             return Err(Error::Protocol("the server selected more than one subprotocol".into()));
         }
 
+        let selected = scan::trim_whitespace(selected);
+
         offered
             .iter()
             .copied()
-            .find(|candidate| *candidate == selected.trim_matches([' ', '\t']))
+            .find(|candidate| candidate.as_bytes() == selected)
             .map(Some)
-            .ok_or_else(|| Error::Protocol(format!("the server selected subprotocol {selected:?}, which was not offered")))
+            .ok_or_else(|| Error::Protocol(format!("the server selected subprotocol \"{}\", which was not offered", selected.escape_ascii())))
     }
 
     /// Whether a handshake offers the WebSocket version this end speaks,
@@ -1120,21 +1126,46 @@ impl AnyConnection {
     /// the server to allow the handshake — and otherwise as [`Connection::send`],
     /// [`Connection::receive`] and [`AnyConnection::into_transport`].
     pub async fn open_websocket(self, authority: &str, target: &str, limits: impl Into<WebSocketLimits>) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
+        let limits = limits.into();
+        let options = WebSocketOptions { protocols: limits.subprotocols.iter().map(|protocol| (*protocol).to_owned()).collect(), ..WebSocketOptions::default() };
+        let (socket, _) = self.open_websocket_with(authority, target, limits, &options).await?;
+        Ok(socket)
+    }
+
+    /// [`AnyConnection::open_websocket`], with the fields and subprotocols
+    /// `options` gives, handing back the server's answer to the handshake
+    /// beside the socket — its `Set-Cookie` fields, say.
+    ///
+    /// `options.protocols` replaces [`WebSocketLimits::subprotocols`] as the
+    /// offer, and the one the server selected must be among them (RFC 6455
+    /// §4.1 item 6 of the client's checks). `options.headers` go out on the
+    /// handshake request beside its own fields.
+    ///
+    /// # Errors
+    ///
+    /// As [`AnyConnection::open_websocket`], and [`Error::Invalid`] when
+    /// `options` names a field the handshake sets itself
+    /// ([`WebSocketOptions::RESERVED`]) or a subprotocol that is not a token
+    /// (RFC 6455 §4.1 item 10).
+    pub async fn open_websocket_with(self, authority: &str, target: &str, limits: impl Into<WebSocketLimits>, options: &WebSocketOptions) -> Result<(WebSocketConnection<Box<dyn Transport>>, Message), Error> {
+        options.check()?;
+
         let id = self.id();
         let limits = limits.into();
         let mut connection = self;
 
-        let offered = limits.subprotocols;
+        let offered: Vec<&str> = options.protocols.iter().map(String::as_str).collect();
 
         let (mut response, subprotocol) = match connection.version() {
             Version::V1_1 => {
                 let key = Upgrade::nonce()?;
                 let mut request = Upgrade::request(authority, target, &key, connection.version());
-                Handshake::offer_subprotocols(&mut request.headers, offered);
+                Handshake::offer_subprotocols(&mut request.headers, &offered);
+                options.apply(&mut request.headers);
                 connection.send(request).await?;
 
                 let response = connection.receive().await?;
-                let subprotocol = Upgrade::verify_response(&response, &key, offered)?;
+                let subprotocol = Upgrade::verify_response(&response, &key, &offered)?.map(str::to_owned);
                 (response, subprotocol)
             }
 
@@ -1144,11 +1175,12 @@ impl AnyConnection {
                 connection.extended_connect(limits.read_timeout).await?;
 
                 let mut request = Connect::request(authority, target, connection.version());
-                Handshake::offer_subprotocols(&mut request.headers, offered);
+                Handshake::offer_subprotocols(&mut request.headers, &offered);
+                options.apply(&mut request.headers);
                 request.security = connection.security();
 
                 let response = connection.request(request, 0).await?;
-                let subprotocol = Connect::verify_response(&response, offered)?;
+                let subprotocol = Connect::verify_response(&response, &offered)?.map(str::to_owned);
 
                 if response.stream_id.is_none() {
                     return Err(Error::Protocol("the response names no stream".into()));
@@ -1165,10 +1197,78 @@ impl AnyConnection {
             Some(buffer) => WebSocketConnection::resume(transport, Role::UserAgent, id, limits, buffer),
             None => WebSocketConnection::new(transport, Role::UserAgent, id, limits),
         };
-        Ok(socket.with_subprotocol(subprotocol))
+        Ok((socket.with_subprotocol(subprotocol), response))
     }
 }
 
+
+/// What a client adds to the WebSocket handshake it opens: fields of its
+/// own and the subprotocols it offers. See
+/// [`AnyConnection::open_websocket_with`] and
+/// [`Client::websocket_with`](crate::api::client::Client::websocket_with).
+#[derive(Debug, Clone, Default)]
+pub struct WebSocketOptions {
+    /// Fields to send on the handshake request beside its own, such as
+    /// `Authorization` or `Origin`. A field the handshake sets itself is
+    /// refused rather than sent twice.
+    pub headers: Headers,
+    /// The subprotocols to offer, most preferred first (RFC 6455 §4.1 item
+    /// 10), each a token. Empty offers none.
+    pub protocols: Vec<String>,
+}
+
+impl WebSocketOptions {
+    /// The fields the handshake writes itself, in every version, which
+    /// [`WebSocketOptions::headers`] may not carry: a second `Upgrade` or
+    /// `Sec-WebSocket-Key` would make the handshake mean something else
+    /// (RFC 6455 §4.1), and the subprotocols go in
+    /// [`WebSocketOptions::protocols`]. `Sec-WebSocket-Extensions` is here
+    /// because this crate offers none and fails any the server selects.
+    pub const RESERVED: [&'static str; 9] = [
+        "host",
+        "upgrade",
+        "connection",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "sec-websocket-protocol",
+        "sec-websocket-extensions",
+        "content-length",
+        "transfer-encoding",
+    ];
+
+    /// Checks the options before anything is sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] for a reserved field, and for a
+    /// subprotocol that is empty or not a token (RFC 6455 §4.1 item 10 asks
+    /// for the `token` of RFC 9110 §5.6.2), or offered twice.
+    pub fn check(&self) -> Result<(), Error> {
+        for (name, _) in self.headers.iter_bytes() {
+            if Self::RESERVED.iter().any(|reserved| reserved.eq_ignore_ascii_case(name)) {
+                return Err(Error::Invalid(format!("the WebSocket handshake sets {name} itself")));
+            }
+        }
+
+        for (index, protocol) in self.protocols.iter().enumerate() {
+            if !crate::versions::h1::Octets::is_token(protocol) {
+                return Err(Error::Invalid(format!("subprotocol {protocol:?} is not a token")));
+            }
+            if self.protocols[..index].contains(protocol) {
+                return Err(Error::Invalid(format!("subprotocol {protocol:?} is offered twice")));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Adds [`WebSocketOptions::headers`] to a handshake request's fields.
+    pub fn apply(&self, headers: &mut Headers) {
+        for (name, value) in self.headers.iter_bytes() {
+            headers.append(name, value);
+        }
+    }
+}
 
 /// Which origins a server lets open a WebSocket.
 ///
@@ -1243,7 +1343,9 @@ impl Handshake {
     ///
     /// [`Handler::accept_websocket`]: crate::api::server::Handler::accept_websocket
     pub fn origin_allowed(headers: &Headers, allowed: &[&str], absent: bool) -> bool {
-        let mut values = headers.get_all("origin");
+        // Counted as held, so an `Origin` that is not UTF-8 is one that is
+        // not allowed rather than one that is absent.
+        let mut values = headers.get_all_bytes("origin");
 
         let Some(origin) = values.next() else {
             return absent;
@@ -1252,6 +1354,10 @@ impl Handshake {
         if values.next().is_some() {
             return false;
         }
+
+        let Ok(origin) = std::str::from_utf8(origin) else {
+            return false;
+        };
 
         let origin = origin.trim();
         allowed.iter().any(|candidate| candidate.trim().eq_ignore_ascii_case(origin))
@@ -1272,10 +1378,16 @@ impl Handshake {
     /// repeated, `null`, or not an `http`/`https` origin, or a request without
     /// exactly one `Host`, is never the same origin.
     pub fn same_origin(headers: &Headers, secure: bool) -> bool {
-        let mut origins = headers.get_all("origin");
-        let mut hosts = headers.get_all("host");
+        // Counted as held, so a field that is not UTF-8 still counts, and
+        // then fails to name anything.
+        let mut origins = headers.get_all_bytes("origin");
+        let mut hosts = headers.get_all_bytes("host");
 
         let (Some(origin), None, Some(host), None) = (origins.next(), origins.next(), hosts.next(), hosts.next()) else {
+            return false;
+        };
+
+        let (Ok(origin), Ok(host)) = (std::str::from_utf8(origin), std::str::from_utf8(host)) else {
             return false;
         };
 
@@ -2489,7 +2601,7 @@ where
 pub struct WebSocketConnection<T = Box<dyn Transport>> {
     reader: WebSocketReader<T>,
     writer: WebSocketWriter<T>,
-    subprotocol: Option<&'static str>,
+    subprotocol: Option<std::borrow::Cow<'static, str>>,
 }
 
 impl<T> WebSocketConnection<T>
@@ -2515,15 +2627,16 @@ where
     }
 
     /// Records the subprotocol the handshake settled on.
-    pub fn with_subprotocol(mut self, subprotocol: Option<&'static str>) -> Self {
-        self.subprotocol = subprotocol;
+    pub fn with_subprotocol(mut self, subprotocol: Option<impl Into<std::borrow::Cow<'static, str>>>) -> Self {
+        self.subprotocol = subprotocol.map(Into::into);
         self
     }
 
     /// The subprotocol the handshake settled on, or `None` when it settled on
-    /// none; see [`WebSocketLimits::subprotocols`].
-    pub fn subprotocol(&self) -> Option<&'static str> {
-        self.subprotocol
+    /// none; see [`WebSocketLimits::subprotocols`] and
+    /// [`WebSocketOptions::protocols`].
+    pub fn subprotocol(&self) -> Option<&str> {
+        self.subprotocol.as_deref()
     }
 
     /// The sending half, shared with this connection: a clone of it can still

@@ -121,8 +121,8 @@ def test_a_malformed_start_line_earns_the_status_its_fault_calls_for():
     assert h1.StartLine.error_status("nonsense") == 400
 
 def test_an_http_1_field_is_written_and_read_back():
-    assert h1.Field.encode("content-length", "5", soyokaze.HeaderCase.TITLE) == "Content-Length: 5\r\n"
-    assert h1.Field.encode("content-length", "5", soyokaze.HeaderCase.LOWER) == "content-length: 5\r\n"
+    assert h1.Field.encode("content-length", "5", soyokaze.HeaderCase.TITLE) == b"Content-Length: 5\r\n"
+    assert h1.Field.encode("content-length", "5", soyokaze.HeaderCase.LOWER) == b"content-length: 5\r\n"
     assert h1.Field.parse("Host: example.com") == ("host", "example.com")
 
     headers = h1.Field.parse_block(b"Host: a\r\nX-B: c\r\n", 8)
@@ -372,11 +372,11 @@ def test_an_http_1_field_section_is_written_one_field_line_each_in_order():
     headers = soyokaze.Headers([("content-type", "a"), ("x-b", "c"), ("x-b", "d")])
 
     lines = h1.Field.encode_all(headers, soyokaze.HeaderCase.LOWER)
-    assert lines == "content-type: a\r\nx-b: c\r\nx-b: d\r\n", "repeats are kept as separate lines, in order"
+    assert lines == b"content-type: a\r\nx-b: c\r\nx-b: d\r\n", "repeats are kept as separate lines, in order"
 
     # RFC 9110 §5.1: names are case-insensitive, so any casing reads back the same.
     titled = h1.Field.encode_all(headers, soyokaze.HeaderCase.TITLE)
-    assert [h1.Field.parse(line) for line in titled.split("\r\n") if line] == list(headers)
+    assert [h1.Field.parse(line) for line in titled.split(b"\r\n") if line] == list(headers)
 
 def test_a_list_field_is_searched_for_a_token_without_regard_to_case():
     """RFC 9110 §5.6.1: a list may be split across fields and elements are
@@ -391,3 +391,31 @@ def test_a_list_field_is_searched_for_a_token_without_regard_to_case():
     assert present("keep-alive ,upgrade")
     assert not present("upgraded")
     assert not present()
+
+def test_an_http_1_field_line_keeps_obs_text_and_refuses_cr_lf_and_nul():
+    # RFC 9110 §5.5: obs-text is allowed and goes out as it is; CR, LF and NUL
+    # never are.
+    assert h1.Field.encode("x-opaque", b"caf\xe9", soyokaze.HeaderCase.LOWER) == b"x-opaque: caf\xe9\r\n"
+    assert h1.Field.parse_bytes(b"X-Opaque: caf\xe9") == ("x-opaque", b"caf\xe9")
+    for value in (b"a\rb", b"a\nb", b"a\x00b", b"\xff\r\n"):
+        assert h1.Field.encode("x-opaque", value, soyokaze.HeaderCase.LOWER) == b"", f"{value!r} was written"
+
+    headers = h1.Field.parse_block(b"X-Opaque: caf\xe9\r\n", 8)
+    assert headers.get_bytes("x-opaque") == b"caf\xe9"
+    assert h1.Field.encode_all(headers, soyokaze.HeaderCase.LOWER) == b"x-opaque: caf\xe9\r\n"
+
+def test_obs_text_values_round_trip_through_hpack_and_qpack_and_stay_apart():
+    # RFC 7541 §5.2 and RFC 9204 §4.1.2 carry a string literal's octets as
+    # they are, so a decoded value is the octets that were sent.
+    from soyokaze.codecs import hpack, qpack
+    from soyokaze.codecs.fields import HeaderField
+
+    fields = [HeaderField("x-opaque", b"caf\xe9"), HeaderField("x-opaque", b"caf\xe8"), HeaderField("x-opaque", b"\x80" * 40)]
+    encoder, decoder = hpack.Encoder(), hpack.Decoder()
+    for _ in range(2):
+        decoded = decoder.decode(encoder.encode(fields))
+        assert [field.value for field in decoded] == [b"caf\xe9", b"caf\xe8", b"\x80" * 40]
+
+    section, _ = qpack.Encoder().encode(0, fields)
+    decoded, _ = qpack.Decoder().decode(0, section)
+    assert [field.value for field in decoded] == [b"caf\xe9", b"caf\xe8", b"\x80" * 40]

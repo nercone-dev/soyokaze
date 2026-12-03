@@ -17,13 +17,17 @@ pub use crate::helpers::sha1::SHA1;
 /// How many octets one compression block holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_sha1_block_size() -> usize {
-    crate::helpers::sha1::BLOCK_SIZE
+    crate::ffi::Guard::run(move || {
+        crate::helpers::sha1::BLOCK_SIZE
+    })
 }
 
 /// How many octets a digest is.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_sha1_digest_size() -> usize {
-    crate::helpers::sha1::DIGEST_SIZE
+    crate::ffi::Guard::run(move || {
+        crate::helpers::sha1::DIGEST_SIZE
+    })
 }
 
 /// The five words the state starts at. Always five words.
@@ -31,7 +35,9 @@ pub extern "C" fn soyokaze_sha1_digest_size() -> usize {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_sha1_initial_state() -> *const u32 {
-    crate::helpers::sha1::INITIAL_STATE.as_ptr()
+    crate::ffi::Guard::run(move || {
+        crate::helpers::sha1::INITIAL_STATE.as_ptr()
+    })
 }
 
 /// The four round constants. Always four words.
@@ -39,7 +45,9 @@ pub extern "C" fn soyokaze_sha1_initial_state() -> *const u32 {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_sha1_constants() -> *const u32 {
-    crate::helpers::sha1::CONSTANTS.as_ptr()
+    crate::ffi::Guard::run(move || {
+        crate::helpers::sha1::CONSTANTS.as_ptr()
+    })
 }
 
 /// The SHA-1 digest of `data`, owned by the caller. Always 20 octets.
@@ -51,16 +59,20 @@ pub extern "C" fn soyokaze_sha1_constants() -> *const u32 {
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_sha1(data: *const u8, data_len: usize) -> Buffer {
-    // SAFETY: the caller promises `data` is null or points to `data_len`
-    // readable octets, which outlive this call.
-    let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
-    Buffer::new(crate::helpers::sha1::sha1(data).to_vec())
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `data` is null or points to `data_len`
+        // readable octets, which outlive this call.
+        let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
+        Buffer::new(crate::helpers::sha1::sha1(data).to_vec())
+    })
 }
 
 /// Builds a [`SHA1`] with nothing fed in yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_sha1_new() -> *mut SHA1 {
-    Box::into_raw(Box::new(SHA1::new()))
+    crate::ffi::Guard::run(move || {
+        Box::into_raw(Box::new(SHA1::new()))
+    })
 }
 
 /// Releases a [`SHA1`].
@@ -70,9 +82,11 @@ pub extern "C" fn soyokaze_sha1_new() -> *mut SHA1 {
 /// `hash` must come from [`soyokaze_sha1_new`] and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_sha1_free(hash: *mut SHA1) {
-    // SAFETY: the caller promises `hash` is null or a live handle from
-    // `Box::into_raw` that nobody else owns.
-    unsafe { crate::ffi::Owned::free(hash) }
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `hash` is null or a live handle from
+        // `Box::into_raw` that nobody else owns.
+        unsafe { crate::ffi::Owned::free(hash) }
+    })
 }
 
 /// Feeds octets in, returning whether the arguments were usable.
@@ -83,14 +97,16 @@ pub unsafe extern "C" fn soyokaze_sha1_free(hash: *mut SHA1) {
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_sha1_update(hash: Option<&mut SHA1>, data: *const u8, data_len: usize) -> bool {
-    // SAFETY: the caller promises `data` is null or points to `data_len`
-    // readable octets, which outlive this call.
-    let (Some(hash), Some(data)) = (hash, unsafe { Slice::borrow(data, data_len) }) else {
-        return false;
-    };
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `data` is null or points to `data_len`
+        // readable octets, which outlive this call.
+        let (Some(hash), Some(data)) = (hash, unsafe { Slice::borrow(data, data_len) }) else {
+            return false;
+        };
 
-    hash.update(data);
-    true
+        hash.update(data);
+        true
+    })
 }
 
 /// Runs one compression block through the state.
@@ -107,18 +123,20 @@ pub unsafe extern "C" fn soyokaze_sha1_update(hash: Option<&mut SHA1>, data: *co
 /// `block` must either be null or point to `block_len` readable octets.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_sha1_compress(hash: Option<&mut SHA1>, block: *const u8, block_len: usize) -> bool {
-    // SAFETY: the caller promises `block` is null or points to `block_len`
-    // readable octets, which outlive this call.
-    let (Some(hash), Some(block)) = (hash, unsafe { Slice::borrow(block, block_len) }) else {
-        return false;
-    };
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `block` is null or points to `block_len`
+        // readable octets, which outlive this call.
+        let (Some(hash), Some(block)) = (hash, unsafe { Slice::borrow(block, block_len) }) else {
+            return false;
+        };
 
-    let Ok(block) = <&[u8; crate::helpers::sha1::BLOCK_SIZE]>::try_from(block) else {
-        return false;
-    };
+        let Ok(block) = <&[u8; crate::helpers::sha1::BLOCK_SIZE]>::try_from(block) else {
+            return false;
+        };
 
-    hash.compress(block);
-    true
+        hash.compress(block);
+        true
+    })
 }
 
 /// Finishes the hash and releases it, writing the digest through `out`.
@@ -132,17 +150,19 @@ pub unsafe extern "C" fn soyokaze_sha1_compress(hash: Option<&mut SHA1>, block: 
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_sha1_finish(hash: *mut SHA1, out: Option<&mut MaybeUninit<Buffer>>) -> bool {
-    if hash.is_null() {
-        return false;
-    }
+    crate::ffi::Guard::run(move || {
+        if hash.is_null() {
+            return false;
+        }
 
-    // SAFETY: `hash` is not null, and the caller promises it is a live handle
-    // from `Box::into_raw`, which it hands over here.
-    let digest = unsafe { Box::from_raw(hash) }.finish();
+        // SAFETY: `hash` is not null, and the caller promises it is a live handle
+        // from `Box::into_raw`, which it hands over here.
+        let digest = unsafe { Box::from_raw(hash) }.finish();
 
-    if let Some(out) = out {
-        out.write(Buffer::new(digest.to_vec()));
-    }
+        if let Some(out) = out {
+            out.write(Buffer::new(digest.to_vec()));
+        }
 
-    true
+        true
+    })
 }

@@ -1568,6 +1568,13 @@ struct Wire {
     reads: std::collections::HashMap<u64, std::collections::VecDeque<ScriptedRead>>,
     /// Whether QUIC refuses to take any write, as a peer granting no credit makes it.
     blocked: bool,
+    /// QUIC DATAGRAM frames the peer sent, waiting to be read.
+    datagrams: std::collections::VecDeque<Vec<u8>>,
+    /// QUIC DATAGRAM frames this end sent.
+    datagrams_sent: Vec<Vec<u8>>,
+    /// The peer's max_datagram_frame_size, as room for one DATAGRAM
+    /// payload; `None` when it did not advertise one.
+    datagram_room: Option<usize>,
 }
 
 impl quic::QUICTransport for Wire {
@@ -1616,6 +1623,22 @@ impl quic::QUICTransport for Wire {
 
     fn version(&self) -> u32 {
         1
+    }
+
+    fn send_datagram(&mut self, data: &[u8]) -> Result<bool, Error> {
+        self.datagrams_sent.push(data.to_vec());
+        Ok(true)
+    }
+
+    fn receive_datagram(&mut self, out: &mut [u8]) -> Result<Option<usize>, Error> {
+        Ok(self.datagrams.pop_front().map(|datagram| {
+            out[..datagram.len()].copy_from_slice(&datagram);
+            datagram.len()
+        }))
+    }
+
+    fn datagram_room(&self) -> Option<usize> {
+        self.datagram_room
     }
 }
 
@@ -1976,6 +1999,48 @@ fn too_many_premature_resets_close_the_connection_once() {
     }
 
     assert!(outcome.is_err(), "resets past the ceiling were accepted");
+    assert_eq!(wire.closed, Some(h3::Code::EXCESSIVE_LOAD));
+    assert_eq!(wire.closes, 1, "the connection was closed more than once");
+}
+
+/// RFC 9114 §4.1.2: a request whose content does not match its
+/// `content-length` is malformed, and is treated as a stream error of type
+/// H3_MESSAGE_ERROR. The request was already handed over by then, so each
+/// such reset costs this end what a reset the peer sends would — the HTTP/3
+/// form of MadeYouReset (CVE-2025-8671) — and draws on the same
+/// `max_premature_resets` budget: past it the connection is closed with
+/// H3_EXCESSIVE_LOAD, once.
+#[test]
+fn resets_the_peer_provokes_draw_on_the_premature_reset_budget() {
+    let session = H3Session::new(Role::Origin, id(), Limits { max_premature_resets: 2, ..limits() });
+    let (_connection, mut worker) = H3Connection::pair(session);
+    let mut wire = Wire::default();
+    let mut read = vec![0u8; 4096];
+    let mut encoder = Encoder::new();
+
+    let mut fields = request_fields();
+    fields[0] = HeaderField::new(":method", "POST");
+    fields.push(HeaderField::new("content-length", "1"));
+
+    let mut outcome = Ok(());
+    let mut provoked = 0;
+    for stream_id in (0..8u64).map(|index| index * 4) {
+        let (block, _) = section(&mut encoder, stream_id, &fields);
+        let mut octets = Frame::Headers(block.into()).encode().to_vec();
+        octets.extend_from_slice(&Frame::Data(b"xx".to_vec().into()).encode());
+        wire.reads.entry(stream_id).or_default().push_back(Ok((octets, true)));
+
+        outcome = worker.drain_reads(&mut wire, &[stream_id], &mut read);
+        if outcome.is_err() {
+            break;
+        }
+
+        assert!(wire.stopped.iter().any(|(stream, code)| *stream == stream_id && *code == h3::Code::MESSAGE_ERROR), "stream {stream_id} was not reset with H3_MESSAGE_ERROR");
+        provoked += 1;
+    }
+
+    assert!(outcome.is_err(), "resets past the ceiling were accepted");
+    assert_eq!(provoked, 2, "the connection was not closed at the first reset past the ceiling");
     assert_eq!(wire.closed, Some(h3::Code::EXCESSIVE_LOAD));
     assert_eq!(wire.closes, 1, "the connection was closed more than once");
 }
@@ -2477,4 +2542,378 @@ fn a_stream_that_held_0_rtt_octets_reports_early_data_whenever_it_is_read() {
     }
 
     assert!(!session.arrived_early_on(StreamID(2)) && !session.arrived_early_on(StreamID(3)), "a unidirectional stream carries no message to stamp");
+}
+
+// ------------------------------------------------- extensible priorities
+
+/// RFC 9218 §7.2: PRIORITY_UPDATE is type 0xF0700 for a request stream and
+/// 0xF0701 for a push, carrying the element's identifier and the Priority
+/// field value.
+#[test]
+fn a_priority_update_frame_has_the_layout_rfc_9218_gives_it() {
+    for (push, code) in [(false, 0xf0700u64), (true, 0xf0701)] {
+        let frame = Frame::PriorityUpdate { push, id: 8, value: bytes::Bytes::from_static(b"u=2") };
+        let encoded = frame.encode();
+
+        let mut prefix = BytesMut::new();
+        soyokaze::codecs::varint::Varint::encode(&mut prefix, code);
+        soyokaze::codecs::varint::Varint::encode(&mut prefix, 4);
+        prefix.extend_from_slice(&[0x08]);
+        prefix.extend_from_slice(b"u=2");
+        assert_eq!(encoded, prefix.to_vec(), "push {push}");
+
+        assert_eq!(parse_one(&encoded).as_ref(), Some(&frame));
+    }
+}
+
+/// RFC 9114 §7.1: a frame whose payload does not hold what its type
+/// requires is a connection error of type H3_FRAME_ERROR.
+#[test]
+fn a_priority_update_without_an_element_is_refused() {
+    let mut empty = BytesMut::new();
+    soyokaze::codecs::varint::Varint::encode(&mut empty, 0xf0700);
+    soyokaze::codecs::varint::Varint::encode(&mut empty, 0);
+    assert!(h3::Frame::parse(&mut empty).is_err());
+}
+
+/// A server whose peer settings are in, its control stream open.
+fn prioritizing_server() -> H3Session {
+    server()
+}
+
+fn priority_update(push: bool, id: u64, value: &'static [u8]) -> Vec<u8> {
+    Frame::PriorityUpdate { push, id, value: bytes::Bytes::from_static(value) }.encode()
+}
+
+fn open_request(session: &mut H3Session, stream_id: u64, extra: &[HeaderField]) {
+    let mut encoder = Encoder::new();
+    let mut fields = request_fields();
+    fields.extend_from_slice(extra);
+    let (block, _) = section(&mut encoder, stream_id, &fields);
+    session.on_stream_bytes(StreamID(stream_id), &Frame::Headers(block.into()).encode(), false).expect("the request was refused");
+}
+
+/// RFC 9218 §5, §4: a request's Priority field sets its response's place in
+/// line; without one the defaults apply.
+#[test]
+fn a_requests_priority_field_sets_its_responses_priority() {
+    let mut session = prioritizing_server();
+    open_request(&mut session, 0, &[HeaderField::new("priority", "u=1, i")]);
+    open_request(&mut session, 4, &[]);
+
+    assert_eq!(session.stream(StreamID(0)).map(|stream| stream.priority()), Some(soyokaze::Priority::new(1, true)));
+    assert_eq!(session.stream(StreamID(4)).map(|stream| stream.priority()), Some(soyokaze::Priority::DEFAULT));
+}
+
+/// RFC 9218 §7.2: a PRIORITY_UPDATE on the client's control stream
+/// reprioritizes an open request stream.
+#[test]
+fn a_priority_update_reprioritizes_an_open_stream() {
+    let mut session = prioritizing_server();
+    open_request(&mut session, 0, &[]);
+    session.take_reprioritized();
+
+    session.on_control_bytes(&priority_update(false, 0, b"u=6")).expect("the update was refused");
+
+    assert_eq!(session.stream(StreamID(0)).map(|stream| stream.priority()), Some(soyokaze::Priority::new(6, false)));
+    assert_eq!(session.take_reprioritized(), vec![(StreamID(0), soyokaze::Priority::new(6, false))]);
+}
+
+/// RFC 9218 §7: an update for a stream not yet open is buffered and applied
+/// once it opens, the most recent one overriding any other signal.
+#[test]
+fn an_early_priority_update_overrides_the_requests_own_field() {
+    let mut session = prioritizing_server();
+    session.on_control_bytes(&priority_update(false, 8, b"u=2")).expect("the update was refused");
+    session.on_control_bytes(&priority_update(false, 8, b"u=0, i")).expect("the update was refused");
+
+    open_request(&mut session, 8, &[HeaderField::new("priority", "u=7")]);
+    assert_eq!(session.stream(StreamID(8)).map(|stream| stream.priority()), Some(soyokaze::Priority::new(0, true)));
+}
+
+/// RFC 9218 §7.2: an update naming a stream that is not a client-initiated
+/// bidirectional one is a connection error of type H3_ID_ERROR.
+#[test]
+fn a_priority_update_for_a_stream_that_is_not_a_request_stream_is_refused() {
+    for id in [1, 2, 3] {
+        let mut session = prioritizing_server();
+        assert!(session.on_control_bytes(&priority_update(false, id, b"u=1")).is_err(), "{id}");
+        assert_eq!(session.closing(), Some(h3::Code::ID_ERROR), "{id}");
+    }
+}
+
+/// RFC 9218 §7.2: an update for a push that was never promised is a
+/// connection error of type H3_ID_ERROR; this server promises none.
+#[test]
+fn a_priority_update_for_an_unpromised_push_is_refused() {
+    let mut session = prioritizing_server();
+    assert!(session.on_control_bytes(&priority_update(true, 0, b"u=1")).is_err());
+    assert_eq!(session.closing(), Some(h3::Code::ID_ERROR));
+}
+
+/// RFC 9218 §7.2: a client receiving PRIORITY_UPDATE treats it as a
+/// connection error of type H3_FRAME_UNEXPECTED.
+#[test]
+fn a_client_refuses_a_priority_update() {
+    let mut session = client();
+    assert!(session.on_control_bytes(&priority_update(false, 0, b"u=1")).is_err());
+    assert_eq!(session.closing(), Some(h3::Code::FRAME_UNEXPECTED));
+}
+
+/// RFC 9218 §7.2: PRIORITY_UPDATE anywhere but the client's control stream
+/// is a connection error of type H3_FRAME_UNEXPECTED.
+#[test]
+fn a_priority_update_on_a_request_stream_is_refused() {
+    let mut session = prioritizing_server();
+    assert!(session.on_stream_bytes(StreamID(0), &priority_update(false, 0, b"u=1"), false).is_err());
+    assert_eq!(session.closing(), Some(h3::Code::FRAME_UNEXPECTED));
+}
+
+/// RFC 9218 §4: a value that does not parse is ignored, leaving the
+/// defaults, and is no error.
+#[test]
+fn a_priority_update_that_does_not_parse_is_ignored() {
+    let mut session = prioritizing_server();
+    open_request(&mut session, 0, &[HeaderField::new("priority", "u=1")]);
+
+    session.on_control_bytes(&priority_update(false, 0, b"u=(")).expect("the update was refused");
+    assert_eq!(session.closing(), None);
+}
+
+/// RFC 9218 §7: what a server holds for streams not yet open is bounded by
+/// local policy; past it, updates are dropped as the hints they are rather
+/// than held without end.
+#[test]
+fn early_priority_updates_are_bounded() {
+    let mut session = prioritizing_server();
+    let ceiling = session.stream_ceiling() as u64;
+
+    for index in 0..ceiling + 16 {
+        session.on_control_bytes(&priority_update(false, index * 4, b"u=1")).expect("an update was refused");
+    }
+    assert_eq!(session.closing(), None);
+}
+
+/// A server may override the client's signal (RFC 9218 §8).
+#[test]
+fn a_server_reprioritizes_a_stream_of_its_own_accord() {
+    let mut session = prioritizing_server();
+    open_request(&mut session, 0, &[]);
+    session.take_reprioritized();
+
+    assert!(session.prioritize(StreamID(0), soyokaze::Priority::new(2, true)));
+    assert!(!session.prioritize(StreamID(40), soyokaze::Priority::new(2, true)), "a stream that is not there");
+    assert_eq!(session.take_reprioritized(), vec![(StreamID(0), soyokaze::Priority::new(2, true))]);
+}
+
+// ---------------------------------------------------------- HTTP datagrams
+
+/// RFC 9297 §2.1.1: SETTINGS_H3_DATAGRAM is 0x33, and this end announces it.
+#[test]
+fn h3_datagram_is_announced() {
+    assert_eq!(h3::Settings::H3_DATAGRAM, 0x33);
+    assert!(Settings::default().parameters().contains(&(h3::Settings::H3_DATAGRAM, 1)));
+    assert!(!Settings::peer().h3_datagram, "a peer that says nothing has not allowed them");
+}
+
+/// RFC 9297 §2.1.1: any value but 0 or 1 is a connection error of type
+/// H3_SETTINGS_ERROR.
+#[test]
+fn h3_datagram_is_a_flag() {
+    let mut settings = Settings::default();
+    assert!(settings.apply(h3::Settings::H3_DATAGRAM, 0).is_ok());
+    assert!(settings.apply(h3::Settings::H3_DATAGRAM, 1).is_ok());
+    assert!(settings.apply(h3::Settings::H3_DATAGRAM, 2).is_err());
+
+    let mut session = H3Session::new(Role::Origin, id(), limits());
+    let settings = Frame::Settings(vec![(h3::Settings::H3_DATAGRAM, 2)]).encode();
+    assert!(session.on_control_bytes(&settings).is_err());
+    assert_eq!(session.closing(), Some(h3::Code::SETTINGS_ERROR));
+}
+
+/// RFC 9297 §2.1: H3_DATAGRAM_ERROR is 0x33.
+#[test]
+fn the_datagram_error_code_is_registered() {
+    assert_eq!(h3::Code::DATAGRAM_ERROR, 0x33);
+}
+
+// ------------------------------------------- HTTP datagrams on request streams
+
+/// A wire whose peer advertised QUIC datagrams, as SETTINGS_H3_DATAGRAM of
+/// 1 requires (RFC 9297 §2.1.1).
+fn datagram_wire() -> Wire {
+    Wire { datagram_room: Some(1200), ..Wire::default() }
+}
+
+/// An extended CONNECT for `connect-udp` (RFC 9298 §3.4), which has
+/// semantics for HTTP Datagrams.
+fn connect_udp_fields() -> Vec<HeaderField> {
+    vec![
+        HeaderField::new(":method", "CONNECT"),
+        HeaderField::new(":protocol", "connect-udp"),
+        HeaderField::new(":scheme", "https"),
+        HeaderField::new(":authority", "example.test"),
+        HeaderField::new(":path", "/.well-known/masque/udp/192.0.2.6/443/"),
+        HeaderField::new("capsule-protocol", "?1"),
+    ]
+}
+
+/// An HTTP/3 Datagram for request stream `stream_id` (RFC 9297 §2.1).
+fn h3_datagram(stream_id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut datagram = BytesMut::new();
+    quic::Varint::encode(&mut datagram, stream_id / 4);
+    datagram.extend_from_slice(payload);
+    datagram.to_vec()
+}
+
+fn open_stream(worker: &mut H3Worker, wire: &mut Wire, stream_id: u64, fields: &[HeaderField]) {
+    let (block, _) = section(&mut Encoder::new(), stream_id, fields);
+    worker.dispatch(wire, stream_id, &Frame::Headers(block.into()).encode(), false).expect("the request was refused");
+}
+
+/// RFC 9297 §2: a datagram associated with a request that has no semantics
+/// for HTTP Datagrams — a GET — makes the receiver abort that request
+/// stream with H3_DATAGRAM_ERROR, and leaves the connection alone.
+#[test]
+fn a_datagram_for_a_request_without_datagram_semantics_aborts_its_stream() {
+    let (_connection, mut worker) = H3Connection::pair(server());
+    let mut wire = datagram_wire();
+    open_stream(&mut worker, &mut wire, 0, &request_fields());
+
+    wire.datagrams.push_back(h3_datagram(0, b"x"));
+    worker.drain_datagrams(&mut wire, &mut [0; 1500]).expect("the connection failed");
+
+    assert!(wire.stopped.contains(&(0, h3::Code::DATAGRAM_ERROR)), "stream 0 was not aborted with H3_DATAGRAM_ERROR: {:?}", wire.stopped);
+    assert_eq!(wire.closed, None, "a stream error, not a connection error");
+}
+
+/// RFC 9297 §2.1: a datagram for a stream not yet created may be dropped,
+/// and one for an extended CONNECT stream is delivered; once the stream's
+/// receiving side has closed, datagrams for it are silently dropped.
+#[test]
+fn datagrams_reach_an_open_extended_connect_stream_and_no_other() {
+    use soyokaze::versions::h3::H3Command;
+
+    let (_connection, mut worker) = H3Connection::pair(server());
+    let mut wire = datagram_wire();
+
+    wire.datagrams.push_back(h3_datagram(8, b"early"));
+    worker.drain_datagrams(&mut wire, &mut [0; 1500]).expect("a datagram for an unopened stream failed the connection");
+    assert!(wire.stopped.is_empty(), "a stream not yet created is not aborted");
+
+    open_stream(&mut worker, &mut wire, 0, &connect_udp_fields());
+    let (sink, mut datagrams) = tokio::sync::mpsc::channel(8);
+    worker.execute(&mut wire, H3Command::Datagrams(StreamID(0), sink)).expect("the sink was refused");
+
+    wire.datagrams.push_back(h3_datagram(0, b"one"));
+    worker.drain_datagrams(&mut wire, &mut [0; 1500]).expect("the connection failed");
+    assert_eq!(datagrams.try_recv().ok().as_deref(), Some(&b"one"[..]));
+
+    worker.dispatch(&mut wire, 0, &[], true).expect("the end of the stream was refused");
+    wire.datagrams.push_back(h3_datagram(0, b"late"));
+    worker.drain_datagrams(&mut wire, &mut [0; 1500]).expect("the connection failed");
+    assert!(datagrams.try_recv().is_err(), "a datagram arrived after the receiving side closed");
+    assert!(wire.stopped.is_empty(), "silently dropped, not aborted");
+}
+
+/// The sink a stream's datagrams go to is let go once the stream is: on a
+/// long-lived connection one held per finished tunnel would only grow.
+#[test]
+fn a_finished_streams_datagram_sink_is_let_go() {
+    use soyokaze::versions::h3::H3Command;
+
+    let (_connection, mut worker) = H3Connection::pair(server());
+    let mut wire = datagram_wire();
+
+    open_stream(&mut worker, &mut wire, 0, &connect_udp_fields());
+    let (sink, mut first) = tokio::sync::mpsc::channel(8);
+    worker.execute(&mut wire, H3Command::Datagrams(StreamID(0), sink)).expect("the sink was refused");
+    worker.execute(&mut wire, H3Command::Reset(StreamID(0), h3::Code::REQUEST_CANCELLED)).expect("the reset was refused");
+    assert!(matches!(first.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)), "a reset stream's sink was kept");
+
+    open_stream(&mut worker, &mut wire, 4, &connect_udp_fields());
+    let (sink, mut second) = tokio::sync::mpsc::channel(8);
+    let (tunnel, _reads) = tokio::sync::mpsc::channel(8);
+    worker.execute(&mut wire, H3Command::Datagrams(StreamID(4), sink)).expect("the sink was refused");
+    worker.execute(&mut wire, H3Command::Tunnel(StreamID(4), tunnel)).expect("the tunnel was refused");
+    worker.dispatch(&mut wire, 4, &[], true).expect("the end of the stream was refused");
+    worker.drain_datagrams(&mut wire, &mut [0; 1500]).expect("the connection failed");
+    assert!(matches!(second.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)), "a finished tunnel's sink was kept");
+}
+
+/// RFC 9297 §2.1: "HTTP/3 Datagrams MUST NOT be sent unless the
+/// corresponding stream's send side is open." The peer finishing its side
+/// leaves this end's open; this end finishing or resetting its side, or a
+/// stream it never had, leaves nothing to send for.
+#[test]
+fn no_datagram_is_sent_for_a_stream_whose_send_side_is_not_open() {
+    use soyokaze::versions::h3::H3Command;
+
+    let (_connection, mut worker) = H3Connection::pair(server());
+    let mut wire = datagram_wire();
+
+    open_stream(&mut worker, &mut wire, 0, &connect_udp_fields());
+    let (tunnel, _reads) = tokio::sync::mpsc::channel(8);
+    worker.execute(&mut wire, H3Command::Tunnel(StreamID(0), tunnel)).expect("the tunnel was refused");
+    assert_eq!(worker.send_datagram(&mut wire, StreamID(0), b"open").ok(), Some(true));
+
+    // The peer's side ends; this end's stays open.
+    worker.dispatch(&mut wire, 0, &[], true).expect("the end of the stream was refused");
+    assert_eq!(worker.send_datagram(&mut wire, StreamID(0), b"half-closed").ok(), Some(true));
+
+    // This end finishes its side.
+    worker.write_data(&mut wire, 0, b"", true).expect("the end was not written");
+    assert!(matches!(worker.send_datagram(&mut wire, StreamID(0), b"after the end"), Err(Error::Closed)));
+    assert_eq!(wire.datagrams_sent.len(), 2, "a datagram went out after the send side closed");
+
+    // This end resets the stream.
+    open_stream(&mut worker, &mut wire, 4, &connect_udp_fields());
+    assert_eq!(worker.send_datagram(&mut wire, StreamID(4), b"open").ok(), Some(true));
+    worker.execute(&mut wire, H3Command::Reset(StreamID(4), h3::Code::REQUEST_CANCELLED)).expect("the reset was refused");
+    assert!(matches!(worker.send_datagram(&mut wire, StreamID(4), b"after the reset"), Err(Error::Closed)));
+
+    // A stream never opened has no send side.
+    assert!(matches!(worker.send_datagram(&mut wire, StreamID(8), b"nowhere"), Err(Error::Closed)));
+    assert_eq!(wire.datagrams_sent.len(), 3);
+}
+
+/// RFC 9297 §2.1.1: SETTINGS_H3_DATAGRAM of 1 says the end takes HTTP/3
+/// Datagrams, which it can only do with QUIC datagrams on; an end without
+/// them says 0, and sends no QUIC DATAGRAM frame, which needs the setting
+/// both sent and received as 1.
+#[test]
+fn an_end_without_quic_datagrams_neither_announces_nor_sends_them() {
+    let session = H3Session::new(Role::Origin, id(), limits()).with_datagrams(false);
+    let mut control = BytesMut::from(&session.control_frame()[..]);
+    let frame = Frame::parse(&mut control).expect("the SETTINGS did not parse");
+    let Some(Frame::Settings(parameters)) = frame else { panic!("the control stream does not open with SETTINGS") };
+    assert!(parameters.contains(&(h3::Settings::H3_DATAGRAM, 0)), "{parameters:?}");
+
+    let mut session = H3Session::new(Role::Origin, id(), limits()).with_datagrams(false);
+    let settings = Frame::Settings(Settings::default().parameters()).encode();
+    session.on_control_bytes(&settings).expect("the peer settings were refused");
+    let (_connection, mut worker) = H3Connection::pair(session);
+    let mut wire = datagram_wire();
+    open_stream(&mut worker, &mut wire, 0, &connect_udp_fields());
+    assert_eq!(worker.send_datagram(&mut wire, StreamID(0), b"x").ok(), Some(false));
+    assert!(wire.datagrams_sent.is_empty());
+
+    assert!(H3Session::new(Role::Origin, id(), limits()).settings_local().h3_datagram, "on by default, as QUIC datagrams are");
+}
+
+/// RFC 9218 §11, §10: a CONNECT stream is scheduled as incremental, so its
+/// tunnel shares bandwidth with the rest of its urgency, and stays so when a
+/// PRIORITY_UPDATE or the server reprioritizes it, as HTTP/2 does.
+#[test]
+fn a_tunnel_stays_incremental_after_it_is_reprioritized() {
+    let mut session = server();
+    let (block, _) = section(&mut Encoder::new(), 0, &connect_fields());
+    session.on_stream_bytes(StreamID(0), &Frame::Headers(block.into()).encode(), false).expect("the CONNECT was refused");
+    assert!(session.take_reprioritized().iter().all(|(_, priority)| priority.incremental));
+
+    session.on_control_bytes(&priority_update(false, 0, b"u=2")).expect("the update was refused");
+    assert_eq!(session.take_reprioritized(), vec![(StreamID(0), soyokaze::Priority::new(2, true))]);
+
+    assert!(session.prioritize(StreamID(0), soyokaze::Priority::new(5, false)));
+    assert_eq!(session.take_reprioritized(), vec![(StreamID(0), soyokaze::Priority::new(5, true))]);
 }

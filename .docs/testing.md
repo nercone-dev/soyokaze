@@ -8,15 +8,17 @@ browser, another implementation.
 
 | Suite | Run with | Covers |
 |---|---|---|
-| Rust integration tests | `cargo test --all-features` | One file per area under `tests/` (`h1`, `h2`, `h3`, `quic`, `hpack`, `qpack`, `huffman`, `fields`, `compression`, `websocket`, `tls`, `server`, `client`, `streaming`, `cookies`, `types`, `responses`, `dates`, `percent`, `helpers`) |
+| Rust integration tests | `cargo test --all-features` | One file per area under `tests/` (`h1`, `h2`, `h3`, `quic`, `hpack`, `qpack`, `huffman`, `fields`, `compression`, `websocket`, `tls`, `server`, `client`, `client_features`, `serving`, `streaming`, `cookies`, `types`, `responses`, `dates`, `percent`, `helpers`, `auth`, `digests`, `proxy`, `altsvc`, `sse`, `priority`, `connectudp`, `blocking`). `priority` checks RFC 9651 and RFC 9218's field rules; RFC 9218's frames and scheduling are in `h2` and `h3`. `connectudp` covers capsules, `Capsule-Protocol` and the messages that may not start it, templates (RFC 9298 §2 and RFC 6570 expansion), the special-purpose ranges, `Proxy-Status` refusals, the 65 527-octet ceiling, Don't Fragment on the forwarder's socket, which socket errors end a relay, and a UDP relay end to end over HTTP/1.1, HTTP/2 and HTTP/3 to an echo socket on loopback. `h3` covers which streams take QUIC datagrams (RFC 9297 §2, §2.1, §2.1.1) and that a tunnel stays incremental after a reprioritization; `h2` covers frames of a size their type forbids (`FRAME_SIZE_ERROR`). `blocking` covers the blocking client and server, including the refusal on a runtime's task and its absence outside one. `client_features` runs the client against servers on loopback: mutual TLS, Unix sockets, HTTP and SOCKS5 proxies written in the test, resolver, session resumption, `Alt-Svc` racing, retries, Basic and Digest, 1xx and `Expect`, HTTP/2 sharing, redirect policy, WebSocket options. `serving` covers interim responses and 100-continue, forms, `Forwarded`, PROXY protocol, byte ranges, keepalive, the observer, and server names with reload and OCSP; the Python counterpart is `test_server_features.py` |
+| Feature builds | `cargo test --no-default-features --features F` for each feature; CI's `features` job | `tests/features.rs` runs in every build and checks that a feature left out is refused as `Error::Invalid` and never silently downgraded. The other files carry `required-features` in `Cargo.toml` (`full`, or `ffi` for those that reach into `soyokaze::ffi`) and are skipped in a build without them. A new test file that needs a feature declares it there |
 | FFI (Rust side) | part of `cargo test` (`tests/ffi.rs`) | The ABI declared as C sees it: raw pointers throughout |
-| FFI (C side) | `tests/ffi.c`, built and run by CI against the shared **and** static library | That `include/soyokaze.h` and the library agree. A declaration that drifted from the Rust side shows up here and nowhere else |
+| FFI (C side) | `tests/ffi.c`, built and run by CI against the shared **and** static library | That `include/soyokaze.h` and the library agree. A declaration that drifted from the Rust side shows up here and nowhere else. It includes a UDP proxy relay over HTTP/1.1 and HTTP/2 to a loopback socket, driven from C callbacks, and an accept with a NULL `out` that must still answer the client |
 | Deterministic fuzz pass | part of `cargo test` (`tests/fuzz.rs`) | The fuzz harnesses over a fixed seed list and a seeded generator; `SOYOKAZE_FUZZ_CASES` sets the count (2000 by default) |
 | Doctests | part of `cargo test` | Every example in doc comments |
-| Python | `cd python && uv run pytest` | The binding, the ABI through it, parity with the crate, handle safety, streaming, WebSocket duplex |
+| Python | `cd ports/python && uv run pytest` | The binding, the ABI through it, parity with the crate (root exports included), handle safety, streaming, WebSocket duplex, priorities and UDP proxying (`test_priority_and_udp.py`) |
+| Python types | `cd ports/python/src && mypy -p soyokaze` (mypy from any environment) | The annotations the package ships `py.typed` for. Not in CI: it would add mypy to the locked dev dependencies |
 | Doc build | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` | Broken intra-doc links and doc warnings fail |
 | Conformance | CI only; see [ci.md](ci.md) and [docs/performance.md](../docs/performance.md) | h2spec, Autobahn, curl, nginx |
-| cargo-fuzz | `cd fuzz && cargo +nightly fuzz run <target>` | `huffman`, `hpack`, `qpack`, `frames`, `everything`. Not run in CI |
+| cargo-fuzz | `cd fuzz && cargo +nightly fuzz run <target>` | `huffman`, `hpack`, `qpack`, `frames`, `http1`, `websocket`, `decompression`, `url`, `cookies`, `dates`, `text`, `session`, `capsules`, `everything`. A short run of each is scheduled in CI; see [ci.md](ci.md) |
 
 ## What a test must check
 
@@ -36,6 +38,15 @@ browser, another implementation.
   true.
 - Cite the clause in a comment or the assertion message when the expectation is not
   obvious.
+- Read the clause from the RFC text itself. The capsule and connect-udp
+  tests were first written from memory of RFC 9297 and RFC 9298, and a
+  review against the text found that several of them asserted what the
+  code did rather than what the RFCs say: a template naming a variable of
+  its own was refused although §2 allows it, and a forbidden target was
+  answered `403` although RFC 9209 recommends `502`. They have since been
+  checked against the text, along with RFC 9209 for `Proxy-Status`, RFC
+  6570 for template expansion and the IANA special-purpose registries for
+  the internal ranges.
 
 Python tests follow the same rule: `test_rust_parity.py` takes the crate's signatures
 and docs as the specification, and `test_safety.py` asserts the guarantees the bindings
@@ -45,15 +56,29 @@ exception or a result, never in freed memory).
 ## Harness for the codecs
 
 `tests/harness/` holds the checks shared by the integration tests and the fuzz
-targets: `fields`, `huffman`, `hpack`, `qpack`, `frames`. Each `check(data)` takes
-arbitrary bytes and asserts the invariants that must hold for *any* input: it never
-panics, round trips where it should, and rejects what the RFC says to reject.
-`harness::all(data)` runs every check; `input.rs` turns fuzz bytes into structured
-values; `rng.rs` is the seeded generator.
+targets. Each `check(data)` takes arbitrary bytes and asserts the invariants that
+must hold for *any* input: it never panics, round trips where it should, and rejects
+what the RFC says to reject.
 
-When you find a crashing input, add it to `fuzz/corpus/` (all five target directories
-share the same seed names) *and* as a named test in the area's file with the RFC
-reasoning.
+| Module | What it reads | Fuzz target |
+|---|---|---|
+| `fields` | Field names and values, field lines (the parsed value must be the line's octets, trimmed), header blocks (written and parsed back unchanged) | (in `everything`) |
+| `huffman`, `hpack`, `qpack` | The field compression codecs | `huffman`, `hpack`, `qpack` |
+| `frames` | HTTP/2 and HTTP/3 frames, QUIC varints, WebSocket frames | `frames`, `websocket` |
+| `http1` | HTTP/1 start lines and field blocks, and whole requests and responses read through an `H1Connection` over a scripted transport, bodies included (smuggling shapes: both framings, bad chunks) | `http1` |
+| `codecs` | Decompression (whole and in pieces must agree, and the ceiling holds) including the gzip header parser; compression round trips; URLs (an origin plus target parses back to the same URL); `Set-Cookie`; HTTP dates; percent encoding; punycode | `decompression`, `url`, `cookies`, `dates`, `text` |
+| `session` | The stateful `H2Session`, fed a preface and SETTINGS and then the input in pieces, delivering what it can (PRIORITY_UPDATE included) | `session` |
+| `capsules` | Capsules read whole and in pieces (they must agree, and `max_capsule_size` holds), encode round trips; Structured Field lists, dictionaries and items (a parsed value written back parses to the same value); `Priority` parsing never fails and stays in range | `capsules` |
+
+`harness::all(data)` runs every check (the `everything` target); `input.rs` turns
+fuzz bytes into structured values (field values as raw octets, so the HPACK and
+QPACK round trips must keep `obs-text` and every other octet exactly); `rng.rs` is the seeded generator. The HTTP/1 and
+session checks drive a current-thread runtime of their own, so they run the same
+under `cargo test` and libFuzzer.
+
+When you find a crashing input, add it to `fuzz/corpus/` (every target directory
+shares the same seed names, so a seed found by one target is tried by all) *and* as
+a named test in the area's file with the RFC reasoning.
 
 ## Network in tests
 
