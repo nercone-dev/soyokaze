@@ -1506,6 +1506,13 @@ pub struct Limits {
     /// In bytes, the longest capsule accepted, its type and length
     /// included. Added after 0.8.1, so zero takes the default (65600).
     pub max_capsule_size: u64,
+
+    /// Whether WebSocket connections offer and accept permessage-deflate
+    /// (RFC 7692). Added after 0.9.0; false, the default, leaves it off.
+    pub websocket_deflate: bool,
+    /// Whether a compressed WebSocket gives up its window between messages.
+    /// Added after 0.9.0; false, the default, keeps it.
+    pub websocket_deflate_no_context_takeover: bool,
 }
 
 impl Limits {
@@ -1585,6 +1592,8 @@ impl Limits {
             max_queued_datagrams: if self.max_queued_datagrams == 0 { defaults.max_queued_datagrams } else { self.max_queued_datagrams },
             max_datagram_size: if self.max_datagram_size == 0 { defaults.max_datagram_size } else { self.max_datagram_size },
             max_capsule_size: if self.max_capsule_size == 0 { defaults.max_capsule_size } else { self.max_capsule_size },
+            websocket_deflate: self.websocket_deflate,
+            websocket_deflate_no_context_takeover: self.websocket_deflate_no_context_takeover,
         }
     }
 
@@ -1643,6 +1652,8 @@ impl Limits {
             max_queued_datagrams: limits.max_queued_datagrams,
             max_datagram_size: limits.max_datagram_size,
             max_capsule_size: limits.max_capsule_size,
+            websocket_deflate: limits.websocket_deflate,
+            websocket_deflate_no_context_takeover: limits.websocket_deflate_no_context_takeover,
         }
     }
 

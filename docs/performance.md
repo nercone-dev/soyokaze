@@ -25,8 +25,11 @@ test crate checks the RFCs directly (see [.docs/testing.md](../.docs/testing.md)
 Every exception is deliberate and recorded by name, so any other failure fails the
 build.
 
-- **Autobahn `12.*` and `13.*`** (permessage-deflate) are excluded: Soyokaze
-  implements no WebSocket extension. See [WebSocket](websocket.md#not-implemented).
+- **Autobahn `13.3.*` and `13.5.*`** are excluded: their client asks the
+  server to compress with an 8-bit window (`server_max_window_bits=8`), which
+  the DEFLATE backend Soyokaze builds with cannot do, so the server declines
+  the extension, as RFC 7692 §7.1.2.1 allows. Every other compression case
+  (`12.*`, `13.*`) runs. See [WebSocket](websocket.md#compression-permessage-deflate).
 - **h2spec `http2/3.5` "Sends invalid connection preface" over h2c** is
   allowed. The plaintext port serves HTTP/1.1 as well as HTTP/2 with prior
   knowledge, so a preface that does not begin like HTTP/2's is read, correctly, as a

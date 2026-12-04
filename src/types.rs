@@ -3805,6 +3805,22 @@ pub struct Limits {
     pub websocket_linger_timeout: f64,
     /// The number of continuation frames allowed in one message.
     pub websocket_max_fragments:  u32,
+    /// Whether WebSocket connections offer (a client) and accept (a server) permessage-deflate (RFC 7692); off by default.
+    ///
+    /// Off because compression is not free to turn on everywhere: each
+    /// connection that uses it holds a compressor and a decompressor (about
+    /// 300 KiB and 45 KiB with the window kept), and compressing a secret
+    /// beside data an attacker chooses can leak the secret through the
+    /// length of the messages (the CRIME and BREACH class of attack). Only
+    /// the `deflate` feature can compress; without it this is ignored.
+    /// Messages are compressed at [`Limits::deflate_level`], and a message is
+    /// held to [`Limits::max_message_size`] once decompressed, too.
+    pub websocket_deflate: bool,
+    /// Whether a WebSocket connection gives up its compression window between messages, in both directions (permessage-deflate's `no_context_takeover`).
+    ///
+    /// Compresses less, and frees both codecs once each message is done, so
+    /// an idle connection holds none of their memory.
+    pub websocket_deflate_no_context_takeover: bool,
 
     // HTTP Datagrams
     /// In bytes, the largest HTTP Datagram payload sent or accepted (RFC 9297), whether it travels in a QUIC DATAGRAM frame or a DATAGRAM capsule.
@@ -3841,7 +3857,7 @@ pub struct Limits {
     /// Most of what a brotli encoder holds is its window, and a body being
     /// coded as it is sent holds one for as long as it is sent.
     pub brotli_window:  u32,
-    /// The gzip and deflate level a body this end codes is encoded at; see [`EncoderSettings::deflate_level`].
+    /// The gzip and deflate level a body this end codes is encoded at, and the level permessage-deflate compresses WebSocket messages at; see [`EncoderSettings::deflate_level`].
     pub deflate_level:  u32,
 }
 
@@ -3867,10 +3883,11 @@ impl Limits {
     /// | [`max_queued_datagrams`](Limits::max_queued_datagrams) | 32 | 8 | datagrams a stream holds unread; a datagram past them is dropped, which RFC 9297 §5 allows for any |
     /// | [`command_backlog`](Limits::command_backlog) | 256 | 32 | one block of the channel underneath, which is allocated whole |
     /// | [`zstd_level`](Limits::zstd_level), [`brotli_quality`](Limits::brotli_quality), [`brotli_window`](Limits::brotli_window), [`deflate_level`](Limits::deflate_level) | see [`EncoderSettings::default`] | [`EncoderSettings::compact`] | a body coded as it is sent holds its encoder's window for as long as it is sent |
+    /// | [`websocket_deflate_no_context_takeover`](Limits::websocket_deflate_no_context_takeover) | false | true | a compressed WebSocket otherwise holds both codecs' windows for as long as it is open |
     ///
     /// The timeouts, the cookie and HSTS ceilings (which grow only with use,
-    /// and whose defaults are RFC 6265 §6.1's minimums) and the WebSocket
-    /// limits are left as they are.
+    /// and whose defaults are RFC 6265 §6.1's minimums) and the other
+    /// WebSocket limits are left as they are.
     pub fn compact() -> Self {
         let encoder = EncoderSettings::compact();
 
@@ -3896,6 +3913,7 @@ impl Limits {
             brotli_quality: encoder.brotli_quality,
             brotli_window: encoder.brotli_window,
             deflate_level: encoder.deflate_level,
+            websocket_deflate_no_context_takeover: true,
             ..Self::default()
         }
     }
@@ -3961,6 +3979,8 @@ impl Default for Limits {
 
             websocket_linger_timeout: 10.0,
             websocket_max_fragments: 4096,
+            websocket_deflate: false,
+            websocket_deflate_no_context_takeover: false,
 
             max_datagram_size: 65_535,
             max_queued_datagrams: 32,

@@ -37,7 +37,7 @@ from .api.cluster import Cluster
 from .api.common import VERSIONS
 from .api.gate import Gate, Permit
 from .api.server import EventKind, FunctionHandler, Handler, RawSocket, Server, ServerConfig, ServerEvent, ServerHandle, ServerLimits, Shutdown
-from .forwarded import Forwarded, ForwardedClient, ForwardedElement, TrustedProxies
+from .forwarded import Forwarded, ForwardedClient, ForwardedElement, ForwardingFields, TrustedProxies
 from .priority import Priority
 from .connectudp import Capsule, CapsuleProtocol, UDPForwarder, UDPProxyPolicy, UDPProxyRequest, UDPProxySession, UDPTarget, UDPTemplate
 from .multipart import Form, FormField, MultipartEvent, MultipartLimits, MultipartParser

@@ -11,6 +11,7 @@ as the chain of trusted proxies goes.
 """
 
 import ctypes
+import enum
 
 from typing import List, Optional, Sequence
 
@@ -25,7 +26,8 @@ class ForwardedClient:
 
     ``address`` and ``port`` are the client's, or the peer's own when no
     trusted proxy forwarded the request; ``None`` where it is not known (a
-    Unix socket peer, or an obfuscated node). ``proto`` and ``host`` are what
+    Unix socket peer, an obfuscated node, a client beyond the hops read, or
+    a trusted proxy's fields that do not parse). ``proto`` and ``host`` are what
     the nearest trusted proxy reported, and ``None`` when none did. ``hops``
     is how many trusted proxies the request passed through.
     """
@@ -53,6 +55,20 @@ class ForwardedClient:
     def __repr__(self) -> str:
         return f"ForwardedClient(address={self.address!r}, port={self.port!r}, proto={self.proto!r}, host={self.host!r}, hops={self.hops})"
 
+class ForwardingFields(enum.IntEnum):
+    """Which forwarding fields the trusted proxies write, and so the only
+    ones :meth:`TrustedProxies.resolve` reads: the crate's
+    ``ForwardingFields``.
+
+    A proxy passes every other field through as the client wrote it, so
+    reading any but the one it writes believes the client.
+    """
+
+    X_FORWARDED = 0
+    """``X-Forwarded-For``, ``-Proto`` and ``-Host``; the default."""
+    FORWARDED = 1
+    """``Forwarded`` (RFC 7239)."""
+
 class TrustedProxies:
     """The proxies whose forwarding fields are believed: the crate's
     ``TrustedProxies``.
@@ -60,10 +76,12 @@ class TrustedProxies:
     ``networks`` are addresses or address/prefix pairs (``"10.0.0.0/8"``,
     ``"::1"``); ``unix`` trusts a peer on a Unix socket as well.
     ``max_hops`` bounds how many forwarding entries are read from one
-    request (32 by default).
+    request, counted from the nearest hop (32 by default). ``fields`` names
+    the fields the proxies write, and the only ones read
+    (:attr:`ForwardingFields.X_FORWARDED` by default).
     """
 
-    def __init__(self, networks: Sequence[str] = (), unix: bool = False, max_hops: Optional[int] = None) -> None:
+    def __init__(self, networks: Sequence[str] = (), unix: bool = False, max_hops: Optional[int] = None, fields: ForwardingFields = ForwardingFields.X_FORWARDED) -> None:
         if max_hops is not None and max_hops <= 0:
             raise InvalidError("max_hops must be positive")
         slices = [ffi.Slice.of(ffi.Library.encoded(network)) for network in networks]
@@ -75,6 +93,8 @@ class TrustedProxies:
         self.unix: bool = unix
         if max_hops is not None:
             library.soyokaze_trusted_proxies_set_max_hops(self.handle, max_hops)
+        self.fields: ForwardingFields = ForwardingFields(fields)
+        library.soyokaze_trusted_proxies_set_fields(self.handle, int(self.fields))
 
     def __del__(self) -> None:
         if getattr(self, "handle", None):

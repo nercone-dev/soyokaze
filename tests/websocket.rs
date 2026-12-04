@@ -73,7 +73,7 @@ fn frames_round_trip_at_every_length_form() {
         let payload = vec![b'x'; length];
 
         for mask in [None, Some([1u8, 2, 3, 4])] {
-            let frame = Frame { fin: true, opcode: Opcode::Binary, mask, payload: payload.clone().into() };
+            let frame = Frame { fin: true, reserved: 0, opcode: Opcode::Binary, mask, payload: payload.clone().into() };
             let encoded = frame.encode();
 
             let decoded = decode(&encoded).ok().flatten().expect("a frame did not decode");

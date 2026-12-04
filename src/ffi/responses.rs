@@ -300,15 +300,19 @@ pub unsafe extern "C" fn soyokaze_byte_ranges_parse(value: *const u8, value_len:
 
         match crate::responses::ByteRange::parse_set(value, size, max) {
             crate::responses::ByteRanges::Satisfiable(found) => {
-                // SAFETY: the caller promises `ranges` points to `2 * max`
-                // writable numbers, and `parse_set` returns no more than
-                // `max` ranges.
-                let out = unsafe { std::slice::from_raw_parts_mut(ranges, max.saturating_mul(2)) };
-                for (index, (first, last)) in found.iter().enumerate() {
-                    out[index * 2] = *first;
-                    out[index * 2 + 1] = *last;
+                // Written number by number, and only as many as were found: a
+                // slice over all `2 * max` would claim memory a caller with a
+                // generous `max` never meant, and could overflow.
+                for (index, (first, last)) in found.iter().take(max).enumerate() {
+                    // SAFETY: the caller promises `ranges` points to `2 * max`
+                    // writable numbers, and `index < max`, so both offsets are
+                    // within them.
+                    unsafe {
+                        ranges.add(index * 2).write(*first);
+                        ranges.add(index * 2 + 1).write(*last);
+                    }
                 }
-                count.write(found.len());
+                count.write(found.len().min(max));
                 1
             }
             crate::responses::ByteRanges::Unsatisfiable => 2,

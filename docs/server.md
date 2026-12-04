@@ -385,9 +385,17 @@ The fields are read from the nearest hop outward, and only as far as each hop
 was added by a trusted proxy: the first address that is not one of them is the
 client, and anything further out, which that client could have written, is
 ignored. A peer that is not trusted is the client itself, whatever its fields
-say. `Forwarded` is used when present; otherwise `X-Forwarded-For`,
-`X-Forwarded-Proto` and `X-Forwarded-Host`. At most `max_hops` entries (32) are
-read. The server never rewrites `request.client` from these fields: what was
+say.
+
+Only the fields your proxies write are read: `X-Forwarded-For`,
+`X-Forwarded-Proto` and `X-Forwarded-Host` by default (what nginx, HAProxy,
+Envoy and most load balancers write), or `Forwarded` with
+`fields: ForwardingFields::Forwarded` (Python `fields=ForwardingFields.FORWARDED`,
+C `soyokaze_trusted_proxies_set_fields`). A proxy passes every other field
+through as the client wrote it, so reading both would let a client outrank its
+proxy. Only the nearest `max_hops` entries (32) are read; when all of them are
+trusted proxies, or a trusted proxy's fields do not parse, the address is not
+known (`None`) rather than the proxy's. The server never rewrites `request.client` from these fields: what was
 forwarded is something a handler asks for, not something it is handed.
 
 ### PROXY protocol

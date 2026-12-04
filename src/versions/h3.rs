@@ -528,7 +528,14 @@ impl H3Session {
     /// A session with nothing exchanged yet.
     pub fn new(role: Role, id: ConnectionID, limits: impl Into<H3Limits>) -> Self {
         let limits: H3Limits = limits.into();
-        let settings_local = Settings { qpack_blocked_streams: limits.max_blocked_streams as u64, ..Settings::default() };
+        // SETTINGS_MAX_FIELD_SECTION_SIZE tells the peer the decoder's own
+        // bound (RFC 9114 §4.2.2), so it need not spend a section this end
+        // will refuse.
+        let settings_local = Settings {
+            qpack_blocked_streams: limits.max_blocked_streams as u64,
+            max_field_section_size: Some(limits.max_headers_size),
+            ..Settings::default()
+        };
 
         let mut decoder = Decoder::new();
         decoder.set_max_capacity(settings_local.qpack_max_table_capacity as usize);
@@ -907,7 +914,8 @@ impl H3Session {
     ///
     /// # Errors
     ///
-    /// Whatever `gather` returns.
+    /// Whatever `gather` returns, and [`Error::Limit`] for a section larger
+    /// than the peer's `SETTINGS_MAX_FIELD_SECTION_SIZE`.
     pub fn write_block(
         &mut self,
         stream_id: StreamID,
@@ -917,6 +925,16 @@ impl H3Session {
     ) -> Result<(), Error> {
         self.fields.clear();
         gather(&mut self.fields)?;
+
+        // RFC 9114 §4.2.2: a section past the peer's
+        // SETTINGS_MAX_FIELD_SECTION_SIZE should not be sent. Checked before
+        // it is encoded, so the QPACK state is left as it was.
+        let size = HeaderField::section_size(&self.fields);
+        if let Some(max) = self.settings_remote.as_ref().and_then(|settings| settings.max_field_section_size)
+            && size > max
+        {
+            return Err(Error::Limit(format!("a field section of {size} octets exceeds the {max} the peer accepts")));
+        }
 
         self.block.clear();
         self.encoder.encode_into(&mut self.block, stream_id.0, &self.fields);
@@ -1011,19 +1029,25 @@ impl H3Session {
         Ok(!open)
     }
 
-    /// Takes in octets from the peer's QPACK encoder stream.
+    /// Takes in octets from the peer's QPACK encoder stream, and returns the
+    /// failures of the request streams they unblocked.
     ///
     /// The decoder buffers and applies the instructions itself; what is done
-    /// here is the connection's part — advancing any stream that was blocked
-    /// on the insertions that just arrived.
+    /// here is the connection's part — advancing every stream that was
+    /// blocked on the insertions that just arrived. A stream that fails as it
+    /// advances fails alone: its [`Error::Stream`] is handed back for the
+    /// caller to reset that stream with, and the rest are still advanced. The
+    /// encoder stream itself is critical (RFC 9204 §4.2) and is never the one
+    /// to reset.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Limit`] when a single instruction grows past
     /// [`Limits::max_headers_size`], a `QPACK_ENCODER_STREAM_ERROR`
     /// violation when an instruction will not decode or apply (RFC 9204
-    /// §4.3), and otherwise as [`H3Session::advance`].
-    pub fn on_encoder_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    /// §4.3), and otherwise what [`H3Session::advance`] returns that
+    /// concerns the whole connection.
+    pub fn on_encoder_bytes(&mut self, bytes: &[u8]) -> Result<Vec<Error>, Error> {
         if let Err(err) = self.decoder.on_encoder_stream(bytes) {
             return Err(match err {
                 qpack::Error::InstructionTooLarge => {
@@ -1033,18 +1057,29 @@ impl H3Session {
             });
         }
 
+        let mut failed = Vec::new();
         if self.blocked_since.is_empty() {
-            return Ok(());
+            return Ok(failed);
         }
 
         let mut unblocked = std::mem::take(&mut self.unblocked);
         unblocked.clear();
         self.decoder.unblocked_into(&mut unblocked);
 
-        let advanced = unblocked.iter().try_for_each(|stream_id| self.advance(StreamID(*stream_id)));
+        let mut advanced = Ok(());
+        for stream_id in &unblocked {
+            match self.advance(StreamID(*stream_id)) {
+                Ok(()) => {}
+                Err(error @ Error::Stream { .. }) => failed.push(error),
+                Err(error) => {
+                    advanced = Err(error);
+                    break;
+                }
+            }
+        }
 
         self.unblocked = unblocked;
-        advanced
+        advanced.map(|()| failed)
     }
 
     /// Takes in octets from the peer's QPACK decoder stream.
@@ -3192,7 +3227,12 @@ impl H3Worker {
                 let sending = self.session.streams.get(&stream_id).is_some_and(|state| state.sending == Sending::Streaming);
 
                 if sending {
-                    self.append(stream_id.0, |session, out| {
+                    // Trailers that will not frame (the peer's
+                    // SETTINGS_MAX_FIELD_SECTION_SIZE, say) concern this
+                    // stream alone, as in `send_head`: nothing of them was
+                    // written, so the stream is reset and the connection
+                    // carries on.
+                    let appended = self.append(stream_id.0, |session, out| {
                         if let Some(trailers) = &trailers {
                             session.write_block(stream_id, FrameType::Headers, out, |fields| {
                                 fields.extend_from_slice(trailers.fields());
@@ -3200,7 +3240,15 @@ impl H3Worker {
                             })?;
                         }
                         Ok(true)
-                    })?;
+                    });
+
+                    if let Err(error) = appended {
+                        let error = Error::stream(stream_id, Code::INTERNAL_ERROR, error.to_string());
+                        self.reset_stream(transport, stream_id.0, &error);
+                        let _ = reply.send(false);
+                        return Ok(());
+                    }
+
                     self.flush_stream(transport, stream_id.0)?;
 
                     if let Some(state) = self.session.streams.get_mut(&stream_id) {
@@ -3678,7 +3726,7 @@ impl H3Worker {
     /// [`H3Worker::feed_uni_kind`].
     pub fn feed_uni_bytes(&mut self, transport: &mut impl QUICTransport, stream_id: u64, data: &[u8]) -> Result<(), Error> {
         if let Some(kind) = self.peer_uni.get(&stream_id).and_then(|uni| uni.kind) {
-            return self.feed_uni_kind(kind, data);
+            return self.feed_uni_kind(transport, kind, data);
         }
 
         let ceiling = self.session.limits.max_peer_uni_streams as usize;
@@ -3722,7 +3770,7 @@ impl H3Worker {
         let payload = uni.prefix.split_off(consumed);
         uni.prefix = Vec::new();
 
-        self.feed_uni_kind(kind, &payload)
+        self.feed_uni_kind(transport, kind, &payload)
     }
 
     /// Hands a unidirectional stream's octets to whichever handler its kind
@@ -3731,14 +3779,23 @@ impl H3Worker {
     /// Push and request kinds never get here: a push stream is refused when
     /// its kind is read, and a request cannot arrive unidirectionally.
     ///
+    /// Request streams the encoder stream's insertions unblocked, and that
+    /// then failed, are reset one by one ([`H3Worker::reject_stream`]).
+    ///
     /// # Errors
     ///
-    /// As [`H3Session::on_control_bytes`], [`H3Session::on_encoder_bytes`] and
-    /// [`H3Session::on_decoder_bytes`].
-    pub fn feed_uni_kind(&mut self, kind: StreamKind, payload: &[u8]) -> Result<(), Error> {
+    /// As [`H3Session::on_control_bytes`], [`H3Session::on_encoder_bytes`],
+    /// [`H3Session::on_decoder_bytes`] and [`H3Worker::reject_stream`].
+    pub fn feed_uni_kind(&mut self, transport: &mut impl QUICTransport, kind: StreamKind, payload: &[u8]) -> Result<(), Error> {
         match kind {
             StreamKind::Control => self.session.on_control_bytes(payload),
-            StreamKind::QPACKEncoder => self.session.on_encoder_bytes(payload),
+            StreamKind::QPACKEncoder => {
+                for error in self.session.on_encoder_bytes(payload)? {
+                    let Error::Stream { id, .. } = error else { continue };
+                    self.reject_stream(transport, id.0, error)?;
+                }
+                Ok(())
+            }
             StreamKind::QPACKDecoder => self.session.on_decoder_bytes(payload),
             _ => Ok(()),
         }
@@ -4205,11 +4262,21 @@ impl H3Worker {
 
                         match self.dispatch(transport, stream_id, &read[..len], fin) {
                             Ok(()) => {}
-                            Err(error) if matches!(error, Error::Stream { .. }) => {
-                                if let Err(error) = self.reject_stream(transport, stream_id, error) {
+                            // The stream the error names, which need not be
+                            // the one being read; a critical stream is never
+                            // reset, its failure is the connection's.
+                            Err(Error::Stream { id, code, reason }) if !self.critical(id.0) => {
+                                let failed = id.0;
+                                if let Err(error) = self.reject_stream(transport, failed, Error::Stream { id, code, reason }) {
                                     return Err(self.abort(transport, error));
                                 }
-                                break;
+                                if failed == stream_id {
+                                    break;
+                                }
+                            }
+                            Err(error @ Error::Stream { .. }) => {
+                                let error = self.session.violation(Code::CLOSED_CRITICAL_STREAM, format!("a critical stream failed: {error}"));
+                                return Err(self.abort(transport, error));
                             }
                             Err(error) => return Err(self.abort(transport, error)),
                         }

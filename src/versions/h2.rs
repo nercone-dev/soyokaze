@@ -569,6 +569,7 @@ pub struct H2Session {
     block: Vec<u8>,
 
     recent_resets: VecDeque<StreamID>,
+    peer_resets: VecDeque<(StreamID, u32)>,
     premature_resets: u32,
     idle_frames: u32,
     progress: u64,
@@ -655,6 +656,7 @@ impl H2Session {
             held: 0,
             block: Vec::new(),
             recent_resets: VecDeque::new(),
+            peer_resets: VecDeque::new(),
             premature_resets: 0,
             idle_frames: 0,
             progress: 0,
@@ -849,6 +851,20 @@ impl H2Session {
                 Ok(Some(taken)) => taken,
                 Ok(None) => break,
                 Err(Error::Limit(reason)) => return Err(self.fault(Code::FRAME_SIZE_ERROR, Error::Limit(reason))),
+                // A whole frame that is wrong on one stream (RFC 9113 §6.3,
+                // §6.9) resets that stream alone. On a stream that is still
+                // idle there is nothing to reset (§5.1 forbids RST_STREAM
+                // there), and inside a field block nothing else may come at
+                // all (§6.10), so either fails the connection instead.
+                Err(Error::Stream { id, code, reason }) => {
+                    if self.idle_stream(id) || self.gathering.is_some() {
+                        return Err(self.fault(code as u32, Error::Protocol(reason)));
+                    }
+                    if !self.was_reset(id) {
+                        self.reject(id, code as u32)?;
+                    }
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
 
@@ -1069,7 +1085,27 @@ impl H2Session {
             return Ok(());
         }
 
-        let premature = self.streams.get(&stream_id).is_some_and(|stream| stream.state.sendable());
+        // RFC 9113 §8.1: a server that has sent a complete response may ask
+        // for no more of the request with NO_ERROR. That ends the exchange as
+        // it should end, so it is not counted as a stream cut short.
+        let answered = self.role.is_client() && error_code == Code::NO_ERROR;
+        let premature = self.streams.get(&stream_id).is_some_and(|stream| {
+            stream.state.sendable() && !(answered && stream.state == StreamState::HalfClosedRemote)
+        });
+        self.remember_peer_reset(stream_id, error_code);
+
+        // A message the peer finished before resetting with NO_ERROR is
+        // whole, and is handed over now, before the stream is forgotten: the
+        // reset and the message's end often arrive in one read, and the reset
+        // ends only what was still to be sent.
+        if error_code == Code::NO_ERROR
+            && self.streams.get(&stream_id).is_some_and(|stream| !stream.state.receivable() && stream.pending.is_some())
+        {
+            self.deliver();
+        }
+        if !self.streams.contains_key(&stream_id) {
+            return if premature { self.spend_reset() } else { Ok(()) };
+        }
 
         // Whoever is waiting on the stream is told it is gone (RFC 9113 §6.4:
         // the reset terminates it), rather than left to wait out a deadline.
@@ -1539,7 +1575,8 @@ impl H2Session {
     /// Every section is decoded, whatever becomes of its stream: the HPACK
     /// tables belong to the connection, and one section skipped would leave
     /// them out of step with the peer's for good. A section on a stream this
-    /// end refused or reset is then dropped.
+    /// end refused or reset is then dropped, and charged to
+    /// [`Limits::max_idle_frames`] as [`H2Session::idle`] does.
     ///
     /// The first final section on a stream becomes the message; a second
     /// becomes its trailers. A section on a stream the peer already ended, or
@@ -1549,8 +1586,8 @@ impl H2Session {
     ///
     /// Returns [`Error::Protocol`] when the section will not decode (recorded
     /// as `COMPRESSION_ERROR`), and otherwise as
-    /// [`H2Session::finish_head`], [`H2Session::finish_trailers`] and
-    /// [`H2Session::reject`].
+    /// [`H2Session::finish_head`], [`H2Session::finish_trailers`],
+    /// [`H2Session::reject`] and [`H2Session::idle`].
     pub fn finish_headers(&mut self, stream_id: StreamID, block: &[u8], end_stream: bool) -> Result<(), Error> {
         let decoded = match self.hpack_decoder.decode(block) {
             Ok(decoded) => decoded,
@@ -1558,7 +1595,10 @@ impl H2Session {
         };
 
         let Some(stream) = self.streams.get_mut(&stream_id) else {
-            return Ok(());
+            // A section on a stream this end refused or reset advances
+            // nothing, yet costs its decoding: charged to the idle budget,
+            // so a peer cannot keep this end decoding sections it drops.
+            return self.idle();
         };
 
         stream.head += block.len() as u64;
@@ -1896,7 +1936,7 @@ impl H2Session {
     ///
     /// Returns [`Error::Stream`] when the stream is no longer open.
     pub fn describe(&self, stream_id: StreamID) -> Result<Described, Error> {
-        let stream = self.streams.get(&stream_id).ok_or_else(|| Self::gone(stream_id))?;
+        let stream = self.streams.get(&stream_id).ok_or_else(|| self.closed(stream_id))?;
         Ok(Described { method: stream.method, accepted: stream.accepted })
     }
 
@@ -1904,6 +1944,14 @@ impl H2Session {
     /// body octets and trailer section that came with it.
     pub fn head(&mut self, head: Head) {
         let Head { stream_id, method, fields, data, trailers, streamed, open, responder, reply, reserved: _ } = head;
+
+        // Checked before a stream is opened for it, so a request the peer
+        // will not take leaves nothing behind. A response's stream the peer
+        // already opened; `send_message` resets it on this error.
+        if let Err(error) = self.fits_peer(&fields).and_then(|()| trailers.as_deref().map_or(Ok(()), |trailers| self.fits_peer(trailers))) {
+            let _ = reply.send(Err(error));
+            return;
+        }
 
         let stream_id = match self.open_for(stream_id) {
             Ok(stream_id) => stream_id,
@@ -1914,7 +1962,7 @@ impl H2Session {
         };
 
         let Some(stream) = self.streams.get_mut(&stream_id) else {
-            let _ = reply.send(Err(Self::gone(stream_id)));
+            let _ = reply.send(Err(self.closed(stream_id)));
             return;
         };
 
@@ -1979,7 +2027,30 @@ impl H2Session {
 
     /// Takes on a [`Command::Trailers`].
     pub fn trailers(&mut self, stream_id: StreamID, fields: Vec<HeaderField>, reply: Reply) {
+        if let Err(error) = self.fits_peer(&fields) {
+            let _ = reply.send(Err(error));
+            return;
+        }
+
         self.enqueue(stream_id, Outgoing::Trailers { fields, reply: Some(reply) });
+    }
+
+    /// Whether the peer takes a field section this large.
+    ///
+    /// RFC 9113 §6.5.2: an endpoint that has been told
+    /// `SETTINGS_MAX_HEADER_LIST_SIZE` should send nothing larger, which the
+    /// peer would only refuse after it had cost both ends its encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Limit`] when the section is larger than the peer
+    /// accepts.
+    pub fn fits_peer(&self, fields: &[HeaderField]) -> Result<(), Error> {
+        let size = HeaderField::section_size(fields);
+        match self.settings_remote.max_header_list_size {
+            Some(max) if size > u64::from(max) => Err(Error::Limit(format!("a field section of {size} octets exceeds the {max} the peer accepts"))),
+            _ => Ok(()),
+        }
     }
 
     /// The stream a field section goes out on: the one named, which must
@@ -1998,7 +2069,7 @@ impl H2Session {
             // request it answers opened it. Making one here instead would
             // resurrect a stream the peer had reset.
             if !self.streams.contains_key(&stream_id) {
-                return Err(Self::gone(stream_id));
+                return Err(self.closed(stream_id));
             }
 
             return Ok(stream_id);
@@ -2044,7 +2115,7 @@ impl H2Session {
             };
 
             if let Some(reply) = reply {
-                let _ = reply.send(Err(Self::gone(stream_id)));
+                let _ = reply.send(Err(self.closed(stream_id)));
             }
 
             return;
@@ -2367,6 +2438,27 @@ impl H2Session {
         self.recent_resets.push_back(stream_id);
     }
 
+    /// Notes a stream the peer reset, with the error code it gave, so a send
+    /// that comes after is told how the stream ended rather than only that it
+    /// has.
+    ///
+    /// Bounded as [`H2Session::remember_reset`] is.
+    pub fn remember_peer_reset(&mut self, stream_id: StreamID, error_code: u32) {
+        let capacity = self.limits.max_concurrent_streams.max(1) as usize;
+
+        while self.peer_resets.len() >= capacity {
+            self.peer_resets.pop_front();
+        }
+
+        self.peer_resets.push_back((stream_id, error_code));
+    }
+
+    /// The error code the peer reset a stream with, if it did so recently;
+    /// see [`H2Session::remember_peer_reset`].
+    pub fn peer_reset_code(&self, stream_id: StreamID) -> Option<u32> {
+        self.peer_resets.iter().rev().find(|(id, _)| *id == stream_id).map(|(_, code)| *code)
+    }
+
     /// Whether this end reset a stream recently enough that frames on it are
     /// still to be ignored; see [`H2Session::remember_reset`].
     pub fn was_reset(&self, stream_id: StreamID) -> bool {
@@ -2621,6 +2713,15 @@ impl H2Session {
         while let Some(chunk) = rest.next() {
             let flags = if rest.peek().is_none() { Flag::END_HEADERS } else { 0 };
             FrameHeader::write(&mut self.out, FrameType::Continuation, flags, stream_id, chunk);
+        }
+    }
+
+    /// The error a send on a stream that is no longer open gets: the code
+    /// the peer reset it with, when it did, and STREAM_CLOSED otherwise.
+    fn closed(&self, stream_id: StreamID) -> Error {
+        match self.peer_reset_code(stream_id) {
+            Some(code) => Error::stream(stream_id, u64::from(code), format!("the peer reset the stream with error code {code:#x}")),
+            None => Self::gone(stream_id),
         }
     }
 
@@ -3460,8 +3561,9 @@ impl H2Connection {
                     // RFC 9113 §8.1: a server that has answered without
                     // needing the rest of the request asks for no more with
                     // NO_ERROR. That ends the body, not the exchange; the
-                    // response stands.
-                    Err(Error::Stream { code, .. }) if code == Code::NO_ERROR as u64 => return Ok(()),
+                    // response stands. Only a server may say so: a client
+                    // that resets a response midway has cut it short.
+                    Err(Error::Stream { code, .. }) if self.role.is_client() && code == Code::NO_ERROR as u64 => return Ok(()),
                     Err(error) => return Err(error),
                 },
                 Ok(_) => break,
@@ -3472,13 +3574,18 @@ impl H2Connection {
             }
         }
 
-        match trailers {
-            Some(fields) => self.call(|reply| Command::Trailers { stream_id, fields, reply }).await?,
-            None if !open => self.call(|reply| Command::Data { stream_id, data: Bytes::new(), end_stream: true, reply }).await?,
-            None => stream_id,
+        let ended = match trailers {
+            Some(fields) => self.call(|reply| Command::Trailers { stream_id, fields, reply }).await,
+            None if !open => self.call(|reply| Command::Data { stream_id, data: Bytes::new(), end_stream: true, reply }).await,
+            None => Ok(stream_id),
         };
 
-        Ok(())
+        match ended {
+            Ok(_) => Ok(()),
+            // As above: the server has what it needs and wants no more.
+            Err(Error::Stream { code, .. }) if self.role.is_client() && code == Code::NO_ERROR as u64 => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 

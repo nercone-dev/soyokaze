@@ -36,6 +36,11 @@ use crate::types::{ConnectionID, Headers, Limits, Message, Method, Role, Version
 use crate::versions::connection::{AnyConnection, Connection, Transport};
 use crate::versions::common::{Buffer, Error};
 
+pub mod extension;
+pub mod deflate;
+
+use deflate::{Deflate, DeflateConfig, MessageDeflater, MessageInflater};
+
 /// The fixed string a server hashes with the client's nonce to prove it read
 /// the handshake.
 pub const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -177,6 +182,10 @@ impl CloseCode {
 pub struct FrameHead {
     /// Whether the frame ends its message.
     pub fin: bool,
+    /// The reserved bits `RSV1` to `RSV3`, as they sit in the first octet
+    /// (masked by [`FrameHead::RESERVED`]); only those a negotiated extension
+    /// defines are ever set.
+    pub reserved: u8,
     /// What the frame is.
     pub opcode: Opcode,
     /// The masking key, if the payload is masked.
@@ -188,6 +197,10 @@ pub struct FrameHead {
 }
 
 impl FrameHead {
+    /// The three reserved bits of a frame's first octet (RFC 6455 §5.2),
+    /// which only a negotiated extension may give a meaning.
+    pub const RESERVED: u8 = 0x70;
+
     /// The payload length a frame declares, once the octets that carry it
     /// have arrived, and before the payload has.
     ///
@@ -222,7 +235,18 @@ impl FrameHead {
     /// [`MAXIMUM_CONTROL_PAYLOAD`] or fragmented, and [`Error::Limit`] for a
     /// length this platform cannot address.
     pub fn decode(data: &[u8]) -> Result<Option<Self>, Error> {
-        let Some(head) = Self::peek(data)? else {
+        Self::decode_with(data, 0)
+    }
+
+    /// [`FrameHead::decode`], with the reserved bits in `extensions` — those
+    /// the negotiated extensions define, as [`FrameHead::RESERVED`] places
+    /// them — allowed to be set.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameHead::decode`], for a reserved bit outside `extensions`.
+    pub fn decode_with(data: &[u8], extensions: u8) -> Result<Option<Self>, Error> {
+        let Some(head) = Self::peek_with(data, extensions)? else {
             return Ok(None);
         };
 
@@ -244,12 +268,23 @@ impl FrameHead {
     ///
     /// As [`FrameHead::decode`].
     pub fn peek(data: &[u8]) -> Result<Option<Self>, Error> {
+        Self::peek_with(data, 0)
+    }
+
+    /// [`FrameHead::peek`], with the reserved bits in `extensions` allowed,
+    /// as [`FrameHead::decode_with`].
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameHead::decode_with`].
+    pub fn peek_with(data: &[u8], extensions: u8) -> Result<Option<Self>, Error> {
         if data.len() < 2 {
             return Ok(None);
         }
 
-        if data[0] & 0x70 != 0 {
-            return Err(Error::Protocol("a reserved bit is set with no extension negotiated".into()));
+        let reserved = data[0] & Self::RESERVED;
+        if reserved & !extensions != 0 {
+            return Err(Error::Protocol("a reserved bit is set that no negotiated extension defines".into()));
         }
 
         let fin = data[0] & 0x80 != 0;
@@ -290,7 +325,7 @@ impl FrameHead {
             return Err(Error::Limit(format!("a payload of {length} octets cannot be held here")));
         };
 
-        Ok(Some(Self { fin, opcode, mask, start, length }))
+        Ok(Some(Self { fin, reserved, opcode, mask, start, length }))
     }
 }
 
@@ -302,6 +337,9 @@ impl FrameHead {
 pub struct Frame {
     /// Whether this frame ends its message.
     pub fin: bool,
+    /// The reserved bits, as [`FrameHead::reserved`]: zero unless a
+    /// negotiated extension sets them.
+    pub reserved: u8,
     /// What the frame is.
     pub opcode: Opcode,
     /// The masking key, which a client must set and a server must not.
@@ -329,7 +367,7 @@ impl Frame {
     /// The mask is filled in by [`FrameSink::send`] according to the role, so
     /// it need not be set here.
     pub fn new(opcode: Opcode, payload: impl Into<Bytes>) -> Self {
-        Self { fin: true, opcode, mask: None, payload: payload.into() }
+        Self { fin: true, reserved: 0, opcode, mask: None, payload: payload.into() }
     }
 
     /// The payload of a close frame: the code, then as much of the reason as
@@ -419,7 +457,9 @@ impl Frame {
             Self::verify_close(&self.payload).map_err(|(_, error)| error)?;
         }
 
-        if self.opcode == Opcode::Text && self.fin && std::str::from_utf8(&self.payload).is_err() {
+        // A payload an extension has transformed (compressed, say) is
+        // checked by whoever transformed it, before it was.
+        if self.opcode == Opcode::Text && self.fin && self.reserved == 0 && std::str::from_utf8(&self.payload).is_err() {
             return Err(Error::Protocol("a text message must be valid UTF-8".into()));
         }
 
@@ -464,7 +504,7 @@ impl Frame {
         let length = self.payload.len();
 
         out.reserve(length + 14);
-        out.push(u8::from(self.fin) << 7 | self.opcode.code());
+        out.push(u8::from(self.fin) << 7 | self.reserved & FrameHead::RESERVED | self.opcode.code());
 
         let masked = u8::from(self.mask.is_some()) << 7;
         match length {
@@ -504,9 +544,19 @@ impl Frame {
     ///
     /// As [`FrameHead::decode`].
     pub fn take(buffer: &mut BytesMut) -> Result<Option<Self>, Error> {
+        Self::take_with(buffer, 0)
+    }
+
+    /// [`Frame::take`], with the reserved bits in `extensions` allowed, as
+    /// [`FrameHead::decode_with`].
+    ///
+    /// # Errors
+    ///
+    /// As [`FrameHead::decode_with`].
+    pub fn take_with(buffer: &mut BytesMut, extensions: u8) -> Result<Option<Self>, Error> {
         use bytes::Buf;
 
-        let Some(head) = FrameHead::decode(buffer)? else {
+        let Some(head) = FrameHead::decode_with(buffer, extensions)? else {
             return Ok(None);
         };
 
@@ -516,7 +566,7 @@ impl Frame {
             Self::apply_mask(mask, &mut payload);
         }
 
-        Ok(Some(Self { fin: head.fin, opcode: head.opcode, mask: head.mask, payload: payload.freeze() }))
+        Ok(Some(Self { fin: head.fin, reserved: head.reserved, opcode: head.opcode, mask: head.mask, payload: payload.freeze() }))
     }
 
     /// Reads `N` octets at `offset`, or `None` when they are not all there.
@@ -722,6 +772,18 @@ impl Upgrade {
     /// that does not match the nonce that was sent, or selects an extension
     /// or a subprotocol that was not offered.
     pub fn verify_response<'a>(response: &Message, key: &str, offered: &[&'a str]) -> Result<Option<&'a str>, Error> {
+        Self::verify_response_with(response, key, offered, None).map(|(subprotocol, _)| subprotocol)
+    }
+
+    /// [`Upgrade::verify_response`], for a request that offered
+    /// permessage-deflate as `deflate` says (`None` when it offered no
+    /// extension), returning what was agreed beside the subprotocol.
+    ///
+    /// # Errors
+    ///
+    /// As [`Upgrade::verify_response`], and as [`Deflate::accepted`] for the
+    /// extension the server selected.
+    pub fn verify_response_with<'a>(response: &Message, key: &str, offered: &[&'a str], deflate: Option<&DeflateConfig>) -> Result<(Option<&'a str>, Option<Deflate>), Error> {
         let headers = &response.headers;
 
         if response.status_code != Some(101) {
@@ -738,8 +800,8 @@ impl Upgrade {
             return Err(Error::Protocol("Sec-WebSocket-Accept does not match the nonce".into()));
         }
 
-        Handshake::refuse_extensions(headers)?;
-        Handshake::selected_subprotocol(headers, offered)
+        let agreed = Deflate::accepted(headers, deflate)?;
+        Ok((Handshake::selected_subprotocol(headers, offered)?, agreed))
     }
 }
 
@@ -816,13 +878,23 @@ impl Connect {
     /// Returns [`Error::Protocol`] for any status outside 2xx, and for an
     /// extension or a subprotocol that was not offered.
     pub fn verify_response<'a>(response: &Message, offered: &[&'a str]) -> Result<Option<&'a str>, Error> {
+        Self::verify_response_with(response, offered, None).map(|(subprotocol, _)| subprotocol)
+    }
+
+    /// [`Connect::verify_response`], with permessage-deflate as
+    /// [`Upgrade::verify_response_with`] has it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connect::verify_response`], and as [`Deflate::accepted`].
+    pub fn verify_response_with<'a>(response: &Message, offered: &[&'a str], deflate: Option<&DeflateConfig>) -> Result<(Option<&'a str>, Option<Deflate>), Error> {
         match response.status_code {
             Some(200..=299) => {}
             status_code => return Err(Error::Protocol(format!("the server answered {status_code:?} rather than 2xx"))),
         }
 
-        Handshake::refuse_extensions(&response.headers)?;
-        Handshake::selected_subprotocol(&response.headers, offered)
+        let agreed = Deflate::accepted(&response.headers, deflate)?;
+        Ok((Handshake::selected_subprotocol(&response.headers, offered)?, agreed))
     }
 }
 
@@ -833,12 +905,14 @@ impl Connect {
 pub struct Handshake;
 
 impl Handshake {
-    /// Fails a handshake whose answer selects an extension.
+    /// Fails a handshake whose answer selects an extension, for a request
+    /// that offered none.
     ///
-    /// This crate offers no extension, and refuses any frame with a reserved
-    /// bit set; RFC 6455 §4.1 step 5 says a client MUST fail the connection
-    /// when the server selects one it did not offer, and accepting it would
-    /// only mean failing on the first compressed frame instead.
+    /// RFC 6455 §4.1 step 5 says a client MUST fail the connection when the
+    /// server selects an extension it did not offer, and accepting it would
+    /// only mean failing on the first frame with a reserved bit set instead.
+    /// A request that offered permessage-deflate is checked by
+    /// [`Deflate::accepted`].
     ///
     /// # Errors
     ///
@@ -849,6 +923,15 @@ impl Handshake {
         }
 
         Ok(())
+    }
+
+    /// Offers permessage-deflate in a handshake request's
+    /// `Sec-WebSocket-Extensions`, as [`Deflate::offer`] words it. Offering
+    /// none (`None`) leaves the field out.
+    pub fn offer_deflate(headers: &mut Headers, deflate: Option<&DeflateConfig>) {
+        if let Some(config) = deflate {
+            headers.append("sec-websocket-extensions", Deflate::offer(config));
+        }
     }
 
     /// Offers subprotocols in a handshake request's
@@ -1077,6 +1160,7 @@ impl AnyConnection {
         }
 
         let subprotocol = Handshake::select_subprotocol(&request.headers, limits.subprotocols);
+        let deflate = limits.deflate().and_then(|config| Deflate::accept(&request.headers, &config));
 
         let mut response = match connection.version() {
             Version::V1_1 => {
@@ -1099,6 +1183,9 @@ impl AnyConnection {
         if let Some(subprotocol) = subprotocol {
             response.headers.append("sec-websocket-protocol", subprotocol);
         }
+        if let Some((_, answer)) = &deflate {
+            response.headers.append("sec-websocket-extensions", answer.as_str());
+        }
         connection.send(response).await?;
 
         let (transport, buffered) = connection.into_transport(request)?;
@@ -1107,7 +1194,7 @@ impl AnyConnection {
             Some(buffer) => WebSocketConnection::resume(transport, Role::Origin, id, limits, buffer),
             None => WebSocketConnection::new(transport, Role::Origin, id, limits),
         };
-        Ok(socket.with_subprotocol(subprotocol))
+        Ok(socket.with_subprotocol(subprotocol).with_deflate(deflate.map(|(agreed, _)| agreed)))
     }
 
     /// Opens a WebSocket and takes the connection over.
@@ -1155,18 +1242,20 @@ impl AnyConnection {
         let mut connection = self;
 
         let offered: Vec<&str> = options.protocols.iter().map(String::as_str).collect();
+        let deflate = limits.deflate().filter(|_| Deflate::available());
 
-        let (mut response, subprotocol) = match connection.version() {
+        let (mut response, subprotocol, agreed) = match connection.version() {
             Version::V1_1 => {
                 let key = Upgrade::nonce()?;
                 let mut request = Upgrade::request(authority, target, &key, connection.version());
                 Handshake::offer_subprotocols(&mut request.headers, &offered);
+                Handshake::offer_deflate(&mut request.headers, deflate.as_ref());
                 options.apply(&mut request.headers);
                 connection.send(request).await?;
 
                 let response = connection.receive().await?;
-                let subprotocol = Upgrade::verify_response(&response, &key, &offered)?.map(str::to_owned);
-                (response, subprotocol)
+                let (subprotocol, agreed) = Upgrade::verify_response_with(&response, &key, &offered, deflate.as_ref())?;
+                (response, subprotocol.map(str::to_owned), agreed)
             }
 
             Version::V2_0 | Version::V3_0 => {
@@ -1176,16 +1265,17 @@ impl AnyConnection {
 
                 let mut request = Connect::request(authority, target, connection.version());
                 Handshake::offer_subprotocols(&mut request.headers, &offered);
+                Handshake::offer_deflate(&mut request.headers, deflate.as_ref());
                 options.apply(&mut request.headers);
                 request.security = connection.security();
 
                 let response = connection.request(request, 0).await?;
-                let subprotocol = Connect::verify_response(&response, &offered)?.map(str::to_owned);
+                let (subprotocol, agreed) = Connect::verify_response_with(&response, &offered, deflate.as_ref())?;
 
                 if response.stream_id.is_none() {
                     return Err(Error::Protocol("the response names no stream".into()));
                 }
-                (response, subprotocol)
+                (response, subprotocol.map(str::to_owned), agreed)
             }
 
             Version::V1_0 => return Err(Error::Protocol("WebSocket needs HTTP/1.1 or later".into())),
@@ -1197,7 +1287,7 @@ impl AnyConnection {
             Some(buffer) => WebSocketConnection::resume(transport, Role::UserAgent, id, limits, buffer),
             None => WebSocketConnection::new(transport, Role::UserAgent, id, limits),
         };
-        Ok((socket.with_subprotocol(subprotocol), response))
+        Ok((socket.with_subprotocol(subprotocol).with_deflate(agreed), response))
     }
 }
 
@@ -1223,7 +1313,8 @@ impl WebSocketOptions {
     /// `Sec-WebSocket-Key` would make the handshake mean something else
     /// (RFC 6455 §4.1), and the subprotocols go in
     /// [`WebSocketOptions::protocols`]. `Sec-WebSocket-Extensions` is here
-    /// because this crate offers none and fails any the server selects.
+    /// because the extensions offered are the ones this crate speaks, from
+    /// [`WebSocketLimits::websocket_deflate`].
     pub const RESERVED: [&'static str; 9] = [
         "host",
         "upgrade",
@@ -1541,9 +1632,24 @@ pub struct WebSocketLimits {
     /// [`WebSocketConnection::subprotocol`]. `'static` for the reason
     /// [`Origins`] gives.
     pub subprotocols: &'static [&'static str],
+    /// Whether permessage-deflate (RFC 7692) is offered (by a client) and
+    /// accepted (by a server); off by default. See
+    /// [`Limits::websocket_deflate`].
+    pub websocket_deflate: bool,
+    /// Whether this end gives up the compression window between messages;
+    /// see [`DeflateConfig::no_context_takeover`].
+    pub websocket_deflate_no_context_takeover: bool,
+    /// The DEFLATE level messages are compressed at, 0 to 9.
+    pub deflate_level: u32,
 }
 
 impl WebSocketLimits {
+    /// What this end asks of permessage-deflate, or `None` when it is not to
+    /// be negotiated.
+    pub fn deflate(&self) -> Option<DeflateConfig> {
+        self.websocket_deflate.then_some(DeflateConfig { level: self.deflate_level, no_context_takeover: self.websocket_deflate_no_context_takeover })
+    }
+
     /// [`WebSocketLimits::websocket_linger_timeout`] as a [`Duration`].
     ///
     /// Zero, or anything below or not a number, means not waiting at all,
@@ -1572,6 +1678,9 @@ impl From<Limits> for WebSocketLimits {
             idle_capacity: limits.idle_capacity,
             origins: Some(Origins::SAME_ORIGIN),
             subprotocols: &[],
+            websocket_deflate: limits.websocket_deflate,
+            websocket_deflate_no_context_takeover: limits.websocket_deflate_no_context_takeover,
+            deflate_level: limits.deflate_level,
         }
     }
 }
@@ -1906,6 +2015,10 @@ pub struct WebSocketWriter<T> {
     sink: Arc<tokio::sync::Mutex<FrameSink<WriteHalf<T>>>>,
     replies: Arc<std::sync::Mutex<Replies>>,
     close: Arc<CloseState>,
+    /// The compressor permessage-deflate agreed on, if it did. Only ever
+    /// locked while `sink` is held, so messages are compressed in the order
+    /// they go out, which the peer's window depends on.
+    deflater: Arc<std::sync::Mutex<Option<MessageDeflater>>>,
     role: Role,
     limits: WebSocketLimits,
 }
@@ -1916,6 +2029,7 @@ impl<T> Clone for WebSocketWriter<T> {
             sink: Arc::clone(&self.sink),
             replies: Arc::clone(&self.replies),
             close: Arc::clone(&self.close),
+            deflater: Arc::clone(&self.deflater),
             role: self.role,
             limits: self.limits,
         }
@@ -1935,9 +2049,31 @@ where
             sink: Arc::new(tokio::sync::Mutex::new(sink)),
             replies: Arc::new(std::sync::Mutex::new(Replies::new())),
             close: Arc::new(CloseState::new()),
+            deflater: Arc::new(std::sync::Mutex::new(None)),
             role,
             limits,
         }
+    }
+
+    /// Compresses the data messages sent through every clone of this writer
+    /// as `deflate` agreed, or stops compressing them (`None`).
+    ///
+    /// What [`WebSocketConnection::with_deflate`] sets up; a reader that is
+    /// to decompress what the peer sends needs telling too.
+    pub fn set_deflate(&self, deflate: Option<&Deflate>) {
+        *self.deflater() = deflate.map(MessageDeflater::agreed);
+    }
+
+    /// The compressor, held for as long as it takes to compress a message.
+    fn deflater(&self) -> std::sync::MutexGuard<'_, Option<MessageDeflater>> {
+        // A panic while compressing leaves the compressor's window out of
+        // step with the peer's; the connection is unusable either way.
+        self.deflater.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether data messages are compressed (permessage-deflate).
+    pub fn compresses(&self) -> bool {
+        self.deflater().is_some()
     }
 
     /// Which end of the connection this is, which decides masking.
@@ -2075,9 +2211,40 @@ where
     ///
     /// As [`FrameSink::send`].
     pub async fn send(&self, frame: Frame) -> Result<(), Error> {
+        self.send_with(frame, false).await
+    }
+
+    /// Sends one frame, compressed with permessage-deflate when `compress`
+    /// is set, the frame is a whole text or binary message, and the
+    /// extension was agreed on; otherwise as it is (RFC 7692 §6 lets any
+    /// message go uncompressed).
+    ///
+    /// A frame's reserved bits are the extensions' to set, so a frame that
+    /// comes with any set is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] for a frame with a reserved bit set, and
+    /// otherwise as [`FrameSink::send`]; [`Error::Protocol`] for a text
+    /// message to be compressed that is not UTF-8.
+    pub async fn send_with(&self, frame: Frame, compress: bool) -> Result<(), Error> {
+        if frame.reserved != 0 {
+            return Err(Error::Invalid("a frame's reserved bits are set by the extensions negotiated".into()));
+        }
+
+        let compress = compress && frame.fin && matches!(frame.opcode, Opcode::Text | Opcode::Binary);
         let mut sink = self.sink.lock().await;
 
+        // Compressed only once the sink is held and clear, and begun with no
+        // wait in between: what is compressed goes out next, in order.
         let sent = match self.settle(&mut sink).await {
+            Ok(()) if compress && self.compresses() => match self.compress(frame) {
+                Ok(frame) => match sink.begin(frame) {
+                    Ok(()) => sink.finish().await,
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            },
             Ok(()) => sink.send(frame).await,
             Err(error) => Err(error),
         };
@@ -2097,7 +2264,27 @@ where
     ///
     /// As [`FrameSink::send`].
     pub async fn send_message(&self, opcode: Opcode, payload: impl Into<Bytes>) -> Result<(), Error> {
-        self.send(Frame::new(opcode, payload)).await
+        self.send_with(Frame::new(opcode, payload), true).await
+    }
+
+    /// A whole data message as its compressed frame (RFC 7692 §7.2.1), with
+    /// `RSV1` set. Checked before it is compressed, since the compressed
+    /// payload cannot be.
+    ///
+    /// # Errors
+    ///
+    /// As [`Frame::verify_outgoing`] and [`MessageDeflater::compress`];
+    /// [`Error::Invalid`] when no compression was agreed.
+    fn compress(&self, frame: Frame) -> Result<Frame, Error> {
+        frame.verify_outgoing()?;
+
+        let mut deflater = self.deflater();
+        let Some(deflater) = deflater.as_mut() else {
+            return Err(Error::Invalid("no compression was agreed".into()));
+        };
+
+        let payload = deflater.compress(&frame.payload)?;
+        Ok(Frame { reserved: deflate::COMPRESSED, payload: payload.into(), ..frame })
     }
 
     /// Sends one whole message, text or binary.
@@ -2210,6 +2397,11 @@ pub struct WebSocketReader<T> {
     checked: usize,
     /// Room for unmasking part of a payload to check it.
     scratch: Vec<u8>,
+    /// The decompressor permessage-deflate agreed on, if it did.
+    inflater: Option<MessageInflater>,
+    /// Whether the data message being received is compressed, and how
+    /// much of it has been decompressed so far.
+    inflating: Option<u64>,
 }
 
 impl<T> WebSocketReader<T>
@@ -2237,7 +2429,59 @@ where
             text: None,
             checked: 0,
             scratch: Vec::new(),
+            inflater: None,
+            inflating: None,
         }
+    }
+
+    /// Decompresses the data messages received as `deflate` agreed, or
+    /// takes them as they come (`None`), after which a frame with `RSV1`
+    /// set is refused.
+    pub fn set_deflate(&mut self, deflate: Option<&Deflate>) {
+        self.inflater = deflate.map(MessageInflater::agreed);
+        self.inflating = None;
+    }
+
+    /// The reserved bits the agreed extensions define, which frames may
+    /// carry.
+    pub fn extensions(&self) -> u8 {
+        if self.inflater.is_some() { deflate::COMPRESSED } else { 0 }
+    }
+
+    /// Undoes permessage-deflate on a data frame of a compressed message,
+    /// and notes where the message stands: a first frame with `RSV1` begins
+    /// one, and its last frame ends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] for `RSV1` on a control frame or a
+    /// continuation (RFC 7692 §6) and for data that does not decompress,
+    /// and [`Error::Limit`] once the message decompresses past
+    /// [`WebSocketLimits::max_message_size`].
+    pub fn inflate(&mut self, frame: &mut Frame) -> Result<(), Error> {
+        if frame.reserved & deflate::COMPRESSED != 0 {
+            if frame.opcode.control() || frame.opcode == Opcode::Continuation {
+                return Err(Error::Protocol("RSV1 is set on a control frame or a continuation (RFC 7692 §6)".into()));
+            }
+            self.inflating = Some(0);
+        } else if matches!(frame.opcode, Opcode::Text | Opcode::Binary) {
+            self.inflating = None;
+        }
+
+        let (Some(inflated), Some(inflater)) = (self.inflating, self.inflater.as_mut()) else {
+            return Ok(());
+        };
+        if frame.opcode.control() {
+            return Ok(());
+        }
+
+        let room = self.limits.max_message_size.saturating_sub(inflated);
+        let payload = inflater.inflate(&frame.payload, frame.fin, room)?;
+
+        self.inflating = (!frame.fin).then_some(inflated + payload.len() as u64);
+        frame.payload = payload.into();
+        frame.reserved &= !deflate::COMPRESSED;
+        Ok(())
     }
 
     /// Which end of the connection this is, which decides masking.
@@ -2326,12 +2570,13 @@ where
     /// the transport ends mid-frame. Otherwise as [`Buffer::fill`].
     pub async fn receive(&mut self) -> Result<Frame, Error> {
         loop {
-            let frame = match Frame::take(self.buffer.as_bytes_mut()) {
+            let extensions = self.extensions();
+            let frame = match Frame::take_with(self.buffer.as_bytes_mut(), extensions) {
                 Ok(frame) => frame,
                 Err(error) => return Err(self.fail(CloseCode::ProtocolError, error).await),
             };
 
-            if let Some(frame) = frame {
+            if let Some(mut frame) = frame {
                 let checked = std::mem::take(&mut self.checked);
 
                 if self.role().is_client() == frame.mask.is_some() {
@@ -2340,6 +2585,14 @@ where
                         None => "an unmasked frame arrived from a client".into(),
                     });
                     return Err(self.fail(CloseCode::ProtocolError, error).await);
+                }
+
+                if let Err(error) = self.inflate(&mut frame) {
+                    let code = match error {
+                        Error::Limit(_) => CloseCode::MessageTooBig,
+                        _ => CloseCode::ProtocolError,
+                    };
+                    return Err(self.fail(code, error).await);
                 }
 
                 if self.carries_text(frame.opcode)
@@ -2357,7 +2610,10 @@ where
 
             // Text in a frame still arriving is checked as far as it has
             // come, so the connection fails at the octet that broke it.
-            if let Ok(Some(head)) = FrameHead::peek(self.buffer.as_slice())
+            // Compressed text is checked once decompressed, frame by frame.
+            if let Ok(Some(head)) = FrameHead::peek_with(self.buffer.as_slice(), self.extensions())
+                && head.reserved == 0
+                && self.inflating.is_none()
                 && self.carries_text(head.opcode)
             {
                 let arrived = self.buffer.len().saturating_sub(head.start).min(head.length);
@@ -2602,6 +2858,7 @@ pub struct WebSocketConnection<T = Box<dyn Transport>> {
     reader: WebSocketReader<T>,
     writer: WebSocketWriter<T>,
     subprotocol: Option<std::borrow::Cow<'static, str>>,
+    deflate: Option<Deflate>,
 }
 
 impl<T> WebSocketConnection<T>
@@ -2623,13 +2880,28 @@ where
         let writer = WebSocketWriter::new(write, role, limits);
         let reader = WebSocketReader::resume(read, writer.clone(), id, buffer);
 
-        Self { reader, writer, subprotocol: None }
+        Self { reader, writer, subprotocol: None, deflate: None }
     }
 
     /// Records the subprotocol the handshake settled on.
     pub fn with_subprotocol(mut self, subprotocol: Option<impl Into<std::borrow::Cow<'static, str>>>) -> Self {
         self.subprotocol = subprotocol.map(Into::into);
         self
+    }
+
+    /// Compresses and decompresses messages as the handshake's
+    /// permessage-deflate agreed (RFC 7692), or not at all (`None`).
+    pub fn with_deflate(mut self, deflate: Option<Deflate>) -> Self {
+        self.writer.set_deflate(deflate.as_ref());
+        self.reader.set_deflate(deflate.as_ref());
+        self.deflate = deflate;
+        self
+    }
+
+    /// What the handshake's permessage-deflate agreed, or `None` when
+    /// messages go uncompressed; see [`WebSocketLimits::websocket_deflate`].
+    pub fn deflate(&self) -> Option<&Deflate> {
+        self.deflate.as_ref()
     }
 
     /// The subprotocol the handshake settled on, or `None` when it settled on

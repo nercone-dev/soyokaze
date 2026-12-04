@@ -32,7 +32,7 @@ cargo clippy --all-features               # CI runs this
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features   # CI fails on doc warnings
 
 cargo build --lib --all-features          # the shared library the Python tests load
-(cd python && uv run pytest)
+(cd ports/python && uv run pytest)
 
 cc -std=c11 -Wall -Wextra -Iinclude tests/ffi.c -Ltarget/debug -lsoyokaze -o ffi-shared
 LD_LIBRARY_PATH=target/debug ./ffi-shared  # DYLD_LIBRARY_PATH on macOS

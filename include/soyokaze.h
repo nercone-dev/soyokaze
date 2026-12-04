@@ -282,6 +282,9 @@ typedef struct {
     uint32_t max_queued_datagrams; /* received HTTP Datagrams one stream may hold unread; 0 takes 32 */
     uint64_t max_datagram_size;    /* largest HTTP Datagram payload sent or accepted; 0 takes 65535 */
     uint64_t max_capsule_size;     /* longest capsule accepted, type and length included; 0 takes 65600 */
+    /* Added after 0.9.0. */
+    bool websocket_deflate;        /* WebSocket connections offer and accept permessage-deflate (RFC 7692); off when false */
+    bool websocket_deflate_no_context_takeover; /* a compressed WebSocket gives up its window between messages */
 } soyokaze_limits_t;
 
 soyokaze_limits_t soyokaze_limits_default(void);
@@ -1190,6 +1193,14 @@ soyokaze_status_t soyokaze_trusted_proxies_new(const soyokaze_slice_t *networks,
 void soyokaze_trusted_proxies_free(soyokaze_trusted_proxies_t *proxies);
 /* The most entries read from one request; 0 takes 32. */
 void soyokaze_trusted_proxies_set_max_hops(soyokaze_trusted_proxies_t *proxies, size_t max_hops);
+/* Added after 0.9.0. The fields the trusted proxies write, and the only ones
+ * read: SOYOKAZE_FORWARDING_X_FORWARDED (X-Forwarded-For/-Proto/-Host, the
+ * default) or SOYOKAZE_FORWARDING_FORWARDED (Forwarded, RFC 7239). A proxy
+ * passes every other field through as the client wrote it. False, changing
+ * nothing, for any other value. */
+#define SOYOKAZE_FORWARDING_X_FORWARDED 0
+#define SOYOKAZE_FORWARDING_FORWARDED 1
+bool soyokaze_trusted_proxies_set_fields(soyokaze_trusted_proxies_t *proxies, uint8_t fields);
 /* NULL `address` is a Unix socket peer. */
 bool soyokaze_trusted_proxies_trusts(const soyokaze_trusted_proxies_t *proxies, const uint8_t *address, size_t address_len);
 /* Who sent `message`, a request a server received; NULL when either is. */
@@ -1482,7 +1493,9 @@ typedef struct {
 /* Resolves `host`: writes IP literals, one per line, into the out_capacity
  * octets at `out` and returns how many octets it wrote, or a negative number
  * when the name does not resolve. Called on a blocking thread, from any
- * thread at once. */
+ * thread at once. A call cannot be cancelled: it can still be running after
+ * the request that made it gave up, and after soyokaze_client_free. Keep
+ * `context` alive until soyokaze_client_callbacks_in_flight() is zero. */
 typedef int64_t (*soyokaze_resolve_t)(void *context, const uint8_t *host, size_t host_len, uint16_t port,
                                       uint8_t *out, size_t out_capacity);
 
@@ -1550,6 +1563,9 @@ typedef struct {
 soyokaze_client_config_t soyokaze_client_config_default(void);
 soyokaze_client_t *soyokaze_client_new(const soyokaze_client_config_t *config);
 void soyokaze_client_free(soyokaze_client_t *client);
+/* Added after 0.9.0. How many resolver callbacks, across every client in the
+ * process, are queued or running; see soyokaze_resolve_t. */
+size_t soyokaze_client_callbacks_in_flight(void);
 
 /* Sends one request, whose target is the absolute URL to fetch, and hands
  * back the response. `request` is consumed whatever happens. Build it with
@@ -1842,6 +1858,10 @@ void soyokaze_udp_forwarder_free(soyokaze_udp_forwarder_t *forwarder);
 void soyokaze_websocket_free(soyokaze_websocket_t *socket);
 soyokaze_role_t soyokaze_websocket_role(const soyokaze_websocket_t *socket);
 bool soyokaze_websocket_closing(const soyokaze_websocket_t *socket);
+/* Whether the handshake agreed on permessage-deflate. Messages, and the
+ * payloads of received frames, are decompressed for the caller; a frame sent
+ * with soyokaze_websocket_send goes out uncompressed. */
+bool soyokaze_websocket_deflate(const soyokaze_websocket_t *socket);
 soyokaze_buffer_t soyokaze_websocket_id(const soyokaze_websocket_t *socket);
 /* The subprotocol the server chose; absent when none was. Borrowed from the socket. */
 soyokaze_slice_t soyokaze_websocket_subprotocol(const soyokaze_websocket_t *socket);
@@ -1902,6 +1922,10 @@ typedef struct {
     double write_timeout;
     uint64_t read_chunk_size;
     uint64_t idle_capacity;
+    /* Added after 0.9.0. */
+    bool websocket_deflate;
+    bool websocket_deflate_no_context_takeover;
+    uint32_t deflate_level;
 } soyokaze_websocket_limits_t;
 
 soyokaze_slice_t soyokaze_websocket_guid(void);
@@ -2221,7 +2245,8 @@ void soyokaze_shutdown_free(soyokaze_shutdown_t *shutdown);
  * or `handle` is refused with SOYOKAZE_INVALID and
  * nothing is consumed: without a runtime the server cannot be stopped, so its
  * handle is left with the caller rather than freed with the server still
- * running. */
+ * running. A call made from a callback, on a thread driving the runtime, is
+ * refused with SOYOKAZE_RUNTIME and consumes nothing either. */
 soyokaze_status_t soyokaze_server_handle_close(const soyokaze_runtime_t *runtime,
                                                soyokaze_server_handle_t *handle,
                                                double timeout);

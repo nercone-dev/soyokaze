@@ -161,7 +161,7 @@ no setting can fail a message.
 | `zstd_level` | 3 | -7 to 19 | zstd level. Levels above 19 are not offered, since RFC 9659 caps the window a zstd body may need at 8 MiB |
 | `brotli_quality` | 5 | 0 to 11 | brotli quality |
 | `brotli_window` | 22 (4 MiB) | 10 to 24 | Base-2 log of the largest brotli window. A body whose size is known is given only the window it needs (but at least 17 at qualities 5 to 9; see below) |
-| `deflate_level` | 6 | 0 to 9 | gzip and deflate level; 0 stores without compressing |
+| `deflate_level` | 6 | 0 to 9 | gzip and deflate level, and the WebSocket `permessage-deflate` level; 0 stores without compressing |
 
 `Limits::encoder()` returns the four as an `EncoderSettings`, which
 `Compression::encode_with` and `Message::compress_with` also take directly.
@@ -234,6 +234,7 @@ keep their defaults, as does every field not in the table.
 | `zstd_level` | 3 | 1 |
 | `brotli_quality` | 5 | 4 |
 | `brotli_window` | 22 | 18 |
+| `websocket_deflate_no_context_takeover` | `false` | `true` |
 
 RFC 9113 §5.1.2 recommends allowing at least 100 concurrent streams. 32 is
 below that on purpose: each stream can hold an encoder and a buffer, and the
@@ -248,10 +249,18 @@ memory. A peer that needs more waits for a stream to finish.
 
 ## WebSocket and client state
 
+`websocket_deflate` turns on `permessage-deflate` (RFC 7692). It is off by
+default for memory (a compressor and a decompressor per connection that agreed,
+about 300 KiB, or 45 KiB at rest with `websocket_deflate_no_context_takeover`)
+and for secrecy (compressing secrets beside attacker-chosen text leaks them
+through sizes; CRIME, BREACH). See [WebSocket](websocket.md#compression-permessage-deflate).
+
 | Field | Default |
 |---|---|
 | `websocket_linger_timeout` | 10 s |
 | `websocket_max_fragments` | 4096 |
+| `websocket_deflate` | `false`: `permessage-deflate` is neither offered nor accepted |
+| `websocket_deflate_no_context_takeover` | `false` |
 | `max_cookies` | 3000 |
 | `max_cookies_per_domain` | 50 |
 | `max_hsts_entries` | 4096 |

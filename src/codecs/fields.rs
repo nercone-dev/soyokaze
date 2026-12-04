@@ -125,6 +125,14 @@ impl HeaderField {
         self.name.len() + self.value.len() + Self::OVERHEAD
     }
 
+    /// The size of a field section as `SETTINGS_MAX_HEADER_LIST_SIZE` (RFC
+    /// 9113 §6.5.2) and `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2)
+    /// measure it: every field's uncompressed name and value, plus 32 octets
+    /// for each, the same as [`HeaderField::size`].
+    pub fn section_size(fields: &[HeaderField]) -> u64 {
+        fields.iter().map(|field| field.size() as u64).sum()
+    }
+
     /// Whether the field is one of [`HeaderField::SENSITIVE`], and so must never be
     /// indexed.
     pub fn sensitive(&self) -> bool {

@@ -31,8 +31,9 @@ the C library and the Python package expose the same names and shape.
 - **One API for every version.** The version a connection negotiated never has
   to be named by the code using it. A handler is called with a `Request` and
   returns a `Response`; the connection frames it as HTTP/1.1, HTTP/2 or HTTP/3.
-- **Client and server**, WebSocket over all three versions, cookies, HSTS, and
-  zstd, Brotli, gzip and deflate content codings.
+- **Client and server**, WebSocket over all three versions (with
+  `permessage-deflate` when it is turned on), cookies, HSTS, and zstd, Brotli,
+  gzip and deflate content codings.
 - **Priorities and UDP proxying.** RFC 9218 priorities over HTTP/2 and
   HTTP/3, and HTTP Datagrams, capsules and `connect-udp` (RFC 9297, RFC 9298)
   over all three versions, with QUIC datagrams on HTTP/3.

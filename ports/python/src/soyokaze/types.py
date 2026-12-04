@@ -253,6 +253,9 @@ class Port:
 
         The returned struct keeps the encoded path alive on itself.
         """
+        if not 0 <= self.number <= 65535:
+            raise InvalidError(f"port {self.number} is not between 0 and 65535")
+
         struct = ffi.Port()
         struct.kind = int(self.kind)
         struct.number = self.number
@@ -1270,6 +1273,8 @@ class Limits:
     max_queued_datagrams: int
     max_datagram_size: int
     max_capsule_size: int
+    websocket_deflate: bool
+    websocket_deflate_no_context_takeover: bool
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         self.load(library.soyokaze_limits_default())
@@ -1324,7 +1329,11 @@ class Limits:
                 value = EncoderSettings.build_level(value)
             if name == "h2_fair_share" and value == 0:
                 value = -1
-            setattr(struct, name, ffi.Double.build(value) if kind is ctypes.c_double else value)
+            if kind is ctypes.c_double:
+                value = ffi.Double.build(value)
+            elif not ffi.Integer.fits(kind, int(value)):
+                raise InvalidError(f"{name} = {value} is out of range")
+            setattr(struct, name, value)
         return struct
 
     @classmethod

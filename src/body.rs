@@ -171,15 +171,29 @@ impl BodyFeed {
         self.shared.stream_id
     }
 
+    /// Pieces shorter than this are copied out of whatever they were cut
+    /// from before they are queued; see [`BodyFeed::push`].
+    pub const COPY_BELOW: usize = 4096;
+
     /// Adds one piece to the end of the body, and says whether it was kept.
     ///
     /// A piece pushed after the reader let go, or after the body ended, is
     /// dropped at once: nobody will read it, and holding it would only count
     /// against the connection. An empty piece is kept trivially.
+    ///
+    /// A piece is usually a slice of a connection's read buffer, and holds
+    /// that whole buffer for as long as it is queued. Queued octets are what
+    /// a connection counts against its limits, so a peer sending a few
+    /// octets on each of many streams would otherwise pin a buffer per
+    /// stream while being charged a few octets: a piece shorter than
+    /// [`BodyFeed::COPY_BELOW`] is copied, which costs little at that size
+    /// and lets the buffer go.
     pub fn push(&self, data: Bytes) -> bool {
         if data.is_empty() {
             return true;
         }
+
+        let data = if data.len() < Self::COPY_BELOW { Bytes::copy_from_slice(&data) } else { data };
 
         let mut state = Lock::on(&self.shared.state);
         if state.abandoned || !matches!(state.ending, Ending::Open) {

@@ -50,6 +50,13 @@ use crate::types::{Body, BodyStream, Headers, Message, Method, Request, Response
 pub struct Status;
 
 impl Status {
+    /// The status codes a response may carry, in any version.
+    ///
+    /// RFC 9110 §15: "All valid status codes are within the range of 100 to
+    /// 599, inclusive." Three digits alone would admit 000 to 099 and 600 to
+    /// 999, which no recipient knows how to frame or classify.
+    pub const CODES: std::ops::RangeInclusive<u16> = 100..=599;
+
     /// The reason phrase conventionally paired with a status code.
     ///
     /// Unknown codes get `"Unknown"`. The phrase carries no meaning on the wire
@@ -279,7 +286,9 @@ impl FileResponse {
         let size = metadata.len();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
         let modified = metadata.modified().ok().and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok());
-        let last_modified = modified.map(|modified| modified.as_secs());
+        // RFC 9110 §8.8.2.1: a modification time in the future "MUST" be
+        // replaced with the message origination date.
+        let last_modified = modified.map(|modified| modified.as_secs().min(now));
         let tag = modified.map(|modified| EntityTag::of(size, modified.as_nanos()));
 
         let mut headers = Headers::with_capacity(6);

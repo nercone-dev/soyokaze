@@ -58,6 +58,8 @@ pub struct WebSocket {
     pub sending: Interrupt,
     /// The subprotocol the handshake settled on, if any.
     pub subprotocol: Option<String>,
+    /// Whether the handshake agreed on permessage-deflate.
+    pub deflate: bool,
 }
 
 // Calls on one handle run on several threads at once through `&WebSocket`,
@@ -72,6 +74,7 @@ impl WebSocket {
     pub fn into_raw(connection: SocketConnection, handle: tokio::runtime::Handle) -> *mut WebSocket {
         let id = connection.id();
         let subprotocol = connection.subprotocol().map(str::to_owned);
+        let deflate = connection.deflate().is_some();
         let (reader, writer) = connection.split();
 
         Box::into_raw(Box::new(WebSocket {
@@ -82,6 +85,7 @@ impl WebSocket {
             receiving: Interrupt::new(),
             sending: Interrupt::new(),
             subprotocol,
+            deflate,
         }))
     }
 
@@ -133,6 +137,25 @@ pub unsafe extern "C" fn soyokaze_websocket_free(socket: *mut WebSocket) {
         // SAFETY: the caller promises `socket` is null or a live handle from
         // `Box::into_raw` that nobody else owns.
         unsafe { crate::ffi::Owned::free(socket) }
+    })
+}
+
+/// Whether the connection compresses its messages with permessage-deflate
+/// (RFC 7692), as its handshake agreed.
+///
+/// The message calls compress and decompress on their own, and so do the
+/// frame calls on the way in: a received frame's payload is handed over
+/// decompressed. A frame sent with [`soyokaze_websocket_send`] goes out as
+/// given, uncompressed, which RFC 7692 §6 allows for any message.
+///
+/// # Safety
+///
+/// `socket` must either be null or be a handle that has not been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_websocket_deflate(socket: *const WebSocket) -> bool {
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `socket` is null or a live handle.
+        unsafe { WebSocket::get(socket) }.is_some_and(|socket| socket.deflate)
     })
 }
 
@@ -217,7 +240,7 @@ pub unsafe extern "C" fn soyokaze_websocket_send(socket: *mut WebSocket, fin: bo
         // SAFETY: the caller promises `payload` is null or points to `payload_len`
         // readable octets, which outlive this call.
         let payload = unsafe { Slice::borrow(payload, payload_len) }.unwrap_or_default().to_vec();
-        let frame = Frame { fin, opcode, mask: None, payload: payload.into() };
+        let frame = Frame { fin, reserved: 0, opcode, mask: None, payload: payload.into() };
 
         let result = socket.block_on(&socket.sending, socket.writer.send(frame));
         ErrorHandle::conclude(error, result)
@@ -736,7 +759,7 @@ pub unsafe extern "C" fn soyokaze_websocket_frame_encode(fin: bool, opcode: u8, 
         // SAFETY: the caller promises `payload` is null or points to `payload_len`
         // readable octets, which outlive this call.
         let payload = unsafe { Slice::borrow(payload, payload_len) }.unwrap_or_default();
-        let frame = Frame { fin, opcode, mask, payload: bytes::Bytes::copy_from_slice(payload) };
+        let frame = Frame { fin, reserved: 0, opcode, mask, payload: bytes::Bytes::copy_from_slice(payload) };
 
         Buffer::new(frame.encode())
     })
@@ -1051,6 +1074,13 @@ pub struct WebSocketLimits {
     pub read_chunk_size: u64,
     /// How much of a drained buffer is kept for reuse.
     pub idle_capacity: u64,
+    /// Whether permessage-deflate is offered and accepted. Added after 0.9.0.
+    pub websocket_deflate: bool,
+    /// Whether the compression window is given up between messages. Added
+    /// after 0.9.0.
+    pub websocket_deflate_no_context_takeover: bool,
+    /// The DEFLATE level messages are compressed at. Added after 0.9.0.
+    pub deflate_level: u32,
 }
 
 impl WebSocketLimits {
@@ -1064,6 +1094,9 @@ impl WebSocketLimits {
             write_timeout: limits.write_timeout,
             read_chunk_size: limits.read_chunk_size,
             idle_capacity: limits.idle_capacity,
+            websocket_deflate: limits.websocket_deflate,
+            websocket_deflate_no_context_takeover: limits.websocket_deflate_no_context_takeover,
+            deflate_level: limits.deflate_level,
         }
     }
 }

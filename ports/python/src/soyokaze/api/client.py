@@ -15,6 +15,7 @@ nothing and stays an ordinary call.
 """
 
 import ctypes
+import threading
 
 from types import TracebackType
 from typing import Callable, ClassVar, Iterable, List, Mapping, Optional, Sequence, Tuple, Type, TypeAlias, TypeVar, Union
@@ -572,7 +573,8 @@ class Connection:
             Error.raise_for(library.soyokaze_connection_tunnel(connection, message.native.current(), ctypes.byref(out), ctypes.byref(error)), error)
             return Tunnel(out, self.runtime)
 
-        return await Handle.offload(self.exchange(take, consume), exclusive=self.native, shared=(self.runtime.native, message.native))
+        # The body is taken out of ``message``, so the call has it to itself.
+        return await Handle.offload(self.exchange(take, consume), exclusive=self.native, shared=(self.runtime.native,), changed=(message.native,))
 
     async def prioritize(self, stream_id: int, priority: Priority) -> bool:
         """Reprioritizes the response on ``stream_id`` (RFC 9218).
@@ -680,9 +682,42 @@ class Client:
         pointer = library.soyokaze_client_new(ctypes.byref(struct) if struct is not None else None)
         if not pointer:
             raise InvalidError("the configuration was refused")
-        self.native: Handle = Handle(pointer, library.soyokaze_client_free, "client")
-        # The callbacks the client calls back into live as long as it does.
-        self.keepalive: List[object] = [] if struct is None else list(struct.keepalive)
+        # The callbacks the client calls back into live as long as the native
+        # client does, and after, as long as a resolver call may still reach
+        # them: they are retired only once the client is freed, which waits
+        # for every call still using it, a cancelled one included.
+        keepalive: List[object] = [] if struct is None else list(struct.keepalive)
+
+        def free(pointer: int) -> None:
+            library.soyokaze_client_free(pointer)
+            Client.retire(keepalive)
+
+        self.native: Handle = Handle(pointer, free, "client")
+        Client.prune()
+
+    # Callbacks of clients already freed, kept while a resolver call may
+    # still run: a resolve cannot be cancelled, so it can outlive the request
+    # that made it and the client itself, and ctypes frees a callback's code
+    # the moment the callback object is collected. Let go of once the library
+    # reports no resolver call queued or running. Reentrant, since letting go
+    # of a callback may collect another client, whose free retires again.
+    retired_guard: ClassVar[threading.RLock] = threading.RLock()
+    retired: ClassVar[List[List[object]]] = []
+
+    @classmethod
+    def retire(cls, keepalive: List[object]) -> None:
+        """Keeps the callbacks of a freed client until no resolver call can reach them."""
+        if keepalive:
+            with cls.retired_guard:
+                cls.retired.append(keepalive)
+        cls.prune()
+
+    @classmethod
+    def prune(cls) -> None:
+        """Lets go of retired callbacks once no resolver call can reach them."""
+        with cls.retired_guard:
+            if cls.retired and library.soyokaze_client_callbacks_in_flight() == 0:
+                cls.retired.clear()
 
     def __del__(self) -> None:
         native = getattr(self, "native", None)

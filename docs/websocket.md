@@ -171,10 +171,44 @@ so a handler that wants the server's configured ceilings passes them on from
 `websocket_limits`. A server that does not override `websocket_limits` uses the
 defaults above, not the `ServerConfig`'s.
 
-## Not implemented
+## Compression (`permessage-deflate`)
 
-**`permessage-deflate` (RFC 7692) and other extensions are not implemented.**
-This crate offers no extension, refuses any frame with a reserved bit set, and a
-client fails the handshake if a server selects an extension it did not offer. The
-Autobahn cases for compression (12.\*, 13.\*) are excluded from the conformance
-run for this reason.
+`permessage-deflate` (RFC 7692) compresses each message with DEFLATE. It is
+**off by default**, on both ends, and is turned on with
+`Limits::websocket_deflate` (and so `WebSocketLimits::websocket_deflate`):
+
+```rust
+let limits = Limits { websocket_deflate: true, ..Limits::default() };
+```
+
+- A client offers it in `Sec-WebSocket-Extensions`; a server accepts the first
+  offer it can honour. Neither end ever uses it unless both asked for it.
+  `websocket.deflate()` says whether it was agreed and with what parameters
+  (Python: `connection.deflate`, C: `soyokaze_websocket_deflate`).
+- `write`/`send_message` compress whole text and binary messages. Frames sent
+  one by one with `send` (fragments, control frames) are never compressed.
+- A compressed message is inflated as it is read, and its inflated size is held
+  to `max_message_size`: a message that inflates past it fails the connection
+  with `1009 Message Too Big`, however small it was on the wire.
+- `deflate_level` (0–9, 6 by default) sets how hard this end compresses.
+- `websocket_deflate_no_context_takeover` makes each message compress on its
+  own, without the window of the ones before. That costs ratio but releases the
+  compressor's memory between messages, and is what `Limits::compact()` sets.
+
+Why it is off by default:
+
+- **Memory.** A connection that agreed keeps a compressor and a decompressor
+  for its lifetime (about 300 KiB with context takeover, about 45 KiB at rest
+  without). Ten thousand sockets that each agreed hold gigabytes.
+- **Secrets.** Compressing a secret in the same message (or, with context
+  takeover, the same connection) as text an attacker controls lets the
+  attacker learn the secret from the compressed sizes (CRIME, BREACH). Only
+  turn it on for traffic where that cannot happen, or with
+  `websocket_deflate_no_context_takeover` and no secrets in messages that also
+  carry attacker-chosen text.
+
+Window sizes: the DEFLATE implementation this crate builds with always uses a
+32 KiB window. So a client never offers `client_max_window_bits`, and a server
+declines an offer that asks it to compress with a smaller window
+(`server_max_window_bits` below 15); the connection then goes on without
+compression. Any other extension is never offered or accepted.

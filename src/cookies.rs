@@ -187,7 +187,11 @@ impl SetCookie {
     ///
     /// Attribute names are matched case-insensitively, and ones that are not
     /// recognised are ignored, as are attribute values longer than
-    /// [`SetCookie::MAX_ATTRIBUTE_SIZE`].
+    /// [`SetCookie::MAX_ATTRIBUTE_SIZE`], an `Expires` that is not a
+    /// cookie-date and a `Max-Age` that is not an optional `-` and digits
+    /// (RFC 6265bis §5.6.1, §5.6.2). Where an attribute repeats, the last
+    /// that was not ignored stands (§5.7): an unrecognised `SameSite` value
+    /// is the default enforcement (§5.6.7), and so replaces an earlier one.
     ///
     /// # Errors
     ///
@@ -225,8 +229,10 @@ impl SetCookie {
             }
 
             match key.as_str() {
-                "expires" => cookie.expires = Some(raw.to_owned()),
-                "max-age" => cookie.max_age = Self::age(raw),
+                // RFC 6265bis §5.6.1 and §5.6.2: a value that does not
+                // parse is ignored, and leaves an earlier one standing.
+                "expires" if Self::date(raw).is_some() => cookie.expires = Some(raw.to_owned()),
+                "max-age" if let Some(age) = Self::age(raw) => cookie.max_age = Some(age),
                 "domain" => cookie.domain = Some(raw.to_owned()),
                 "path" => cookie.path = Some(raw.to_owned()),
                 "secure" => cookie.secure = true,

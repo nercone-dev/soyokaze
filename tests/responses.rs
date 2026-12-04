@@ -258,3 +258,25 @@ async fn a_refused_file_request_does_not_claim_the_file_type() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// RFC 9110 §8.8.2.1: "An origin server with a clock MUST NOT generate a
+/// Last-Modified date that is later than the server's time of message
+/// origination", and one taken from metadata that lies in the future "MUST"
+/// be replaced with that date.
+#[tokio::test]
+async fn a_file_modified_in_the_future_is_not_dated_after_now() {
+    let path = std::env::temp_dir().join(format!("soyokaze-future-{}.txt", std::process::id()));
+    std::fs::write(&path, b"from the future").expect("the fixture is written");
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10 * 365 * 24 * 60 * 60);
+    std::fs::File::options().write(true).open(&path).and_then(|file| file.set_modified(future)).expect("the fixture is dated");
+
+    let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("the clock is before the epoch").as_secs();
+    let response = FileResponse::serve(&Request::new(Method::GET, "/f.txt"), path.to_string_lossy().into_owned()).await;
+    let after = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("the clock is before the epoch").as_secs();
+
+    let last_modified = response.headers.get("last-modified").expect("Last-Modified is sent");
+    let dated = soyokaze::codecs::date::HTTPDate::parse(last_modified, after).expect("Last-Modified is an HTTP-date");
+    assert!((before..=after).contains(&dated), "Last-Modified {last_modified} is not the time of origination");
+
+    let _ = std::fs::remove_file(&path);
+}

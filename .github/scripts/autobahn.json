@@ -2,6 +2,6 @@
   "outdir": "/reports",
   "servers": [{ "agent": "soyokaze", "url": "ws://127.0.0.1:19001" }],
   "cases": ["*"],
-  "exclude-cases": ["12.*", "13.*"],
+  "exclude-cases": ["13.3.*", "13.5.*"],
   "exclude-agent-cases": {}
 }

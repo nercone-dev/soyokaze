@@ -1926,6 +1926,54 @@ mod expect_continue {
         task.abort();
     }
 
+    /// RFC 9110 §15.2: a client must be able to take 1xx responses it does
+    /// not expect. A 103 (RFC 8297) ahead of the 100 is one more interim
+    /// response; the wait goes on until the 100 arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_early_hint_before_the_100_is_taken_in_stride() {
+        let (port, _, task) = scripted(move |mut stream, _| async move {
+            let mut buffer = Vec::new();
+            if read_head(&mut stream, &mut buffer).await.is_none() {
+                return;
+            }
+            let _ = stream.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n").await;
+            let _ = stream.write_all(b"HTTP/1.1 103 Early Hints\r\n\r\n").await;
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+            let body = read_body(&mut stream, &mut buffer, 5).await.unwrap_or_default();
+            let _ = stream.write_all(&ok(&String::from_utf8_lossy(&body))).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        })
+        .await;
+
+        let client = plain(ClientConfig { expect_timeout: 10.0, ..ClientConfig::default() });
+        assert_eq!(fetch(&client, expecting(format!("http://127.0.0.1:{port}/"))).await, (200, "hello".to_owned()));
+        task.abort();
+    }
+
+    /// A server that answers Expect with nothing but interim responses
+    /// cannot keep the client waiting, or stashing, for ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn endless_interim_responses_end_the_wait_with_an_error() {
+        let (port, _, task) = scripted(move |mut stream, _| async move {
+            let mut buffer = Vec::new();
+            if read_head(&mut stream, &mut buffer).await.is_none() {
+                return;
+            }
+            for _ in 0..1000 {
+                if stream.write_all(b"HTTP/1.1 103 Early Hints\r\n\r\n").await.is_err() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        })
+        .await;
+
+        let client = plain(ClientConfig { expect_timeout: 10.0, ..ClientConfig::default() });
+        let result = tokio::time::timeout(Duration::from_secs(5), client.send(expecting(format!("http://127.0.0.1:{port}/")))).await;
+        assert!(matches!(result, Ok(Err(_))), "the client did not give up: {:?}", result.map(|result| result.map(|response| response.status_code)));
+        task.abort();
+    }
+
     async fn final_first(code: u16) {
         let leaked: Arc<Mutex<Vec<bool>>> = Arc::default();
         let log = leaked.clone();

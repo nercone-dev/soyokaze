@@ -687,7 +687,9 @@ impl Fields {
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when the message is neither a request nor a
-    /// response, or when it carries a [`Fields::CONNECTION_SPECIFIC`] field, which has no
+    /// response, when its status code is outside 100 to 599 (RFC 9110 §15),
+    /// when a 1xx or a 204 carries `Content-Length` (RFC 9110 §8.6), or when
+    /// it carries a [`Fields::CONNECTION_SPECIFIC`] field, which has no
     /// meaning above HTTP/1.1.
     pub fn of(message: &Message) -> Result<Vec<HeaderField>, Error> {
         let mut fields = Vec::new();
@@ -745,6 +747,17 @@ impl Fields {
                 }
             }
         } else if let Some(status_code) = message.status_code {
+            if !crate::responses::Status::CODES.contains(&status_code) {
+                return Err(Error::Protocol(format!("status code {status_code} is outside 100 to 599")));
+            }
+
+            // RFC 9110 §8.6: "A server MUST NOT send a Content-Length header
+            // field in any response with a status code of 1xx (Informational)
+            // or 204 (No Content)."
+            if matches!(status_code, 100..=199 | 204) && message.headers.contains("content-length") {
+                return Err(Error::Protocol(format!("a {status_code} response carries no Content-Length")));
+            }
+
             fields.push(HeaderField::new(":status", Self::status(status_code)));
         } else {
             return Err(Error::Protocol("message is neither a request nor a response".into()));
@@ -794,7 +807,7 @@ impl Fields {
     /// [`Fields::CONNECTION_SPECIFIC`] field; a `TE` asking for anything but
     /// trailers; a pseudo-header after a regular field, undefined, repeated, or
     /// belonging to the other kind of message; a `:method` that is not
-    /// recognised; a `:status` that is not three digits; a `:scheme`,
+    /// recognised; a `:status` that is not three digits or is outside 100 to 599; a `:scheme`,
     /// `:path` or `:authority` that is malformed (see [`Fields::is_scheme`],
     /// [`Fields::is_path`] and [`Authority::split`]); neither `:method`
     /// nor `:status`; a request without both a scheme and a non-empty path; a
@@ -890,6 +903,9 @@ impl Fields {
                         return Err(Error::Protocol(format!("status {value:?} is not three digits")));
                     }
                     let status_code = value.parse().map_err(|_| Error::Protocol(format!("status {value:?} is not three digits")))?;
+                    if !crate::responses::Status::CODES.contains(&status_code) {
+                        return Err(Error::Protocol(format!("status code {status_code} is outside 100 to 599")));
+                    }
                     message.status_code = Some(status_code);
                 }
                 PSEUDO_SCHEME => {

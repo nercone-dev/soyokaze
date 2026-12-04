@@ -273,12 +273,8 @@ impl Expectation {
 pub struct StartLine;
 
 impl StartLine {
-    /// The status codes a status line may carry.
-    ///
-    /// RFC 9110 §15: every valid status code is within 100 to 599 inclusive.
-    /// Three digits alone would admit 000 to 099 and 600 to 999, which no
-    /// recipient knows how to frame or classify.
-    pub const STATUS_CODES: std::ops::RangeInclusive<u16> = 100..=599;
+    /// The status codes a status line may carry: [`crate::responses::Status::CODES`].
+    pub const STATUS_CODES: std::ops::RangeInclusive<u16> = crate::responses::Status::CODES;
 
     /// Appends the start line, without its terminating CRLF.
     ///
@@ -2269,38 +2265,50 @@ where
     /// gone out: `true` to send the content, `false` when a final response
     /// came instead, which is then stashed for the next receive.
     ///
+    /// Other interim responses (a `103`, say) may come first; each is
+    /// stashed too, and the wait for the answer starts again after it.
+    ///
     /// # Errors
     ///
-    /// As [`H1Connection::receive_message`], and [`Error::Closed`] when the
-    /// server closes before answering.
+    /// As [`H1Connection::receive_from_wire`], [`Error::Closed`] when the
+    /// server closes before answering, and [`Error::Limit`] when it sends
+    /// more than [`Message::MAX_INFORMATIONAL`] interim responses before
+    /// answering.
     pub async fn await_continue(&mut self) -> Result<bool, Error> {
         let timeout = self.expect_timeout;
-        let input = self.input.as_mut().ok_or(Error::Closed)?;
 
-        // Only the arrival of the first octet is waited for under the
-        // timeout: a read cut off by it loses nothing, since what it read
-        // stays in the buffer. The response itself is then read whole, under
-        // the connection's own timeouts.
-        if input.buffer.is_empty() {
-            match input.buffer.fill(&mut input.reader, timeout).await {
-                Ok(true) => {}
-                Ok(false) => return Err(Error::Closed),
-                Err(Error::Timeout(_)) => return Ok(true),
-                Err(error) => return Err(error),
+        for _ in 0..=Message::MAX_INFORMATIONAL {
+            let input = self.input.as_mut().ok_or(Error::Closed)?;
+
+            // Only the arrival of the first octet is waited for under the
+            // timeout: a read cut off by it loses nothing, since what it read
+            // stays in the buffer. The response itself is then read whole,
+            // under the connection's own timeouts.
+            if input.buffer.is_empty() {
+                match input.buffer.fill(&mut input.reader, timeout).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err(Error::Closed),
+                    Err(Error::Timeout(_)) => return Ok(true),
+                    Err(error) => return Err(error),
+                }
+            }
+
+            // From the wire, not the stash: what is stashed has been seen.
+            let response = self.receive_from_wire().await?;
+            let interim = response.is_informational();
+            let go_on = interim && response.status_code == Some(Expectation::STATUS);
+            self.stashed.push_back(response);
+
+            if go_on {
+                return Ok(true);
+            }
+            if !interim {
+                return Ok(false);
             }
         }
 
-        let response = self.receive_message().await?;
-        let go_on = response.is_informational() && response.status_code == Some(Expectation::STATUS);
-        let interim = response.is_informational();
-        self.stashed.push_back(response);
-
-        match (go_on, interim) {
-            (true, _) => Ok(true),
-            // Some other 1xx (a 103, say): the answer is still to come.
-            (false, true) => Box::pin(self.await_continue()).await,
-            (false, false) => Ok(false),
-        }
+        self.closing = true;
+        Err(Error::Limit(format!("more than {} interim responses came before the answer to Expect", Message::MAX_INFORMATIONAL)))
     }
 
     /// Attaches the finalisation applied to responses on the way out.
@@ -2926,6 +2934,16 @@ where
             return Ok(stashed);
         }
 
+        self.receive_from_wire().await
+    }
+
+    /// [`H1Connection::receive_message`], reading the next message off the
+    /// wire whatever has been stashed for the next receive.
+    ///
+    /// # Errors
+    ///
+    /// As [`H1Connection::receive_message`].
+    pub async fn receive_from_wire(&mut self) -> Result<Message, Error> {
         let received = async {
             let mut head = self.read_head().await?;
             let (length, budget) = self.admit(&mut head).await?;

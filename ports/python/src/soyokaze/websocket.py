@@ -241,6 +241,7 @@ class WebSocketConnection:
         self.settled_limits: "WebSocketLimits" = WebSocketLimits.taken(library.soyokaze_websocket_limits(pointer))
         self.known_closing: bool = library.soyokaze_websocket_closing(pointer)
         self.settled_subprotocol: Optional[str] = library.soyokaze_websocket_subprotocol(pointer).text()
+        self.settled_deflate: bool = library.soyokaze_websocket_deflate(pointer)
 
     def __del__(self) -> None:
         native = getattr(self, "native", None)
@@ -272,6 +273,16 @@ class WebSocketConnection:
     def subprotocol(self) -> Optional[str]:
         """The subprotocol the server chose from those the client offered, or ``None``."""
         return self.settled_subprotocol
+
+    @property
+    def deflate(self) -> bool:
+        """Whether the handshake agreed on permessage-deflate (RFC 7692).
+
+        Messages, and the payloads of received frames, come decompressed;
+        ``send`` puts a frame out uncompressed. The crate's
+        ``WebSocketConnection::deflate`` gives the agreed parameters instead.
+        """
+        return self.settled_deflate
 
     def closing(self) -> bool:
         """Whether the closing handshake has begun, as of the last call that finished."""
@@ -656,6 +667,9 @@ class WebSocketLimits:
     write_timeout: float
     read_chunk_size: int
     idle_capacity: int
+    websocket_deflate: bool
+    websocket_deflate_no_context_takeover: bool
+    deflate_level: int
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         defaults = library.soyokaze_websocket_limits_default()

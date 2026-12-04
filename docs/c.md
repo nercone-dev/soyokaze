@@ -293,7 +293,10 @@ borrowed by both calls.
   the proxies whose `Forwarded`/`X-Forwarded-*` fields are believed, and
   `soyokaze_trusted_proxies_resolve(proxies, request)` works out who sent a
   request (`soyokaze_forwarded_client_address`, `_port`, `_proto`, `_host`,
-  `_hops`). `soyokaze_forwarded_parse` reads one `Forwarded` field.
+  `_hops`). Only `X-Forwarded-*` is read unless
+  `soyokaze_trusted_proxies_set_fields(proxies, SOYOKAZE_FORWARDING_FORWARDED)`
+  says the proxies write `Forwarded` (see [Server](server.md)).
+  `soyokaze_forwarded_parse` reads one `Forwarded` field.
 - `proxy_protocol` in the config points at a `soyokaze_proxy_protocol_t`
   (start from `soyokaze_proxy_protocol_default()`; its `sources` is a
   trusted-proxies handle, copied by `soyokaze_server_new`) and makes every TCP
@@ -382,13 +385,19 @@ with the context passed as given; it must stay valid while the client lives.
 - `soyokaze_resolve_t` writes the addresses as IP literals, one per line, into
   the buffer it is handed (at most 4096 octets) and returns how many octets it
   wrote, or a negative number when the name does not resolve. It runs on a
-  blocking thread, so it may block.
+  blocking thread, so it may block. A call cannot be cancelled: it can still be
+  running after the request that made it gave up, and after
+  `soyokaze_client_free`. Keep its context until
+  `soyokaze_client_callbacks_in_flight()` is zero.
 - `soyokaze_redirect_policy_t` gets the URLs (borrowed for the call), the
   status, the redirected request's method and the hop (1 for the first), and
   returns whether to follow. It runs on the runtime and must not block.
 
 `soyokaze_client_websocket_with` adds request headers and subprotocols to the
 handshake; `soyokaze_websocket_subprotocol` reads the one the server chose.
+`permessage-deflate` is offered and accepted when `websocket_deflate` is set in
+`soyokaze_limits_t`; `soyokaze_websocket_deflate` says whether a socket agreed
+it (see [WebSocket](websocket.md#compression-permessage-deflate)).
 `soyokaze_message_informational_count`/`_at` read the interim responses kept
 on a final one (borrowed from it), and `soyokaze_message_peer_certificate` the
 peer's certificate as DER. `soyokaze_client_alternative_count`,

@@ -558,7 +558,9 @@ impl Frame {
     ///
     /// Returns [`Error::Limit`] for a frame whose size RFC 9113 §4.2 answers
     /// with `FRAME_SIZE_ERROR`: one larger than `max_frame_size`, or one
-    /// [`Frame::check_size`] refuses. Otherwise as [`Frame::decode`].
+    /// [`Frame::check_size`] refuses, except that a PRIORITY of the wrong
+    /// size on a stream is [`Error::Stream`] with `FRAME_SIZE_ERROR` (RFC
+    /// 9113 §6.3). Otherwise as [`Frame::decode`].
     pub fn take(buffer: &mut BytesMut, max_frame_size: u32) -> Result<Option<Measured>, Error> {
         let Some(&octets) = buffer.first_chunk::<{ FrameHeader::SIZE }>() else {
             return Ok(None);
@@ -580,6 +582,12 @@ impl Frame {
         match header {
             Some(header) => {
                 if let Err(Error::Protocol(reason)) = Frame::check_size(&header, &payload) {
+                    // RFC 9113 §6.3: a PRIORITY of the wrong size is a
+                    // stream error, the frame being whole and the connection
+                    // still in step.
+                    if header.kind == FrameType::Priority && header.stream_id.0 != 0 {
+                        return Err(Error::stream(header.stream_id, u64::from(Code::FRAME_SIZE_ERROR), reason));
+                    }
                     return Err(Error::Limit(reason));
                 }
                 Frame::decode(header, payload).map(|frame| Some((Ok(frame), length)))
@@ -643,7 +651,9 @@ impl Frame {
     /// a fixed-size frame is the wrong size, when a PRIORITY_UPDATE is
     /// shorter than its stream identifier, when a SETTINGS acknowledgement
     /// carries a payload or its length is not a multiple of six, or when a
-    /// `WINDOW_UPDATE` increment is zero.
+    /// `WINDOW_UPDATE` increment on the connection is zero. A zero increment
+    /// on a stream is [`Error::Stream`] with `PROTOCOL_ERROR` (RFC 9113
+    /// §6.9).
     pub fn decode(header: FrameHeader, payload: Bytes) -> Result<Self, Error> {
         if payload.len() != header.length as usize {
             return Err(Error::Protocol("frame payload does not match its declared length".into()));
@@ -771,6 +781,11 @@ impl Frame {
             FrameType::WindowUpdate => {
                 let increment = u32::from_be_bytes(Self::exact::<4>(&payload, "WINDOW_UPDATE")?) & Frame::LOW_31_BITS;
 
+                // RFC 9113 §6.9: an increment of zero is a stream error on a
+                // stream, and a connection error only on the connection.
+                if increment == 0 && stream_id.0 != 0 {
+                    return Err(Error::stream(stream_id, u64::from(Code::PROTOCOL_ERROR), "WINDOW_UPDATE increment is zero"));
+                }
                 if increment == 0 {
                     return Err(Error::Protocol("WINDOW_UPDATE increment is zero".into()));
                 }

@@ -45,6 +45,7 @@ from soyokaze import (
     ServerConfig,
     ServerEvent,
     ServerHandle,
+    ForwardingFields,
     TrustedProxies,
     Version,
 )
@@ -291,7 +292,8 @@ async def test_forwarding_fields_count_only_from_a_trusted_peer():
     # RFC 7239 §8.1: the fields can be forged by anyone the server does not
     # trust, so they are read only from a proxy it does.
     seen = []
-    trusted, untrusted = TrustedProxies(["127.0.0.1"]), TrustedProxies(["10.0.0.0/8"])
+    trusted = TrustedProxies(["127.0.0.1"], fields=ForwardingFields.FORWARDED)
+    untrusted = TrustedProxies(["10.0.0.0/8"], fields=ForwardingFields.FORWARDED)
 
     async def resolve(request: Request) -> Response:
         seen.append((trusted.resolve(request), untrusted.resolve(request)))
@@ -304,6 +306,23 @@ async def test_forwarding_fields_count_only_from_a_trusted_peer():
     through, direct = seen[0]
     assert (through.address, through.proto, through.host, through.hops) == ("192.0.2.60", "https", "example.com", 1)
     assert (direct.address, direct.proto, direct.host, direct.hops) == ("127.0.0.1", None, None, 0)
+
+async def test_only_the_field_the_proxies_write_is_read():
+    # A proxy passes every field but its own through as the client wrote it,
+    # so a client's Forwarded must not outrank the proxy's X-Forwarded-For.
+    seen = []
+    proxies = TrustedProxies(["127.0.0.1"])
+    assert proxies.fields == ForwardingFields.X_FORWARDED
+
+    async def resolve(request: Request) -> Response:
+        seen.append(proxies.resolve(request))
+        return PlainTextResponse("ok")
+
+    server, handle = await serve(resolve)
+    async with handle:
+        await exchange(handle.port, b"GET / HTTP/1.1\r\nHost: a\r\nForwarded: for=192.0.2.66\r\nX-Forwarded-For: 198.51.100.7\r\nConnection: close\r\n\r\n", b"ok")
+
+    assert (seen[0].address, seen[0].hops) == ("198.51.100.7", 1)
 
 def test_a_request_built_here_has_no_peer_to_resolve():
     with pytest.raises(InvalidError):

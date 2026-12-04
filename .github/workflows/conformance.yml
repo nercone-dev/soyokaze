@@ -112,8 +112,11 @@ jobs:
           cat "$RUNNER_TEMP/ws_echo_server.log"
           exit 1
 
-      # Every case but 12.* and 13.*, which test permessage-deflate, an
-      # extension this crate does not implement.
+      # Every case but 13.3.* and 13.5.*, whose client asks the server to
+      # compress with a window of 8 bits (server_max_window_bits=8). The
+      # DEFLATE backend this crate builds with has only a 15-bit window, so
+      # the server declines that offer (RFC 7692 §7.1.2.1 lets it), which
+      # the suite reports as UNIMPLEMENTED. See docs/websocket.md.
       - name: Run the Autobahn fuzzing client
         run: |
           mkdir -p "$RUNNER_TEMP/autobahn"

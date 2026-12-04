@@ -2917,3 +2917,40 @@ fn a_tunnel_stays_incremental_after_it_is_reprioritized() {
     assert!(session.prioritize(StreamID(0), soyokaze::Priority::new(5, false)));
     assert_eq!(session.take_reprioritized(), vec![(StreamID(0), soyokaze::Priority::new(5, true))]);
 }
+
+/// RFC 9204 §4.2 and RFC 9114 §4.1.2: a request stream that turns out
+/// malformed once the encoder stream unblocks it is reset alone. The
+/// encoder stream is critical and must not be the one stopped, and every
+/// other stream the same insertions unblocked still advances.
+#[test]
+fn a_stream_failing_as_the_encoder_stream_unblocks_it_is_reset_alone() {
+    let mut session = H3Session::new(Role::Origin, id(), Limits::default());
+    session.on_control_bytes(&Frame::Settings(Settings::default().parameters()).encode()).expect("the peer settings were refused");
+    let (_connection, mut worker) = H3Connection::pair(session);
+    let mut wire = Wire::default();
+
+    // Stream 8 names only dynamic entry 0 (":method: GET"), so it is
+    // malformed once decoded; stream 4 is a whole request on the same entry.
+    worker.dispatch(&mut wire, 8, &Frame::Headers(vec![0x02u8, 0x00, 0x80].into()).encode(), false).expect("a blocked stream was refused");
+    let mut good = vec![0x02u8, 0x00, 0x80, 0xc0 | 23, 0xc1, 0x50, 0x01, b'a'];
+    good.shrink_to_fit();
+    worker.dispatch(&mut wire, 4, &Frame::Headers(good.into()).encode(), true).expect("a blocked stream was refused");
+    assert_eq!(worker.session().blocked_count(), 2);
+
+    let mut prefix = BytesMut::new();
+    quic::Varint::encode(&mut prefix, StreamKind::QPACKEncoder.code().expect("the encoder stream has a code"));
+    let mut encoder_stream = prefix.to_vec();
+    encoder_stream.extend(EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }.encode());
+    encoder_stream.extend(EncoderInstruction::InsertWithNameReference { from_static: true, name_index: 17, value: b"GET".to_vec() }.encode());
+    wire.reads.entry(2).or_default().push_back(Ok((encoder_stream, false)));
+
+    let mut read = vec![0u8; 65_536];
+    worker.drain_reads(&mut wire, &[2], &mut read).expect("the connection failed");
+
+    assert_eq!(wire.closed, None, "the connection goes on");
+    assert!(wire.stopped.iter().all(|(stream_id, _)| *stream_id != 2), "the encoder stream was stopped: {:?}", wire.stopped);
+    assert!(wire.stopped.iter().any(|(stream_id, _)| *stream_id == 8), "the malformed stream was not reset: {:?}", wire.stopped);
+    assert!(worker.session().stream(StreamID(8)).is_none(), "the malformed stream's state is kept");
+    assert!(worker.peer_uni(2).is_some(), "the encoder stream was forgotten");
+    assert_eq!(worker.session().blocked_count(), 0, "a stream the insertion unblocked was left blocked");
+}

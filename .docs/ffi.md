@@ -97,6 +97,41 @@ memory still means "default". A field is occasionally widened in place (the head
 records `websocket_max_fragments` going from `uint16_t` to `uint32_t`), which moves
 every field after it: that is an ABI break the header calls out.
 
+Growth after 0.9.0: `soyokaze_limits_t` gained `websocket_deflate` and
+`websocket_deflate_no_context_takeover` (both `bool`, `false` by default) at its
+end, which moved every field of `soyokaze_client_limits_t` and
+`soyokaze_server_limits_t` that comes after their embedded `soyokaze_limits_t`
+by 8 octets (the bools plus padding); `soyokaze_websocket_limits_t` gained
+`websocket_deflate`, `websocket_deflate_no_context_takeover` and
+`deflate_level` at its end. The layout tests (`tests/ffi.rs`, `tests/ffi.c`,
+the Python tests) pin the new offsets. New functions:
+`soyokaze_websocket_deflate`, `soyokaze_trusted_proxies_set_fields`,
+`soyokaze_client_callbacks_in_flight`.
+
+**Callbacks that outlive the call that queued them.** A callback queued on a
+blocking thread cannot be cancelled. The server's are counted per server
+(`soyokaze_server_handle_callbacks`); a client's resolver is counted
+process-wide (`soyokaze_client_callbacks_in_flight`), since the client handle
+is the crate's `Client` itself and has nowhere to keep a per-client count.
+Python holds a freed client's ctypes callbacks in `Client.retired` until that
+count is zero, as it holds a server's in `Callbacks`. They are retired from the
+client handle's `free`, not from `Client.__del__`: `__del__` only lets go of the
+handle, and a call still running on it (a `send` whose task was cancelled, say)
+keeps it until it returns. Retiring them in `__del__` was tried first and
+rejected, since the count is zero while such a call waits on the pool, before
+it resolves, and the callbacks could be collected under it. `retired_guard` is
+an `RLock` because collecting a retired callback can collect another client,
+whose `free` retires again on the same thread. `Handle.offload` takes
+`unstarted`, run when a call given up on never started, which is how a server
+cancelled before `soyokaze_server_serve` ran lets go of its callbacks, and
+`changed`, more handles the call has to itself (`Connection.tunnel` takes the
+body out of the message, so the message is one).
+
+**Integers are checked before they cross.** ctypes stores an int that does not
+fit its field modulo the field's width. `ffi.Integer.fits` is checked by
+`Limits.build` and `Port.build`, which raise `InvalidError` rather than send a
+port of 70000 as 4464.
+
 **One rule for every number: zero is the default, negative is the Rust zero
 (`ffi::Double`).** A `double` passed in through a struct (every timeout, delay
 and rate) reads `0` as the documented default, a negative value (or NaN) as the
@@ -390,6 +425,8 @@ Where Python intentionally differs from Rust (and why):
 | `Connection.prioritize(stream_id, priority)` takes a plain `int` | `StreamID` | Python has no newtype for it; the other stream IDs it hands out are `int` too |
 | `UDPProxyRequest.request` has no body | `UDPProxyRequest::request` is the `Message` | Over HTTP/2 and HTTP/3 the body is the tunnel. Building a Python `Request` moves a stream body off the message (`Message.read_body`), which would end the tunnel before it opened, so the binding copies the head only |
 | `UDPForwarder(policy, idle_timeout=None)` waits forever with `None` | `idle_timeout: f64`, 0 waits forever | `None` is the package's "no bound" for an optional timeout (as for `close`), and the C call takes a negative number for it |
+| `WebSocketConnection.deflate` is a `bool` | `deflate()` returns `Option<&Deflate>` with the agreed parameters | The parameters only matter to the compressor inside the crate; whether compression was agreed is what a caller acts on, and one `bool` crosses the ABI (`soyokaze_websocket_deflate`) |
+| `TrustedProxies(fields=ForwardingFields.X_FORWARDED)` | `TrustedProxies { fields, .. }` | Set through `soyokaze_trusted_proxies_set_fields` on the opaque handle, as `max_hops` is, so the handle's layout stays private |
 | No `soyokaze.blocking` | `soyokaze::blocking` | The package is `asyncio` throughout, and C calls already block; a second, synchronous Python API would double the surface for what `asyncio.run` gives |
 
 Names the crate exports at its root and the package does not are listed, with

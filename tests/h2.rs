@@ -304,6 +304,10 @@ fn refuses_a_field_section_that_breaks_the_rules() {
         ("a repeated pseudo-header", vec![HeaderField::new(":status", "200"), HeaderField::new(":status", "204")]),
         ("an undefined pseudo-header", vec![HeaderField::new(":nonsense", "1")]),
         ("a status that is not three digits", vec![HeaderField::new(":status", "20")]),
+        // RFC 9110 §15: "All valid status codes are within the range of 100
+        // to 599, inclusive."
+        ("a status below 100", vec![HeaderField::new(":status", "099")]),
+        ("a status above 599", vec![HeaderField::new(":status", "600")]),
         ("neither a method nor a status", vec![HeaderField::new("accept", "*/*")]),
         ("a request with no scheme", vec![HeaderField::new(":method", "GET"), HeaderField::new(":path", "/")]),
         ("a request with an empty path", vec![
@@ -333,6 +337,38 @@ fn refuses_to_frame_a_connection_specific_field() {
     response.headers = headers;
 
     assert!(matches!(common::Fields::of(&response), Err(Error::Protocol(_))));
+}
+
+/// RFC 9110 §15: a status code is within 100 to 599, so none outside goes
+/// on the wire.
+#[test]
+fn refuses_to_frame_a_status_outside_100_to_599() {
+    for status_code in [0u16, 99, 600, 999] {
+        let response = Message::response(status_code, Version::V2_0);
+        assert!(matches!(common::Fields::of(&response), Err(Error::Protocol(_))), "{status_code} was framed");
+    }
+
+    for status_code in [100u16, 599] {
+        let response = Message::response(status_code, Version::V2_0);
+        assert!(common::Fields::of(&response).is_ok(), "{status_code} was refused");
+    }
+}
+
+/// RFC 9110 §8.6: "A server MUST NOT send a Content-Length header field in
+/// any response with a status code of 1xx (Informational) or 204 (No
+/// Content)."
+#[test]
+fn refuses_to_frame_content_length_on_a_1xx_or_a_204() {
+    for status_code in [100u16, 103, 204] {
+        let mut response = Message::response(status_code, Version::V2_0);
+        response.headers.append("content-length", "0");
+        assert!(matches!(common::Fields::of(&response), Err(Error::Protocol(_))), "Content-Length went out on a {status_code}");
+    }
+
+    // A 304 may carry the length the representation would have had.
+    let mut response = Message::response(304, Version::V2_0);
+    response.headers.append("content-length", "10");
+    assert!(common::Fields::of(&response).is_ok());
 }
 
 /// The address the loopback fixtures pretend a peer dialled from.
@@ -3434,12 +3470,19 @@ fn frames_of_the_wrong_size() -> Vec<(&'static str, Vec<u8>)> {
 }
 
 /// RFC 9113 §4.2: each of these is a frame size error, which `Frame::take`
-/// reports as `Error::Limit`, as it does a frame past SETTINGS_MAX_FRAME_SIZE.
+/// reports as `Error::Limit`, as it does a frame past SETTINGS_MAX_FRAME_SIZE —
+/// except a PRIORITY, which §6.3 makes "a stream error of type
+/// FRAME_SIZE_ERROR", reported as `Error::Stream` on its stream.
 #[test]
 fn a_frame_of_a_size_its_type_forbids_is_a_frame_size_error() {
     for (name, octets) in frames_of_the_wrong_size() {
         let mut buffer = BytesMut::from(&octets[..]);
-        assert!(matches!(Frame::take(&mut buffer, h2::Settings::DEFAULT_MAX_FRAME_SIZE), Err(Error::Limit(_))), "{name}");
+        let taken = Frame::take(&mut buffer, h2::Settings::DEFAULT_MAX_FRAME_SIZE);
+        if octets[3] == 0x2 {
+            assert!(matches!(taken, Err(Error::Stream { id: StreamID(1), code, .. }) if code == u64::from(h2::Code::FRAME_SIZE_ERROR)), "{name}: {taken:?}");
+        } else {
+            assert!(matches!(taken, Err(Error::Limit(_))), "{name}: {taken:?}");
+        }
     }
 }
 
@@ -3456,4 +3499,208 @@ async fn a_frame_of_a_size_its_type_forbids_closes_the_connection_with_frame_siz
         assert!(error.is_some(), "{name}");
         assert_eq!(goaway_of(&raw.frames().await).map(|(_, code)| code), Some(h2::Code::FRAME_SIZE_ERROR), "{name}");
     }
+}
+
+/// RFC 9113 §8.1: a server that has sent a complete response "MAY request
+/// that the client abort transmission of a request without error by sending
+/// a RST_STREAM with an error code of NO_ERROR". The client stops sending the
+/// body, and the response it already has stands.
+#[tokio::test]
+async fn a_complete_response_stands_when_the_server_stops_the_request_body_with_no_error() {
+    let (mut raw, client) = facing(Role::UserAgent, limits(), Vec::new()).await;
+    let (body_reader, mut body_writer) = tokio::io::duplex(64 * 1024);
+
+    let feeder = tokio::spawn(async move {
+        body_writer.write_all(b"the first piece").await.expect("the body did not write");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The stream is reset by now: the rest goes nowhere, and must not
+        // turn the exchange into a failure.
+        let _ = body_writer.write_all(b"the second piece").await;
+    });
+
+    let mut request = Message::request(Method::POST, "/", Version::V2_0);
+    request.headers.set("host", "example.test");
+    request.body = Some(Body::Stream(soyokaze::types::BodyStream::new(body_reader, None)));
+
+    let peer = async {
+        raw.until(|frame| matches!(frame, Frame::Data { stream_id: StreamID(1), .. })).await;
+        let block = raw.block(&[(":status", "200")]);
+        raw.send(&[
+            Frame::Settings { ack: true, params: Vec::new() },
+            Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block },
+            Frame::RstStream { stream_id: StreamID(1), error_code: h2::Code::NO_ERROR },
+        ])
+        .await;
+    };
+
+    let (response, ()) = tokio::join!(client.request(request), peer);
+    let response = response.expect("a complete response was lost to RST_STREAM(NO_ERROR)");
+    assert_eq!(response.status_code, Some(200));
+
+    feeder.await.expect("the body feeder failed");
+    let frames = raw.frames().await;
+    assert!(goaway_of(&frames).is_none(), "the connection was closed: {frames:?}");
+}
+
+/// The same reset is how RFC 9113 §8.1 has a request end without error, so
+/// it is not a stream cut short: a budget of no premature resets at all
+/// still lets the connection carry on.
+#[tokio::test]
+async fn a_no_error_reset_after_a_complete_response_is_not_a_premature_reset() {
+    let (mut raw, client) = facing(Role::UserAgent, Limits { max_premature_resets: 0, ..limits() }, Vec::new()).await;
+
+    for stream_id in [1u64, 3] {
+        let (body_reader, mut body_writer) = tokio::io::duplex(64 * 1024);
+        let feeder = tokio::spawn(async move {
+            body_writer.write_all(b"a piece").await.expect("the body did not write");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let _ = body_writer.write_all(b"the rest").await;
+        });
+
+        let mut request = Message::request(Method::POST, "/", Version::V2_0);
+        request.headers.set("host", "example.test");
+        request.body = Some(Body::Stream(soyokaze::types::BodyStream::new(body_reader, None)));
+
+        let peer = async {
+            raw.until(|frame| matches!(frame, Frame::Data { stream_id: id, .. } if *id == StreamID(stream_id))).await;
+            let block = raw.block(&[(":status", "204")]);
+            raw.send(&[
+                Frame::Settings { ack: true, params: Vec::new() },
+                Frame::Headers { stream_id: StreamID(stream_id), end_stream: true, end_headers: true, dependency: None, block },
+                Frame::RstStream { stream_id: StreamID(stream_id), error_code: h2::Code::NO_ERROR },
+            ])
+            .await;
+        };
+
+        let (response, ()) = tokio::join!(client.request(request), peer);
+        assert_eq!(response.expect("the response was lost").status_code, Some(204));
+        feeder.await.expect("the body feeder failed");
+    }
+
+    let frames = raw.frames().await;
+    assert!(goaway_of(&frames).is_none(), "the connection was closed: {frames:?}");
+}
+
+/// A field section on a stream this end reset is still decoded, to keep the
+/// HPACK tables in step (RFC 9113 §4.3), but advances nothing: a peer that
+/// goes on sending them is cut off as any other run of frames that advance
+/// nothing is, rather than kept decoding for free.
+#[tokio::test]
+async fn field_sections_on_a_reset_stream_spend_the_idle_budget() {
+    let (mut raw, server) = facing(Role::Origin, Limits { max_idle_frames: 4, ..limits() }, Vec::new()).await;
+
+    // An uppercase field name makes the request malformed, and its stream is
+    // reset (RFC 9113 §8.2.1, §8.1.1).
+    let mut malformed = GET.to_vec();
+    malformed.push(("X-Uppercase", "1"));
+    let head = raw.headers(1, &malformed, false);
+    raw.send(&[head]).await;
+    assert!(reset_with(&raw.until(|frame| matches!(frame, Frame::RstStream { .. })).await, 1, h2::Code::PROTOCOL_ERROR));
+
+    let mut frames = Vec::new();
+    for _ in 0..32 {
+        frames.push(raw.headers(1, &[("x-trailer", "again")], false));
+    }
+    raw.send(&frames).await;
+
+    let (_, error) = settle(&server).await;
+    assert!(matches!(error, Some(Error::Limit(_))), "field sections on a reset stream were decoded without end: {error:?}");
+}
+
+/// RFC 9113 §6.9: "A receiver MUST treat the receipt of a WINDOW_UPDATE frame
+/// with a flow-control window increment of 0 as a stream error of type
+/// PROTOCOL_ERROR; errors on the connection flow-control window MUST be
+/// treated as a connection error." §6.3: "A PRIORITY frame with a length
+/// other than 5 octets MUST be treated as a stream error of type
+/// FRAME_SIZE_ERROR." Either resets its stream, and the connection carries on.
+#[tokio::test]
+async fn a_zero_stream_window_update_or_a_misframed_priority_resets_its_stream_alone() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+
+    let first = raw.headers(1, &POST, false);
+    let second = raw.headers(3, &POST, false);
+    raw.send(&[first, second]).await;
+
+    let mut zero = BytesMut::new();
+    FrameHeader::write(&mut zero, FrameType::WindowUpdate, 0, StreamID(1), &[0, 0, 0, 0]);
+    FrameHeader::write(&mut zero, FrameType::Priority, 0, StreamID(3), &[0, 0, 0, 0]);
+    raw.send_octets(&zero).await;
+
+    let frames = raw.until(|frame| matches!(frame, Frame::RstStream { stream_id: StreamID(3), .. })).await;
+    assert!(reset_with(&frames, 1, h2::Code::PROTOCOL_ERROR), "{frames:?}");
+    assert!(reset_with(&frames, 3, h2::Code::FRAME_SIZE_ERROR), "{frames:?}");
+    assert!(goaway_of(&frames).is_none(), "the connection was failed: {frames:?}");
+
+    let later = raw.headers(5, &GET, true);
+    raw.send(&[later]).await;
+    let (delivered, error) = settle(&server).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(delivered.iter().any(|message| message.stream_id == Some(StreamID(5))), "the connection stopped taking requests");
+}
+
+/// RFC 9113 §6.9: a zero increment on the connection is a connection error.
+#[tokio::test]
+async fn a_zero_connection_window_update_fails_the_connection() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+
+    let mut zero = BytesMut::new();
+    FrameHeader::write(&mut zero, FrameType::WindowUpdate, 0, StreamID(0), &[0, 0, 0, 0]);
+    raw.send_octets(&zero).await;
+
+    let (_, error) = settle(&server).await;
+    assert!(error.is_some(), "a zero connection WINDOW_UPDATE was let pass");
+    assert_eq!(goaway_of(&raw.frames().await).map(|(_, code)| code), Some(h2::Code::PROTOCOL_ERROR));
+}
+
+/// RFC 9113 §6.5.2: SETTINGS_MAX_HEADER_LIST_SIZE tells the sender the
+/// largest field section the peer will take. A response past it is refused
+/// before it is written, and its stream, which the request opened, is reset,
+/// so the client is not left waiting on an answer that will never come.
+#[tokio::test]
+async fn a_response_past_the_peers_header_list_size_resets_its_stream() {
+    let (mut raw, mut server) = facing(Role::Origin, limits(), vec![(h2::Settings::MAX_HEADER_LIST_SIZE, 64)]).await;
+    let head = raw.headers(1, &GET, true);
+    raw.send(&[head]).await;
+
+    let received = server.receive().await.expect("the request did not arrive");
+    let mut response = Message { version: Version::V2_0, ..Message::from(soyokaze::PlainTextResponse::new("ok")) };
+    response.headers.set("x-large", "x".repeat(200));
+    response.stream_id = received.stream_id;
+    assert!(server.send(response).await.is_err(), "a response the peer will not take was sent");
+
+    let frames = raw.until(|frame| matches!(frame, Frame::RstStream { .. })).await;
+    assert!(reset_with(&frames, 1, h2::Code::INTERNAL_ERROR), "the stream was left open: {frames:?}");
+    assert!(!frames.iter().any(|frame| matches!(frame, Frame::Headers { .. })), "the response was written: {frames:?}");
+}
+
+/// RFC 9113 §8.1 lets RST_STREAM(NO_ERROR) end a request without error only
+/// when a server sends it after a complete response. A client that resets a
+/// response midway has cut it short, so the send that was cut short fails.
+#[tokio::test]
+async fn a_response_cut_short_by_a_no_error_reset_is_not_sent() {
+    let (mut raw, mut server) = facing(Role::Origin, limits(), Vec::new()).await;
+    let head = raw.headers(1, &GET, true);
+    raw.send(&[head]).await;
+    let received = server.receive().await.expect("the request did not arrive");
+
+    let (body_reader, mut body_writer) = tokio::io::duplex(64 * 1024);
+    let feeder = tokio::spawn(async move {
+        body_writer.write_all(b"the first piece").await.expect("the body did not write");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let _ = body_writer.write_all(b"the second piece").await;
+    });
+
+    let mut response = Message { version: Version::V2_0, ..Message::from(soyokaze::PlainTextResponse::new("")) };
+    response.headers.remove("content-length");
+    response.body = Some(Body::Stream(soyokaze::types::BodyStream::new(body_reader, None)));
+    response.stream_id = received.stream_id;
+
+    let peer = async {
+        raw.until(|frame| matches!(frame, Frame::Data { stream_id: StreamID(1), .. })).await;
+        raw.send(&[Frame::RstStream { stream_id: StreamID(1), error_code: h2::Code::NO_ERROR }]).await;
+    };
+
+    let (sent, ()) = tokio::join!(server.send(response), peer);
+    assert!(sent.is_err(), "a response the client cut short was reported as sent");
+    feeder.await.expect("the body feeder failed");
 }

@@ -18,7 +18,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use soyokaze::forwarded::{Forwarded, ForwardedElement, TrustedProxies};
+use soyokaze::forwarded::{Forwarded, ForwardedElement, ForwardingFields, TrustedProxies};
 use soyokaze::multipart::{Form, MultipartEvent, MultipartLimits, MultipartParser};
 use soyokaze::proxyprotocol::{ProxyHeader, ProxyProtocol};
 use soyokaze::responses::{ByteRange, ByteRanges};
@@ -365,7 +365,7 @@ fn a_forwarded_field_reads_as_rfc_7239_writes_it() {
 /// as each hop was added by a proxy the server trusts.
 #[test]
 fn forwarding_fields_count_only_from_trusted_peers() {
-    let proxies = TrustedProxies::parse(&["10.0.0.0/8"]).expect("refused");
+    let proxies = TrustedProxies { fields: ForwardingFields::Forwarded, ..TrustedProxies::parse(&["10.0.0.0/8"]).expect("refused") };
     let mut headers = Headers::new();
     headers.append("forwarded", "for=198.51.100.7, for=10.0.0.2;proto=https;host=example.com");
     let peer: SocketAddr = "10.0.0.1:443".parse().expect("not an address");
@@ -381,8 +381,79 @@ fn forwarding_fields_count_only_from_trusted_peers() {
 
     let mut forged = Headers::new();
     forged.append("x-forwarded-for", "192.0.2.1, 203.0.113.50");
-    let through = proxies.resolve(Some(peer), &forged);
+    let legacy = TrustedProxies { fields: ForwardingFields::XForwarded, ..proxies.clone() };
+    let through = legacy.resolve(Some(peer), &forged);
     assert_eq!(through.address, Some("203.0.113.50".parse().expect("not an address")), "the walk stops at the first hop no trusted proxy added");
+}
+
+/// A proxy appends to the field it writes and passes the rest through as the
+/// client sent them (RFC 7239 §8.1), so only that field is read: a
+/// `Forwarded` the client wrote must not outrank the proxy's
+/// `X-Forwarded-For`, nor the other way round.
+#[test]
+fn only_the_field_the_proxies_write_is_read() {
+    let peer: SocketAddr = "10.0.0.1:443".parse().expect("not an address");
+    let mut headers = Headers::new();
+    headers.append("forwarded", "for=192.0.2.66");
+    headers.append("x-forwarded-for", "198.51.100.7");
+
+    let legacy = TrustedProxies::parse(&["10.0.0.0/8"]).expect("refused");
+    assert_eq!(legacy.fields, ForwardingFields::XForwarded, "X-Forwarded-For is what most proxies write");
+    assert_eq!(legacy.resolve(Some(peer), &headers).address, Some("198.51.100.7".parse().expect("not an address")));
+
+    let standard = TrustedProxies { fields: ForwardingFields::Forwarded, ..legacy };
+    assert_eq!(standard.resolve(Some(peer), &headers).address, Some("192.0.2.66".parse().expect("not an address")));
+
+    // A trusted proxy that sent nothing of its field is the client itself.
+    let mut only_legacy = Headers::new();
+    only_legacy.append("x-forwarded-for", "198.51.100.7");
+    assert_eq!(standard.resolve(Some(peer), &only_legacy).address, Some(peer.ip()));
+}
+
+/// Entries a client wrote ahead of the proxy's own are never reached when
+/// the proxy's is not trusted, however many the client wrote: only the
+/// nearest `max_hops` are read, and the answer is the proxy's entry.
+#[test]
+fn a_long_list_is_read_from_the_nearest_hop() {
+    let peer: SocketAddr = "10.0.0.1:443".parse().expect("not an address");
+    let proxies = TrustedProxies { max_hops: 4, ..TrustedProxies::parse(&["10.0.0.0/8"]).expect("refused") };
+
+    let mut forged = vec!["192.0.2.1"; 40];
+    forged.push("198.51.100.7");
+    let mut headers = Headers::new();
+    headers.append("x-forwarded-for", forged.join(", "));
+
+    let client = proxies.resolve(Some(peer), &headers);
+    assert_eq!(client.address, Some("198.51.100.7".parse().expect("not an address")));
+    assert_eq!(client.hops, 1);
+
+    // Every hop read is a trusted proxy: whoever is beyond is not known, and
+    // is not passed off as the proxy.
+    let mut chain = Headers::new();
+    chain.append("x-forwarded-for", "198.51.100.7, 10.0.0.5, 10.0.0.4, 10.0.0.3, 10.0.0.2");
+    let unknown = proxies.resolve(Some(peer), &chain);
+    assert_eq!(unknown.address, None);
+    assert_eq!(unknown.hops, 4);
+}
+
+/// A trusted proxy's field that does not parse says nothing about who the
+/// client is; the answer is "not known", not the proxy's own address.
+#[test]
+fn an_unreadable_field_from_a_trusted_proxy_leaves_the_client_unknown() {
+    let peer: SocketAddr = "10.0.0.1:443".parse().expect("not an address");
+    let standard = TrustedProxies { fields: ForwardingFields::Forwarded, ..TrustedProxies::parse(&["10.0.0.0/8"]).expect("refused") };
+
+    let mut broken = Headers::new();
+    broken.append("forwarded", "for=\"unterminated");
+    let client = standard.resolve(Some(peer), &broken);
+    assert_eq!((client.address, client.hops), (None, 0));
+
+    let legacy = TrustedProxies::parse(&["10.0.0.0/8"]).expect("refused");
+    let mut bad_proto = Headers::new();
+    bad_proto.append("x-forwarded-for", "198.51.100.7");
+    bad_proto.append("x-forwarded-proto", "not a scheme");
+    let client = legacy.resolve(Some(peer), &bad_proto);
+    assert_eq!((client.address, client.hops), (None, 0));
 }
 
 // ----------------------------------------------------------- PROXY protocol
@@ -668,4 +739,84 @@ mod tls {
 async fn reloading_a_plaintext_server_is_refused() {
     let server = Server::new(ServerConfig::default());
     assert!(matches!(server.reload(None, Vec::new()), Err(Error::Invalid(_))));
+}
+
+// ------------------------------------------------------- graceful shutdown
+
+#[derive(Clone)]
+struct Held {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl Handler for Held {
+    async fn on_request(&self, _request: Request) -> Response {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Response::new(200).with_body("finished")
+    }
+}
+
+/// RFC 9113 §6.8: a server shutting down sends GOAWAY "to initiate graceful
+/// connection shutdown" and goes on to finish the streams it already took.
+/// The GOAWAY goes out at once, not after the last of those streams: until
+/// it arrives the peer goes on opening streams that will never be answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutting_down_sends_goaway_before_the_streams_in_flight_finish() {
+    use soyokaze::versions::common::Buffer;
+    use soyokaze::versions::h2::{self, Frame, Settings};
+    use soyokaze::types::StreamID;
+
+    let held = Held { entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Notify::new()) };
+    let (_server, handle, port) = start(held.clone(), ServerConfig { versions: vec![Version::V2_0], ..ServerConfig::default() }).await;
+
+    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.expect("no connection");
+    let block = soyokaze::codecs::hpack::Encoder::new().encode(&[
+        soyokaze::codecs::fields::HeaderField::new(":method", "GET"),
+        soyokaze::codecs::fields::HeaderField::new(":scheme", "http"),
+        soyokaze::codecs::fields::HeaderField::new(":authority", "example.test"),
+        soyokaze::codecs::fields::HeaderField::new(":path", "/"),
+    ]);
+    let mut opening = bytes::BytesMut::new();
+    opening.extend_from_slice(h2::PREFACE);
+    Frame::Settings { ack: false, params: Vec::new() }.encode_into(&mut opening);
+    Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block: block.into() }.encode_into(&mut opening);
+    stream.write_all(&opening).await.expect("the request did not go out");
+
+    tokio::time::timeout(WAIT, held.entered.notified()).await.expect("the handler was never reached");
+
+    let closing = tokio::spawn(handle.close(Some(5.0)));
+
+    let mut inbox = Buffer::new();
+    let mut frames = Vec::new();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let goaway = |frames: &[Frame]| frames.iter().any(|frame| matches!(frame, Frame::GoAway { .. }));
+    while !goaway(&frames) {
+        match tokio::time::timeout_at(deadline, inbox.fill(&mut stream, 0.0)).await {
+            Ok(Ok(true)) => {}
+            _ => break,
+        }
+        while let Ok(Some((frame, _))) = Frame::take(inbox.as_bytes_mut(), Settings::MAXIMUM_FRAME_SIZE) {
+            frames.extend(frame.ok());
+        }
+    }
+
+    assert!(goaway(&frames), "no GOAWAY while a stream was still being answered: {frames:?}");
+    assert!(!frames.iter().any(|frame| matches!(frame, Frame::Headers { stream_id: StreamID(1), .. })), "the stream was answered before its handler finished: {frames:?}");
+
+    // The stream taken before the GOAWAY is still answered.
+    held.release.notify_one();
+    let mut answered = false;
+    while !answered {
+        match tokio::time::timeout_at(deadline, inbox.fill(&mut stream, 0.0)).await {
+            Ok(Ok(true)) => {}
+            _ => break,
+        }
+        while let Ok(Some((frame, _))) = Frame::take(inbox.as_bytes_mut(), Settings::MAXIMUM_FRAME_SIZE) {
+            answered |= matches!(frame, Ok(Frame::Headers { stream_id: StreamID(1), .. }));
+        }
+    }
+    assert!(answered, "the stream in flight was not answered after the GOAWAY");
+
+    closing.await.expect("the close failed");
 }

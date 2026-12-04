@@ -954,7 +954,7 @@ class Server:
             return ServerHandle(out.value, runtime, callbacks, token)
 
         try:
-            return await Handle.offload(serve, shared=(runtime.native, self.native), abandon=ServerHandle.discard)
+            return await Handle.offload(serve, shared=(runtime.native, self.native), abandon=ServerHandle.discard, unstarted=lambda: Callbacks.retire(token))
         except InvalidError:
             Callbacks.retire(token)
             raise
@@ -993,7 +993,7 @@ class Server:
             return Cluster(out.value, callbacks, token)
 
         try:
-            return await Handle.offload(run, shared=(self.native,), abandon=Cluster.discard)
+            return await Handle.offload(run, shared=(self.native,), abandon=Cluster.discard, unstarted=lambda: Callbacks.retire(token))
         except InvalidError:
             Callbacks.retire(token)
             raise

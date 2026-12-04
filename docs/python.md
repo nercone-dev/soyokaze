@@ -113,7 +113,8 @@ The features in [Server](server.md) are all here, under the same names:
   `MultipartParser` (`push`, `finish`, `next_event`) parse a body in hand.
   `ByteRanges.parse_set(value, size, max)` reads a `Range` field.
 - `TrustedProxies(["10.0.0.0/8"]).resolve(request)` is who sent a request a
-  server received, from `Forwarded`/`X-Forwarded-*` believed only from those
+  server received, from `X-Forwarded-*` (or, with
+  `fields=ForwardingFields.FORWARDED`, `Forwarded`) believed only from those
   networks; `Forwarded.parse` reads one field.
 - `ServerConfig(proxy_protocol=ProxyProtocol(TrustedProxies([...])))` reads a
   PROXY protocol header on every TCP and Unix socket connection; `ProxyHeader`

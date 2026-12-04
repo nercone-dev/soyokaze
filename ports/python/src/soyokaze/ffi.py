@@ -5,9 +5,10 @@ exports, mirroring ``include/soyokaze.h``. The higher modules call through
 :data:`library` exactly the way a C caller would, so the bindings exercise the
 same surface the header promises.
 
-The library is found through, in order: the ``SOYOKAZE_LIBRARY`` environment
-variable, a copy shipped inside this package, the crate's own ``target``
-directory when the package sits in the repository, and the system loader.
+The library is found through the ``SOYOKAZE_LIBRARY`` environment variable
+alone when it is set; otherwise a copy shipped inside this package, then the
+crate's own ``target`` directory when the package sits in the repository.
+The system loader's search path is never used (see :meth:`Library.locate`).
 """
 
 import ctypes
@@ -149,6 +150,8 @@ class Limits(Structure):
         ("max_queued_datagrams", c_uint32),
         ("max_datagram_size", c_uint64),
         ("max_capsule_size", c_uint64),
+        ("websocket_deflate", c_bool),
+        ("websocket_deflate_no_context_takeover", c_bool),
     ]
 
 class ClientLimits(Structure):
@@ -314,6 +317,9 @@ class WebSocketLimits(Structure):
         ("write_timeout", c_double),
         ("read_chunk_size", c_uint64),
         ("idle_capacity", c_uint64),
+        ("websocket_deflate", c_bool),
+        ("websocket_deflate_no_context_takeover", c_bool),
+        ("deflate_level", c_uint32),
     ]
 
 class HSTSPolicy(Structure):
@@ -578,6 +584,30 @@ class MultipartEvent(Structure):
     """One thing a multipart parser read: ``soyokaze_multipart_event_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("kind", c_int32), ("headers", c_void_p), ("data", Buffer)]
+
+class Integer:
+    """Whether a Python int fits the C integer type it is stored in.
+
+    ctypes stores an int that does not fit modulo the type's width, without
+    a word: a port of 70000 becomes 4464, and a limit of -1 becomes the
+    largest one there is. Every value a configuration hands the library is
+    checked here first, so one out of range is refused rather than read as
+    something else.
+    """
+
+    @classmethod
+    def fits(cls, kind: Any, value: int) -> bool:
+        """Whether ``value`` is within the range of the ctypes integer ``kind``.
+
+        ``kind`` is a ctypes type, ``Any`` because ctypes exposes no common
+        type for its integer types.
+        """
+        bits = 8 * ctypes.sizeof(kind)
+        if kind is c_bool:
+            return value in (0, 1)
+        if kind(-1).value == -1:
+            return -(1 << (bits - 1)) <= value < (1 << (bits - 1))
+        return 0 <= value < (1 << bits)
 
 class Double:
     """How a number of seconds or a rate crosses the C ABI: the crate's
@@ -1086,6 +1116,7 @@ Library.declare("soyokaze_connection_free", None, c_void_p)
 Library.declare("soyokaze_websocket_free", None, c_void_p)
 Library.declare("soyokaze_websocket_role", c_int32, c_void_p)
 Library.declare("soyokaze_websocket_closing", c_bool, c_void_p)
+Library.declare("soyokaze_websocket_deflate", c_bool, c_void_p)
 Library.declare("soyokaze_websocket_id", Buffer, c_void_p)
 Library.declare("soyokaze_websocket_subprotocol", Slice, c_void_p)
 Library.declare("soyokaze_websocket_send", c_int32, c_void_p, c_bool, c_uint8, c_char_p, c_size_t, POINTER(c_void_p))
@@ -1143,6 +1174,7 @@ Library.declare("soyokaze_server_handle_address_count", c_size_t, c_void_p)
 Library.declare("soyokaze_server_handle_port_at", c_uint16, c_void_p, c_size_t)
 Library.declare("soyokaze_server_handle_close", c_int32, c_void_p, c_void_p, c_double)
 Library.declare("soyokaze_server_callbacks_in_flight", c_size_t)
+Library.declare("soyokaze_client_callbacks_in_flight", c_size_t)
 Library.declare("soyokaze_server_handle_callbacks", c_void_p, c_void_p)
 Library.declare("soyokaze_cluster_callbacks", c_void_p, c_void_p)
 Library.declare("soyokaze_callback_count_in_flight", c_size_t, c_void_p)
@@ -1794,6 +1826,7 @@ Library.declare("soyokaze_tunnel_free", None, c_void_p)
 Library.declare("soyokaze_trusted_proxies_new", c_int32, POINTER(Slice), c_size_t, c_bool, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_trusted_proxies_free", None, c_void_p)
 Library.declare("soyokaze_trusted_proxies_set_max_hops", None, c_void_p, c_size_t)
+Library.declare("soyokaze_trusted_proxies_set_fields", c_bool, c_void_p, c_uint8)
 Library.declare("soyokaze_trusted_proxies_trusts", c_bool, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_trusted_proxies_resolve", c_void_p, c_void_p, c_void_p)
 Library.declare("soyokaze_forwarded_client_free", None, c_void_p)

@@ -238,7 +238,7 @@ pub use codecs::compression::Compression;
 pub use helpers::octets::Octets;
 pub use helpers::text::Text;
 pub use versions::connection::{AnyConnection, Connection};
-pub use forwarded::{Forwarded, ForwardedClient, ForwardedElement, ForwardedNode, IPNetwork, TrustedProxies};
+pub use forwarded::{Forwarded, ForwardedClient, ForwardedElement, ForwardedNode, ForwardingFields, IPNetwork, TrustedProxies};
 pub use proxyprotocol::{ProxyHeader, ProxyProtocol};
 pub use priority::Priority;
 pub use capsule::{Capsule, CapsuleProtocol};

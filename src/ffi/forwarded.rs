@@ -9,7 +9,7 @@ use std::mem::MaybeUninit;
 
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::{Buffer, Slice};
-use crate::forwarded::{Forwarded, ForwardedClient, ForwardedElement, TrustedProxies};
+use crate::forwarded::{Forwarded, ForwardedClient, ForwardedElement, ForwardingFields, TrustedProxies};
 use crate::types::Message;
 
 /// The elements of one `Forwarded` field, as [`soyokaze_forwarded_parse`]
@@ -69,6 +69,29 @@ pub extern "C" fn soyokaze_trusted_proxies_set_max_hops(proxies: Option<&mut Tru
     crate::ffi::Guard::run(move || {
         if let Some(proxies) = proxies {
             proxies.max_hops = if max_hops == 0 { Forwarded::MAX_ELEMENTS } else { max_hops };
+        }
+    })
+}
+
+/// Sets the fields the trusted proxies write, and so the only ones read:
+/// [`TrustedProxies::fields`]. `0` is [`ForwardingFields::XForwarded`] (the
+/// default) and `1` is [`ForwardingFields::Forwarded`]. Returns false, and
+/// changes nothing, for any other value or a null `proxies`.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_trusted_proxies_set_fields(proxies: Option<&mut TrustedProxies>, fields: u8) -> bool {
+    crate::ffi::Guard::run(move || {
+        let fields = match fields {
+            0 => ForwardingFields::XForwarded,
+            1 => ForwardingFields::Forwarded,
+            _ => return false,
+        };
+
+        match proxies {
+            Some(proxies) => {
+                proxies.fields = fields;
+                true
+            }
+            None => false,
         }
     })
 }

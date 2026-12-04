@@ -351,6 +351,53 @@ impl CallbackResolver {
     }
 }
 
+/// One [`ResolveCallback`] call handed to a blocking thread and not yet
+/// returned, counted in [`soyokaze_client_callbacks_in_flight`] for as long
+/// as this is held.
+///
+/// A resolve runs on a blocking thread, which nothing can cancel: a request
+/// given up on, under a timeout or because its caller went away, returns
+/// while the callback goes on running, and may still be called after the
+/// client is freed. The count is taken before the call is queued and given
+/// back once it has returned, or once it is dropped without having run, so
+/// a caller can tell when nothing will call into its resolver again.
+pub struct ResolverCall(());
+
+impl ResolverCall {
+    /// How many resolver calls, across every client in the process, are
+    /// queued or running.
+    pub fn count() -> &'static std::sync::atomic::AtomicUsize {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        &COUNT
+    }
+
+    /// Counts one more call, until the result is dropped.
+    pub fn enter() -> Self {
+        Self::count().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for ResolverCall {
+    fn drop(&mut self) {
+        Self::count().fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// How many client resolver callbacks are queued or running, across every
+/// client in the process.
+///
+/// A callback is counted from just before it is queued on a blocking thread
+/// until the C function has returned. A resolve outlives a request given up
+/// on, and can outlive [`soyokaze_client_free`]: what the callback calls
+/// into must be kept until this is zero.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_client_callbacks_in_flight() -> usize {
+    crate::ffi::Guard::run(move || {
+        ResolverCall::count().load(std::sync::atomic::Ordering::SeqCst)
+    })
+}
+
 impl crate::api::client::Resolver for CallbackResolver {
     fn resolve<'a>(&'a self, host: &'a str, port: u16) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, crate::errors::Error>> + Send + 'a>> {
         let callback = self.callback;
@@ -358,7 +405,9 @@ impl crate::api::client::Resolver for CallbackResolver {
         let host = host.to_owned();
 
         Box::pin(async move {
+            let call = ResolverCall::enter();
             let written = tokio::task::spawn_blocking(move || {
+                let _call = call;
                 let context = context;
                 let mut out = vec![0u8; Self::CAPACITY];
                 let written = callback(context.0, host.as_ptr(), host.len(), port, out.as_mut_ptr(), out.len());

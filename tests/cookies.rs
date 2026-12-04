@@ -67,6 +67,24 @@ fn a_max_age_must_be_a_signed_run_of_digits() {
     assert_eq!(SetCookie::age("99999999999999999999999"), Some(i64::MAX));
 }
 
+/// RFC 6265bis §5.6.1 and §5.6.2: an `Expires` that does not parse as a
+/// cookie-date, and a `Max-Age` that is not an optional `-` and digits, are
+/// ignored, so an earlier valid one stands. §5.7: of attributes that were
+/// not ignored, the last stands, and an unrecognised `SameSite` is the
+/// default enforcement (§5.6.7), not ignored.
+#[test]
+fn an_attribute_that_does_not_parse_leaves_an_earlier_one_standing() {
+    let cookie = SetCookie::parse("a=1; Max-Age=60; Max-Age=soon; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Expires=whenever").expect("refused");
+    assert_eq!(cookie.max_age, Some(60));
+    assert_eq!(cookie.expires.as_deref(), Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+
+    let cookie = SetCookie::parse("a=1; Max-Age=60; Max-Age=-5").expect("refused");
+    assert_eq!(cookie.max_age, Some(-5), "the last valid Max-Age stands");
+
+    let cookie = SetCookie::parse("a=1; SameSite=Strict; SameSite=sometimes").expect("refused");
+    assert_eq!(cookie.same_site, None, "an unrecognised SameSite is the default enforcement");
+}
+
 #[test]
 fn builds_a_set_cookie_header() {
     let mut cookie = SetCookie::new("session", "abc123");

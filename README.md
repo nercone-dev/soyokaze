@@ -9,15 +9,22 @@ C and Python.
 - `Request`, `Response`, `Headers`, ready-made responses (`PlainTextResponse`,
   `JSONResponse`, ...) and a `Handler` with the same names and shape in Rust
   and Python, and code written once works over HTTP/1.1, HTTP/2 and HTTP/3.
-- Client and server, WebSocket over all three versions, cookies, HSTS, and
-  zstd/Brotli/gzip/deflate content codings.
+- Client and server, WebSocket over all three versions (with opt-in
+  `permessage-deflate`), cookies, HSTS, and zstd/Brotli/gzip/deflate content
+  codings.
+- RFC 9218 priorities over HTTP/2 and HTTP/3, and HTTP Datagrams, capsules and
+  `connect-udp` (RFC 9297, RFC 9298).
+- A blocking API beside the async one, and behind-proxy support: `Forwarded`
+  and `X-Forwarded-*` from trusted proxies, and the PROXY protocol.
 - Files and produced bodies (Server-Sent Events, say) are sent a piece at a
   time, never held whole, and `FileResponse::serve` answers `Range` and
   conditional requests the way a static file server does.
 - TLS through [`boring`](https://github.com/cloudflare/boring/) (BoringSSL),
   with ECH, and QUIC through [`quiche`](https://github.com/cloudflare/quiche/).
 - Hardened against request smuggling, HTTP/2 and HTTP/3 flood attacks and
-  other known attack classes; passes h2spec and the Autobahn WebSocket suite.
+  other known attack classes; passes h2spec and the Autobahn WebSocket suite
+  (see [Performance](docs/performance.md#accepted-exceptions) for the cases
+  excluded and why).
 
 ## Requirements
 

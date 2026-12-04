@@ -1,7 +1,8 @@
 //! A WebSocket echo server, for conformance suites such as Autobahn.
 //!
 //! Every message is sent back as it arrived. The message ceiling is raised to
-//! 64 MiB, since the suite's own cases go up to 16 MiB.
+//! 64 MiB, since the suite's own cases go up to 16 MiB, and
+//! `permessage-deflate` is turned on, for the suite's compression cases.
 //!
 //! ```bash
 //! cargo run --release --example ws_echo_server -- 9001
@@ -23,7 +24,7 @@ impl Handler for Echo {
     }
 
     fn websocket_limits(&self) -> WebSocketLimits {
-        Limits { max_message_size: 64 << 20, websocket_max_fragments: u32::MAX, ..Limits::default() }.into()
+        Limits { max_message_size: 64 << 20, websocket_max_fragments: u32::MAX, websocket_deflate: true, ..Limits::default() }.into()
     }
 
     async fn on_websocket(&self, websocket: WebSocketConnection, _request: Request) {

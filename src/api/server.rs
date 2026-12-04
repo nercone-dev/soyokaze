@@ -1988,6 +1988,15 @@ impl Exchange {
             }
         }
 
+        if !streams.is_empty() {
+            // Streams still being answered: the close goes out first, so
+            // HTTP/2 and HTTP/3 send GOAWAY now, the peer stops opening
+            // streams that would only wait unanswered, and those it opened
+            // past the last one taken are refused, safe to retry (RFC 9113
+            // §6.8, RFC 9114 §5.2). Streams already taken finish as before.
+            connection.close().await;
+        }
+
         while streams.join_next().await.is_some() {}
         connection.close().await;
     }

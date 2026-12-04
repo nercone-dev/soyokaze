@@ -50,13 +50,13 @@ Enforced in both directions, failing the connection with the matching close code
 |---|---|
 | A client **must** mask and a server **must not** (checked by the receiver against the peer's role) | 1002 |
 | Masking keys come from BoringSSL's CSPRNG (`Frame::random`): they have to be unpredictable, since masking exists so a client cannot be tricked into putting attacker-chosen octets on the wire verbatim | |
-| A reserved bit set with no extension negotiated, or a reserved opcode | 1002 |
+| A reserved bit set that no agreed extension defines (RSV1 only with `permessage-deflate`, only on a message's first data frame), or a reserved opcode | 1002 |
 | A control frame longer than 125 octets, or fragmented | 1002 |
 | A 64-bit length with the high bit set | 1002 |
 | Text not valid UTF-8 | 1007 |
 | A close reason not valid UTF-8 | 1007 |
 | A close code that may not appear on the wire (`CloseCode::permitted`) | 1002 |
-| A message past `max_message_size` | 1009 |
+| A message past `max_message_size`, compressed or once inflated | 1009 |
 | More than `websocket_max_fragments` continuation frames in one message | `Error::Limit` |
 
 Codes such as `1005` and `1006` stand for "no code was sent" and are never sent as one. A code is
@@ -95,12 +95,71 @@ or in `3000`–`4999`.
 
 ## Extensions
 
-None are offered and none are accepted. permessage-deflate (RFC 7692) is not
-implemented, so compression-ratio attacks against it do not apply; the Autobahn `12.*`
-and `13.*` cases are excluded for that reason. If extensions are ever added, the
-"reserved bit set with no extension negotiated" rule has to become "set and not
-negotiated", and `max_decompressed_body_size`-style bounds must apply to message
-decompression.
+`permessage-deflate` (RFC 7692) is the one extension spoken. Nothing else is
+offered or accepted; a client fails the handshake when a server answers with
+anything it did not offer (§9.1).
+
+### Why it was implemented
+
+Many clients (every browser) offer it, and text-heavy traffic shrinks several
+times over with it. Before, the crate refused every reserved bit, so a peer
+that compressed against a server of this crate could not talk to it at all.
+The cost and the risk below are why it is opt-in.
+
+### Why it is off by default
+
+- **Memory per connection.** A DEFLATE compressor with a 32 KiB window holds
+  about 256 KiB, the decompressor about 40 KiB, for as long as the connection
+  lives with context takeover. A server holding many idle sockets would grow
+  by gigabytes just from peers offering it. With
+  `websocket_deflate_no_context_takeover` both are dropped after each message
+  (about 45 KiB at rest), which is why `Limits::compact()` sets it.
+- **Compression oracles.** A message that compresses a secret beside text an
+  attacker chose leaks the secret through its size (CRIME, BREACH). With
+  context takeover the window spans messages, so a secret sent once is
+  exposed to every later attacker-chosen message on the connection. Whether
+  that can happen depends on the application, so the application decides.
+
+### Decisions in the implementation
+
+- **The window is always 15 bits.** flate2 is built with the miniz_oxide
+  backend, which cannot use a smaller window. So the client never offers
+  `client_max_window_bits` (offering it would let the server ask for fewer
+  bits), and the server declines an offer whose `server_max_window_bits` is
+  below 15 and goes on without the extension (§7.1.2.1 lets it decline). The
+  zlib backend would allow smaller windows but brings C code and a second
+  DEFLATE implementation into the build; it was not worth it for a memory
+  saving `no_context_takeover` mostly gives already.
+- **Negotiation is strict.** An offer with an unknown, repeated or invalid
+  parameter is declined (§7.1); a response that names an extension not
+  offered, has more than one `Sec-WebSocket-Extensions` field or element,
+  carries an invalid parameter, or carries `client_max_window_bits` (never
+  offered) fails the client's handshake. `server_no_context_takeover` asked
+  for by a client is honoured; a client may always choose
+  `client_no_context_takeover` itself.
+- **Only whole messages are compressed.** `send_message`/`write` compress;
+  `send` (frame by frame) never does, since a message's first frame carries
+  RSV1 and the compressor's state would have to follow fragments sent by hand.
+  `send` refuses a frame with a reserved bit set, so a caller cannot put RSV1
+  on the wire without the compressor.
+- **Reserved bits are checked against what was agreed.** RSV1 is accepted
+  only when the extension was, only on the first frame of a text or binary
+  message, never on a control frame or a continuation (§6.1); RSV2 and RSV3
+  are always refused. Each fails the connection with 1002.
+- **Decompression is bounded.** A message is inflated as it arrives, against
+  what is left of `max_message_size`; one that would inflate past it fails
+  the connection with 1009 before the excess is held. A compressed stream that
+  stalls (no progress on input it has) is a 1002, and text that inflates to
+  invalid UTF-8 is a 1007.
+- **Each message ends with a sync flush** whose `00 00 ff ff` is stripped
+  (§7.2.1); an empty message is sent as one `00` octet. The receiver appends
+  the four octets back (§7.2.2), and a block with BFINAL set resets the
+  decompressor (§7.2.3.3).
+
+Rejected alternatives: always on (memory and the oracle above, without the
+application having asked), and a separate compression library or a
+hand-written inflater (flate2 is already a dependency for `deflate`/`gzip`
+content codings, and is fuzzed and widely used).
 
 ## Closing
 

@@ -165,3 +165,7 @@ required-features = ["ffi"]
 [[test]]
 name = "connectudp"
 required-features = ["full"]
+
+[[test]]
+name = "websocket_deflate"
+required-features = ["full"]

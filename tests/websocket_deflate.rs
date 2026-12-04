@@ -1,0 +1,478 @@
+//! permessage-deflate (RFC 7692), checked against the RFC's own examples and
+//! its negotiation rules rather than against what the code happens to do.
+
+use soyokaze::types::{ConnectionID, Headers, Limits, Role};
+use soyokaze::websocket::deflate::{Deflate, DeflateConfig, DeflateParameters, MessageDeflater, MessageInflater};
+use soyokaze::websocket::extension::Extension;
+use soyokaze::websocket::{CloseCode, Frame, FrameHead, Opcode, WebSocketConnection};
+use soyokaze::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn limits() -> Limits {
+    Limits { read_timeout: 5.0, write_timeout: 5.0, websocket_linger_timeout: 0.0, ..Limits::default() }
+}
+
+fn id() -> ConnectionID {
+    ConnectionID(bytes::Bytes::from_static(b"test"))
+}
+
+fn config(no_context_takeover: bool) -> DeflateConfig {
+    DeflateConfig { level: 6, no_context_takeover }
+}
+
+fn agreed(local: bool, peer: bool) -> Deflate {
+    Deflate { level: 6, local_no_context_takeover: local, peer_no_context_takeover: peer }
+}
+
+fn offer(value: &str) -> Headers {
+    let mut headers = Headers::new();
+    headers.append("sec-websocket-extensions", value);
+    headers
+}
+
+/// A client receiving from a server (unmasked frames) that agreed on
+/// permessage-deflate as `deflate` says.
+fn client(deflate: Deflate, limits: Limits) -> (tokio::io::DuplexStream, WebSocketConnection<tokio::io::DuplexStream>) {
+    let (peer, transport) = tokio::io::duplex(1 << 20);
+    (peer, WebSocketConnection::new(transport, Role::UserAgent, id(), limits).with_deflate(Some(deflate)))
+}
+
+async fn received(frames: &[&[u8]], deflate: Deflate) -> Vec<bytes::Bytes> {
+    let (mut peer, mut socket) = client(deflate, limits());
+    for frame in frames {
+        peer.write_all(frame).await.expect("the fixture did not write");
+    }
+
+    let mut messages = Vec::new();
+    while messages.len() < frames.len() {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), socket.receive_message()).await {
+            Ok(Ok((_, payload))) => messages.push(payload),
+            _ => break,
+        }
+    }
+    messages
+}
+
+// RFC 7692 §7.2.3.1: "Hello" compressed into one frame.
+#[tokio::test]
+async fn decompresses_a_single_frame_message() {
+    let messages = received(&[&[0xc1, 0x07, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]], agreed(false, false)).await;
+    assert_eq!(messages, vec![bytes::Bytes::from_static(b"Hello")]);
+}
+
+// RFC 7692 §7.2.3.1: the same message in two fragments, RSV1 on the first only.
+#[tokio::test]
+async fn decompresses_a_fragmented_message() {
+    let (mut peer, mut socket) = client(agreed(false, false), limits());
+    peer.write_all(&[0x41, 0x03, 0xf2, 0x48, 0xcd]).await.expect("the fixture did not write");
+    peer.write_all(&[0x80, 0x04, 0xc9, 0xc9, 0x07, 0x00]).await.expect("the fixture did not write");
+
+    let (opcode, payload) = socket.receive_message().await.expect("the message did not arrive");
+    assert_eq!((opcode, &payload[..]), (Opcode::Text, &b"Hello"[..]));
+}
+
+// RFC 7692 §7.2.3.2: the second "Hello" refers back to the first through the
+// window kept between messages.
+#[tokio::test]
+async fn keeps_the_window_between_messages() {
+    let first: &[u8] = &[0xc1, 0x07, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+    let second: &[u8] = &[0xc1, 0x05, 0xf2, 0x00, 0x11, 0x00, 0x00];
+    let messages = received(&[first, second], agreed(false, false)).await;
+    assert_eq!(messages, vec![bytes::Bytes::from_static(b"Hello"), bytes::Bytes::from_static(b"Hello")]);
+}
+
+// RFC 7692 §7.2.3.2: an uncompressed message between the two does not touch
+// the window.
+#[tokio::test]
+async fn an_uncompressed_message_leaves_the_window_alone() {
+    let first: &[u8] = &[0xc1, 0x07, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+    let plain: &[u8] = &[0x81, 0x02, b'h', b'i'];
+    let second: &[u8] = &[0xc1, 0x05, 0xf2, 0x00, 0x11, 0x00, 0x00];
+    let messages = received(&[first, plain, second], agreed(false, false)).await;
+    assert_eq!(messages, vec![bytes::Bytes::from_static(b"Hello"), bytes::Bytes::from_static(b"hi"), bytes::Bytes::from_static(b"Hello")]);
+}
+
+// RFC 7692 §7.2.3.3: DEFLATE with no compression (a stored block).
+#[tokio::test]
+async fn decompresses_a_stored_block() {
+    let messages = received(&[&[0xc1, 0x0b, 0x00, 0x05, 0x00, 0xfa, 0xff, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x00]], agreed(false, false)).await;
+    assert_eq!(messages, vec![bytes::Bytes::from_static(b"Hello")]);
+}
+
+// RFC 7692 §7.2.3.4: a block with BFINAL set, followed by the 0x00 that lets
+// the tail be appended the usual way; and a message after it still decodes.
+#[tokio::test]
+async fn decompresses_a_block_with_bfinal_set() {
+    let last: &[u8] = &[0xc1, 0x08, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00];
+    let after: &[u8] = &[0xc1, 0x07, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+    let messages = received(&[last, after], agreed(false, false)).await;
+    assert_eq!(messages, vec![bytes::Bytes::from_static(b"Hello"), bytes::Bytes::from_static(b"Hello")]);
+}
+
+// RFC 7692 §7.2.3.5: two DEFLATE blocks in one message.
+#[tokio::test]
+async fn decompresses_two_blocks_in_one_message() {
+    let frame: &[u8] = &[0xc1, 0x0d, 0xf2, 0x48, 0x05, 0x00, 0x00, 0x00, 0xff, 0xff, 0xca, 0xc9, 0xc9, 0x07, 0x00];
+    let messages = received(&[frame], agreed(false, false)).await;
+    assert_eq!(messages, vec![bytes::Bytes::from_static(b"Hello")]);
+}
+
+// RFC 7692 §7.2.3.6: an empty message is the empty stored block 0x00.
+#[tokio::test]
+async fn decompresses_an_empty_message() {
+    let messages = received(&[&[0xc2, 0x01, 0x00]], agreed(false, false)).await;
+    assert_eq!(messages, vec![bytes::Bytes::new()]);
+}
+
+#[test]
+fn compresses_an_empty_message_into_one_empty_block() {
+    // RFC 7692 §7.2.3.6.
+    let compressed = MessageDeflater::new(6, false).compress(b"").expect("an empty message did not compress");
+    let mut inflater = MessageInflater::new(false);
+    assert_eq!(inflater.inflate(&compressed, true, 16).expect("it did not decompress"), b"");
+    assert!(!compressed.is_empty(), "a compressed message is never an empty payload");
+}
+
+#[test]
+fn compressed_messages_drop_the_four_tail_octets() {
+    // RFC 7692 §7.2.1: the 0x00 0x00 0xff 0xff of the sync flush is removed.
+    let compressed = MessageDeflater::new(6, false).compress(b"Hello").expect("the message did not compress");
+    assert!(!compressed.ends_with(&[0x00, 0x00, 0xff, 0xff]));
+    assert_eq!(MessageInflater::new(false).inflate(&compressed, true, 64).expect("it did not decompress"), b"Hello");
+}
+
+#[test]
+fn a_window_kept_between_messages_is_used_and_one_given_up_is_not() {
+    let message = b"the same words, over and over, the same words".repeat(4);
+
+    let mut keeping = MessageDeflater::new(6, false);
+    let first = keeping.compress(&message).expect("no compression");
+    let second = keeping.compress(&message).expect("no compression");
+    assert!(second.len() < first.len(), "a repeated message refers back to the first");
+
+    let mut inflater = MessageInflater::new(false);
+    assert_eq!(inflater.inflate(&first, true, 1 << 20).expect("no decompression"), message);
+    assert_eq!(inflater.inflate(&second, true, 1 << 20).expect("no decompression"), message);
+
+    // RFC 7692 §7.2.1: no context takeover starts each message from an empty
+    // window, so each decodes on a decompressor that forgot the last.
+    let mut forgetting = MessageDeflater::new(6, true);
+    let a = forgetting.compress(&message).expect("no compression");
+    let b = forgetting.compress(&message).expect("no compression");
+    assert_eq!(a, b);
+    assert_eq!(MessageInflater::new(true).inflate(&b, true, 1 << 20).expect("no decompression"), message);
+}
+
+#[test]
+fn a_message_is_held_to_its_ceiling_once_decompressed() {
+    let bomb = MessageDeflater::new(9, true).compress(&vec![0u8; 1 << 20]).expect("no compression");
+    assert!(bomb.len() < 4096, "a megabyte of zeros compresses to little");
+
+    let result = MessageInflater::new(true).inflate(&bomb, true, 1024);
+    assert!(matches!(result, Err(Error::Limit(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_bomb_fails_the_connection_with_1009() {
+    let bomb = MessageDeflater::new(9, true).compress(&vec![0u8; 1 << 20]).expect("no compression");
+    let (mut peer, mut socket) = client(agreed(false, false), Limits { max_message_size: 4096, ..limits() });
+
+    let mut frame = Frame::new(Opcode::Binary, bomb);
+    frame.reserved = 0x40;
+    peer.write_all(&frame.encode()).await.expect("the fixture did not write");
+
+    let result = socket.receive_message().await;
+    assert!(matches!(result, Err(Error::Limit(_))), "{result:?}");
+    assert_eq!(close_code(&mut peer).await, Some(CloseCode::MessageTooBig.code()));
+}
+
+/// The code of the close frame the socket sent the peer, if it sent one.
+async fn close_code(peer: &mut tokio::io::DuplexStream) -> Option<u16> {
+    let mut data = vec![0u8; 256];
+    let count = tokio::time::timeout(std::time::Duration::from_secs(2), peer.read(&mut data)).await.ok()?.ok()?;
+    let mut buffer = bytes::BytesMut::from(&data[..count]);
+    let frame = Frame::take(&mut buffer).ok()??;
+    (frame.opcode == Opcode::Close).then(|| u16::from_be_bytes([frame.payload[0], frame.payload[1]]))
+}
+
+// RFC 7692 §6: RSV1 only on the first frame of a data message.
+#[tokio::test]
+async fn refuses_rsv1_on_a_continuation_or_a_control_frame() {
+    for frames in [
+        vec![vec![0x01, 0x01, b'a'], vec![0xc0, 0x01, b'b']],
+        vec![vec![0xc9, 0x00]],
+    ] {
+        let (mut peer, mut socket) = client(agreed(false, false), limits());
+        for frame in &frames {
+            peer.write_all(frame).await.expect("the fixture did not write");
+        }
+
+        let result = socket.receive_message().await;
+        assert!(matches!(result, Err(Error::Protocol(_))), "{frames:?}: {result:?}");
+        assert_eq!(close_code(&mut peer).await, Some(CloseCode::ProtocolError.code()), "{frames:?}");
+    }
+}
+
+// RFC 6455 §5.2: without the extension, RSV1 is a reserved bit like any other.
+#[tokio::test]
+async fn refuses_rsv1_when_nothing_was_negotiated() {
+    let (mut peer, transport) = tokio::io::duplex(1024);
+    let mut socket = WebSocketConnection::new(transport, Role::UserAgent, id(), limits());
+    peer.write_all(&[0xc1, 0x07, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]).await.expect("the fixture did not write");
+    assert!(matches!(socket.receive_message().await, Err(Error::Protocol(_))));
+}
+
+#[tokio::test]
+async fn refuses_compressed_text_that_is_not_utf8() {
+    // RFC 6455 §8.1, after decompression.
+    let payload = MessageDeflater::new(6, false).compress(&[0xff, 0xfe]).expect("no compression");
+    let mut frame = Frame::new(Opcode::Text, payload);
+    frame.reserved = 0x40;
+
+    let (mut peer, mut socket) = client(agreed(false, false), limits());
+    peer.write_all(&frame.encode()).await.expect("the fixture did not write");
+    assert!(matches!(socket.receive_message().await, Err(Error::Protocol(_))));
+    assert_eq!(close_code(&mut peer).await, Some(CloseCode::InvalidPayload.code()));
+}
+
+#[tokio::test]
+async fn messages_round_trip_between_two_compressing_ends() {
+    for (local, peer) in [(false, false), (true, true), (true, false), (false, true)] {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let server = WebSocketConnection::new(a, Role::Origin, id(), limits()).with_deflate(Some(agreed(local, peer)));
+        let client = WebSocketConnection::new(b, Role::UserAgent, id(), limits()).with_deflate(Some(agreed(peer, local)));
+        let (mut server_reader, server_writer) = server.split();
+        let (mut client_reader, client_writer) = client.split();
+
+        let messages: Vec<Vec<u8>> = (0..20).map(|index| format!("message {index} {}", "abc".repeat(index * 10)).into_bytes()).collect();
+        for message in &messages {
+            client_writer.send_message(Opcode::Text, message.clone()).await.expect("the message was not sent");
+            let (opcode, payload) = server_reader.receive_message().await.expect("the message did not arrive");
+            assert_eq!((opcode, &payload[..]), (Opcode::Text, &message[..]));
+
+            server_writer.send_message(Opcode::Binary, message.clone()).await.expect("the message was not sent");
+            let (opcode, payload) = client_reader.receive_message().await.expect("the message did not arrive");
+            assert_eq!((opcode, &payload[..]), (Opcode::Binary, &message[..]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_compressed_message_goes_out_with_rsv1_and_a_control_frame_without() {
+    let (mut peer, transport) = tokio::io::duplex(1 << 16);
+    let socket = WebSocketConnection::new(transport, Role::Origin, id(), limits()).with_deflate(Some(agreed(false, false)));
+    socket.writer().send_message(Opcode::Text, "Hello").await.expect("the message was not sent");
+    socket.writer().pong("p").await.expect("the pong was not sent");
+
+    let mut data = [0u8; 64];
+    let mut read = 0;
+    while read < 2 + 7 + 3 {
+        read += peer.read(&mut data[read..]).await.expect("nothing arrived");
+    }
+
+    // RFC 7692 §7.2.3.1 gives these very octets for "Hello".
+    assert_eq!(&data[..9], &[0xc1, 0x07, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]);
+    assert_eq!(data[9], 0x8a, "a pong is never compressed");
+}
+
+#[tokio::test]
+async fn a_frame_with_reserved_bits_of_its_own_is_refused() {
+    let (_peer, transport) = tokio::io::duplex(1024);
+    let socket = WebSocketConnection::new(transport, Role::Origin, id(), limits()).with_deflate(Some(agreed(false, false)));
+    let mut frame = Frame::new(Opcode::Text, "x");
+    frame.reserved = 0x40;
+    assert!(matches!(socket.writer().send(frame).await, Err(Error::Invalid(_))));
+}
+
+#[test]
+fn frame_heads_keep_reserved_bits_an_extension_defines() {
+    let data = [0xc1, 0x00];
+    assert!(FrameHead::decode(&data).is_err(), "RFC 6455 §5.2: no extension, no reserved bits");
+    let head = FrameHead::decode_with(&data, 0x40).expect("RSV1 was refused").expect("the head did not decode");
+    assert_eq!(head.reserved, 0x40);
+    assert!(FrameHead::decode_with(&[0xa1, 0x00], 0x40).is_err(), "RSV2 is still reserved");
+}
+
+// Sec-WebSocket-Extensions, RFC 6455 §9.1.
+
+#[test]
+fn extension_lists_parse_with_parameters_and_quoted_values() {
+    let list = Extension::parse_list([&b"permessage-deflate; client_max_window_bits, foo ;x=\"10\" ; y"[..]]).expect("the list did not parse");
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0], Extension::new("permessage-deflate").with("client_max_window_bits", None));
+    assert_eq!(list[1], Extension::new("foo").with("x", Some("10".into())).with("y", None));
+}
+
+#[test]
+fn extension_lists_that_break_the_grammar_are_refused() {
+    for value in [&b"a;"[..], b"a; =1", b"a; b=", b"a; b=\"c d\"", b"a; b=\"unterminated", b"a b", b";a"] {
+        assert!(Extension::parse_list([value]).is_none(), "{:?}", String::from_utf8_lossy(value));
+    }
+}
+
+// Negotiation, RFC 7692 §5 and §7.
+
+#[test]
+fn a_server_accepts_a_plain_offer() {
+    let (deflate, answer) = Deflate::accept(&offer("permessage-deflate"), &config(false)).expect("the offer was declined");
+    assert_eq!(answer, "permessage-deflate");
+    assert_eq!(deflate, agreed(false, false));
+}
+
+#[test]
+fn a_server_honours_server_no_context_takeover() {
+    // RFC 7692 §7.1.1.1: accepted by putting it in the answer.
+    let (deflate, answer) = Deflate::accept(&offer("permessage-deflate; server_no_context_takeover"), &config(false)).expect("the offer was declined");
+    assert!(answer.contains("server_no_context_takeover"));
+    assert!(deflate.local_no_context_takeover);
+}
+
+#[test]
+fn a_server_never_answers_client_max_window_bits_unless_offered() {
+    // RFC 7692 §7.1.2.2.
+    for value in ["permessage-deflate", "permessage-deflate; client_max_window_bits", "permessage-deflate; client_max_window_bits=10"] {
+        let (_, answer) = Deflate::accept(&offer(value), &config(true)).expect("the offer was declined");
+        assert!(!answer.contains("client_max_window_bits"), "{value}: {answer}");
+    }
+}
+
+#[test]
+fn a_server_declines_a_window_it_cannot_keep_to_and_takes_the_next_offer() {
+    // RFC 7692 §7.1.2.1: declined when the server cannot use that window.
+    assert!(Deflate::accept(&offer("permessage-deflate; server_max_window_bits=10"), &config(false)).is_none());
+
+    let (_, answer) = Deflate::accept(&offer("permessage-deflate; server_max_window_bits=10, permessage-deflate"), &config(false)).expect("the fallback was declined");
+    assert_eq!(answer, "permessage-deflate");
+
+    let (_, answer) = Deflate::accept(&offer("permessage-deflate; server_max_window_bits=15"), &config(false)).expect("a full window was declined");
+    assert!(answer.contains("server_max_window_bits=15"), "RFC 7692 §7.1.2.1: accepted by answering it: {answer}");
+}
+
+#[test]
+fn a_server_declines_offers_that_are_not_valid() {
+    // RFC 7692 §7: unknown, repeated or invalid parameters decline the offer.
+    for value in [
+        "permessage-deflate; unknown",
+        "permessage-deflate; server_no_context_takeover; server_no_context_takeover",
+        "permessage-deflate; server_no_context_takeover=1",
+        "permessage-deflate; server_max_window_bits",
+        "permessage-deflate; server_max_window_bits=015",
+        "permessage-deflate; server_max_window_bits=16",
+        "permessage-deflate; client_max_window_bits=7",
+        "x-webkit-deflate-frame",
+    ] {
+        assert!(Deflate::accept(&offer(value), &config(false)).is_none(), "{value}");
+    }
+}
+
+#[test]
+fn a_quoted_window_size_counts_when_it_unquotes_to_a_token() {
+    assert!(Deflate::accept(&offer("permessage-deflate; server_max_window_bits=\"15\""), &config(false)).is_some());
+}
+
+#[test]
+fn a_server_asks_for_no_context_takeover_when_configured_to() {
+    let (deflate, answer) = Deflate::accept(&offer("permessage-deflate"), &config(true)).expect("the offer was declined");
+    assert!(answer.contains("server_no_context_takeover") && answer.contains("client_no_context_takeover"), "{answer}");
+    assert_eq!(deflate, agreed(true, true));
+}
+
+#[test]
+fn a_client_offer_never_asks_for_a_window_limit_it_cannot_keep() {
+    for no_context_takeover in [false, true] {
+        let value = Deflate::offer(&config(no_context_takeover));
+        assert!(!value.contains("client_max_window_bits"), "{value}");
+        let list = Extension::parse_list([value.as_bytes()]).expect("the offer does not parse");
+        assert!(list.iter().all(|extension| extension.name == "permessage-deflate"));
+        assert!(list.iter().all(|extension| DeflateParameters::parse(&extension.params).is_some()));
+    }
+}
+
+#[test]
+fn a_client_checks_the_answer() {
+    assert_eq!(Deflate::accepted(&Headers::new(), Some(&config(false))).expect("no answer is fine"), None);
+    assert_eq!(Deflate::accepted(&offer("permessage-deflate"), Some(&config(false))).expect("refused"), Some(agreed(false, false)));
+    assert_eq!(
+        Deflate::accepted(&offer("permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=10"), Some(&config(false))).expect("refused"),
+        Some(agreed(true, true))
+    );
+
+    // RFC 6455 §4.1, §9.1, §11.3.2 and RFC 7692 §5, §7.
+    for value in [
+        "permessage-deflate; client_max_window_bits=10",
+        "permessage-deflate; unknown",
+        "permessage-deflate, permessage-deflate",
+        "x-other",
+        "permessage-deflate; server_max_window_bits=7",
+        "permessage-deflate;",
+    ] {
+        assert!(Deflate::accepted(&offer(value), Some(&config(false))).is_err(), "{value}");
+    }
+
+    let mut twice = offer("permessage-deflate");
+    twice.append("sec-websocket-extensions", "permessage-deflate");
+    assert!(Deflate::accepted(&twice, Some(&config(false))).is_err(), "the field appears once in a response");
+
+    assert!(Deflate::accepted(&offer("permessage-deflate"), None).is_err(), "nothing was offered");
+}
+
+#[test]
+fn compression_is_off_unless_asked_for() {
+    assert!(!Limits::default().websocket_deflate);
+    assert!(soyokaze::WebSocketLimits::default().deflate().is_none());
+}
+
+#[test]
+fn a_client_and_server_negotiate_and_echo_over_http_1_1() {
+    use soyokaze::api::client::ClientConfig;
+    use soyokaze::api::server::ServerConfig;
+    use soyokaze::{blocking, Port, Request, Response};
+
+    struct Echo;
+
+    impl soyokaze::Handler for Echo {
+        async fn on_request(&self, _request: Request) -> Response {
+            Response::new(404)
+        }
+
+        async fn accept_websocket(&self, _request: &Request) -> bool {
+            true
+        }
+
+        fn websocket_limits(&self) -> soyokaze::WebSocketLimits {
+            let mut limits: soyokaze::WebSocketLimits = Limits { websocket_deflate: true, ..Limits::default() }.into();
+            limits.origins = None;
+            limits
+        }
+
+        async fn on_websocket(&self, socket: soyokaze::WebSocketConnection, _request: Request) {
+            let mut socket = socket;
+            let compressed = socket.deflate().is_some();
+            while let Ok(Some(message)) = socket.read().await {
+                let answer = match message {
+                    soyokaze::WebSocketMessage::Text(text) => soyokaze::WebSocketMessage::Text(format!("{compressed}:{text}")),
+                    other => other,
+                };
+                if socket.write(answer).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("no runtime");
+    let handle = runtime.block_on(soyokaze::Server::new(ServerConfig::default()).serve(Echo, &[Port::TCP(0)])).expect("the port did not bind");
+    let port = handle.address().expect("no address").port();
+
+    for (offered, expected) in [(true, "true:hello"), (false, "false:hello")] {
+        let mut config = ClientConfig { secure: false, ..ClientConfig::default() };
+        config.limits.message.websocket_deflate = offered;
+        let client = blocking::Client::new(config).expect("no runtime");
+        let mut socket = client.websocket(&format!("ws://127.0.0.1:{port}/")).expect("the handshake failed");
+        socket.write("hello").expect("the message was not sent");
+        assert_eq!(socket.read().expect("nothing was read"), Some(soyokaze::WebSocketMessage::Text(expected.into())));
+        socket.close(soyokaze::CloseCode::Normal, "").expect("the socket did not close");
+    }
+
+    runtime.block_on(handle.close(Some(1.0)));
+}

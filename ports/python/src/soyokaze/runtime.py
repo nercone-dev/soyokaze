@@ -243,12 +243,15 @@ class Handle:
         return self.free(pointer)
 
     @classmethod
-    async def offload(cls, call: Callable[[], T], exclusive: Optional["Handle"] = None, shared: Sequence["Handle"] = (), owned: Sequence["Handle"] = (), interrupt: Optional[Callable[[int], Any]] = None, abandon: Optional[Callable[[T], Any]] = None) -> T:
+    async def offload(cls, call: Callable[[], T], exclusive: Optional["Handle"] = None, shared: Sequence["Handle"] = (), owned: Sequence["Handle"] = (), interrupt: Optional[Callable[[int], Any]] = None, abandon: Optional[Callable[[T], Any]] = None, changed: Sequence["Handle"] = (), unstarted: Optional[Callable[[], Any]] = None) -> T:
         """Awaits ``call`` on a worker thread, holding the handles it uses.
 
         ``exclusive`` is the handle the call changes, which it has to itself;
-        ``shared`` are the ones it only reads, or that the library lets many
-        calls use at once, a runtime most of all. Every one is held from now
+        ``changed`` are any others it changes, held to itself the same way
+        but never interrupted; ``shared`` are the ones it only reads, or that
+        the library lets many calls use at once, a runtime most of all. Turns
+        on several handles cannot deadlock: tickets are issued here, on the
+        event loop, so every handle orders its calls the same way. Every one is held from now
         until the call has returned, so none can be freed under it. ``call``
         reads each pointer with :meth:`current` (or :meth:`consume`) once it
         runs, since a call queued ahead of it may have consumed one.
@@ -267,14 +270,15 @@ class Handle:
         and an unclaimed wrapper frees the handle when it is collected. A
         result that must be shut down rather than merely freed (a running
         server) is handed to ``abandon`` instead, on a worker thread, since
-        shutting it down may wait.
+        shutting it down may wait. A call given up on before it started is
+        never made, and ``unstarted`` is called instead, on the event loop, to
+        undo whatever was set up for it.
         """
-        uses: List[Tuple[Handle, bool]] = [(handle, False) for handle in shared]
-        if exclusive is not None:
-            uses.append((exclusive, True))
+        writers: List[Handle] = ([exclusive] if exclusive is not None else []) + list(changed)
+        uses: List[Tuple[Handle, bool]] = [(handle, False) for handle in shared] + [(handle, True) for handle in writers]
 
         reserved: List[Tuple[Handle, bool]] = []
-        ticket: Optional[int] = None
+        tickets: List[Tuple[Handle, int]] = []
 
         def settle() -> None:
             for handle, writes in reserved:
@@ -282,15 +286,18 @@ class Handle:
             for handle in owned:
                 handle.release()
 
+        def forfeit() -> None:
+            for handle, issued in tickets:
+                handle.finish(issued)
+
         try:
             for handle, writes in uses:
                 issued = handle.reserve(writes)
                 reserved.append((handle, writes))
                 if issued is not None:
-                    ticket = issued
+                    tickets.append((handle, issued))
         except BaseException:
-            if exclusive is not None and ticket is not None:
-                exclusive.finish(ticket)
+            forfeit()
             settle()
             raise
 
@@ -299,7 +306,11 @@ class Handle:
 
         def work() -> Optional[T]:
             try:
-                with exclusive.turn(ticket) if exclusive is not None and ticket is not None else contextlib.nullcontext():
+                with contextlib.ExitStack() as turns:
+                    # In the order the tickets were issued, the same for
+                    # every call, so no two calls wait on each other.
+                    for handle, issued in tickets:
+                        turns.enter_context(handle.turn(issued))
                     with state:
                         if progress[0] == "abandoned":
                             return None
@@ -315,8 +326,7 @@ class Handle:
         try:
             future = Threads.default().submit(work)
         except BaseException:
-            if exclusive is not None and ticket is not None:
-                exclusive.finish(ticket)
+            forfeit()
             settle()
             raise
 
@@ -326,11 +336,15 @@ class Handle:
         try:
             return cast(T, await asyncio.shield(waited))
         except asyncio.CancelledError:
+            never = False
             with state:
                 if progress[0] == "queued":
                     progress[0] = "abandoned"
+                    never = True
                 elif progress[0] == "running" and exclusive is not None and interrupt is not None:
                     exclusive.interrupt(interrupt)
+            if never and unstarted is not None:
+                unstarted()
             if abandon is not None:
 
                 def unclaimed(finished: "asyncio.Future[Optional[T]]") -> None:

@@ -52,14 +52,18 @@ def test_the_config_structs_have_the_layout_the_header_declares():
     assert ffi.HandlerCallbacks.accept_udp_proxy.offset == 48
     assert ffi.HandlerCallbacks.on_udp_proxy.offset == 56
     assert ffi.HandlerCallbacks.udp_proxy_template.offset == 64
-    assert ctypes.sizeof(ffi.Limits) == 352
+    assert ctypes.sizeof(ffi.Limits) == 360
     assert ffi.Limits.keepalive_interval.offset == 312
     assert ffi.Limits.keepalive_timeout.offset == 320
     assert ffi.Limits.h2_fair_share.offset == 328
     assert ffi.Limits.max_queued_datagrams.offset == 332
     assert ffi.Limits.max_datagram_size.offset == 336
     assert ffi.Limits.max_capsule_size.offset == 344
-    assert ctypes.sizeof(ffi.ServerLimits) == 400
+    assert ffi.Limits.websocket_deflate.offset == 352
+    assert ffi.Limits.websocket_deflate_no_context_takeover.offset == 353
+    assert ctypes.sizeof(ffi.ServerLimits) == 408
+    assert ffi.ServerLimits.backlog.offset == 360
+    assert ffi.ServerLimits.worker_stack_size.offset == 400
     assert ctypes.sizeof(ffi.H2Limits) == 200
     assert ffi.H2Limits.fair_share.offset == 192
     assert ctypes.sizeof(ffi.H3Limits) == 216

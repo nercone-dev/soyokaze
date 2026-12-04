@@ -1259,7 +1259,8 @@ pub extern "C" fn soyokaze_server_handle_port_at(handle: Option<&CountedServerHa
 /// A null `runtime` or `handle` is refused with [`Status::Invalid`] and
 /// nothing is consumed. Without a runtime the server cannot be closed, and
 /// freeing its handle anyway would leave it serving with nothing left to stop
-/// it.
+/// it. A call made on a thread driving asynchronous work, where it cannot
+/// wait, is refused with [`Status::Runtime`] and consumes nothing either.
 ///
 /// # Safety
 ///
@@ -1273,14 +1274,30 @@ pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: Option<&Runtime>,
             return Status::Invalid;
         };
 
-        // SAFETY: the caller promises `handle` is null or a live handle from
-        // `Box::into_raw`, which it hands over here.
-        let Some(handle) = unsafe { Owned::from_raw(handle) }.take() else {
+        if handle.is_null() {
             return Status::Invalid;
+        }
+
+        // The handle is taken inside the future, once it is being driven: a
+        // call made where it cannot block is refused before the future is
+        // ever polled, and leaves the handle the caller's, to close from
+        // somewhere it can.
+        let closing = async move {
+            // SAFETY: the caller promises `handle` is a live handle from
+            // `Box::into_raw`, which it hands over here; it is not null.
+            let Some(handle) = unsafe { Owned::from_raw(handle) }.take() else {
+                return Status::Invalid;
+            };
+
+            handle.handle.close(Double::optional(timeout)).await;
+            Status::Ok
         };
 
-        runtime.block_on(handle.handle.close(Double::optional(timeout)));
-        Status::Ok
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(closing))) {
+            Ok(status) => status,
+            Err(payload) if payload.is::<crate::ffi::InsideRuntime>() => Status::Runtime,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     })
 }
 
