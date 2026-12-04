@@ -32,6 +32,7 @@ All jobs run on linux x86_64/aarch64 and macOS x86_64/aarch64 unless noted.
 | `test-osv` | OSV-Scanner over the repository |
 
 | `test-rust-features` | For each of no feature, `tls`, `http3`, `gzip`, `deflate`, `brotli`, `zstd` and `full` alone (`rust-feature-sets`, Linux x86_64, one after another): `cargo check --lib --no-default-features --features F`, then `cargo clippy --all-targets ... -- -D warnings` and `cargo test` with the same features |
+| `test-codeql` | CodeQL for `actions`, `c-cpp`, `python` and `rust` (build mode `none`), with `tests` and `ports/python/tests` left out. It replaces GitHub's default setup, which has to stay off while this runs, because the default setup cannot exclude paths and the public test vectors and dummy credentials in `tests/` raised alerts that came back with every new test |
 | `test-deny` | `cargo deny --all-features --locked check` through `EmbarkStudios/cargo-deny-action@v2`, configured by `deny.toml`: RustSec advisories (vulnerable, unsound and unmaintained crates), licenses (an allow-list of those the graph uses today, all compatible with MIT), bans (wildcard requirements denied; duplicate versions only warned), and sources (crates.io only) |
 
 The feature sets are checked because the other jobs build with `--all-features`, where a

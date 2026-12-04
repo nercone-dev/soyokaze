@@ -1,7 +1,7 @@
 name: Test
 
-# Tests, every Cargo feature on its own, FFI, Python, docs, OSV-Scanner and
-# cargo-deny through nercone-dev/workflows, and conformance.yml. Runs on
+# Tests, every Cargo feature on its own, FFI, Python, docs, OSV-Scanner,
+# cargo-deny and CodeQL through nercone-dev/workflows, and conformance.yml. Runs on
 # pushes to main and on pull requests, and is called
 # from release.yml with profile: release, so the release gate runs exactly the
 # same checks. See .docs/ci.md.
@@ -30,6 +30,10 @@ concurrency:
 jobs:
   test:
     name: Test
+    # security-events: write is for test-codeql, which uploads to code scanning.
+    permissions:
+      contents: read
+      security-events: write
     uses: nercone-dev/workflows/.github/workflows/test.yml@main
     with:
       platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
@@ -49,6 +53,13 @@ jobs:
       test-osv: true
       # Advisories, licenses, bans and sources, as deny.toml sets them.
       test-deny: true
+      # Instead of GitHub's default setup, which cannot leave out tests/: its
+      # public test vectors and dummy credentials raised alerts there.
+      test-codeql: true
+      codeql-languages: actions,c-cpp,python,rust
+      codeql-paths-ignore: |
+        tests
+        ports/python/tests
       # The shared test-rust builds with --all-features only. Each optional
       # feature is also built on its own, and with none at all, so a feature
       # that does not build without another, or a lint only one combination
