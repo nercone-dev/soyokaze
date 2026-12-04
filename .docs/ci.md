@@ -77,7 +77,13 @@ caller's name under `workflow_call`).
   preface`, over h2c only; the reason is in [docs/performance.md](../docs/performance.md#accepted-exceptions).
 - **Autobahn** (the `crossbario/autobahn-testsuite` image) against
   `examples/ws_echo_server`, with `.github/scripts/autobahn.json`. Every case except
-  `12.*` and `13.*` (permessage-deflate, not implemented). `ci.py autobahn` fails unless
+  `13.3.*` and `13.5.*`, whose permessage-deflate offers carry only
+  `server_max_window_bits=9`: a window `flate2`'s codec cannot keep to, so the server
+  declines them (`src/websocket/deflate.rs`) and the cases, which expect compression,
+  cannot pass. The `12.*` cases send up to 1000 messages of up to 128 KiB each, and
+  they are what found that miniz_oxide (`flate2`'s default backend) can return from
+  a sync flush before finishing it, after a call that filled the output buffer
+  (`MessageDeflater::compress` explains the rule it follows). `ci.py autobahn` fails unless
   every case for the agent ended `OK` or `INFORMATIONAL`, both in behavior and in how it
   closed.
 - **Interop** on Linux x86_64 and macOS aarch64: curl against Soyokaze (HTTP/1.1, h2c,

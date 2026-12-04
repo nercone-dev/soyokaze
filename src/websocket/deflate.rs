@@ -331,6 +331,11 @@ impl MessageDeflater {
 
             let mut out = Vec::with_capacity(input.len() / 2 + 64);
             let mut used = 0;
+            // Whether the last call ran out of room. The call after one that
+            // did may only hand over what the compressor held back and stop
+            // there, short of the flush (miniz_oxide does), so the room it
+            // leaves proves nothing.
+            let mut filled = false;
             loop {
                 if out.len() == out.capacity() {
                     out.reserve(out.capacity().max(64));
@@ -341,10 +346,14 @@ impl MessageDeflater {
                 used += (stream.total_in() - before) as usize;
 
                 // A sync flush is complete once all the input is in and the
-                // compressor stopped with room to spare.
-                if used == input.len() && out.len() < out.capacity() {
+                // compressor stopped with room to spare twice in a row. A
+                // call more than needed adds at most an empty block, which
+                // ends with the same four octets.
+                let full = out.len() == out.capacity();
+                if used == input.len() && !full && !filled {
                     break;
                 }
+                filled = full;
             }
 
             if self.no_context_takeover {

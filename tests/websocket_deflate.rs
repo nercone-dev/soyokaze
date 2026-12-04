@@ -141,6 +141,43 @@ fn compressed_messages_drop_the_four_tail_octets() {
     assert_eq!(MessageInflater::new(false).inflate(&compressed, true, 64).expect("it did not decompress"), b"Hello");
 }
 
+/// `length` octets that wander by at most `step` from one to the next, as
+/// samples of a signal do: compressible, but not by much.
+fn wandering(length: usize, step: u64, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut value: i64 = 128;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            value = (value + (state % (2 * step + 1)) as i64 - step as i64).clamp(0, 255);
+            value as u8
+        })
+        .collect()
+}
+
+#[test]
+fn every_message_compresses_into_a_whole_flushed_payload() {
+    // RFC 7692 §7.2.1: each message is compressed and flushed whole, so it
+    // decodes on its own, at any level and size. Messages that need more
+    // than one pass of the compressor to flush (64 KiB of samples at level 1,
+    // as Autobahn's case 12.2.9 sends) are among them.
+    for level in 0..=9 {
+        for no_context_takeover in [false, true] {
+            let mut deflater = MessageDeflater::new(level, no_context_takeover);
+            let mut inflater = MessageInflater::new(no_context_takeover);
+
+            for (length, step) in [(16, 2), (4096, 2), (65536, 2), (65536, 8), (131072, 2), (262144, 1)] {
+                let message = wandering(length, step, length as u64 + step);
+                let compressed = deflater.compress(&message).unwrap_or_else(|error| panic!("level {level}, {length} octets did not compress: {error:?}"));
+                let decompressed = inflater.inflate(&compressed, true, 1 << 20).unwrap_or_else(|error| panic!("level {level}, {length} octets did not decompress: {error:?}"));
+                assert!(decompressed == message, "level {level}, {length} octets came back different");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_window_kept_between_messages_is_used_and_one_given_up_is_not() {
     let message = b"the same words, over and over, the same words".repeat(4);
