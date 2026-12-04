@@ -236,6 +236,14 @@ pub enum Delivery {
 /// [`H2Connection::receive`] hands out.
 pub type Responder = oneshot::Sender<Result<Message, Error>>;
 
+/// A streamed body still to be sent after its field section, as
+/// [`H2Connection::start`] hands it back.
+///
+/// It sends only while it is polled, and dropping it before it finished
+/// resets the stream, so the peer is not left waiting on a body that will
+/// never end.
+pub type Sending = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send>>;
+
 /// The answer to a command: the stream it acted on, or why it could not.
 type Reply = oneshot::Sender<Result<StreamID, Error>>;
 
@@ -271,6 +279,16 @@ pub enum Command {
         fields: Vec<HeaderField>,
         /// Answered once the section has been framed.
         reply: Reply,
+    },
+    /// Has `gone` told why once the stream can no longer be sent on, or
+    /// dropped when it ends without a failure; a stream already gone drops it
+    /// at once. This is how a sender waiting on its body's source learns
+    /// there is nothing left to send on, rather than waiting for the source.
+    Watch {
+        /// The stream to watch.
+        stream_id: StreamID,
+        /// Told the stream's failure, or dropped once it has ended.
+        gone: oneshot::Sender<Error>,
     },
     /// Abandons one stream with an error code.
     Reset {
@@ -410,6 +428,8 @@ pub struct H2Stream {
     /// handed over with the final one as [`Message::informational`].
     informational: Vec<Message>,
     outgoing: VecDeque<Outgoing>,
+    /// Told the stream's failure; see [`Command::Watch`].
+    watch: Option<oneshot::Sender<Error>>,
 
     /// The peer is to be asked to stop sending once this end's side is done:
     /// the reader let go of a request body the response did not need (RFC
@@ -444,6 +464,7 @@ impl H2Stream {
             responder: None,
             informational: Vec::new(),
             outgoing: VecDeque::new(),
+            watch: None,
             stop_after_response: false,
             priority: Priority::DEFAULT,
             reprioritized: false,
@@ -495,10 +516,15 @@ impl H2Stream {
     }
 
     /// Fails everything waiting on the stream: its body's reader, a client
-    /// waiting for its response, and every send queued on it.
+    /// waiting for its response, a sender watching it, and every send queued
+    /// on it.
     fn fail(&mut self, make: impl Fn() -> Error) {
         if let Some(feed) = self.feed.take() {
             feed.fail(make());
+        }
+
+        if let Some(watch) = self.watch.take() {
+            let _ = watch.send(make());
         }
 
         if let Some(responder) = self.responder.take() {
@@ -2025,6 +2051,20 @@ impl H2Session {
         self.enqueue(stream_id, Outgoing::Data { data, end_stream, reply: Some(reply) });
     }
 
+    /// Takes on a [`Command::Watch`].
+    ///
+    /// A stream already gone is told why at once, as a send on it would be,
+    /// so a peer's reset that arrived first is reported with its own code
+    /// rather than as a closed connection.
+    pub fn watch(&mut self, stream_id: StreamID, gone: oneshot::Sender<Error>) {
+        match self.streams.get_mut(&stream_id) {
+            Some(stream) => stream.watch = Some(gone),
+            None => {
+                let _ = gone.send(self.closed(stream_id));
+            }
+        }
+    }
+
     /// Takes on a [`Command::Trailers`].
     pub fn trailers(&mut self, stream_id: StreamID, fields: Vec<HeaderField>, reply: Reply) {
         if let Err(error) = self.fits_peer(&fields) {
@@ -3037,6 +3077,7 @@ where
             }
             Command::Data { stream_id, data, end_stream, reply } => self.session.data(stream_id, data, end_stream, reply),
             Command::Trailers { stream_id, fields, reply } => self.session.trailers(stream_id, fields, reply),
+            Command::Watch { stream_id, gone } => self.session.watch(stream_id, gone),
             Command::Reset { stream_id, code } => {
                 if self.session.stream(stream_id).is_some() {
                     self.session.reset(stream_id, code);
@@ -3393,15 +3434,49 @@ impl H2Connection {
     /// This is how several requests are in flight on one connection at once:
     /// each waits on its own stream.
     ///
+    /// The response is returned as soon as it arrives, even when a streamed
+    /// request body has not all been sent: RFC 9113 §8.1 lets a server answer
+    /// before the request ends, and a stream carries both ways at once (§5).
+    /// The rest of the body then goes on being sent on a task of its own
+    /// until it ends, the stream is reset, the connection closes, or
+    /// [`H2Limits::send_timeout`] passes from when the response was handed
+    /// over. A body that fails, ends short of its length or runs out of time
+    /// resets the stream, which the response's body then reports. Until that
+    /// task has finished, it keeps the connection open as a handle would.
+    ///
     /// # Errors
     ///
     /// As [`H2Connection::send_message`], and [`Error::Stream`] when the
     /// response failed or the peer refused the stream.
     pub async fn request(&self, message: Message) -> Result<Message, Error> {
-        let (responder, response) = oneshot::channel();
-        self.transmit(message, Some(responder)).await?;
+        let (responder, mut response) = oneshot::channel();
+        let (_, sending) = self.start(message, Some(responder)).await?;
 
-        let mut message = response.await.map_err(|_| Error::Closed)??;
+        let response = match sending {
+            None => response.await,
+            Some(mut sending) => tokio::select! {
+                // A response and a failed send that are both in hand: the
+                // response stands (RFC 9113 §8.1), and the send has nothing
+                // left to do.
+                biased;
+                response = &mut response => {
+                    // The rest of the send is held to a send deadline of its
+                    // own, as `Connection::send` is: a peer that stops
+                    // granting credit would otherwise keep the stream, and
+                    // the connection, open for as long as the task waited.
+                    if matches!(response, Ok(Ok(_))) {
+                        tokio::spawn(sync::Timeout::within(self.limits.send_timeout, sending));
+                    }
+                    response
+                }
+                sent = &mut sending => {
+                    sent?;
+                    response.await
+                }
+            },
+        };
+
+        let mut message = response.map_err(|_| Error::Closed)??;
         self.stamp(&mut message)?;
         Ok(message)
     }
@@ -3459,18 +3534,42 @@ impl H2Connection {
 
     /// Hands a command to the connection.
     async fn command(&self, command: Command) -> Result<(), Error> {
-        self.commands.send(command).await.map_err(|_| Error::Closed)
+        Self::order(&self.commands, command).await
     }
 
     /// Hands a command to the connection and waits for its answer.
     async fn call(&self, command: impl FnOnce(Reply) -> Command) -> Result<StreamID, Error> {
+        Self::ask(&self.commands, command).await
+    }
+
+    /// [`H2Connection::command`] through `commands` alone, for a send that
+    /// outlives the handle that started it.
+    async fn order(commands: &mpsc::Sender<Command>, command: Command) -> Result<(), Error> {
+        commands.send(command).await.map_err(|_| Error::Closed)
+    }
+
+    /// [`H2Connection::call`] through `commands` alone.
+    async fn ask(commands: &mpsc::Sender<Command>, command: impl FnOnce(Reply) -> Command) -> Result<StreamID, Error> {
         let (reply, answer) = oneshot::channel();
-        self.command(command(reply)).await?;
+        Self::order(commands, command(reply)).await?;
         answer.await.map_err(|_| Error::Closed)?
     }
 
     /// [`H2Connection::send_message`], with where a client wants the response.
     async fn transmit(&self, message: Message, responder: Option<Responder>) -> Result<StreamID, Error> {
+        let (stream_id, sending) = self.start(message, responder).await?;
+
+        if let Some(sending) = sending {
+            sending.await?;
+        }
+
+        Ok(stream_id)
+    }
+
+    /// Writes a message's field section, with whatever of its body is in
+    /// hand, and returns the stream it went out on and, for a streamed body,
+    /// the [`Sending`] that sends the rest.
+    async fn start(&self, message: Message, responder: Option<Responder>) -> Result<(StreamID, Option<Sending>), Error> {
         let mut message = message;
         self.request_finalizer.finalize(self.role, &mut message);
         self.response_finalizer.finalize(self.role, self.security.secure, &mut message);
@@ -3527,15 +3626,23 @@ impl H2Connection {
 
         let stream_id = self.call(|reply| Command::Head(Box::new(Head { reply, ..head }))).await?;
 
-        if let Some(reader) = reader {
+        let sending = reader.map(|reader| -> Sending {
             // Whatever ends the body other than its own end — the deadline
-            // dropping this future, say — resets the stream.
-            let mut abandon = self.abandon(stream_id);
-            self.send_stream(stream_id, reader, later, open).await?;
-            abandon.disarm();
-        }
+            // dropping the send, say, even before it was first polled —
+            // resets the stream.
+            let abandon = self.abandon(stream_id);
+            let commands = self.commands.clone();
+            let role = self.role;
 
-        Ok(stream_id)
+            Box::pin(async move {
+                let mut abandon = abandon;
+                Self::send_stream(&commands, role, stream_id, reader, later, open).await?;
+                abandon.disarm();
+                Ok(())
+            })
+        });
+
+        Ok((stream_id, sending))
     }
 
     /// Sends a streamed body as DATA, a piece at a time, after its HEADERS.
@@ -3543,49 +3650,60 @@ impl H2Connection {
     /// Each piece is handed over only once the connection has framed the one
     /// before, so the peer's flow control paces how fast the source is read
     /// and about two pieces are held at a time. The body ends with
-    /// `trailers` when there are some.
+    /// `trailers` when there are some. Once the stream is gone — reset by
+    /// either end, or the connection closed — the source is not read again.
     ///
     /// # Errors
     ///
     /// When the source fails or ends short of its length, the stream is reset
     /// with `INTERNAL_ERROR`, so the peer sees an incomplete message rather
     /// than a short one, and [`Error::Stream`] is returned; the connection
-    /// itself carries on.
-    async fn send_stream(&self, stream_id: StreamID, reader: crate::types::BodyReader, trailers: Option<Vec<HeaderField>>, open: bool) -> Result<(), Error> {
+    /// itself carries on. A stream gone before the body ended returns why,
+    /// as [`Error::Stream`] or [`Error::Closed`] — except a server's
+    /// `NO_ERROR` to a client (RFC 9113 §8.1), which ends the body cleanly.
+    async fn send_stream(commands: &mpsc::Sender<Command>, role: Role, stream_id: StreamID, reader: crate::types::BodyReader, trailers: Option<Vec<HeaderField>>, open: bool) -> Result<(), Error> {
         let mut reader = reader;
 
+        // RFC 9113 §8.1: a server that has answered without needing the rest
+        // of the request asks for no more with NO_ERROR. That ends the body,
+        // not the exchange; the response stands. Only a server may say so: a
+        // client that resets a response midway has cut it short.
+        let ended = |result: Result<StreamID, Error>| match result {
+            Ok(_) => Ok(()),
+            Err(Error::Stream { code, .. }) if role.is_client() && code == Code::NO_ERROR as u64 => Ok(()),
+            Err(error) => Err(error),
+        };
+
+        // A stream reset while the source has nothing to give is not left
+        // waiting on the source, which may never give anything again.
+        let (gone, mut stopped) = oneshot::channel();
+        Self::order(commands, Command::Watch { stream_id, gone }).await?;
+
         loop {
-            match reader.next(true).await {
-                Ok(Piece::Data(data)) => match self.call(|reply| Command::Data { stream_id, data, end_stream: false, reply }).await {
+            let piece = tokio::select! {
+                biased;
+                failure = &mut stopped => return ended(Err(failure.unwrap_or(Error::Closed))),
+                piece = reader.next(true) => piece,
+            };
+
+            match piece {
+                Ok(Piece::Data(data)) => match Self::ask(commands, |reply| Command::Data { stream_id, data, end_stream: false, reply }).await {
                     Ok(_) => {}
-                    // RFC 9113 §8.1: a server that has answered without
-                    // needing the rest of the request asks for no more with
-                    // NO_ERROR. That ends the body, not the exchange; the
-                    // response stands. Only a server may say so: a client
-                    // that resets a response midway has cut it short.
-                    Err(Error::Stream { code, .. }) if self.role.is_client() && code == Code::NO_ERROR as u64 => return Ok(()),
-                    Err(error) => return Err(error),
+                    failed => return ended(failed),
                 },
                 Ok(_) => break,
                 Err(error) => {
-                    self.reset(stream_id, Code::INTERNAL_ERROR).await;
+                    let _ = Self::order(commands, Command::Reset { stream_id, code: Code::INTERNAL_ERROR }).await;
                     return Err(Error::stream(stream_id, Code::INTERNAL_ERROR as u64, format!("the body could not be read: {error}")));
                 }
             }
         }
 
-        let ended = match trailers {
-            Some(fields) => self.call(|reply| Command::Trailers { stream_id, fields, reply }).await,
-            None if !open => self.call(|reply| Command::Data { stream_id, data: Bytes::new(), end_stream: true, reply }).await,
+        ended(match trailers {
+            Some(fields) => Self::ask(commands, |reply| Command::Trailers { stream_id, fields, reply }).await,
+            None if !open => Self::ask(commands, |reply| Command::Data { stream_id, data: Bytes::new(), end_stream: true, reply }).await,
             None => Ok(stream_id),
-        };
-
-        match ended {
-            Ok(_) => Ok(()),
-            // As above: the server has what it needs and wants no more.
-            Err(Error::Stream { code, .. }) if self.role.is_client() && code == Code::NO_ERROR as u64 => Ok(()),
-            Err(error) => Err(error),
-        }
+        })
     }
 }
 

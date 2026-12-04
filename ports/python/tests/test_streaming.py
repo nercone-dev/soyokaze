@@ -122,6 +122,30 @@ async def test_a_request_body_still_arriving_is_read_a_piece_at_a_time(version: 
         response = await asyncio.wait_for(client(version).send(request), 20)
         assert await response.text() == "True True"
 
+async def test_a_response_that_needs_no_request_body_arrives_while_the_body_is_still_open() -> None:
+    # RFC 9113 §8.1: a server may send a complete response before the request
+    # has all been sent, and the client hands it over as soon as it arrives
+    # rather than waiting for a request body that has not ended. HTTP/1.1
+    # sends a request before it reads, so it is left out.
+    finished = asyncio.Event()
+
+    async def unending() -> AsyncIterator[bytes]:
+        yield b"the first piece"
+        await finished.wait()
+
+    async def handler(request: Request) -> Response:
+        return Response(200, body="early")
+
+    server, handle, origin = await serve(handler, Version.V2_0)
+    async with handle:
+        request = Request(Method.POST, f"{origin}/", body=BodyStream(unending(), None, BodyStream.CAPACITY))
+        try:
+            response = await asyncio.wait_for(client(Version.V2_0).send(request), 5)
+            assert response.status_code == 200
+            assert await response.text() == "early"
+        finally:
+            finished.set()
+
 def test_a_stream_is_sent_once() -> None:
     stream = BodyStream(listed(), None, BodyStream.CAPACITY)
     stream.claim()

@@ -280,6 +280,78 @@ in. The decisions, with what was rejected:
   (the body was announced and not sent). HTTP/2 and HTTP/3 send the body at once,
   as RFC 9110 §10.1.1 allows; waiting there would need a per-stream state the
   drivers do not have, for no protocol gain.
+- **A response is handed over before the request body ends (HTTP/2, HTTP/3).**
+  `H2Connection::request` and `H3Connection::request` race sending the body
+  against the response. If the response arrives first, it is returned, and the
+  rest of the send moves to a task of its own, held to `send_timeout` from
+  that point. RFC 9113 §8.1 and RFC 9114 §4.1 let a server answer early, and
+  RFC 9114 §4.1 has the client "continue sending the content of the request"
+  unless the server stops reading, so full-duplex exchanges also work. A task
+  left waiting on a source with nothing to give could outlive its stream and
+  keep the connection open. So each streamed send registers a watch
+  (`Command::Watch`, `H3Command::Watch`): a oneshot sender the connection fails
+  or drops once the stream can no longer be sent on. The send races its source
+  against the watch. The task is spawned only once the response is in hand,
+  so dropping `request()` before that still resets the stream through the
+  abandon guard. A body held in memory is never spawned.
+  *Set aside:*
+  waiting for the whole body first (the old behaviour: a body that never ends
+  hung the request even though the response was there);
+  resetting the stream with `CANCEL` once a complete response arrives (it breaks
+  full-duplex exchanges where the response streams while the request still
+  uploads, and RFC 9114 §4.1 asks the client to keep sending unless the server
+  stops reading. RFC 9113 §8.1 leaves asking to stop to the server, through
+  `NO_ERROR`);
+  driving the rest of the send from reads of the response body (a caller that
+  never reads a complete response would never finish its upload, and it ties
+  two independent directions together);
+  no deadline on the spawned part (a peer that stops granting credit would keep
+  the stream and connection open for as long as the source lived).
+  *On HTTP/3, a server's STOP_SENDING with `H3_NO_ERROR` ends the body, not the
+  exchange.* RFC 9114 §4.1 has a server that needs no more of a request ask for
+  no more with `H3_NO_ERROR`, and "Clients MUST NOT discard complete responses
+  as a result of having their request terminated abruptly". So
+  `H3Worker::stop_stream`, which both ways of learning of a stop go through,
+  drops what waits to be written and tells the body's watch, and for a client
+  with `H3_NO_ERROR` (`H3Worker::stop_is_clean`) stops there: nothing is
+  reported, the response is left to arrive or be read, and the stream is
+  retired once it has. `H3Connection::send_stream` takes that stop as the end
+  of the body: it returns `Ok` and disarms its abandon guard, so no
+  `H3_REQUEST_CANCELLED` reset follows and the read side is not stopped. This
+  mirrors `H2Connection::send_stream`, which takes a server's `NO_ERROR` reset
+  as `Ok` for a client. QUIC itself answers STOP_SENDING with RESET_STREAM
+  (RFC 9000 §3.5; quiche does it on receipt), so the client writes nothing more.
+  Any other code, `H3_NO_ERROR` sent to a server, and any stop on a tunnel
+  (which has no complete response to keep, RFC 9114 §4.4) is reported as
+  before. A `Finish` whose flush meets a stop replies `false`, so the send
+  learns the stop's code from its watch rather than taking the body as sent.
+  A stop is learnt either when a write meets it (`StreamWrite::Stopped`) or,
+  for a body whose source has nothing to give, without a write:
+  `QUICTransport::stopped` asks the transport (quiche's `stream_capacity`
+  returns `StreamStopped`), and `H3Worker::notice_stops` asks it for every
+  watched stream each time packets have been read. `H3Command::Watch` asks once
+  more as it registers, since a stop that came in before it would not be
+  brought up again; if a write already met that stop, the watch is told its
+  code at once rather than dropped, so the send does not take it for a
+  cancellation and reset the stream. Only watched streams are asked: they are the bodies sent a
+  piece at a time, and any other stream with octets to send meets its stop on
+  the next write.
+  *Set aside:* resetting the stream when a write meets a `H3_NO_ERROR` stop (the
+  old behaviour: it failed the response body, or the response itself if it had
+  not arrived, which RFC 9114 §4.1 forbids); walking quiche's `writable()` list,
+  which also returns stopped streams (it is not part of `QUICTransport`, it
+  returns every stream with credit too, and quiche advises against mixing it
+  with other writability checks); asking about every open request stream on
+  each read (streams that are not sending a piece at a time gain nothing);
+  leaving the idle case to `send_timeout` (30 minutes by default holds the
+  source and its stream state long after the exchange ended).
+  HTTP/1.1 still sends the whole request before reading. `H1Connection` runs one
+  exchange at a time through `&mut self`. Reading while writing would mean
+  splitting it into halves. That is not done yet: RFC 9112 §9.5 asks a client
+  to watch for an error response while sending and stop when the server is
+  closing. Today, a server that answers early and closes leaves the client with
+  a write error instead of that response.
+
 - **Interim responses are kept, bounded.** `Message::informational` holds up to
   `Message::MAX_INFORMATIONAL` (16) 1xx responses on the final response;
   `max_informational_responses` still bounds how many are read past.

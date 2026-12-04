@@ -443,6 +443,62 @@ async fn a_streamed_request_body_reaches_the_server() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_that_needs_no_request_body_arrives_while_the_body_is_still_open() {
+    // RFC 9113 §8.1 and RFC 9114 §4.1: a server may send a complete response
+    // before the request has all been sent. The client hands it over as soon
+    // as it arrives, rather than waiting for a request body that — here —
+    // never ends. HTTP/1.1 sends a request before it reads, so it is left out.
+    #[derive(Clone)]
+    struct Early;
+
+    impl Handler for Early {
+        async fn on_request(&self, _request: Request) -> Response {
+            Response::new(200).with_body("early")
+        }
+    }
+
+    for version in [Version::V2_0, Version::V3_0] {
+        let (handle, client, base) = match version {
+            Version::V3_0 => {
+                let certificate = certificate();
+                let server = Server::new(ServerConfig {
+                    versions: vec![version],
+                    identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)),
+                    ..ServerConfig::default()
+                });
+                let handle = server.serve(Early, &[Port::QUIC(0)]).await.expect("the QUIC port did not bind");
+                let port = handle.address().expect("no address").port();
+                let client = Client::new(ClientConfig { versions: vec![version], roots: Some(vec![certificate.der]), ..ClientConfig::default() });
+                (handle, client, format!("https://localhost:{port}"))
+            }
+            version => {
+                let server = Server::new(ServerConfig { versions: vec![version], ..ServerConfig::default() });
+                let handle = server.serve(Early, &[Port::TCP(0)]).await.expect("the port did not bind");
+                let port = handle.address().expect("no address").port();
+                let client = Client::new(ClientConfig { versions: vec![version], secure: false, ..ClientConfig::default() });
+                (handle, client, format!("http://127.0.0.1:{port}"))
+            }
+        };
+
+        let (sender, stream) = BodyStream::channel(1, None);
+        sender.send(Bytes::from_static(b"the first piece")).await.expect("the body did not take its first piece");
+
+        let request = Request::new(Method::POST, format!("{base}/upload")).with_body(Body::Stream(stream));
+        let exchange = async {
+            let mut response = client.send(request).await?;
+            let text = response.text().await?;
+            Ok::<_, soyokaze::Error>((response.status_code, text))
+        };
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), exchange).await;
+        let (status, text) = answered.unwrap_or_else(|_| panic!("{version}: the response waited for a request body that never ends")).unwrap_or_else(|error| panic!("{version}: {error}"));
+        assert_eq!((status, text.as_str()), (200, "early"), "{version}");
+
+        drop(sender);
+        handle.close(Some(2.0)).await;
+    }
+}
+
 mod serve {
     //! `FileResponse::serve`, against RFC 9110 §13 (conditional requests)
     //! and §14 (range requests).

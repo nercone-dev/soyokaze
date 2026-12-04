@@ -262,6 +262,16 @@ pub trait QUICTransport {
     /// The streams with octets waiting to be read.
     fn readable(&self) -> impl Iterator<Item = u64>;
 
+    /// The code of the peer's STOP_SENDING on a stream (RFC 9000 §19.5), or
+    /// `None` while it has sent none. This learns of it without a write,
+    /// which [`QUICTransport::send`] needs. A stream that is gone, and by
+    /// default every stream, for a transport that cannot tell, is `None`:
+    /// its stop is then learnt when a write meets it.
+    fn stopped(&mut self, stream_id: u64) -> Option<u64> {
+        let _ = stream_id;
+        None
+    }
+
     /// Closes the whole connection with an application error code.
     ///
     /// # Errors
@@ -365,6 +375,13 @@ impl QUICTransport for QUICConnection {
 
     fn readable(&self) -> impl Iterator<Item = u64> {
         quiche::Connection::readable(self)
+    }
+
+    fn stopped(&mut self, stream_id: u64) -> Option<u64> {
+        match self.stream_capacity(stream_id) {
+            Err(quiche::Error::StreamStopped(code)) => Some(code),
+            _ => None,
+        }
     }
 
     fn close(&mut self, code: u64, reason: &[u8]) -> Result<(), Error> {

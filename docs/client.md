@@ -335,6 +335,35 @@ waits up to `expect_timeout` for `100 Continue`. A final response instead
 connection is closed rather than reused. HTTP/2 and HTTP/3 send the body at
 once, which RFC 9110 §10.1.1 allows.
 
+### Responses that arrive before the request body ends
+
+A server may answer before it has read the whole request (RFC 9113 §8.1,
+RFC 9114 §4.1). Over HTTP/2 and HTTP/3, `send` returns the response as soon as
+it arrives, even when a streamed request body (`Body::Stream`, `Body::File`)
+has not all been sent. A request body that never ends therefore does not hold
+the response back.
+
+The rest of the body goes on being sent on a task of its own, since a stream
+carries both ways at once and RFC 9114 §4.1 has a client keep sending unless
+the server asks it to stop. It stops when:
+
+- the body ends, which ends the request normally;
+- the server asks for no more (`RST_STREAM` with `NO_ERROR` on HTTP/2,
+  `STOP_SENDING` with `H3_NO_ERROR` on HTTP/3), which leaves the response as
+  it is. This is noticed even while the body's source has nothing to give;
+- the stream is reset, or the connection closes;
+- `Limits::send_timeout` (30 minutes by default) passes from when the response
+  was handed over, which resets the stream.
+
+A body that fails, or ends short of its declared length, after the response was
+handed over still resets the stream, and reading the response body then fails.
+Until the rest of the body has been sent, the connection stays open even if
+every handle to it has been dropped. Drop or end your body's source to stop
+sending.
+
+HTTP/1.1 still sends the whole request before it reads the response. A server
+that answers early and stops reading makes the upload wait until a timeout.
+
 ### HTTP/2 connection sharing
 
 An HTTP/2 connection in the pool is shared: requests to its origin are

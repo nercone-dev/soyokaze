@@ -1575,10 +1575,18 @@ struct Wire {
     /// The peer's max_datagram_frame_size, as room for one DATAGRAM
     /// payload; `None` when it did not advertise one.
     datagram_room: Option<usize>,
+    /// Streams the peer sent STOP_SENDING for, with the code.
+    stopped_by_peer: std::collections::HashMap<u64, u64>,
+    /// Streams this end reset, with the code.
+    resets: Vec<(u64, u64)>,
 }
 
 impl quic::QUICTransport for Wire {
     fn send(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<quic::StreamWrite, Error> {
+        if let Some(code) = self.stopped_by_peer.get(&stream_id) {
+            return Ok(quic::StreamWrite::Stopped(*code));
+        }
+
         if self.blocked {
             return Ok(quic::StreamWrite::Blocked);
         }
@@ -1603,12 +1611,17 @@ impl quic::QUICTransport for Wire {
         Ok(())
     }
 
-    fn shutdown_write(&mut self, _stream_id: u64, _code: u64) -> Result<(), Error> {
+    fn shutdown_write(&mut self, stream_id: u64, code: u64) -> Result<(), Error> {
+        self.resets.push((stream_id, code));
         Ok(())
     }
 
     fn readable(&self) -> impl Iterator<Item = u64> {
         self.reads.keys().copied().collect::<Vec<_>>().into_iter()
+    }
+
+    fn stopped(&mut self, stream_id: u64) -> Option<u64> {
+        self.stopped_by_peer.get(&stream_id).copied()
     }
 
     fn close(&mut self, code: u64, _reason: &[u8]) -> Result<(), Error> {
@@ -1752,6 +1765,126 @@ fn asking(method: Method) -> (H3Session, StreamID) {
     session.encode_message(stream_id, &mut request).expect("the request did not encode");
 
     (session, stream_id)
+}
+
+/// A client whose request on a fresh stream has sent its field section and
+/// is sending its body a piece at a time, with the stream that carries it.
+async fn uploading(worker: &mut H3Worker, wire: &mut Wire) -> StreamID {
+    use soyokaze::types::BodyStream;
+    use soyokaze::versions::h3::H3Command;
+
+    let stream_id = worker.session_mut().open();
+    let (_sender, stream) = BodyStream::channel(1, None);
+    let mut request = Message::request(Method::POST, "/", Version::V3_0);
+    request.headers.set("host", "example.test");
+    request.stream_id = Some(stream_id);
+    request.body = Some(Body::Stream(stream));
+
+    let (reply, replied) = tokio::sync::oneshot::channel();
+    worker.execute(wire, H3Command::SendHead(request, reply)).expect("the field section failed the connection");
+    let body = replied.await.expect("no reply").expect("the field section was refused");
+    assert!(body.is_some(), "the body is not being sent a piece at a time");
+    stream_id
+}
+
+/// RFC 9114 §4.1: "Clients MUST NOT discard complete responses as a result
+/// of having their request terminated abruptly", and H3_NO_ERROR is how a
+/// server asks for no more of a request it has answered. A write of the
+/// request body that meets that stop ends the body; the response that
+/// follows is delivered whole, and neither side of the stream is reset.
+#[tokio::test]
+async fn a_write_that_meets_stop_sending_with_no_error_leaves_the_response() {
+    use soyokaze::versions::h3::H3Command;
+
+    let (_connection, mut worker) = H3Connection::pair(client());
+    let mut wire = Wire::default();
+    let stream_id = uploading(&mut worker, &mut wire).await;
+
+    let (responder, mut response) = tokio::sync::oneshot::channel();
+    worker.execute(&mut wire, H3Command::Expect(stream_id, responder)).expect("the responder was refused");
+
+    wire.stopped_by_peer.insert(stream_id.0, h3::Code::NO_ERROR);
+    let (reply, _taken) = tokio::sync::oneshot::channel();
+    worker.execute(&mut wire, H3Command::Data(stream_id, bytes::Bytes::from_static(b"more"), reply)).expect("the stop failed the connection");
+    assert!(response.try_recv().is_err(), "the caller was told of a failure before any response");
+
+    wire.reads.entry(stream_id.0).or_default().push_back(Ok((response_wire(&[], b"whole"), true)));
+    let mut read = vec![0u8; 65_536];
+    worker.drain_reads(&mut wire, &[stream_id.0], &mut read).expect("the connection failed");
+    worker.deliver_ready();
+
+    let response = response.try_recv().expect("no response was delivered").expect("the response was discarded");
+    assert_eq!(response.body, Some(Body::Data(bytes::Bytes::from_static(b"whole"))));
+    assert!(wire.stopped.is_empty(), "the response side was stopped: {:?}", wire.stopped);
+    assert!(wire.resets.is_empty(), "the stream was reset: {:?}", wire.resets);
+    assert!(worker.session().stream(stream_id).is_none(), "a finished exchange left its stream's state behind");
+}
+
+/// A stop with any other code is a failure the client reports (RFC 9114
+/// §4.1.1 leaves H3_NO_ERROR alone as the clean one).
+#[tokio::test]
+async fn a_write_that_meets_stop_sending_with_an_error_fails_the_exchange() {
+    use soyokaze::versions::h3::H3Command;
+
+    let (_connection, mut worker) = H3Connection::pair(client());
+    let mut wire = Wire::default();
+    let stream_id = uploading(&mut worker, &mut wire).await;
+
+    let (responder, mut response) = tokio::sync::oneshot::channel();
+    worker.execute(&mut wire, H3Command::Expect(stream_id, responder)).expect("the responder was refused");
+
+    wire.stopped_by_peer.insert(stream_id.0, h3::Code::REQUEST_REJECTED);
+    let (reply, _taken) = tokio::sync::oneshot::channel();
+    worker.execute(&mut wire, H3Command::Data(stream_id, bytes::Bytes::from_static(b"more"), reply)).expect("the stop failed the connection");
+
+    let failure = response.try_recv().expect("the caller was not told").expect_err("a rejected request was answered");
+    assert!(matches!(failure, Error::Stream { code, .. } if code == h3::Code::REQUEST_REJECTED), "{failure}");
+}
+
+/// Only a server's H3_NO_ERROR is clean (RFC 9114 §4.1): a client that stops
+/// a response it asked for has cut it short, and the server is told.
+#[tokio::test]
+async fn a_clients_stop_sending_with_no_error_still_fails_a_response() {
+    use soyokaze::types::BodyStream;
+    use soyokaze::versions::h3::H3Command;
+
+    let (connection, mut worker) = H3Connection::pair(server());
+    let mut wire = Wire::default();
+    requested(worker.session_mut(), StreamID(0), "GET");
+
+    let (_sender, stream) = BodyStream::channel(1, None);
+    let mut response = Message::response(200, Version::V3_0);
+    response.stream_id = Some(StreamID(0));
+    response.body = Some(Body::Stream(stream));
+    let (reply, replied) = tokio::sync::oneshot::channel();
+    worker.execute(&mut wire, H3Command::SendHead(response, reply)).expect("the field section failed the connection");
+    assert!(replied.await.expect("no reply").expect("the field section was refused").is_some(), "the body is not being sent a piece at a time");
+
+    wire.stopped_by_peer.insert(0, h3::Code::NO_ERROR);
+    let (reply, _taken) = tokio::sync::oneshot::channel();
+    worker.execute(&mut wire, H3Command::Data(StreamID(0), bytes::Bytes::from_static(b"more"), reply)).expect("the stop failed the connection");
+
+    let told = told(&connection).await;
+    assert!(matches!(told, Some(Err(Error::Stream { id: StreamID(0), .. }))), "the server was not told its response was stopped: {told:?}");
+}
+
+/// A stop that arrived before a streamed body was watched, while nothing was
+/// being written, still lets the body go: no later read will bring it up.
+#[tokio::test]
+async fn a_stop_that_came_before_the_watch_is_seen_by_it() {
+    use soyokaze::versions::h3::H3Command;
+
+    let (_connection, mut worker) = H3Connection::pair(client());
+    let mut wire = Wire::default();
+    let stream_id = uploading(&mut worker, &mut wire).await;
+
+    wire.stopped_by_peer.insert(stream_id.0, h3::Code::NO_ERROR);
+    let (watcher, mut gone) = tokio::sync::oneshot::channel();
+    worker.execute(&mut wire, H3Command::Watch(stream_id, watcher)).expect("the watch was refused");
+
+    let told = gone.try_recv().expect("the body was not let go");
+    assert!(matches!(told, Error::Stream { code, .. } if code == h3::Code::NO_ERROR), "{told}");
+    assert!(wire.resets.is_empty() && wire.stopped.is_empty(), "the stream was reset");
 }
 
 /// RFC 9114 §4.1.2: a response that never has content — to HEAD, or a 304 —
@@ -2953,4 +3086,186 @@ fn a_stream_failing_as_the_encoder_stream_unblocks_it_is_reset_alone() {
     assert!(worker.session().stream(StreamID(8)).is_none(), "the malformed stream's state is kept");
     assert!(worker.peer_uni(2).is_some(), "the encoder stream was forgotten");
     assert_eq!(worker.session().blocked_count(), 0, "a stream the insertion unblocked was left blocked");
+}
+
+mod stop_sending {
+    //! RFC 9114 §4.1 over a real QUIC connection: a server that needs no
+    //! more of a request answers it whole and asks the client to stop
+    //! sending with `H3_NO_ERROR`. "Clients MUST NOT discard complete
+    //! responses as a result of having their request terminated abruptly."
+    //!
+    //! The server here is a bare QUIC application, since doing exactly that
+    //! is the point: it reads nothing of the request, sends the response in
+    //! two parts with STOP_SENDING after the first, and ends the stream.
+
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+
+    use soyokaze::codecs::fields::HeaderField;
+    use soyokaze::codecs::qpack::Encoder;
+    use soyokaze::types::{Body, BodyStream, Method, Version};
+    use soyokaze::versions::h3::{Frame, Settings, StreamKind};
+    use soyokaze::versions::quic::{self, QUICApplication, QUICConfig, QUICConnection, QUICHandshake, QUICListener, QUICOutcome, QUICServerTLS};
+    use soyokaze::{Client, ClientConfig, Identity, Request};
+
+    /// RFC 9114 §8.1.
+    const H3_NO_ERROR: u64 = 0x0100;
+
+    /// The first request stream a client opens (RFC 9000 §2.1).
+    const REQUEST: u64 = 0;
+
+    /// What the server answers with, split where STOP_SENDING goes out.
+    const FIRST: &[u8] = b"a complete ";
+    const SECOND: &[u8] = b"response";
+
+    /// A server that answers the first request at once, without reading it.
+    struct EarlyStop {
+        /// When the rest of the response goes out, once the first part has.
+        rest_due: Option<Instant>,
+        /// Whether the response has ended.
+        done: bool,
+    }
+
+    impl EarlyStop {
+        fn new() -> Self {
+            Self { rest_due: None, done: false }
+        }
+
+        /// The DATA frame carrying `payload`.
+        fn data(payload: &[u8]) -> Vec<u8> {
+            Frame::Data(payload.to_vec().into()).encode().to_vec()
+        }
+    }
+
+    impl QUICApplication for EarlyStop {
+        fn on_conn_established(&mut self, qconn: &mut QUICConnection, _handshake: &QUICHandshake) -> QUICOutcome<()> {
+            // RFC 9114 §6.2.1: the control stream, SETTINGS first.
+            let mut control = bytes::BytesMut::new();
+            quic::Varint::encode(&mut control, StreamKind::Control.code().expect("the control stream has a code"));
+            control.extend_from_slice(&Frame::Settings(Settings::default().parameters()).encode());
+            let _ = qconn.stream_send(3, &control, false);
+            Ok(())
+        }
+
+        fn should_act(&self) -> bool {
+            true
+        }
+
+        async fn wait_for_data(&mut self, _qconn: &mut QUICConnection) -> QUICOutcome<()> {
+            match (self.rest_due, self.done) {
+                (Some(due), false) => tokio::time::sleep_until(due.into()).await,
+                _ => std::future::pending().await,
+            }
+            Ok(())
+        }
+
+        fn process_reads(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()> {
+            let mut discard = vec![0u8; 65_536];
+            let readable: Vec<u64> = qconn.readable().collect();
+            for stream_id in readable {
+                while qconn.stream_recv(stream_id, &mut discard).is_ok() {}
+            }
+
+            // The request has opened its stream: answer it.
+            if self.rest_due.is_none() && qconn.stream_capacity(REQUEST).is_ok() {
+                let mut encoder = Encoder::new();
+                let block = encoder.encode(REQUEST, &[HeaderField::new(":status", "200")]);
+                let mut head = Frame::Headers(block.into()).encode().to_vec();
+                head.extend_from_slice(&Self::data(FIRST));
+
+                let _ = qconn.stream_send(REQUEST, &head, false);
+                let _ = qconn.stream_shutdown(REQUEST, quiche::Shutdown::Read, H3_NO_ERROR);
+                self.rest_due = Some(Instant::now() + Duration::from_millis(300));
+            }
+            Ok(())
+        }
+
+        fn process_writes(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()> {
+            if let Some(due) = self.rest_due
+                && !self.done
+                && Instant::now() >= due
+            {
+                let _ = qconn.stream_send(REQUEST, &Self::data(SECOND), true);
+                self.done = true;
+            }
+            Ok(())
+        }
+    }
+
+    /// A client trusting a QUIC listener on 127.0.0.1 that runs [`EarlyStop`]
+    /// for its first connection, and the listener's port.
+    async fn early_stop_server() -> (Client, u16) {
+        let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).expect("no certificate");
+        let der = issued.cert.der().to_vec();
+        let tls = QUICServerTLS {
+            identity: Identity::new(vec![der.clone()], issued.signing_key.serialize_der()),
+            ech: None,
+            tls: soyokaze::tls::TLSConfig::default(),
+            tickets: None,
+            client_auth: None,
+            identities: None,
+        };
+
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("no UDP socket");
+        let (mut incoming, address) = QUICListener::bind(udp, &QUICConfig::default(), &tls).expect("the listener did not bind");
+        tokio::spawn(async move {
+            if let Some(arrived) = incoming.recv().await {
+                arrived.start(EarlyStop::new());
+            }
+        });
+
+        let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![der]), ..ClientConfig::default() });
+        (client, address.port())
+    }
+
+    /// The response stands, and is read to its end, though the request body
+    /// was still being sent — and is written to after the stop arrived.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_complete_response_survives_stop_sending_with_no_error() {
+        let (client, port) = early_stop_server().await;
+
+        let (sender, stream) = BodyStream::channel(1, None);
+        sender.send(Bytes::from_static(b"the first piece")).await.expect("the body did not take its first piece");
+        let request = Request::new(Method::POST, format!("https://127.0.0.1:{port}/upload")).with_body(Body::Stream(stream));
+
+        let exchange = async {
+            let mut response = client.send(request).await?;
+
+            // More of the request after the server asked for no more: a
+            // write that meets the stop must not take the response with it.
+            let _ = sender.send(Bytes::from_static(b"a piece the server did not want")).await;
+
+            let text = response.text().await?;
+            Ok::<_, soyokaze::Error>((response.status_code, text))
+        };
+
+        let answered = tokio::time::timeout(Duration::from_secs(5), exchange).await.expect("the exchange did not finish");
+        let (status, text) = answered.expect("the response was discarded");
+        assert_eq!(status, 200);
+        assert_eq!(text.as_bytes(), [FIRST, SECOND].concat(), "the response was cut short");
+    }
+
+    /// A request body whose source has nothing more to give is let go of as
+    /// soon as the server stops the stream, not at the send deadline
+    /// (30 minutes by default).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_request_body_is_let_go_once_the_server_stops_it() {
+        let (client, port) = early_stop_server().await;
+
+        let (sender, stream) = BodyStream::channel(1, None);
+        sender.send(Bytes::from_static(b"the first piece")).await.expect("the body did not take its first piece");
+        let request = Request::new(Method::POST, format!("https://127.0.0.1:{port}/upload")).with_body(Body::Stream(stream));
+
+        let mut response = tokio::time::timeout(Duration::from_secs(5), client.send(request)).await.expect("no response").expect("the response was discarded");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !sender.is_closed() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sender.is_closed(), "the request body was held after the server stopped the stream");
+
+        let text = tokio::time::timeout(Duration::from_secs(5), response.text()).await.expect("the response did not end").expect("the response was discarded");
+        assert_eq!(text.as_bytes(), [FIRST, SECOND].concat(), "the response was cut short");
+    }
 }

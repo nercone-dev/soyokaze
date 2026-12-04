@@ -225,7 +225,9 @@ Response(200, headers={"content-type": "text/event-stream"},
 (both read on a thread of their own). `length` `None` means chunked over HTTP/1.1
 and ended by the stream over HTTP/2 and HTTP/3. A source that raises, or yields
 past `length`, cuts the body off so the peer sees an incomplete message. A stream
-can be sent once.
+can be sent once. Over HTTP/2 and HTTP/3, `Client.send` returns a response that
+arrives before a streamed request body has ended. The rest of the body is still
+sent; see [Responses that arrive before the request body ends](client.md#responses-that-arrive-before-the-request-body-ends).
 
 ## Client
 

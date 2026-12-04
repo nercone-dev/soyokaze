@@ -3581,6 +3581,174 @@ async fn a_no_error_reset_after_a_complete_response_is_not_a_premature_reset() {
     assert!(goaway_of(&frames).is_none(), "the connection was closed: {frames:?}");
 }
 
+/// RFC 9113 §8.1: "A server can send a complete response prior to the client
+/// sending an entire request". The response is the client's as soon as it
+/// arrives, so a request body that has not ended — here one that never ends —
+/// does not hold it back.
+#[tokio::test]
+async fn a_complete_response_is_returned_while_the_request_body_has_not_ended() {
+    let (mut raw, client) = facing(Role::UserAgent, limits(), Vec::new()).await;
+    let (body_reader, mut body_writer) = tokio::io::duplex(64 * 1024);
+    body_writer.write_all(b"the first piece").await.expect("the body did not write");
+
+    let mut request = Message::request(Method::POST, "/", Version::V2_0);
+    request.headers.set("host", "example.test");
+    request.body = Some(Body::Stream(soyokaze::types::BodyStream::new(body_reader, None)));
+
+    let peer = async {
+        raw.until(|frame| matches!(frame, Frame::Data { stream_id: StreamID(1), .. })).await;
+        let block = raw.block(&[(":status", "200")]);
+        raw.send(&[
+            Frame::Settings { ack: true, params: Vec::new() },
+            Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block },
+            Frame::RstStream { stream_id: StreamID(1), error_code: h2::Code::NO_ERROR },
+        ])
+        .await;
+    };
+
+    let requesting = tokio::time::timeout(std::time::Duration::from_secs(2), client.request(request));
+    let (response, ()) = tokio::join!(requesting, peer);
+    let response = response.expect("the response waited for a request body that never ends");
+    assert_eq!(response.expect("the response was lost").status_code, Some(200));
+
+    // The body's writer is still open: nothing may have ended the stream with
+    // END_STREAM on the client's side, and the connection carries on.
+    let frames = raw.frames().await;
+    assert!(!frames.iter().any(|frame| matches!(frame, Frame::Data { stream_id: StreamID(1), end_stream: true, .. })), "the body was ended for the caller: {frames:?}");
+    assert!(goaway_of(&frames).is_none(), "the connection was closed: {frames:?}");
+
+    // The server asked for no more, so the send lets go of the source: the
+    // body's writer finds nothing reading it, rather than feeding a send that
+    // waits on a stream already gone.
+    let released = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while body_writer.write_all(b"more").await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(released.is_ok(), "the body's source was still held after the server asked for no more");
+}
+
+/// RFC 9113 §8.1 has the response begin while the request is still being
+/// sent; HTTP/2 streams are bidirectional (§5), so the rest of the request
+/// body still goes out after the response is handed over, and ends the
+/// stream as usual.
+#[tokio::test]
+async fn the_request_body_goes_on_after_the_response_arrived() {
+    let (mut raw, client) = facing(Role::UserAgent, limits(), Vec::new()).await;
+    let (body_reader, mut body_writer) = tokio::io::duplex(64 * 1024);
+    body_writer.write_all(b"before").await.expect("the body did not write");
+
+    let mut request = Message::request(Method::POST, "/", Version::V2_0);
+    request.headers.set("host", "example.test");
+    request.body = Some(Body::Stream(soyokaze::types::BodyStream::new(body_reader, None)));
+
+    let peer = async {
+        raw.until(|frame| matches!(frame, Frame::Data { stream_id: StreamID(1), .. })).await;
+        let block = raw.block(&[(":status", "200")]);
+        raw.send(&[
+            Frame::Settings { ack: true, params: Vec::new() },
+            Frame::Headers { stream_id: StreamID(1), end_stream: false, end_headers: true, dependency: None, block },
+        ])
+        .await;
+    };
+
+    let requesting = tokio::time::timeout(std::time::Duration::from_secs(2), client.request(request));
+    let (response, ()) = tokio::join!(requesting, peer);
+    let response = response.expect("the response waited for the request body to end").expect("the response was lost");
+    assert_eq!(response.status_code, Some(200));
+
+    body_writer.write_all(b"after").await.expect("the body did not write");
+    drop(body_writer);
+
+    let frames = raw.until(|frame| matches!(frame, Frame::Data { stream_id: StreamID(1), end_stream: true, .. })).await;
+    let sent: Vec<u8> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Data { stream_id: StreamID(1), data, .. } => Some(data.to_vec()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(sent, b"after", "the rest of the body did not follow the response: {frames:?}");
+    assert!(frames.iter().any(|frame| matches!(frame, Frame::Data { stream_id: StreamID(1), end_stream: true, .. })), "the body did not end the stream: {frames:?}");
+    assert!(!frames.iter().any(|frame| matches!(frame, Frame::RstStream { stream_id: StreamID(1), .. })), "the stream was reset: {frames:?}");
+}
+
+/// The rest of a request body sent after its response was handed over is
+/// held to the send deadline, as any send is: a body that never ends on a
+/// stream the server leaves open is reset once `send_timeout` passes, rather
+/// than holding the stream, and the connection, open for good.
+#[tokio::test]
+async fn a_request_body_left_sending_after_the_response_is_reset_at_the_send_deadline() {
+    let (mut raw, client) = facing(Role::UserAgent, Limits { send_timeout: 0.3, ..limits() }, Vec::new()).await;
+    let (body_reader, mut body_writer) = tokio::io::duplex(64 * 1024);
+    body_writer.write_all(b"part").await.expect("the body did not write");
+
+    let mut request = Message::request(Method::POST, "/", Version::V2_0);
+    request.headers.set("host", "example.test");
+    request.body = Some(Body::Stream(soyokaze::types::BodyStream::new(body_reader, None)));
+
+    let peer = async {
+        raw.until(|frame| matches!(frame, Frame::Data { stream_id: StreamID(1), .. })).await;
+        let block = raw.block(&[(":status", "200")]);
+        raw.send(&[
+            Frame::Settings { ack: true, params: Vec::new() },
+            Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block },
+        ])
+        .await;
+    };
+
+    let requesting = tokio::time::timeout(std::time::Duration::from_secs(2), client.request(request));
+    let (response, ()) = tokio::join!(requesting, peer);
+    let response = response.expect("the response waited for the request body to end").expect("the response was lost");
+    assert_eq!(response.status_code, Some(200));
+
+    let frames = raw.until(|frame| matches!(frame, Frame::RstStream { stream_id: StreamID(1), .. })).await;
+    assert!(frames.iter().any(|frame| matches!(frame, Frame::RstStream { stream_id: StreamID(1), .. })), "the body was left sending past the deadline: {frames:?}");
+    assert!(goaway_of(&frames).is_none(), "the connection was closed: {frames:?}");
+    drop(body_writer);
+}
+
+/// A request body that ends short of its declared length after the response
+/// arrived is still an incomplete message: the stream is reset (RFC 9113
+/// §8.1.1 has the receiver treat the short body as malformed, and a reset
+/// tells it at once), and the response body fails rather than looking whole.
+#[tokio::test]
+async fn a_request_body_cut_short_after_the_response_arrived_resets_the_stream() {
+    let (mut raw, client) = facing(Role::UserAgent, limits(), Vec::new()).await;
+    let (body_reader, mut body_writer) = tokio::io::duplex(64 * 1024);
+    body_writer.write_all(b"part").await.expect("the body did not write");
+
+    let mut request = Message::request(Method::POST, "/", Version::V2_0);
+    request.headers.set("host", "example.test");
+    request.body = Some(Body::Stream(soyokaze::types::BodyStream::new(body_reader, Some(100))));
+
+    let peer = async {
+        raw.until(|frame| matches!(frame, Frame::Data { stream_id: StreamID(1), .. })).await;
+        let block = raw.block(&[(":status", "200")]);
+        raw.send(&[
+            Frame::Settings { ack: true, params: Vec::new() },
+            Frame::Headers { stream_id: StreamID(1), end_stream: false, end_headers: true, dependency: None, block },
+        ])
+        .await;
+    };
+
+    let requesting = tokio::time::timeout(std::time::Duration::from_secs(2), client.request(request));
+    let (response, ()) = tokio::join!(requesting, peer);
+    let mut response = response.expect("the response waited for the request body to end").expect("the response was lost");
+    assert_eq!(response.status_code, Some(200));
+
+    drop(body_writer);
+
+    let frames = raw.until(|frame| matches!(frame, Frame::RstStream { stream_id: StreamID(1), .. })).await;
+    assert!(reset_with(&frames, 1, h2::Code::INTERNAL_ERROR), "the short body did not reset the stream: {frames:?}");
+    assert!(!frames.iter().any(|frame| matches!(frame, Frame::Data { stream_id: StreamID(1), end_stream: true, .. })), "the short body ended the stream as if whole: {frames:?}");
+
+    let read = tokio::time::timeout(std::time::Duration::from_secs(2), response.collect_body(1024)).await.expect("the response body was left waiting");
+    assert!(read.is_err(), "the response body of a reset stream looked whole: {read:?}");
+}
+
 /// A field section on a stream this end reset is still decoded, to keep the
 /// HPACK tables in step (RFC 9113 §4.3), but advances nothing: a peer that
 /// goes on sending them is cut off as any other run of frames that advance

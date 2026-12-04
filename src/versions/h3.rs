@@ -1802,6 +1802,11 @@ pub enum H3Command {
     /// Hand the final response on a stream this client opened to the given
     /// responder, rather than in line with everything else.
     Expect(StreamID, tokio::sync::oneshot::Sender<Result<Message, Error>>),
+    /// Tell the sender why once the stream can no longer be sent on, or drop
+    /// it when the stream is gone; a stream already gone drops it at once.
+    /// This is how a sender waiting on its body's source learns there is
+    /// nothing left to send on, rather than waiting for the source.
+    Watch(StreamID, tokio::sync::oneshot::Sender<Error>),
     /// Change where a stream stands in line, replying whether anything
     /// changed or was sent; see [`H3Connection::prioritize`].
     Prioritize(StreamID, Priority, tokio::sync::oneshot::Sender<bool>),
@@ -2067,7 +2072,13 @@ impl H3Connection {
     /// the worker has taken the one before, which it does only while it is
     /// [`H3Worker::accepting_writes`], so the peer's flow control paces the
     /// source and about two pieces are held at once. The trailer section, if
-    /// any, ends the stream.
+    /// any, ends the stream. Once the stream is gone — reset, stopped by the
+    /// peer, or the connection closed — the source is not read again; the
+    /// worker learns of a STOP_SENDING as packets are read
+    /// ([`H3Worker::notice_stops`]), so a source with nothing to give does not
+    /// hold the send. A server's STOP_SENDING with `H3_NO_ERROR` to a client
+    /// ends the body and returns `Ok`, leaving the response to be read
+    /// (RFC 9114 §4.1).
     ///
     /// # Errors
     ///
@@ -2110,51 +2121,86 @@ impl H3Connection {
         let mut reader = crate::types::BodyReader::new(body.stream, chunk_size)?;
         let mut taken: Option<tokio::sync::oneshot::Receiver<bool>> = None;
 
-        loop {
-            // A source with nothing ready has the encoder's octets flushed
-            // out first (`Piece::Pending` comes after them), so a coded body
-            // produced over time is not held in the encoder; the worker sends
-            // whatever it is given at once, so there is nothing else to flush.
-            let piece = match reader.next(false).await {
-                Ok(Piece::Pending) => reader.next(true).await,
-                piece => piece,
-            };
+        // A stream gone while the source has nothing to give is not left
+        // waiting on the source, which may never give anything again.
+        let (watcher, mut stopped) = tokio::sync::oneshot::channel();
+        self.commands.send(H3Command::Watch(stream_id, watcher)).await.map_err(|_| Error::Closed)?;
 
-            let piece = match piece {
-                Ok(piece) => piece,
-                Err(error) => {
-                    abandon.replace((stream_id, Code::INTERNAL_ERROR));
-                    return Err(Error::stream(stream_id, Code::INTERNAL_ERROR, format!("the body could not be read: {error}")));
+        // A piece the worker would not take was refused because the stream
+        // is no longer being sent on; why is in the watcher, which the worker
+        // told before it answered.
+        let refused = |stopped: &mut tokio::sync::oneshot::Receiver<Error>| stopped.try_recv().unwrap_or_else(|_| cancelled());
+
+        let sent = async {
+            loop {
+                // A source with nothing ready has the encoder's octets
+                // flushed out first (`Piece::Pending` comes after them), so a
+                // coded body produced over time is not held in the encoder;
+                // the worker sends whatever it is given at once, so there is
+                // nothing else to flush.
+                let reading = async {
+                    match reader.next(false).await {
+                        Ok(Piece::Pending) => reader.next(true).await,
+                        piece => piece,
+                    }
+                };
+
+                let piece = tokio::select! {
+                    biased;
+                    failure = &mut stopped => return Err(failure.unwrap_or_else(|_| cancelled())),
+                    piece = reading => piece,
+                };
+
+                let piece = match piece {
+                    Ok(piece) => piece,
+                    Err(error) => {
+                        abandon.replace((stream_id, Code::INTERNAL_ERROR));
+                        return Err(Error::stream(stream_id, Code::INTERNAL_ERROR, format!("the body could not be read: {error}")));
+                    }
+                };
+
+                // The piece before this one is waited on only now, so the
+                // worker sends it while this one is being read.
+                if let Some(taken) = taken.take()
+                    && !taken.await.unwrap_or(false)
+                {
+                    return Err(refused(&mut stopped));
                 }
-            };
 
-            // The piece before this one is waited on only now, so the
-            // worker sends it while this one is being read.
-            if let Some(taken) = taken.take()
-                && !taken.await.unwrap_or(false)
-            {
-                return Err(cancelled());
+                let Piece::Data(data) = piece else {
+                    break;
+                };
+
+                let (reply, replied) = tokio::sync::oneshot::channel();
+                self.commands.send(H3Command::Data(stream_id, data, reply)).await.map_err(|_| Error::Closed)?;
+                taken = Some(replied);
             }
 
-            let Piece::Data(data) = piece else {
-                break;
-            };
-
             let (reply, replied) = tokio::sync::oneshot::channel();
-            self.commands.send(H3Command::Data(stream_id, data, reply)).await.map_err(|_| Error::Closed)?;
-            taken = Some(replied);
+            self.commands.send(H3Command::Finish(stream_id, trailers, reply)).await.map_err(|_| Error::Closed)?;
+
+            match replied.await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(refused(&mut stopped)),
+                Err(_) => Err(Error::Closed),
+            }
         }
+        .await;
 
-        let (reply, replied) = tokio::sync::oneshot::channel();
-        self.commands.send(H3Command::Finish(stream_id, trailers, reply)).await.map_err(|_| Error::Closed)?;
-
-        match replied.await {
-            Ok(true) => {
+        // RFC 9114 §4.1: a server that needs no more of the request stops it
+        // with H3_NO_ERROR. That ends the body, not the exchange: the stream
+        // is not reset, so the response is still read
+        // ([`H3Worker::stop_is_clean`]).
+        match sent {
+            Ok(()) => {
                 abandon.disarm();
                 Ok(())
             }
-            Ok(false) => Err(cancelled()),
-            Err(_) => Err(Error::Closed),
+            Err(Error::Stream { code, .. }) if self.role.is_client() && code == Code::NO_ERROR => {
+                abandon.disarm();
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -2196,6 +2242,16 @@ impl H3Connection {
     /// This is how several requests are in flight on one connection at once:
     /// each waits on its own stream.
     ///
+    /// The response is returned as soon as it arrives, even when a streamed
+    /// request body has not all been sent: RFC 9114 §4.1 lets a server answer
+    /// before the request ends, and a request stream carries both ways at
+    /// once. The rest of the body then goes on being sent on a task of its
+    /// own until it ends, the stream is reset or stopped, the connection
+    /// closes, or [`H3Limits::send_timeout`] passes from when the response
+    /// was handed over. A body that fails, ends short of its length or runs
+    /// out of time resets the stream. Until that task has finished, it keeps
+    /// the connection open as a handle would.
+    ///
     /// # Errors
     ///
     /// As [`H3Connection::send_message`], and [`Error::Stream`] when the
@@ -2208,11 +2264,43 @@ impl H3Connection {
         };
         message.stream_id = Some(stream_id);
 
-        let (responder, response) = tokio::sync::oneshot::channel();
+        let (responder, mut response) = tokio::sync::oneshot::channel();
         self.commands.send(H3Command::Expect(stream_id, responder)).await.map_err(|_| Error::Closed)?;
-        self.send_message(message).await?;
 
-        let mut response = response.await.map_err(|_| Error::Closed)??;
+        // A body held in memory goes out whole; only one read as it is sent
+        // can still be going when the response arrives.
+        if !matches!(message.body, Some(Body::Stream(_) | Body::File(_))) {
+            self.send_message(message).await?;
+            let mut response = response.await.map_err(|_| Error::Closed)??;
+            self.decode(&mut response)?;
+            return Ok(response);
+        }
+
+        let connection = self.clone();
+        let mut sending = Box::pin(async move { connection.send_message(message).await });
+
+        let response = tokio::select! {
+            // A response and a failed send that are both in hand: the
+            // response stands (RFC 9114 §4.1), and the send has nothing left
+            // to do.
+            biased;
+            response = &mut response => {
+                // The rest of the send is held to a send deadline of its own,
+                // as `Connection::send` is: a peer that stops granting credit
+                // would otherwise keep the stream, and the connection, open
+                // for as long as the task waited.
+                if matches!(response, Ok(Ok(_))) {
+                    tokio::spawn(Timeout::within(self.limits.send_timeout, sending));
+                }
+                response
+            }
+            sent = &mut sending => {
+                sent?;
+                response.await
+            }
+        };
+
+        let mut response = response.map_err(|_| Error::Closed)??;
         self.decode(&mut response)?;
         Ok(response)
     }
@@ -2609,6 +2697,9 @@ pub struct H3Worker {
     /// the interim responses that arrived there so far, handed over with
     /// the final one as [`Message::informational`].
     responders: common::StreamMap<StreamID, (Responder, Vec<Message>)>,
+    /// Who waits to learn that a stream can no longer be sent on; see
+    /// [`H3Command::Watch`].
+    watchers: common::StreamMap<StreamID, tokio::sync::oneshot::Sender<Error>>,
     /// Whether a close was asked for: the connection closes once every stream is done.
     closing: bool,
     /// Reusable storage for the streams whose readers took octets.
@@ -2721,6 +2812,7 @@ impl H3Worker {
             commands,
             events,
             responders: common::StreamMap::default(),
+            watchers: common::StreamMap::default(),
             closing: false,
             marked: Vec::new(),
             raw_writes,
@@ -2835,6 +2927,7 @@ impl H3Worker {
         self.tunnels.remove(&stream_id);
         self.datagrams.remove(&stream_id);
         self.writable.remove(&stream_id);
+        self.watchers.remove(&StreamID(stream_id));
 
         if let Some((buffer, _)) = self.outbound.remove(&stream_id) {
             self.outbound_bytes = self.outbound_bytes.saturating_sub(buffer.len() as u64);
@@ -3112,19 +3205,75 @@ impl H3Worker {
             }
             StreamWrite::Blocked => Ok(()),
             StreamWrite::Stopped(code) => {
-                if let Some((buffer, _)) = self.outbound.remove(&stream_id) {
-                    self.outbound_bytes = self.outbound_bytes.saturating_sub(buffer.len() as u64);
-                }
-
-                if let Some(state) = self.session.streams.get_mut(&StreamID(stream_id)) {
-                    state.sending = Sending::Stopped;
-                }
-                self.writable.remove(&stream_id);
-
-                let error = Error::stream(StreamID(stream_id), code, "the peer stopped the stream");
-                self.report(error);
+                self.stop_stream(stream_id, code);
                 Ok(())
             }
+        }
+    }
+
+    /// Whether a peer's STOP_SENDING with `code` only ends the body this end
+    /// is sending, leaving the exchange whole.
+    ///
+    /// RFC 9114 §4.1: a server that has sent a complete response without
+    /// needing the rest of the request asks for no more with `H3_NO_ERROR`,
+    /// and "Clients MUST NOT discard complete responses as a result of having
+    /// their request terminated abruptly". Only a server may say so: a client
+    /// that stops a response midway has cut it short. A tunnel has no
+    /// complete response to keep (RFC 9114 §4.4), so a stop there is always
+    /// reported.
+    pub fn stop_is_clean(&self, stream_id: u64, code: u64) -> bool {
+        self.session.role.is_client() && code == Code::NO_ERROR && !self.tunnels.contains_key(&stream_id)
+    }
+
+    /// Stops sending on a stream the peer sent STOP_SENDING for.
+    ///
+    /// Whatever waits to be written is dropped, and a body being sent is told
+    /// through its watcher. A clean stop ([`H3Worker::stop_is_clean`]) ends
+    /// there: the response, read or still arriving, is left alone, and the
+    /// stream is retired once that is done. Any other stop is reported, which
+    /// fails whatever waits on the stream.
+    ///
+    /// QUIC resets the sending side itself in answer to STOP_SENDING
+    /// (RFC 9000 §3.5), so nothing more is written here.
+    pub fn stop_stream(&mut self, stream_id: u64, code: u64) {
+        if let Some((buffer, _)) = self.outbound.remove(&stream_id) {
+            self.outbound_bytes = self.outbound_bytes.saturating_sub(buffer.len() as u64);
+        }
+
+        if let Some(state) = self.session.streams.get_mut(&StreamID(stream_id)) {
+            state.sending = Sending::Stopped;
+        }
+        self.writable.remove(&stream_id);
+
+        let stopped = || Error::stream(StreamID(stream_id), code, "the peer stopped the stream");
+        if let Some(watcher) = self.watchers.remove(&StreamID(stream_id)) {
+            let _ = watcher.send(stopped());
+        }
+
+        match self.stop_is_clean(stream_id, code) {
+            true => self.session.retire(StreamID(stream_id)),
+            false => self.report(stopped()),
+        }
+    }
+
+    /// Stops every watched stream the peer has sent STOP_SENDING for.
+    ///
+    /// A write learns of a stop when it meets one, but a body whose source has
+    /// nothing to give writes nothing, and its send would wait on the source
+    /// until the send deadline. Asking the transport whenever packets have
+    /// been read lets it go as soon as the stop arrives. Only watched streams
+    /// are asked: they are the bodies being sent a piece at a time, and any
+    /// other stream with octets to send meets its stop on the next write.
+    pub fn notice_stops(&mut self, transport: &mut impl QUICTransport) {
+        let mut stopped = Vec::new();
+        for stream_id in self.watchers.keys() {
+            if let Some(code) = transport.stopped(stream_id.0) {
+                stopped.push((stream_id.0, code));
+            }
+        }
+
+        for (stream_id, code) in stopped {
+            self.stop_stream(stream_id, code);
         }
     }
 
@@ -3251,10 +3400,20 @@ impl H3Worker {
 
                     self.flush_stream(transport, stream_id.0)?;
 
-                    if let Some(state) = self.session.streams.get_mut(&stream_id) {
-                        state.sending = Sending::Finished;
-                    }
+                    // A flush that met the peer's STOP_SENDING has stopped
+                    // the stream rather than finished it; the watcher says why.
+                    let finished = match self.session.streams.get_mut(&stream_id) {
+                        Some(state) if state.sending == Sending::Streaming => {
+                            state.sending = Sending::Finished;
+                            true
+                        }
+                        _ => false,
+                    };
+                    self.watchers.remove(&stream_id);
                     self.session.retire(stream_id);
+
+                    let _ = reply.send(finished);
+                    return Ok(());
                 }
 
                 let _ = reply.send(sending);
@@ -3289,6 +3448,27 @@ impl H3Worker {
 
                 let _ = transport.shutdown_write(stream_id.0, code);
                 let _ = transport.shutdown_read(stream_id.0, code);
+                Ok(())
+            }
+            H3Command::Watch(stream_id, watcher) => {
+                // A stop that came in before the watch is not brought up again
+                // by a later read: one nothing has met yet is handled here, and
+                // one a write already met is passed on, so the send learns
+                // why it ended rather than taking it for a cancellation.
+                let sending = self.session.streams.get(&stream_id).is_some_and(|state| !state.sending.done());
+                match (sending, transport.stopped(stream_id.0)) {
+                    (true, Some(code)) => {
+                        self.watchers.insert(stream_id, watcher);
+                        self.stop_stream(stream_id.0, code);
+                    }
+                    (true, None) => {
+                        self.watchers.insert(stream_id, watcher);
+                    }
+                    (false, Some(code)) => {
+                        let _ = watcher.send(Error::stream(stream_id, code, "the peer stopped the stream"));
+                    }
+                    (false, None) => {}
+                }
                 Ok(())
             }
             H3Command::Expect(stream_id, responder) => {
@@ -3551,6 +3731,7 @@ impl H3Worker {
 
         if eof {
             self.tunnels.remove(&stream_id);
+            self.watchers.remove(&StreamID(stream_id));
             self.session.forget(StreamID(stream_id));
         }
 
@@ -4050,6 +4231,7 @@ impl H3Worker {
 
         readable.clear();
         readable.extend(QUICTransport::readable(qconn));
+        self.notice_stops(qconn);
 
         let outcome = self.drain_reads(qconn, &readable, &mut read);
         let outcome = match outcome {
