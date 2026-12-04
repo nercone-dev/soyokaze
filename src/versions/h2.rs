@@ -242,7 +242,7 @@ pub type Responder = oneshot::Sender<Result<Message, Error>>;
 /// It sends only while it is polled, and dropping it before it finished
 /// resets the stream, so the peer is not left waiting on a body that will
 /// never end.
-pub type Sending = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send>>;
+type Sending = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send>>;
 
 /// The answer to a command: the stream it acted on, or why it could not.
 type Reply = oneshot::Sender<Result<StreamID, Error>>;
