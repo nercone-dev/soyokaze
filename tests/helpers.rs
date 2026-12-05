@@ -315,6 +315,39 @@ fn a_response_gains_a_date_and_a_server_field() {
 }
 
 #[test]
+fn a_finalizer_told_to_omit_server_adds_none_but_keeps_the_handlers() {
+    let cache = DateCache::new();
+
+    let mut bare = Message::response(200, Version::V1_1);
+    bare.finalize_response_with(&cache, None, false);
+    assert!(bare.headers.contains("date"), "Date is owed either way (RFC 9110 §6.6.1)");
+    assert!(!bare.headers.contains("server"));
+
+    let mut named = Message::response(200, Version::V1_1);
+    named.headers.append("server", "something-else");
+    named.finalize_response_with(&cache, None, false);
+    assert_eq!(named.headers.get_all("server").collect::<Vec<_>>(), vec!["something-else"]);
+
+    let finalizer = soyokaze::ResponseFinalizer::default();
+    assert!(finalizer.server, "a finalizer names the server unless told not to");
+    let mut through = Message::response(200, Version::V1_1);
+    finalizer.with_server(false).finalize(soyokaze::Role::Origin, false, &mut through);
+    assert!(!through.headers.contains("server"));
+}
+
+#[test]
+fn a_status_code_that_cannot_be_sent_goes_out_as_500() {
+    // RFC 9110 §15: a status code is 100 to 599, and a client reads any
+    // other as a 5xx.
+    let finalizer = soyokaze::ResponseFinalizer::default();
+    for (given, sent) in [(600, 500), (999, 500), (99, 500), (0, 500), (599, 599), (200, 200), (100, 100)] {
+        let mut response = Message::response(given, Version::V1_1);
+        finalizer.finalize(soyokaze::Role::Origin, false, &mut response);
+        assert_eq!(response.status_code, Some(sent), "{given}");
+    }
+}
+
+#[test]
 fn finalizing_leaves_fields_the_handler_already_set() {
     let cache = DateCache::new();
 

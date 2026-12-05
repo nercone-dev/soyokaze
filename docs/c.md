@@ -94,7 +94,7 @@ says the Rust zero differently:
 |---|---|---|---|
 | A `double` you pass in (every timeout, delay and rate in a config or `soyokaze_limits_t`) | the default | the Rust zero | itself |
 | A timeout argument whose Rust form is `Option<f64>` (`soyokaze_server_handle_close`, `soyokaze_cluster_close`, `soyokaze_request_options_t`) | `None`: the configured value | `Some(0.0)`: no bound | itself |
-| A `bool` | the default | — | — (each is named for the non-default state: `disable_pool`, `disable_quic_retry`) |
+| A `bool` | the default | — | — (each is named for the non-default state: `disable_pool`, `disable_quic_retry`, `omit_server_header`) |
 | A count | what Rust means by zero, unless the field's comment says "0 takes N" | — | itself |
 | A coding quality, window or level (`soyokaze_encoder_settings_t` and the same four fields of `soyokaze_limits_t`) | the default | the Rust zero, except `zstd_level`, where a negative number is one of zstd's fast levels (zstd's own level 0 is its default, so nothing is lost) | itself |
 | A struct you only read (`soyokaze_websocket_limits_t`, `soyokaze_h1_limits_t`, ...) | the Rust value as it is | — | — |

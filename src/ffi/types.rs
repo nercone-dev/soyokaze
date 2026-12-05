@@ -1732,6 +1732,24 @@ impl TransportKind {
             crate::types::TransportKind::QUIC => Self::QUIC,
         }
     }
+
+    /// The kind a `soyokaze_transport_kind_t` names, or `None` when it names
+    /// none.
+    pub fn from_code(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Stream,
+            1 => Self::QUIC,
+            _ => return None,
+        })
+    }
+
+    /// The Rust half of this kind.
+    pub fn parse(self) -> crate::types::TransportKind {
+        match self {
+            Self::Stream => crate::types::TransportKind::Stream,
+            Self::QUIC => crate::types::TransportKind::QUIC,
+        }
+    }
 }
 
 /// The transport family a port carries.

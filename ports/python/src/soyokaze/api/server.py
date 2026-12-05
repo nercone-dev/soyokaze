@@ -34,7 +34,7 @@ from ..ffi import library
 from ..hsts import HSTSPolicy
 from ..tls import ECHKeys, Identity, TLSConfig
 from ..proxyprotocol import ProxyProtocol
-from ..types import Limits, Message, Method, Port, Request, Response, Version
+from ..types import Limits, Message, Method, Port, Request, Response, TransportKind, Version
 from ..runtime import Handle, Runtime, resolved
 from ..websocket import CloseCode, WebSocketConnection
 from ..connectudp import UDPProxyRequest, UDPTemplate
@@ -218,6 +218,12 @@ class ServerConfig:
     <soyokaze.proxyprotocol.ProxyProtocol>`), whose client address then
     stands in for the load balancer's.
 
+    ``server_header`` says whether a response the handler gave no
+    ``Server`` field is sent with ``Server: Soyokaze`` (on by default). Turn
+    it off behind a reverse proxy that names itself, or to keep from saying
+    what software the server runs; a ``Server`` the handler sets is sent
+    either way.
+
     ``observer`` is called with a :class:`ServerEvent` as each connection
     opens and closes and each request starts and finishes. It is called on
     the library's own threads, holding up the connection it reports on, so
@@ -229,7 +235,7 @@ class ServerConfig:
     :class:`HSTSPolicy`: soyokaze.hsts.HSTSPolicy
     """
 
-    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ServerLimits] = None, identity: Optional[Identity] = None, certificate: Optional[Union[str, bytes]] = None, key: Optional[Union[str, bytes]] = None, tls: Optional[TLSConfig] = None, ech: Optional[ECHKeys] = None, hsts: Optional[HSTSPolicy] = None, reuseport: bool = True, uds_mode: int = 0o660, address: Optional[str] = None, ipv6_prefix: Optional[int] = None, accept_backoff: Optional[Tuple[float, float]] = None, ticket_rotation: Optional[float] = None, quic_retry: bool = True, shutdown_timeout: Optional[float] = None, client_auth_roots: Optional[Sequence[Union[str, bytes]]] = None, client_auth_required: bool = False, server_names: Optional[Sequence[Tuple[str, Identity]]] = None, proxy_protocol: Optional[ProxyProtocol] = None, observer: Optional[Callable[[ServerEvent], None]] = None) -> None:
+    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ServerLimits] = None, identity: Optional[Identity] = None, certificate: Optional[Union[str, bytes]] = None, key: Optional[Union[str, bytes]] = None, tls: Optional[TLSConfig] = None, ech: Optional[ECHKeys] = None, hsts: Optional[HSTSPolicy] = None, reuseport: bool = True, uds_mode: int = 0o660, address: Optional[str] = None, ipv6_prefix: Optional[int] = None, accept_backoff: Optional[Tuple[float, float]] = None, ticket_rotation: Optional[float] = None, quic_retry: bool = True, shutdown_timeout: Optional[float] = None, client_auth_roots: Optional[Sequence[Union[str, bytes]]] = None, client_auth_required: bool = False, server_names: Optional[Sequence[Tuple[str, Identity]]] = None, proxy_protocol: Optional[ProxyProtocol] = None, observer: Optional[Callable[[ServerEvent], None]] = None, server_header: bool = True) -> None:
         self.versions: Optional[Sequence[Union[Version, int]]] = versions
         self.limits: Optional[ServerLimits] = limits
         self.identity: Optional[Identity] = identity
@@ -251,6 +257,7 @@ class ServerConfig:
         self.server_names: Sequence[Tuple[str, Identity]] = server_names if server_names is not None else []
         self.proxy_protocol: Optional[ProxyProtocol] = proxy_protocol
         self.observer: Optional[Callable[[ServerEvent], None]] = observer
+        self.server_header: bool = server_header
 
     @classmethod
     def compact(cls) -> "ServerConfig":
@@ -288,6 +295,7 @@ class ServerConfig:
             struct.ticket_rotation = self.ticket_rotation
 
         struct.disable_quic_retry = not self.quic_retry
+        struct.omit_server_header = not self.server_header
 
         if self.client_auth_roots is not None:
             roots = [ffi.Slice.of(ffi.Library.encoded(root)) for root in self.client_auth_roots]
@@ -568,6 +576,31 @@ class RawSocket:
         so a caller that passes it on must keep the object alive.
         """
         return library.soyokaze_raw_socket_descriptor(self.handle)
+
+    @classmethod
+    def from_descriptor(cls, transport: TransportKind, descriptor: int) -> "RawSocket":
+        """Takes up a socket opened elsewhere and handed over by its descriptor:
+        the crate's ``RawSocket::from_descriptor``.
+
+        For a socket a parent process opened with :meth:`Server.open` and left
+        to its children (``subprocess`` with ``pass_fds``), so that several
+        processes accept from one Unix socket, which cannot be bound twice.
+        ``transport`` is what the socket is to carry, and it is checked rather
+        than trusted: a :attr:`TransportKind.STREAM` socket must be a listening
+        TCP or Unix one, a :attr:`TransportKind.QUIC` one a UDP one; anything
+        else raises :class:`InvalidError`.
+
+        The descriptor is duplicated, so it stays the caller's to close; it
+        turns non-blocking, as the duplicate shares its open file description.
+        Unix only.
+        """
+        if isinstance(descriptor, bool) or not isinstance(descriptor, int):
+            raise TypeError(f"a descriptor is an int, not {type(descriptor).__name__}")
+        if not 0 <= descriptor <= 0x7FFFFFFF:
+            raise InvalidError(f"{descriptor} is not a descriptor")
+        out, error = ctypes.c_void_p(), Error.out()
+        Error.raise_for(library.soyokaze_raw_socket_from_descriptor(int(TransportKind(transport)), descriptor, ctypes.byref(out), ctypes.byref(error)), error)
+        return cls(out)
 
     def share(self) -> "RawSocket":
         """Duplicates the descriptor, so several workers may accept from one socket.
@@ -955,6 +988,50 @@ class Server:
 
         try:
             return await Handle.offload(serve, shared=(runtime.native, self.native), abandon=ServerHandle.discard, unstarted=lambda: Callbacks.retire(token))
+        except InvalidError:
+            Callbacks.retire(token)
+            raise
+
+    async def adopt(self, handler: Union[Handler, Callable[[Request], Union[Response, Awaitable[Response]]]], sockets: Sequence[RawSocket], runtime: Optional[Runtime] = None) -> ServerHandle:
+        """Starts serving on sockets already open: the crate's ``Server::adopt``.
+
+        The counterpart of :meth:`serve` for sockets from :meth:`open` or
+        :meth:`RawSocket.from_descriptor`. Each socket serves the port it is
+        bound to, so ``address``, ``reuseport`` and ``uds_mode``, which shape
+        binding, do not apply. The sockets are duplicated, so the caller may
+        drop its own once this returns. Raises :class:`InvalidError` when
+        ``sockets`` is empty, as :meth:`serve` does for no ports.
+        """
+        runtime = runtime if runtime is not None else Runtime.default()
+        loop = asyncio.get_running_loop()
+        handler = self.handler_of(handler)
+        callbacks = self.callbacks(handler, loop, runtime)
+        struct = self.struct(handler, callbacks)
+        held = list(sockets)
+        for socket in held:
+            if not isinstance(socket, RawSocket) or not socket.handle:
+                raise TypeError("every socket is an open RawSocket")
+
+        # As in serve: held until the server can no longer call them.
+        token = Callbacks.register((callbacks, runtime, self.observer))
+
+        def adopt() -> ServerHandle:
+            # As in serve: wrapped on the worker, and closed by
+            # `ServerHandle.discard` when nobody is left to receive it. The
+            # array is built here so this closure holds `held`: a caller
+            # cancelled while the call runs drops its own references, and
+            # the sockets must outlive the call, which duplicates them.
+            array = (ctypes.c_void_p * len(held))(*[socket.handle for socket in held])
+            out, error = ctypes.c_void_p(), Error.out()
+            status = library.soyokaze_server_adopt(runtime.native.current(), self.native.current(), ctypes.byref(struct), array, len(held), ctypes.byref(out), ctypes.byref(error))
+            if status != 0:
+                Callbacks.retire(token)
+                Error.raise_for(status, error)
+            Callbacks.track(token, library.soyokaze_server_handle_callbacks(out.value))
+            return ServerHandle(out.value, runtime, callbacks, token)
+
+        try:
+            return await Handle.offload(adopt, shared=(runtime.native, self.native), abandon=ServerHandle.discard, unstarted=lambda: Callbacks.retire(token))
         except InvalidError:
             Callbacks.retire(token)
             raise

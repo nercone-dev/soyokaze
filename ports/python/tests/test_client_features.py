@@ -40,7 +40,8 @@ def test_the_config_structs_have_the_layout_the_header_declares():
     assert ffi.ClientConfig.credentials.offset == 264
     assert ffi.ClientConfig.expect_timeout.offset == 288
     assert ffi.ClientConfig.redirect_context.offset == 304
-    assert ctypes.sizeof(ffi.ServerConfig) == 224
+    assert ctypes.sizeof(ffi.ServerConfig) == 232
+    assert ffi.ServerConfig.omit_server_header.offset == 224
     assert ffi.ServerConfig.client_auth_roots.offset == 160
     assert ffi.ServerConfig.client_auth_required.offset == 176
     assert ffi.ServerConfig.server_names.offset == 184

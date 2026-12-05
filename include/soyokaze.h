@@ -2156,6 +2156,7 @@ typedef struct {
     size_t server_name_count;
     const soyokaze_proxy_protocol_t *proxy_protocol; /* read a PROXY header off every stream connection; NULL reads none */
     soyokaze_observer_t observer;
+    bool omit_server_header;               /* true sends no `Server: Soyokaze` where the handler set no Server */
 } soyokaze_server_config_t;
 
 /* What a NULL config stands for; adjust it and pass it back. */
@@ -2212,6 +2213,27 @@ soyokaze_status_t soyokaze_raw_socket_share(const soyokaze_raw_socket_t *socket,
 /* The socket's file descriptor; -1 for NULL and on Windows, whose sockets
  * are 64-bit handles rather than descriptors. */
 int32_t soyokaze_raw_socket_descriptor(const soyokaze_raw_socket_t *socket);
+/* Takes up a socket opened elsewhere and handed over by its descriptor (one a
+ * parent process opened with soyokaze_server_open, say). `transport` is a
+ * soyokaze_transport_kind_t the socket is checked against: a stream socket
+ * must be a listening TCP or Unix one, a QUIC socket a UDP one; anything else
+ * is refused with SOYOKAZE_INVALID. The descriptor is duplicated, so it stays
+ * the caller's whatever the result, and it turns non-blocking, as the
+ * duplicate shares its open file description. Unix only: elsewhere refused
+ * with SOYOKAZE_IO. */
+soyokaze_status_t soyokaze_raw_socket_from_descriptor(int32_t transport, int32_t descriptor,
+                                                      soyokaze_raw_socket_t **out, soyokaze_error_t **error);
+/* soyokaze_server_serve for sockets already open: each socket serves the port
+ * it is bound to, so the server's address, reuseport and uds_mode do not
+ * apply. The sockets are borrowed (each is duplicated) and may be freed once
+ * this returns. An empty array or a NULL entry is refused with
+ * SOYOKAZE_INVALID. */
+soyokaze_status_t soyokaze_server_adopt(const soyokaze_runtime_t *runtime,
+                                        const soyokaze_server_t *server,
+                                        const soyokaze_handler_t *handler,
+                                        const soyokaze_raw_socket_t *const *sockets, size_t socket_count,
+                                        soyokaze_server_handle_t **out,
+                                        soyokaze_error_t **error);
 
 /* How many handler callbacks, across every server in the
  * process, are queued or running: each is counted from just before it is

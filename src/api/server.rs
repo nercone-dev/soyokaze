@@ -35,7 +35,7 @@ use tokio::net::TcpListener;
 use tokio::net::UnixListener;
 
 use crate::api::common::VERSIONS;
-use crate::types::{Body, ConnectionID, Limits, Message, Port, Request, Response, Version};
+use crate::types::{Body, ConnectionID, Limits, Message, Port, Request, Response, TransportKind, Version};
 use crate::websocket::{Answer, CloseCode, Handshake, WebSocketConnection, WebSocketLimits};
 use crate::connectudp::{ConnectUDP, UDPProxyRequest, UDPTemplate};
 use crate::versions::connection::{AnyConnection, Connection};
@@ -120,6 +120,14 @@ pub struct ServerConfig {
 
     /// The HSTS policy to attach to every secure response.
     pub hsts: Option<crate::hsts::HSTSPolicy>,
+
+    /// Whether a response the handler gave no `Server` field is sent with
+    /// `Server: Soyokaze` (RFC 9110 §10.2.4).
+    ///
+    /// On by default. Turning it off leaves the field out unless the handler
+    /// sets one, which suits a server behind a reverse proxy that names
+    /// itself, or one that would rather not say what software it runs.
+    pub server_header: bool,
 
     /// Whether a port shared by several workers is opened with
     /// `SO_REUSEPORT`.
@@ -223,6 +231,7 @@ impl Default for ServerConfig {
             ech: None,
             client_auth: None,
             hsts: None,
+            server_header: true,
             reuseport: true,
             uds_mode: Self::UDS_MODE,
             address: Self::ADDRESS,
@@ -460,6 +469,37 @@ impl Server {
         let mut listeners = Vec::with_capacity(ports.len());
         for port in ports {
             listeners.push(self.bind(port.clone()).await?);
+        }
+
+        Ok(self.launch(Arc::new(handler), listeners, gate))
+    }
+
+    /// Starts serving on sockets already open, on the current runtime.
+    ///
+    /// The counterpart of [`Server::serve`] for sockets bound elsewhere: by
+    /// [`Server::open`], perhaps in another process that handed them over
+    /// ([`RawSocket::from_descriptor`]). Each socket serves the port
+    /// [`RawSocket::target`] names, so the configuration's
+    /// [`ServerConfig::address`], `reuseport` and `uds_mode`, which shape
+    /// binding, do not apply; everything else does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `sockets` is empty, as [`Server::serve`]
+    /// does for no ports, and otherwise as [`RawSocket::target`] and
+    /// [`Server::attach`]. Sockets taken up before the failure are closed when
+    /// the error unwinds.
+    pub async fn adopt<H: Handler>(&self, handler: H, sockets: Vec<RawSocket>) -> Result<ServerHandle, Error> {
+        if sockets.is_empty() {
+            return Err(Error::Invalid("a server needs at least one socket to listen on".into()));
+        }
+
+        let gate = self.config.gate();
+
+        let mut listeners = Vec::with_capacity(sockets.len());
+        for socket in sockets {
+            let target = socket.target()?;
+            listeners.push(self.attach(&target, socket).await?);
         }
 
         Ok(self.launch(Arc::new(handler), listeners, gate))
@@ -939,7 +979,7 @@ impl Server {
             _ => None,
         };
 
-        let response_finalizer = crate::finalizer::ResponseFinalizer::new(self.config.hsts);
+        let response_finalizer = crate::finalizer::ResponseFinalizer::new(self.config.hsts).with_server(self.config.server_header);
         // A PROXY header precedes a stream; a QUIC port has none to read.
         #[cfg(feature = "http3")]
         let stream = !matches!(socket, Socket::QUIC { .. });
@@ -1297,6 +1337,129 @@ impl RawSocket {
                 Self::QUIC(shared)
             }
         })
+    }
+
+    /// The port this socket serves, as [`Server::attach`] takes it.
+    ///
+    /// A TCP or QUIC socket is the port it is bound to; a Unix socket is the
+    /// name it was bound under, empty for one bound at no path. That name is
+    /// what the system reports, which for a socket [`Server::open`] gave a
+    /// mode is the temporary one it was bound under before it was linked into
+    /// place ([`Server::unix_socket`]); nothing serving it reads the path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IO`] when the bound address cannot be read.
+    pub fn target(&self) -> Result<Port, Error> {
+        Ok(match self {
+            #[cfg(unix)]
+            Self::UDS(listener) => {
+                let address = listener.local_addr()?;
+                Port::UDS(address.as_pathname().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default())
+            }
+            Self::TCP(listener) => Port::TCP(listener.local_addr()?.port()),
+            Self::QUIC(socket) => Port::QUIC(socket.local_addr()?.port()),
+        })
+    }
+
+    #[cfg(unix)]
+    /// Takes up a socket opened elsewhere and handed over by its descriptor:
+    /// one a parent process opened with [`Server::open`] and left to its
+    /// children, so that several processes accept from one Unix socket, which
+    /// cannot be bound twice, or one a service manager opened.
+    ///
+    /// `transport` is what the socket is to carry, and the socket is checked
+    /// against it rather than trusted: a stream socket must be listening (where
+    /// the platform says, see [`RawSocket::listening`]), and
+    /// is a Unix socket or a TCP one as its address family says; a QUIC socket
+    /// must be a UDP one. A socket of another type or family is refused, so a
+    /// descriptor handed over by mistake is not served as something it is not.
+    ///
+    /// The descriptor is duplicated, so the caller keeps its own and closes it
+    /// when it likes. The duplicate is made non-blocking, as a runtime adopting
+    /// it needs; the two share one open file description, so the caller's
+    /// descriptor turns non-blocking too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when the descriptor is not a socket, is a
+    /// socket that does not fit `transport`, or is a stream socket that is not
+    /// listening, and [`Error::IO`] when it cannot be read, duplicated or made
+    /// non-blocking.
+    pub fn from_descriptor(transport: TransportKind, descriptor: std::os::fd::BorrowedFd<'_>) -> Result<Self, Error> {
+        let socket = socket2::SockRef::from(&descriptor);
+
+        let kind = match socket.r#type() {
+            Ok(kind) => kind,
+            Err(error) if error.raw_os_error() == Some(libc::ENOTSOCK) => return Err(Error::Invalid("the descriptor is not a socket".into())),
+            Err(error) => return Err(error.into()),
+        };
+
+        let address = socket.local_addr()?;
+        let inet = address.is_ipv4() || address.is_ipv6();
+
+        match transport {
+            TransportKind::Stream => {
+                if kind != socket2::Type::STREAM || !(inet || address.is_unix()) {
+                    return Err(Error::Invalid("a stream port needs a TCP or Unix stream socket".into()));
+                }
+                // A platform that cannot say (macOS) lets the socket through,
+                // and accepting from one that is not listening fails then.
+                if Self::listening(descriptor)? == Some(false) {
+                    return Err(Error::Invalid("the stream socket is not listening".into()));
+                }
+            }
+            TransportKind::QUIC => {
+                if kind != socket2::Type::DGRAM || !inet {
+                    return Err(Error::Invalid("a QUIC port needs a UDP socket".into()));
+                }
+            }
+        }
+
+        let owned = descriptor.try_clone_to_owned()?;
+
+        let socket = match transport {
+            TransportKind::Stream if address.is_unix() => Self::UDS(std::os::unix::net::UnixListener::from(owned)),
+            TransportKind::Stream => Self::TCP(std::net::TcpListener::from(owned)),
+            TransportKind::QUIC => Self::QUIC(std::net::UdpSocket::from(owned)),
+        };
+
+        match &socket {
+            Self::UDS(listener) => listener.set_nonblocking(true)?,
+            Self::TCP(listener) => listener.set_nonblocking(true)?,
+            Self::QUIC(udp) => udp.set_nonblocking(true)?,
+        }
+
+        Ok(socket)
+    }
+
+    #[cfg(unix)]
+    /// Whether a stream socket is listening (`SO_ACCEPTCONN`), which is what
+    /// accepting from it needs, or `None` where the platform does not say:
+    /// Linux and FreeBSD answer, macOS refuses the option (`ENOPROTOOPT`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IO`] when the option cannot be read for another reason.
+    pub fn listening(descriptor: std::os::fd::BorrowedFd<'_>) -> Result<Option<bool>, Error> {
+        use std::os::fd::AsRawFd;
+
+        let mut value: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+
+        // SAFETY: the descriptor is borrowed for the length of the call, and
+        // `value` and `length` are writable and describe an `int`, the size
+        // `SO_ACCEPTCONN` is read as.
+        let result = unsafe { libc::getsockopt(descriptor.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ACCEPTCONN, (&raw mut value).cast(), &raw mut length) };
+        if result != 0 {
+            let failure = std::io::Error::last_os_error();
+            if failure.raw_os_error() == Some(libc::ENOPROTOOPT) {
+                return Ok(None);
+            }
+            return Err(Error::IO(failure));
+        }
+
+        Ok(Some(value != 0))
     }
 }
 

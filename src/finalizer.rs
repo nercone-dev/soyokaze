@@ -74,16 +74,32 @@ impl DateCache {
 /// one and calls it the same way, so the stamping of transport facts and the
 /// fields of [`Message::finalize_response`] happen once, here, rather than
 /// once per protocol.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResponseFinalizer {
     /// The HSTS policy to attach to responses, if any.
     pub hsts: Option<HSTSPolicy>,
+
+    /// Whether a response the handler gave no `Server` field is given
+    /// `Server: Soyokaze`. On by default.
+    pub server: bool,
+}
+
+impl Default for ResponseFinalizer {
+    fn default() -> Self {
+        Self::new(None)
+    }
 }
 
 impl ResponseFinalizer {
-    /// A finalizer attaching `hsts`, when there is a policy to attach.
+    /// A finalizer attaching `hsts`, when there is a policy to attach, and
+    /// `Server: Soyokaze` where the handler set no `Server`.
     pub fn new(hsts: Option<HSTSPolicy>) -> Self {
-        Self { hsts }
+        Self { hsts, server: true }
+    }
+
+    /// This finalizer, adding `Server: Soyokaze` only when `server` is true.
+    pub fn with_server(self, server: bool) -> Self {
+        Self { server, ..self }
     }
 
     /// Finalises a response about to leave a server connection.
@@ -91,10 +107,19 @@ impl ResponseFinalizer {
     /// Does nothing on a client, or to a request: only a server owes the
     /// response its `Date`, `Server` and HSTS fields, and only a response
     /// carries them.
+    ///
+    /// A status code outside 100 to 599 cannot be sent (RFC 9110 §15), and
+    /// a client that received one would read it as a `5xx` anyway, so such a
+    /// response goes out as `500 Internal Server Error` with what else it
+    /// carries, rather than as nothing at all when the connection refuses
+    /// to write it.
     pub fn finalize(&self, role: Role, secure: bool, message: &mut Message) {
         if role.is_server() && message.is_response() {
+            if message.status_code.is_some_and(|code| !(100..600).contains(&code)) {
+                message.status_code = Some(500);
+            }
             message.security.secure = secure;
-            message.finalize_response(&DateCache, self.hsts.as_ref());
+            message.finalize_response_with(&DateCache, self.hsts.as_ref(), self.server);
         }
     }
 }
@@ -109,6 +134,14 @@ impl Message {
     /// Requests and informational (1xx) responses are left alone: a 1xx is
     /// followed by the real response, which carries the fields instead.
     pub fn finalize_response(&mut self, date: &DateCache, hsts: Option<&HSTSPolicy>) {
+        self.finalize_response_with(date, hsts, true);
+    }
+
+    /// [`Message::finalize_response`], adding `Server` only when `server` is
+    /// true: a server behind a proxy, or one that would rather not name its
+    /// software, leaves it out ([`ResponseFinalizer::server`]). A `Server`
+    /// the handler set is kept either way.
+    pub fn finalize_response_with(&mut self, date: &DateCache, hsts: Option<&HSTSPolicy>, server: bool) {
         if !self.is_response() {
             return;
         }
@@ -123,7 +156,7 @@ impl Message {
             headers.append_lowercase("date", date.now());
         }
 
-        if !headers.contains("server") {
+        if server && !headers.contains("server") {
             headers.append_lowercase("server", "Soyokaze");
         }
 

@@ -399,6 +399,7 @@ class ServerConfig(Structure):
         ("server_name_count", c_size_t),
         ("proxy_protocol", POINTER(ProxyProtocol)),
         ("observer", Observer),
+        ("omit_server_header", c_bool),
     ]
 
 class Field(Structure):
@@ -1204,6 +1205,8 @@ Library.declare("soyokaze_raw_socket_address", Buffer, c_void_p)
 Library.declare("soyokaze_raw_socket_port", c_uint16, c_void_p)
 Library.declare("soyokaze_raw_socket_share", c_int32, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_raw_socket_descriptor", c_int32, c_void_p)
+Library.declare("soyokaze_raw_socket_from_descriptor", c_int32, c_int32, c_int32, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_server_adopt", c_int32, c_void_p, c_void_p, POINTER(HandlerCallbacks), POINTER(c_void_p), c_size_t, POINTER(c_void_p), POINTER(c_void_p))
 
 # ---------------------------------------------------------------- finalizer
 Library.declare("soyokaze_http_date", Buffer, c_uint64)

@@ -123,6 +123,11 @@ The features in [Server](server.md) are all here, under the same names:
   picks the identity by the TLS server name, `server.reload(identity,
   server_names)` replaces them while the server runs, and
   `identity.set_ocsp(der)` staples an OCSP response.
+- `server.open(port)` binds a port without serving it, and
+  `RawSocket.from_descriptor(TransportKind.STREAM, descriptor)` takes up a
+  socket handed over by descriptor (from a parent process, say); `await
+  server.adopt(handler, sockets)` serves such sockets as `serve` serves ports
+  (see [Server](server.md#sockets-opened-elsewhere)).
 - `ServerConfig(observer=function)` calls `function(event)` with a
   `ServerEvent` as connections open and close and requests start and finish.
   It runs on the library's threads while the connection waits, so hand the

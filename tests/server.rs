@@ -1535,3 +1535,97 @@ async fn an_open_websocket_is_closed_with_1001_when_the_server_closes() {
 
     tokio::time::timeout(std::time::Duration::from_secs(10), closing).await.expect("close did not finish").expect("close panicked");
 }
+
+#[cfg(unix)]
+/// The descriptor of a socket one process opened is what another process
+/// inherits; taking it up must serve exactly as binding the port would.
+#[tokio::test]
+async fn a_socket_handed_over_by_descriptor_is_served() {
+    use std::os::fd::AsFd;
+
+    let opener = Server::new(ServerConfig::default());
+    let opened = opener.open(&Port::TCP(0)).expect("no socket was opened");
+    let soyokaze::RawSocket::TCP(listener) = &opened else { panic!("a TCP port gave another kind of socket") };
+
+    let adopted = soyokaze::RawSocket::from_descriptor(soyokaze::TransportKind::Stream, listener.as_fd()).expect("a listening TCP socket must be taken up");
+    // The descriptor was duplicated: the original may go, and the copy serves.
+    drop(opened);
+
+    let server = Server::new(ServerConfig::default());
+    let handle = server.adopt(Recorder::new(), vec![adopted]).await.expect("the adopted socket was not served");
+    let port = handle.address().expect("no address").port();
+
+    let response = probe(port).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "an adopted socket must answer as a bound one: {response:.64?}");
+    assert!(response.ends_with("ok"), "the handler must have answered: {response:.64?}");
+
+    handle.close(Some(5.0)).await;
+}
+
+#[cfg(unix)]
+/// A Unix socket cannot be bound twice, which is why it is handed over; the
+/// address family, not the caller, says it is one.
+#[tokio::test]
+async fn a_unix_socket_handed_over_by_descriptor_is_served() {
+    use std::os::fd::AsFd;
+
+    let path = socket_path("adopted");
+    let opener = Server::new(ServerConfig::default());
+    let opened = opener.open(&Port::UDS(path.to_string_lossy().into_owned())).expect("the unix socket did not open");
+    let soyokaze::RawSocket::UDS(listener) = &opened else { panic!("a unix port gave another kind of socket") };
+
+    let adopted = soyokaze::RawSocket::from_descriptor(soyokaze::TransportKind::Stream, listener.as_fd()).expect("a listening unix socket must be taken up");
+    assert!(matches!(adopted, soyokaze::RawSocket::UDS(_)), "a unix stream socket must be taken up as one");
+    assert!(matches!(adopted.target(), Ok(Port::UDS(_))), "a unix socket serves a unix port");
+
+    let server = Server::new(ServerConfig::default());
+    let handle = server.adopt(Recorder::new(), vec![adopted]).await.expect("the adopted socket was not served");
+
+    let mut stream = tokio::net::UnixStream::connect(&path).await.expect("the adopted socket refused a connection");
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.expect("the request did not go out");
+    let mut response = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut response)).await.expect("never answered").expect("no response");
+    assert!(response.starts_with(b"HTTP/1.1 200"), "an adopted unix socket must answer: {:.64?}", String::from_utf8_lossy(&response));
+
+    handle.close(Some(5.0)).await;
+    drop(opened);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+/// A descriptor is checked against what it is to carry, so one handed over by
+/// mistake is refused rather than served as something it is not.
+#[test]
+fn a_descriptor_that_does_not_fit_the_transport_is_refused() {
+    use std::os::fd::AsFd;
+    use soyokaze::{RawSocket, TransportKind};
+
+    let file = std::fs::File::open("Cargo.toml").expect("no file to hand over");
+    assert!(matches!(RawSocket::from_descriptor(TransportKind::Stream, file.as_fd()), Err(soyokaze::Error::Invalid(_))), "a file is not a socket");
+
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("no UDP socket");
+    assert!(matches!(RawSocket::from_descriptor(TransportKind::Stream, udp.as_fd()), Err(soyokaze::Error::Invalid(_))), "a UDP socket carries no stream");
+    assert!(matches!(RawSocket::from_descriptor(TransportKind::QUIC, udp.as_fd()), Ok(RawSocket::QUIC(_))), "a UDP socket carries QUIC");
+
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("no TCP socket");
+    assert!(matches!(RawSocket::from_descriptor(TransportKind::QUIC, tcp.as_fd()), Err(soyokaze::Error::Invalid(_))), "a TCP socket carries no QUIC");
+
+    let unix = std::os::unix::net::UnixDatagram::unbound().expect("no unix datagram socket");
+    assert!(matches!(RawSocket::from_descriptor(TransportKind::QUIC, unix.as_fd()), Err(soyokaze::Error::Invalid(_))), "a unix datagram socket carries no QUIC");
+
+    let unbound = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).expect("no socket");
+    unbound.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).expect("the socket did not bind");
+    // Where the platform cannot say (macOS), the socket is let through.
+    if let Some(listening) = RawSocket::listening(unbound.as_fd()).expect("SO_ACCEPTCONN could not be read") {
+        assert!(!listening, "a bound socket that never listened is not listening");
+        assert!(matches!(RawSocket::from_descriptor(TransportKind::Stream, unbound.as_fd()), Err(soyokaze::Error::Invalid(_))), "a socket that is not listening cannot be accepted from");
+    }
+}
+
+#[tokio::test]
+async fn adopting_no_socket_is_refused() {
+    let server = Server::new(ServerConfig::default());
+    let result = server.adopt(Recorder::new(), Vec::new()).await;
+
+    assert!(matches!(result, Err(soyokaze::Error::Invalid(_))), "a server that listens nowhere can never be reached");
+}

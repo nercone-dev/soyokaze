@@ -102,6 +102,9 @@ and stops when the server closes.
 - A function handler may use `?`: `Result<Response, E>` converts to a bare
   `500 Internal Server Error` on error. The error text is never sent to the
   peer.
+- A status code outside 100 to 599 cannot be sent (RFC 9110 §15), and a
+  client reads one as a `5xx`, so a response carrying one goes out as
+  `500 Internal Server Error`, with its fields and body as they are.
 
 ### Overriding `on_connection`
 
@@ -297,6 +300,41 @@ bind failure surfaces from `run` and not in a thread nobody watches.
   the worker's stack. `ServerLimits::worker_stack_size` is 8 MiB by default,
   more than the platform's typical thread default.
 
+## Sockets opened elsewhere
+
+```rust
+// In the process that binds:
+let socket = Server::new(config.clone()).open(&Port::UDS("/run/app.sock".into()))?;
+// ... hand its descriptor to a child process, which takes it up:
+let socket = RawSocket::from_descriptor(TransportKind::Stream, descriptor)?;
+let handle = Server::new(config).adopt(handler, vec![socket]).await?;
+```
+
+`open` binds a port without serving it, and `adopt` serves sockets already
+open, the way `serve` serves the ports it binds. Between the two the socket
+can cross a process boundary: several processes can then accept from one
+Unix socket, which cannot be bound twice, or from one TCP port without
+`SO_REUSEPORT`; a parent can bind a privileged port before its children drop
+privileges; a service manager can hand over a socket it opened.
+
+- `RawSocket::from_descriptor(transport, descriptor)` (Unix only) checks the
+  socket against what it is to carry instead of trusting the caller: a
+  `Stream` socket must be a TCP or Unix stream socket, a `QUIC` one a UDP
+  socket, and anything else is `Error::Invalid`. Whether it is a Unix or a TCP
+  socket comes from its address family. A stream socket that is not listening
+  is refused where the platform reports it (`SO_ACCEPTCONN`: Linux and FreeBSD
+  do, macOS does not, and there accepting fails later instead).
+- The descriptor is duplicated, so it stays the caller's to close. The copy is
+  made non-blocking, and since the two share one open file description, so is
+  the caller's.
+- Each socket serves the port `RawSocket::target` names. The configuration's
+  `address`, `reuseport` and `uds_mode` shape binding, so they do not apply to
+  `adopt`; everything else does.
+- An empty list is `Error::Invalid`, as `serve` refuses no ports.
+- In C: `soyokaze_raw_socket_from_descriptor` and `soyokaze_server_adopt`,
+  which borrows the sockets. In Python: `RawSocket.from_descriptor(transport,
+  descriptor)` and `await server.adopt(handler, sockets)`.
+
 ## Configuration
 
 Every field of `ServerConfig` has a working default.
@@ -309,6 +347,7 @@ Every field of `ServerConfig` has a working default.
 | `tls` | defaults | Cipher suites, groups, minimum version, tickets, early data. See [TLS](tls.md) |
 | `ech` | none | Keys to offer Encrypted Client Hello with |
 | `hsts` | none | `Strict-Transport-Security` policy attached to secure responses |
+| `server_header` | `true` | adds `Server: Soyokaze` to a response whose handler set no `Server`; `false` leaves the field out (behind a reverse proxy, or to keep the software unnamed). A `Server` the handler sets is sent either way |
 | `reuseport` | `true` | Whether a shared port uses `SO_REUSEPORT` |
 | `uds_mode` | `0o660` | Mode of a Unix socket |
 | `address` | `127.0.0.1` | Address TCP and QUIC bind to. `::` serves every interface over IPv4 and IPv6 (`IPV6_V6ONLY` is cleared), `0.0.0.0` every IPv4 one |

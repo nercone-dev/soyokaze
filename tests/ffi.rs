@@ -596,6 +596,8 @@ mod c {
                 pub fn soyokaze_callback_count_in_flight(count: *const CallbackCount) -> usize;
                 pub fn soyokaze_raw_socket_address(socket: *const RawSocket) -> soyokaze::ffi::Buffer;
                 pub fn soyokaze_raw_socket_descriptor(socket: *const RawSocket) -> i32;
+                pub fn soyokaze_raw_socket_from_descriptor(transport: i32, descriptor: i32, out: *mut *mut RawSocket, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_server_adopt(runtime: *const Runtime, server: *const Server, handler: *const HandlerCallbacks, sockets: *const *const RawSocket, socket_count: usize, out: *mut *mut CountedServerHandle, error: *mut *mut ErrorHandle,) -> Status;
                 pub fn soyokaze_raw_socket_port(socket: *const RawSocket) -> u16;
                 pub fn soyokaze_raw_socket_share(socket: *const RawSocket, out: *mut *mut RawSocket, error: *mut *mut ErrorHandle) -> Status;
                 pub fn soyokaze_server_handle_address_at(handle: *const CountedServerHandle, index: usize) -> soyokaze::ffi::Buffer;
@@ -1587,6 +1589,61 @@ fn binding_or_sharing_a_socket_with_nowhere_to_put_it_is_refused() {
     unsafe { soyokaze_server_free(server) };
 }
 
+/// A socket opened by one caller and handed over by its descriptor is served
+/// by another; the descriptor stays its owner's, and what does not fit is
+/// refused before anything is taken.
+#[test]
+fn a_socket_handed_over_by_descriptor_is_adopted() {
+    use crate::c::api::server::{soyokaze_raw_socket_descriptor, soyokaze_raw_socket_free, soyokaze_raw_socket_from_descriptor, soyokaze_server_adopt, soyokaze_server_open};
+
+    let runtime = soyokaze_runtime_new(1);
+    let server = unsafe { soyokaze_server_new(ptr::null()) };
+    let port = Port { kind: PortKind::TCP as i32, number: 0, path: ptr::null(), path_len: 0 };
+
+    let mut opened = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_server_open(server, &port, &mut opened, ptr::null_mut()) }, Status::Ok);
+    let descriptor = unsafe { soyokaze_raw_socket_descriptor(opened) };
+
+    let mut adopted = ptr::null_mut();
+    assert_eq!(unsafe { soyokaze_raw_socket_from_descriptor(0, descriptor, ptr::null_mut(), ptr::null_mut()) }, Status::Invalid, "a null out is refused");
+    assert_eq!(unsafe { soyokaze_raw_socket_from_descriptor(7, descriptor, &mut adopted, ptr::null_mut()) }, Status::Invalid, "an unknown transport is refused");
+    assert_eq!(unsafe { soyokaze_raw_socket_from_descriptor(0, -1, &mut adopted, ptr::null_mut()) }, Status::Invalid, "a negative descriptor is refused");
+    assert_eq!(unsafe { soyokaze_raw_socket_from_descriptor(1, descriptor, &mut adopted, ptr::null_mut()) }, Status::Invalid, "a TCP socket carries no QUIC");
+    assert!(adopted.is_null());
+
+    assert_eq!(unsafe { soyokaze_raw_socket_from_descriptor(0, descriptor, &mut adopted, ptr::null_mut()) }, Status::Ok);
+    assert!(!adopted.is_null());
+    // The descriptor was duplicated, so the opener's handle may go.
+    unsafe { soyokaze_raw_socket_free(opened) };
+
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let callbacks = handler(echo, None, &seen as *const _ as *mut c_void);
+    let mut handle = ptr::null_mut();
+    let none: [*const crate::c::api::server::RawSocket; 0] = [];
+    assert_eq!(unsafe { soyokaze_server_adopt(runtime, server, &callbacks, none.as_ptr(), 0, &mut handle, ptr::null_mut()) }, Status::Invalid, "no socket is refused");
+    let nulls = [ptr::null::<crate::c::api::server::RawSocket>()];
+    assert_eq!(unsafe { soyokaze_server_adopt(runtime, server, &callbacks, nulls.as_ptr(), 1, &mut handle, ptr::null_mut()) }, Status::Invalid, "a null socket is refused");
+    assert!(handle.is_null());
+
+    let sockets = [adopted.cast_const()];
+    assert_eq!(unsafe { soyokaze_server_adopt(runtime, server, &callbacks, sockets.as_ptr(), 1, &mut handle, ptr::null_mut()) }, Status::Ok);
+    // Borrowed: the server holds a duplicate of its own.
+    unsafe { soyokaze_raw_socket_free(adopted) };
+
+    let bound = unsafe { soyokaze_server_handle_port(handle) };
+    assert_ne!(bound, 0);
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", bound)).expect("the adopted socket refused a connection");
+    std::io::Write::write_all(&mut stream, b"GET /adopted HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").expect("the request did not go out");
+    let mut response = Vec::new();
+    std::io::Read::read_to_end(&mut stream, &mut response).expect("no response");
+    assert!(response.starts_with(b"HTTP/1.1 200"), "{:?}", String::from_utf8_lossy(&response));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1, "the callback answered the request");
+
+    assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) }, Status::Ok);
+    unsafe { soyokaze_server_free(server) };
+    unsafe { soyokaze_runtime_free(runtime) };
+}
+
 #[test]
 fn materialize_takes_the_runtime_first_and_reads_a_file_body_into_memory() {
     use crate::c::types::soyokaze_message_materialize;
@@ -1727,7 +1784,7 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(crate::c::websocket::WebSocketLimits, 64, 8, { max_message_size: 0, websocket_max_fragments: 8, websocket_linger_timeout: 16, read_timeout: 24, write_timeout: 32, read_chunk_size: 40, idle_capacity: 48, websocket_deflate: 56, websocket_deflate_no_context_takeover: 57, deflate_level: 60 });
     layout!(crate::c::api::server::HandlerCallbacks, 80, 8, { context: 0, on_request: 8, accept_websocket: 16, on_websocket: 24, websocket_any_origin: 32, on_connection: 40, accept_udp_proxy: 48, on_udp_proxy: 56, udp_proxy_template: 64 });
     layout!(crate::c::api::server::ServerLimits, 408, 8, { message: 0, backlog: 360, max_connections: 364, max_connections_per_ip: 368, max_connection_rate: 376, rate_count: 384, max_connection_history: 392, worker_stack_size: 400 });
-    layout!(crate::c::api::server::ServerConfig, 224, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136, disable_quic_retry: 144, shutdown_timeout: 152, client_auth_roots: 160, client_auth_root_count: 168, client_auth_required: 176, server_names: 184, server_name_count: 192, proxy_protocol: 200, observer: 208 });
+    layout!(crate::c::api::server::ServerConfig, 232, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136, disable_quic_retry: 144, shutdown_timeout: 152, client_auth_roots: 160, client_auth_root_count: 168, client_auth_required: 176, server_names: 184, server_name_count: 192, proxy_protocol: 200, observer: 208, omit_server_header: 224 });
     layout!(crate::c::api::server::Observer, 16, 8, { context: 0, on_event: 8 });
     layout!(crate::c::api::server::NamedIdentity, 24, 8, { name: 0, identity: 16 });
     layout!(crate::c::api::server::ServerEvent, 128, 8, { kind: 0, connection_id: 8, client: 24, version: 40, stream_id: 48, method: 56, target: 64, status_code: 80, request_bytes: 88, response_bytes: 96, duration: 104, error: 112 });
@@ -2981,6 +3038,7 @@ fn newer_config_fields_read_zero_as_their_default() {
     assert_eq!(built.config.accept_backoff, core.accept_backoff);
     assert_eq!(built.config.ticket_rotation, core.ticket_rotation);
     assert_eq!(built.config.quic_retry, core.quic_retry, "zero must keep QUIC address validation on");
+    assert_eq!(built.config.server_header, core.server_header, "zero must keep the Server field");
 
     let address = "127.0.0.1";
     let tuned = ServerConfig {
@@ -2990,6 +3048,7 @@ fn newer_config_fields_read_zero_as_their_default() {
         accept_backoff_maximum: 2.0,
         ticket_rotation: 60.0,
         disable_quic_retry: true,
+        omit_server_header: true,
         ..ServerConfig::DEFAULT
     };
     let built = unsafe { tuned.build() }.expect("a tuned config must build");
@@ -2998,6 +3057,7 @@ fn newer_config_fields_read_zero_as_their_default() {
     assert_eq!(built.config.accept_backoff, soyokaze::api::server::AcceptBackoff { initial: 0.5, maximum: 2.0 });
     assert_eq!(built.tickets.rotation(), std::time::Duration::from_secs(60));
     assert!(!built.config.quic_retry);
+    assert!(!built.config.server_header);
 
     let bad = "not an address";
     assert!(unsafe { ServerConfig { address: crate::c::Slice { data: bad.as_ptr(), len: bad.len() }, ..ServerConfig::DEFAULT }.build() }.is_none());

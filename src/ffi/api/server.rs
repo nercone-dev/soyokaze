@@ -970,6 +970,14 @@ pub struct ServerConfig {
     /// What is told of connections and exchanges; a null `on_event`
     /// observes nothing.
     pub observer: Observer,
+    /// Whether a response the handler gave no `Server` field is sent without
+    /// `Server: Soyokaze`: [`ServerConfig::server_header`] turned off.
+    ///
+    /// Named for turning it off so that zero keeps the default. Added after
+    /// 0.8.1.
+    ///
+    /// [`ServerConfig::server_header`]: crate::api::server::ServerConfig::server_header
+    pub omit_server_header: bool,
 }
 
 impl ServerConfig {
@@ -1000,6 +1008,7 @@ impl ServerConfig {
         server_name_count: 0,
         proxy_protocol: std::ptr::null(),
         observer: Observer { context: std::ptr::null_mut(), on_event: None },
+        omit_server_header: false,
     };
 
     /// The [`Server`] this configures.
@@ -1014,7 +1023,7 @@ impl ServerConfig {
     /// number of readable elements, themselves valid; `identity` and `ech`
     /// must be handles that have not been freed.
     pub unsafe fn build(&self) -> Option<Server> {
-        let mut config = crate::api::server::ServerConfig { reuseport: self.reuseport, uds_mode: self.uds_mode, quic_retry: !self.disable_quic_retry, ..Default::default() };
+        let mut config = crate::api::server::ServerConfig { reuseport: self.reuseport, uds_mode: self.uds_mode, quic_retry: !self.disable_quic_retry, server_header: !self.omit_server_header, ..Default::default() };
 
         // SAFETY: the caller promises `self.versions` is null or points to
         // `self.version_count` readable `i32`s that outlive this call.
@@ -1475,6 +1484,104 @@ pub extern "C" fn soyokaze_raw_socket_descriptor(socket: Option<&RawSocket>) -> 
             let _ = socket;
             -1
         }
+    })
+}
+
+/// Takes up a socket opened elsewhere and handed over by its descriptor, as
+/// [`RawSocket::from_descriptor`] does.
+///
+/// `transport` is a `soyokaze_transport_kind_t`: what the socket is to carry,
+/// which it is checked against. The descriptor is duplicated, so it stays the
+/// caller's whatever the result; freeing the handle closes the duplicate only.
+/// An unknown `transport`, a negative `descriptor` and a null `out` are refused
+/// with [`Status::Invalid`] before anything is duplicated. Unix only: elsewhere
+/// every call is refused with [`Status::IO`].
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_raw_socket_from_descriptor(transport: i32, descriptor: i32, out: Option<&mut MaybeUninit<*mut RawSocket>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    crate::ffi::Guard::status(error, move |error| {
+        let Some(transport) = crate::ffi::types::TransportKind::from_code(transport) else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
+
+        let Some(out) = out else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
+
+        if descriptor < 0 {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        }
+
+        #[cfg(unix)]
+        {
+            // SAFETY: the caller hands over an open descriptor, borrowed for
+            // this call only; it is duplicated before anything keeps it.
+            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(descriptor) };
+            let result = RawSocket::from_descriptor(transport.parse(), borrowed);
+            ErrorHandle::complete(out, error, result.map(|socket| Box::into_raw(Box::new(socket))))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = transport;
+            let unsupported = crate::versions::common::Error::IO(std::io::Error::new(std::io::ErrorKind::Unsupported, "a socket is handed over by descriptor on a unix platform only"));
+            ErrorHandle::complete::<*mut RawSocket>(out, error, Err(unsupported))
+        }
+    })
+}
+
+/// Starts serving on sockets already open, as [`Server::adopt`] does.
+///
+/// The counterpart of [`soyokaze_server_serve`] for sockets from
+/// [`soyokaze_server_open`] or [`soyokaze_raw_socket_from_descriptor`]. The
+/// sockets are borrowed: each is duplicated, so the caller frees its own
+/// handles whenever it likes. An empty `sockets`, a null entry, and a null
+/// `runtime`, `server`, `handler` or `out` are refused with
+/// [`Status::Invalid`], as `soyokaze_server_serve` refuses its own.
+///
+/// # Safety
+///
+/// `runtime` and `server` must be handles that have not been freed,
+/// `handler` must either be null or point to a readable [`HandlerCallbacks`],
+/// `sockets` must point to `socket_count` readable pointers, each null or a
+/// [`RawSocket`] that has not been freed, and `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_server_adopt(runtime: Option<&Runtime>, server: Option<&Server>, handler: *const HandlerCallbacks, sockets: *const *const RawSocket, socket_count: usize, out: Option<&mut MaybeUninit<*mut CountedServerHandle>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    crate::ffi::Guard::status(error, move |error| {
+        let (Some(runtime), Some(server)) = (runtime, server) else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
+
+        let Some(out) = out else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
+
+        // SAFETY: the caller promises `sockets` is null or points to
+        // `socket_count` readable pointers.
+        let pointers = unsafe { Slice::array(sockets, socket_count) };
+
+        let mut borrowed = Vec::with_capacity(pointers.len());
+        for &pointer in pointers {
+            // SAFETY: the caller promises each entry is null or a live
+            // `RawSocket`, borrowed for this call.
+            let Some(socket) = (unsafe { pointer.as_ref() }) else {
+                return ErrorHandle::refuse(error, Status::Invalid);
+            };
+            borrowed.push(socket);
+        }
+
+        let callbacks = CallbackCount::new();
+        // SAFETY: the caller promises `handler` is null or points to a readable
+        // `HandlerCallbacks`.
+        let Some(handler) = (unsafe { CallbackHandler::of(handler, server.config.limits.message, &callbacks) }) else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
+
+        let shared: Result<Vec<RawSocket>, _> = borrowed.iter().map(|socket| socket.share()).collect();
+        let result = match shared {
+            Ok(shared) => runtime.block_on(server.adopt(handler, shared)),
+            Err(failure) => Err(failure),
+        };
+        ErrorHandle::complete(out, error, result.map(|handle| Box::into_raw(Box::new(CountedServerHandle { handle, callbacks }))))
     })
 }
 
