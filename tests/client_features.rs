@@ -1975,10 +1975,12 @@ mod expect_continue {
     }
 
     async fn final_first(code: u16) {
-        let leaked: Arc<Mutex<Vec<bool>>> = Arc::default();
-        let log = leaked.clone();
+        // Connection 0 gives its verdict on its own task, after the final
+        // status is out, so it can come after the second request is
+        // answered: the test waits for it instead of looking at a moment.
+        let (verdicts, mut verdict) = tokio::sync::mpsc::unbounded_channel::<bool>();
         let (port, accepted, task) = scripted(move |mut stream, connection| {
-            let log = log.clone();
+            let verdicts = verdicts.clone();
             async move {
                 let mut buffer = Vec::new();
                 let Some(head) = read_head(&mut stream, &mut buffer).await else {
@@ -1987,7 +1989,7 @@ mod expect_continue {
                 if connection == 0 {
                     let _ = stream.write_all(&status(code, "www-authenticate: Basic realm=\"x\"\r\n")).await;
                     let sent = arrives(&mut stream, &mut buffer, Duration::from_millis(500)).await;
-                    log.lock().expect("poisoned").push(sent);
+                    let _ = verdicts.send(sent);
                     let _ = stream.read(&mut [0u8; 16]).await;
                 } else {
                     let length = head.header("content-length").and_then(|value| value.parse().ok()).unwrap_or(0);
@@ -2006,7 +2008,8 @@ mod expect_continue {
         assert!(started.elapsed() < Duration::from_secs(5), "a final status must end the wait");
 
         assert_eq!(fetch(&client, Request::new(Method::GET, format!("http://127.0.0.1:{port}/"))).await, (200, "fresh".to_owned()));
-        assert_eq!(leaked.lock().expect("poisoned").clone(), vec![false], "the content must not follow a final status");
+        let sent = tokio::time::timeout(Duration::from_secs(5), verdict.recv()).await.expect("connection 0 never gave its verdict");
+        assert_eq!(sent, Some(false), "the content must not follow a final status");
         // The server still waits for content that will not come, so the
         // connection cannot carry another request (RFC 9112 §9.6 framing is
         // lost).
