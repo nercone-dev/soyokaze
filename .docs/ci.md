@@ -85,7 +85,12 @@ caller's name under `workflow_call`).
   a sync flush before finishing it, after a call that filled the output buffer
   (`MessageDeflater::compress` explains the rule it follows). `ci.py autobahn` fails unless
   every case for the agent ended `OK` or `INFORMATIONAL`, both in behavior and in how it
-  closed.
+  closed. The client runs with `PYPY_GC_NURSERY=4MB`: `wstest` is PyPy, which sizes its GC
+  nursery from the runner's CPU cache, and on a cache-heavy CPU the nursery grows past
+  200 MB, the collector hardly runs, and the `12.*`/`13.*` compression cases push a whole
+  run over 8 GiB until the runner kills it (exit 137); capping the nursery at 4 MB keeps
+  the collector running on every runner
+  ([crossbario/autobahn-testsuite#171](https://github.com/crossbario/autobahn-testsuite/issues/171)).
 - **Interop** on Linux x86_64 and macOS aarch64: curl against Soyokaze (HTTP/1.1, h2c,
   HTTP/2, and HTTP/3 where curl supports it; Homebrew's curl does, the system one does
   not), then Soyokaze's own client (`examples/bench_client`) against nginx over

@@ -117,10 +117,19 @@ jobs:
       # DEFLATE backend this crate builds with has only a 15-bit window, so
       # the server declines that offer (RFC 7692 §7.1.2.1 lets it), which
       # the suite reports as UNIMPLEMENTED. See docs/websocket.md.
+      #
+      # PYPY_GC_NURSERY caps the client's garbage-collector nursery. wstest
+      # runs on PyPy, which sizes the nursery from the runner's CPU cache: on
+      # a CPU that reports a large cache the nursery passes 200 MB, the
+      # collector hardly runs, and the 12.x/13.x compression cases grow a
+      # whole run past 8 GiB until the runner kills the client (exit 137).
+      # Capping the nursery at 4 MB keeps the collector running on every
+      # runner. See https://github.com/crossbario/autobahn-testsuite/issues/171.
       - name: Run the Autobahn fuzzing client
         run: |
           mkdir -p "$RUNNER_TEMP/autobahn"
           docker run --rm --network host \
+            -e PYPY_GC_NURSERY=4MB \
             -v "$PWD/.github/scripts/autobahn.json:/config/fuzzingclient.json:ro" \
             -v "$RUNNER_TEMP/autobahn:/reports" \
             crossbario/autobahn-testsuite \
