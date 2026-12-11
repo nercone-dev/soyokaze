@@ -135,13 +135,19 @@ struct Issued {
 }
 
 fn issue(name: &str) -> Issued {
-    let issued = rcgen::generate_simple_self_signed(vec![name.to_owned()]).expect("no certificate");
+    // rcgen 0.14.11 changed KeyPair::generate() to prefer P-384 over P-256. These tests reason
+    // about a P-256 key (signature-algorithm lists, curve mismatches), so the curve is pinned.
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("no key");
+    let cert = rcgen::CertificateParams::new(vec![name.to_owned()])
+        .expect("no certificate parameters")
+        .self_signed(&key)
+        .expect("no certificate");
 
     Issued {
-        certificate_pem: issued.cert.pem(),
-        certificate_der: issued.cert.der().to_vec(),
-        key_pem: issued.signing_key.serialize_pem(),
-        key_der: issued.signing_key.serialize_der(),
+        certificate_pem: cert.pem(),
+        certificate_der: cert.der().to_vec(),
+        key_pem: key.serialize_pem(),
+        key_der: key.serialize_der(),
     }
 }
 
