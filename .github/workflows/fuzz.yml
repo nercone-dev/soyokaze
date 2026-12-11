@@ -28,6 +28,7 @@ jobs:
     name: Fuzz
     uses: nercone-dev/workflows/.github/workflows/fuzz.yml@main
     with:
+      fuzz-rust: true
       # BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
       apt-packages: cmake clang libclang-dev golang-go perl
-      fuzz-seconds: ${{ inputs.seconds || '120' }}
+      rust-seconds: ${{ inputs.seconds || '120' }}

@@ -44,7 +44,7 @@ jobs:
       test-rust: true
       # The sources are not formatted with cargo fmt yet.
       rust-fmt: false
-      test-rustdoc: true
+      test-rust-docs: true
       test-ffi: true
       ffi-library: soyokaze
       test-python: true
@@ -52,7 +52,7 @@ jobs:
       python-native: true
       test-osv: true
       # Advisories, licenses, bans and sources, as deny.toml sets them.
-      test-deny: true
+      test-rust-deny: true
       # Instead of GitHub's default setup, which cannot leave out tests/: its
       # public test vectors and dummy credentials raised alerts there.
       test-codeql: true
