@@ -1,4 +1,4 @@
-# cargo-deny: run by the test-deny job of nercone-dev/workflows' test.yml,
+# cargo-deny: run by the test-rust-deny job of nercone-dev/workflows' test.yml,
 # which .github/workflows/test.yml enables.
 # What each section checks, and why it is set as it is, is in .docs/ci.md.
 

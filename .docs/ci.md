@@ -26,14 +26,14 @@ All jobs run on linux x86_64/aarch64 and macOS x86_64/aarch64 unless noted.
 | Shared job | What it does here |
 |---|---|
 | `test-rust` | `cargo clippy --workspace --all-targets --locked --all-features -- -D warnings` and `cargo test --workspace --locked --all-features`. `cargo fmt --check` is off (`rust-fmt: false`): the sources are not formatted with `cargo fmt` yet. |
-| `test-rustdoc` | `cargo doc --workspace --no-deps --all-features` with `RUSTDOCFLAGS=-D warnings` (Linux x86_64) |
+| `test-rust-docs` | `cargo doc --workspace --no-deps --all-features` with `RUSTDOCFLAGS=-D warnings` (Linux x86_64) |
 | `test-ffi` | Builds the library, compiles `tests/ffi.c` with `-std=c11 -Wall -Wextra` and runs it against the **shared** library, then against the **static** library (native libs found with `cargo rustc --crate-type staticlib -- --print native-static-libs`; the job fails if rustc reports none, since the link would fail obscurely) |
 | `test-python` | Builds the library (`python-native: true`), then in `ports/python/`: `uv lock --check`, `uv build`, `uv run pytest` (Python 3.14) |
 | `test-osv` | OSV-Scanner over the repository |
 
 | `test-rust-features` | For each of no feature, `tls`, `http3`, `gzip`, `deflate`, `brotli`, `zstd` and `full` alone (`rust-feature-sets`, Linux x86_64, one after another): `cargo check --lib --no-default-features --features F`, then `cargo clippy --all-targets ... -- -D warnings` and `cargo test` with the same features |
 | `test-codeql` | CodeQL for `actions`, `c-cpp`, `python` and `rust` (build mode `none`), with `tests` and `ports/python/tests` left out. It replaces GitHub's default setup, which has to stay off while this runs, because the default setup cannot exclude paths and the public test vectors and dummy credentials in `tests/` raised alerts that came back with every new test |
-| `test-deny` | `cargo deny --all-features --locked check` through `EmbarkStudios/cargo-deny-action@v2`, configured by `deny.toml`: RustSec advisories (vulnerable, unsound and unmaintained crates), licenses (an allow-list of those the graph uses today, all compatible with MIT), bans (wildcard requirements denied; duplicate versions only warned), and sources (crates.io only) |
+| `test-rust-deny` | `cargo deny --all-features --locked check` through `EmbarkStudios/cargo-deny-action@v2`, configured by `deny.toml`: RustSec advisories (vulnerable, unsound and unmaintained crates), licenses (an allow-list of those the graph uses today, all compatible with MIT), bans (wildcard requirements denied; duplicate versions only warned), and sources (crates.io only) |
 
 The feature sets are checked because the other jobs build with `--all-features`, where a
 `#[cfg]` that is wrong for a smaller build never shows. `cargo check --lib` comes
@@ -104,8 +104,8 @@ The shared `fuzz.yml` runs each cargo-fuzz target in `fuzz/` (see
 [testing.md](testing.md); every binary target of the crate, so a new one needs no change
 here) on its own Linux x86_64 job with the nightly toolchain for 120 s (the `seconds` input of a manual run
 changes that), starting from its directory in `fuzz/corpus/`. A crash fails that
-target's job and uploads `fuzz/artifacts/<target>` as an artifact; add the input to
-the corpus and as a named test, as testing.md says.
+target's job and uploads `fuzz/artifacts/<target>` as the artifact `fuzz-rust-<target>`;
+add the input to the corpus and as a named test, as testing.md says.
 
 It is scheduled rather than run on pull requests: a fuzz run explores new inputs, so
 it would fail a pull request over a bug the pull request did not bring, and it needs
@@ -156,7 +156,7 @@ prerelease, so only one run does the work. `release.yml`:
    *whatever the last release said*, not a number maintained by hand.
 3. **build-rust**: `cargo build --release --lib --all-features` per platform; each of the
    shared (`.so`/`.dylib`), static (`.a`) and `rlib` libraries must exist.
-4. **build-rustdoc**: `cargo doc`, attached as `soyokaze-<version>-rustdoc` archives.
+4. **build-rust-docs**: `cargo doc`, attached as `soyokaze-<version>-rustdoc` archives.
 5. **build-python**: builds the shared library into the package and a wheel per
    platform. Linux builds run in `manylinux_2_28` containers; macOS targets
    deployment 10.12 (x86_64) and 11.0 (arm64). The wheel is retagged with

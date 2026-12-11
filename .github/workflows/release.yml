@@ -64,7 +64,7 @@ jobs:
         target/release/libsoyokaze.@(so|dylib)
         target/release/libsoyokaze.a
         target/release/libsoyokaze.rlib
-      build-rustdoc: true
+      build-rust-docs: true
       publish-rust: true
 
       build-python: true
