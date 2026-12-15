@@ -29,7 +29,7 @@ C and Python.
 ## Requirements
 
 - Linux / macOS (x86_64, AArch64)
-- Rust crate and C library: Rust 1.88+, CMake and a C/C++ toolchain (for building BoringSSL)
+- Rust crate and C library: Rust 1.95+, CMake and a C/C++ toolchain (for building BoringSSL)
 - Python package: Python 3.10+
 
 ## Installation

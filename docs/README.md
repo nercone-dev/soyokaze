@@ -49,7 +49,7 @@ the C library and the Python package expose the same names and shape.
 ## Supported platforms
 
 Linux and macOS, on x86_64 and AArch64. Building the Rust crate or the C library
-needs Rust 1.88 or newer, CMake and a C/C++ toolchain (BoringSSL is built from
+needs Rust 1.95 or newer, CMake and a C/C++ toolchain (BoringSSL is built from
 source). The Python package needs Python 3.10 or newer and ships the compiled
 library inside its wheel.
 
