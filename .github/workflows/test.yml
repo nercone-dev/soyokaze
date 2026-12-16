@@ -28,14 +28,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Prepares what the test job would prepare for itself (see nercone-dev/workflows, docs/build.md).
+  # macOS is left out: its runners are scarce, and its jobs prepare for themselves.
+  build:
+    name: Build
+    uses: nercone-dev/workflows/.github/workflows/build.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64
+      apt-packages: cmake clang libclang-dev golang-go perl
+      rust-feature-sets: |
+        --no-default-features
+        --no-default-features --features tls
+        --no-default-features --features http3
+        --no-default-features --features gzip
+        --no-default-features --features deflate
+        --no-default-features --features brotli
+        --no-default-features --features zstd
+        --no-default-features --features full
+      python-directory: ports/python
+      build-rust: true
+      rust-profiles: ${{ inputs.profile || 'dev' }}
+      rust-docs: true
+      build-python: true
+
   test:
     name: Test
+    needs: build
+    # The Build makes the tests faster; it does not gate them.
+    if: ${{ !cancelled() }}
     # security-events: write is for test-codeql, which uploads to code scanning.
     permissions:
       contents: read
       security-events: write
     uses: nercone-dev/workflows/.github/workflows/test.yml@main
     with:
+      build: true
       platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
       # BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
       apt-packages: cmake clang libclang-dev golang-go perl
