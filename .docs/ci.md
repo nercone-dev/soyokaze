@@ -146,6 +146,14 @@ the root Cargo workspace, `fuzz/`, `ports/python/` (uv), and GitHub Actions, dai
 are pinned to one exact version and only build together; other updates group by minor
 and patch.
 
+The `fuzz/` entry ignores those three packages. `fuzz/` depends on the root crate by
+path, so Dependabot follows the path and edits the root `Cargo.toml` from that entry too,
+but without the group: it opened one pull request per package (`boring` alone to 5.7.2),
+and the exact pins then could not resolve (`boring 5.7.2` needs `boring-sys ^5.7.2`).
+Every one of those pull requests failed in all jobs. The failure was in the pull
+request, not in the workflows. Considered and rejected: copying the `boring` group
+into the `fuzz/` entry, which would open a second pull request for the same change.
+
 ## Release
 
 A release starts when a `vX.Y.Z` tag is pushed or a GitHub release with such a tag is

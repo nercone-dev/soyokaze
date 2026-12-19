@@ -21,6 +21,13 @@ updates:
     directory: "/fuzz"
     schedule:
       interval: "daily"
+    ignore:
+      # fuzz/ depends on the root crate by path, so Dependabot follows it and
+      # rewrites the root Cargo.toml from here, one package per pull request.
+      # The boring packages are updated from "/" only, as one group.
+      - dependency-name: "boring"
+      - dependency-name: "boring-sys"
+      - dependency-name: "tokio-boring"
     groups:
       minor-and-patch:
         update-types: ["minor", "patch"]
