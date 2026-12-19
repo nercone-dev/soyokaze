@@ -1,63 +1,27 @@
 # Security policy
 
-## Supported versions
+## Reporting
 
-Security fixes are released for the **latest minor version** only (today 0.8.x).
-Soyokaze is before 1.0, so a fix is not backported to earlier minor versions;
-upgrade to the latest release to receive it.
+Report a vulnerability privately with GitHub's "Report a vulnerability"
+button (Security → Advisories) on this repository. Do not open a public
+issue.
 
-| Version | Supported |
-|---|---|
-| Latest minor (0.8.x) | Yes |
-| Anything older | No |
-
-## Reporting a vulnerability
-
-**Do not open a public issue or pull request for a vulnerability.** Report it
-privately through GitHub Security Advisories:
-
-<https://github.com/nercone-dev/soyokaze/security/advisories/new>
-
-Please include:
-
-- the version (or commit) affected, and the platform;
-- which part is affected (for example the HTTP/2 server, the C ABI, the Python
-  binding);
-- how to reproduce it: a request, a byte sequence or a short program, and what
-  happens compared with what should happen;
-- the impact as you understand it.
-
-You will get an answer in the advisory. Once a fix is released the advisory is
-published, and you can be credited in it if you wish.
+Only the latest release is supported.
 
 ## Scope
 
-In scope is everything in this repository:
+A vulnerability is any of these:
 
-- the `soyokaze` crate: HTTP/1.x, HTTP/2 and HTTP/3 (QUIC) clients and servers,
-  WebSocket, TLS configuration, the codecs (HPACK, QPACK, Huffman, compression,
-  percent encoding, punycode), URLs, cookies, HSTS, and the limits that defend
-  against resource exhaustion;
-- the C ABI (`src/ffi`, `include/soyokaze.h`);
-- the Python binding (`ports/python`);
-- release artifacts built from this repository.
+- memory unsafety;
+- a panic, a hang or an unbounded allocation that input can cause;
+- a deviation from a specification that weakens security;
+- a timing leak of secret data in code that is documented as constant time;
+- a default that is weaker than its documentation says.
 
-Examples of what counts: memory unsafety, a panic or abort reachable from peer
-input, request smuggling or desynchronization, header injection, a way around a
-limit in `Limits` that lets a peer exhaust memory, CPU or connections cheaply, a
-TLS default weaker than documented, or loading a native library the user did not
-choose.
+These are not vulnerabilities:
 
-Out of scope:
-
-- vulnerabilities in dependencies (BoringSSL, quiche, tokio, ...) that Soyokaze
-  does not make worse; report those upstream. If Soyokaze uses a dependency in a
-  way that makes it exploitable, that is in scope;
-- denial of service that needs more traffic than the documented limits allow,
-  or that comes from a configuration that raises or disables a limit;
-- the example programs in `examples/`, which are not hardened for production;
-- issues that need an attacker to already control the process, its
-  configuration or its files.
-
-What Soyokaze defends against, and where, is described in
-[.docs/security/README.md](.docs/security/README.md).
+- a bug in a dependency that Soyokaze does not make worse;
+- denial of service within the documented limits;
+- an attack that needs control of the process already;
+- a timing leak in code that is documented as not constant time (the
+  table-based ciphers listed in [`.docs/security.md`](.docs/security.md)).
