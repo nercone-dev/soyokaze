@@ -123,14 +123,13 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "boring"
-version = "5.6.1"
+version = "5.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "093fe0c9f8d2f593cca339fe6cc5a86121bfad806c6430c0d07293f46af00141"
+checksum = "7463da3a4fe514f29f0e1ec6475ae54840742580a6fa21a0fa59a16f8a118d24"
 dependencies = [
  "bitflags",
  "boring-sys",
  "foreign-types",
- "libc",
  "openssl-macros",
 ]
 
@@ -891,9 +890,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-boring"
-version = "5.6.1"
+version = "5.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "790ec3d868b9d31b41d8f1cfa51f852d6c083ddd9a6345e1fb08ebcb95a2dbb7"
+checksum = "d8ecdb4184ad889b0b3d9b0c1c017ddb7fa5bfaf984206ffa1a8441e504c1bbe"
 dependencies = [
  "antidote",
  "boring",
