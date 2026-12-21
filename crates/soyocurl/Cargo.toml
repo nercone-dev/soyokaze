@@ -1,0 +1,29 @@
+[package]
+name = "soyocurl"
+version = "1.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A curl-compatible command line HTTP client built on Soyokaze"
+readme = "README.md"
+repository = "https://github.com/nercone-dev/soyokaze/"
+license = "MIT"
+
+[[bin]]
+name = "soyocurl"
+path = "src/main.rs"
+
+[lib]
+name = "soyocurl"
+path = "src/lib.rs"
+
+[dependencies]
+soyokaze = { path = "../..", default-features = false, features = ["full"] }
+# The same BoringSSL the library is built on, pinned to the same version
+# for the same reason (see the root Cargo.toml): the TLS options curl has
+# that Soyokaze's TLSConfig does not are set on the context builder.
+boring = "=5.7.2"
+socket2 = { version = "0.6.5", features = ["all"] }
+tokio = { version = "1.53.1", features = ["fs", "io-util", "io-std", "macros", "rt", "rt-multi-thread", "sync", "time", "signal"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -1,0 +1,548 @@
+@@ auth
+auth: Authentication methods
+     --anyauth                      Pick any authentication method
+     --aws-sigv4 <provider1[:prvdr2[:reg[:srv]]]>  AWS V4 signature auth
+     --basic                        HTTP Basic Authentication
+     --delegation <LEVEL>           GSS-API delegation permission
+     --digest                       HTTP Digest Authentication
+     --ftp-account <data>           Account data string
+     --location-trusted          As --location, but send secrets to other hosts
+     --login-options <options>      Server login options
+     --negotiate                    Use HTTP Negotiate (SPNEGO) authentication
+ -n, --netrc                        Must read .netrc for username and password
+     --netrc-file <filename>        Specify FILE for netrc
+     --netrc-optional               Use either .netrc or URL
+     --ntlm                         HTTP NTLM authentication
+     --oauth2-bearer <token>        OAuth 2 Bearer Token
+     --pass <phrase>                Passphrase for the private key
+     --proxy-anyauth                Pick any proxy authentication method
+     --proxy-basic                  Use Basic authentication on the proxy
+     --proxy-negotiate              HTTP Negotiate (SPNEGO) auth with the proxy
+     --proxy-ntlm                   NTLM authentication with the proxy
+     --proxy-pass <phrase>          Passphrase for private key for HTTPS proxy
+     --proxy-tlsauthtype <type>     TLS authentication type for HTTPS proxy
+     --proxy-tlspassword <string>   TLS password for HTTPS proxy
+     --proxy-tlsuser <name>         TLS username for HTTPS proxy
+     --proxy-tlsv1                  TLSv1 for HTTPS proxy
+ -U, --proxy-user <user:password>   Proxy user and password
+     --pubkey <key>                 SSH Public key filename
+     --sasl-authzid <identity>      Identity for SASL PLAIN authentication
+     --sasl-ir                      Initial response in SASL authentication
+     --service-name <name>          SPNEGO service name
+     --socks5-basic                 Username/password auth for SOCKS5 proxies
+     --socks5-gssapi                Enable GSS-API auth for SOCKS5 proxies
+     --socks5-gssapi-nec            Compatibility with NEC SOCKS5 server
+     --socks5-gssapi-service <name>  SOCKS5 proxy service name for GSS-API
+     --tlsauthtype <type>           TLS authentication type
+     --tlspassword <string>         TLS password
+     --tlsuser <name>               TLS username
+ -u, --user <user:password>         Server user and password
+@@ connection
+connection: Manage connections
+     --abstract-unix-socket <path>     Connect via abstract Unix domain socket
+     --connect-timeout <seconds>       Maximum time allowed to connect
+     --connect-to <HOST1:PORT1:HOST2:PORT2>  Connect to host2 instead of host1
+ -C, --continue-at <offset>            Resumed transfer offset
+     --happy-eyeballs-timeout-ms <ms>  Time for IPv6 before IPv4
+     --interface <name>                Use network interface
+     --ip-tos <string>                 Set IP Type of Service or Traffic Class
+ -4, --ipv4                            Resolve names to IPv4 addresses
+ -6, --ipv6                            Resolve names to IPv6 addresses
+     --keepalive-cnt <integer>         Maximum number of keepalive probes
+     --keepalive-time <seconds>        Interval time for keepalive probes
+     --limit-rate <speed>              Limit transfer speed to RATE
+     --local-port <range>              Use a local port number within RANGE
+     --max-filesize <bytes>            Maximum file size to download
+ -m, --max-time <seconds>              Maximum time allowed for transfer
+     --mptcp                           Enable Multipath TCP
+     --no-keepalive                    Disable TCP keepalive on the connection
+ -Z, --parallel                        Perform transfers in parallel
+     --parallel-immediate              Do not wait for multiplexing
+     --parallel-max <num>            Maximum concurrency for parallel transfers
+     --parallel-max-host <num>         Maximum connections to a single host
+     --proto <protocols>               Enable/disable PROTOCOLS
+     --proto-default <protocol>       Use PROTOCOL for any URL missing a scheme
+     --proto-redir <protocols>         Enable/disable PROTOCOLS on redirect
+     --rate <max request rate>         Request rate for serial transfers
+ -X, --request <method>                Specify request method to use
+     --resolve <[+]host:port:addr[,addr]...>  Resolve host+port to address
+ -Y, --speed-limit <speed>             Stop transfers slower than this
+ -y, --speed-time <seconds>         Trigger 'speed-limit' abort after this time
+     --tcp-fastopen                    Use TCP Fast Open
+     --tcp-nodelay                     Set TCP_NODELAY
+     --unix-socket <path>              Connect through this Unix domain socket
+     --vlan-priority <priority>        Set VLAN priority
+@@ curl
+curl: The command line tool itself
+ -K, --config <file>                  Read config from a file
+ -q, --disable                        Disable .curlrc
+     --disallow-username-in-url       Disallow username in URL
+     --fail-early                     Fail on first transfer error
+ -g, --globoff                        Disable URL globbing with {} and []
+ -h, --help <subject>                 Get help for commands
+     --ipfs-gateway <URL>             Gateway for IPFS
+     --libcurl <file>               Generate libcurl code for this command line
+ -M, --manual                         Display the full manual
+ -:, --next                           Make next URL use separate options
+ -Z, --parallel                       Perform transfers in parallel
+     --parallel-immediate             Do not wait for multiplexing
+     --parallel-max <num>            Maximum concurrency for parallel transfers
+     --parallel-max-host <num>        Maximum connections to a single host
+     --path-as-is                     Do not squash .. sequences in URL path
+     --proto <protocols>              Enable/disable PROTOCOLS
+     --proto-default <protocol>       Use PROTOCOL for any URL missing a scheme
+     --proto-redir <protocols>        Enable/disable PROTOCOLS on redirect
+     --retry <num>                    Retry request if transient problems occur
+     --retry-all-errors               Retry all errors (with --retry)
+     --retry-connrefused             Retry on connection refused (with --retry)
+     --retry-delay <seconds>          Wait time between retries
+     --retry-max-time <seconds>       Retry only within this period
+ -S, --show-error                     Show error even when -s is used
+     --skip-existing                 Skip download if local file already exists
+     --upload-flags <flags>           IMAP upload behavior
+     --url <url/file>                 URL(s) to work with
+     --variable <[%]name=text/@file>  Set variable
+ -V, --version                        Show version number and quit
+@@ deprecated
+deprecated: Legacy
+     --egd-file <file>     EGD socket path for random data
+     --false-start         Enable TLS False Start
+     --krb <level>         Enable Kerberos with security <level>
+     --metalink            Process given URLs as metalink XML file
+     --no-npn              Disable the NPN TLS extension
+     --ntlm-wb             HTTP NTLM authentication with winbind
+     --random-file <file>  File for reading random data from
+ -2, --sslv2               SSLv2
+ -3, --sslv3               SSLv3
+@@ dns
+dns: Names and resolving
+     --connect-to <HOST1:PORT1:HOST2:PORT2>  Connect to host2 instead of host1
+     --dns-interface <interface>         Interface to use for DNS requests
+     --dns-ipv4-addr <address>           IPv4 address to use for DNS requests
+     --dns-ipv6-addr <address>           IPv6 address to use for DNS requests
+     --dns-servers <addresses>           DNS server addrs to use
+     --doh-cert-status                Verify DoH server cert status OCSP-staple
+     --doh-insecure                      Allow insecure DoH server connections
+     --doh-url <URL>                     Resolve hostnames over DoH
+ -4, --ipv4                              Resolve names to IPv4 addresses
+ -6, --ipv6                              Resolve names to IPv6 addresses
+     --resolve <[+]host:port:addr[,addr]...>  Resolve host+port to address
+@@ file
+file: FILE protocol
+     --create-file-mode <mode>  File mode for created files
+ -D, --dump-header <filename>   Write the received headers to <filename>
+ -I, --head                     Show document info only
+ -l, --list-only                List only mode
+ -r, --range <range>            Retrieve only the bytes within RANGE
+ -i, --show-headers             Show response headers in output
+ -z, --time-cond <time>         Transfer based on a time condition
+@@ ftp
+ftp: FTP protocol
+ -a, --append                            Append to target file when uploading
+     --crlf                              Convert LF to CRLF in upload
+     --disable-eprt                      Inhibit using EPRT or LPRT
+     --disable-epsv                      Inhibit using EPSV
+ -D, --dump-header <filename>          Write the received headers to <filename>
+     --ftp-account <data>                Account data string
+     --ftp-alternative-to-user <command>  String to replace USER [name]
+     --ftp-create-dirs                   Create the remote dirs if not present
+     --ftp-method <method>               Control CWD usage
+     --ftp-pasv                          Send PASV/EPSV instead of PORT
+ -P, --ftp-port <address>                Send PORT instead of PASV
+     --ftp-pret                          Send PRET before PASV
+     --ftp-skip-pasv-ip                  Skip the IP address for PASV
+     --ftp-ssl-ccc                       Send CCC after authenticating
+     --ftp-ssl-ccc-mode <active/passive>  Set CCC mode
+     --ftp-ssl-control                Require TLS for login, clear for transfer
+ -I, --head                              Show document info only
+     --ignore-content-length             Ignore the size of the remote resource
+ -l, --list-only                         List only mode
+     --max-filesize <bytes>              Maximum file size to download
+ -Q, --quote <command>                Send command(s) to server before transfer
+ -r, --range <range>                     Retrieve only the bytes within RANGE
+ -X, --request <method>                  Specify request method to use
+ -i, --show-headers                      Show response headers in output
+     --ssl                               Try enabling TLS
+     --ssl-reqd                          Require SSL/TLS
+ -z, --time-cond <time>                  Transfer based on a time condition
+ -B, --use-ascii                         Use ASCII/text transfer
+@@ global
+global: Global options
+     --fail-early               Fail on first transfer error
+     --libcurl <file>           Generate libcurl code for this command line
+ -Z, --parallel                 Perform transfers in parallel
+     --parallel-immediate       Do not wait for multiplexing
+     --parallel-max <num>       Maximum concurrency for parallel transfers
+     --parallel-max-host <num>  Maximum connections to a single host
+ -#, --progress-bar             Display transfer progress as a bar
+     --rate <max request rate>  Request rate for serial transfers
+ -S, --show-error               Show error even when -s is used
+     --stderr <file>            Where to redirect stderr
+     --styled-output            Enable styled output for HTTP headers
+     --trace <file>             Write a debug trace to FILE
+     --trace-ascii <file>       Like --trace, but without hex output
+     --trace-config <string>    Details to log in trace/verbose output
+     --trace-ids                Transfer + connection ids in verbose output
+     --trace-time               Add time stamps to trace/verbose output
+ -v, --verbose                  Make the operation more talkative
+@@ http
+http: HTTP and HTTPS protocol
+     --abstract-unix-socket <path>  Connect via abstract Unix domain socket
+     --alt-svc <filename>          Enable alt-svc with this cache file
+     --anyauth                     Pick any authentication method
+     --aws-sigv4 <provider1[:prvdr2[:reg[:srv]]]>  AWS V4 signature auth
+     --basic                       HTTP Basic Authentication
+     --compressed                  Request compressed response
+ -b, --cookie <data|filename>      Send cookies from string/load from file
+ -c, --cookie-jar <filename>       Save cookies to <filename> after operation
+ -d, --data <data>                 Post data
+     --data-ascii <data>           HTTP POST ASCII data
+     --data-binary <data>          HTTP POST binary data
+     --data-raw <data>             HTTP POST data, '@' allowed
+     --data-urlencode <data>       HTTP POST data URL encoded
+     --digest                      HTTP Digest Authentication
+     --dump-ca-embed            Write the embedded CA bundle to standard output
+ -D, --dump-header <filename>      Write the received headers to <filename>
+     --etag-compare <file>         Load ETag from file
+     --etag-save <file>            Parse incoming ETag and save to a file
+     --expect100-timeout <seconds>  How long to wait for 100-continue
+ -f, --fail                        Fail fast with no output on HTTP errors
+     --fail-with-body              Fail on HTTP errors but save the body
+     --follow                      Follow redirects per spec
+ -F, --form <name=content>         Specify multipart MIME data
+     --form-escape                 Escape form fields using backslash
+     --form-string <name=string>   Specify multipart MIME data
+ -G, --get                         Put the post data in the URL and use GET
+     --haproxy-clientip <ip>       Set address in HAProxy PROXY
+     --haproxy-protocol            Send HAProxy PROXY protocol v1 header
+ -I, --head                        Show document info only
+ -H, --header <header/@file>       Pass custom header(s) to server
+     --hsts <filename>             Enable HSTS with this cache file
+     --http0.9                     Allow HTTP/0.9 responses
+ -0, --http1.0                     Use HTTP/1.0
+     --http1.1                     Use HTTP/1.1
+     --http2                       Use HTTP/2
+     --http2-prior-knowledge       Use HTTP/2 without HTTP/1.1 Upgrade
+     --http3                       Use HTTP/3
+     --http3-only                  Use HTTP/3 only
+     --ignore-content-length       Ignore the size of the remote resource
+     --json <data>                 HTTP POST JSON
+ -j, --junk-session-cookies        Ignore session cookies read from file
+ -L, --location                    Follow redirects
+     --location-trusted          As --location, but send secrets to other hosts
+     --max-filesize <bytes>        Maximum file size to download
+     --max-redirs <num>            Maximum number of redirects allowed
+     --negotiate                   Use HTTP Negotiate (SPNEGO) authentication
+     --no-alpn                     Disable the ALPN TLS extension
+     --ntlm                        HTTP NTLM authentication
+     --oauth2-bearer <token>       OAuth 2 Bearer Token
+     --post301                     Do not switch to GET after a 301 redirect
+     --post302                     Do not switch to GET after a 302 redirect
+     --post303                     Do not switch to GET after a 303 redirect
+     --proxy-header <header/@file>  Pass custom header(s) to proxy
+     --proxy-http2                 Use HTTP/2 with HTTPS proxy
+     --proxy-http3                 Use HTTP/3 with HTTPS proxy
+ -r, --range <range>               Retrieve only the bytes within RANGE
+     --raw                         Do HTTP raw; no transfer decoding
+ -e, --referer <URL>               Referrer URL
+ -J, --remote-header-name          Use the header-provided filename
+     --request-target <path>       Specify the target for this request
+ -i, --show-headers                Show response headers in output
+ -z, --time-cond <time>            Transfer based on a time condition
+     --tr-encoding                 Request compressed transfer encoding
+     --unix-socket <path>          Connect through this Unix domain socket
+     --url-query <data>            Add a URL query part
+ -A, --user-agent <name>           Send User-Agent <name> to server
+@@ imap
+imap: IMAP protocol
+ -D, --dump-header <filename>     Write the received headers to <filename>
+ -F, --form <name=content>        Specify multipart MIME data
+     --form-escape                Escape form fields using backslash
+     --form-string <name=string>  Specify multipart MIME data
+ -H, --header <header/@file>      Pass custom header(s) to server
+     --login-options <options>    Server login options
+     --oauth2-bearer <token>      OAuth 2 Bearer Token
+ -X, --request <method>           Specify request method to use
+     --sasl-authzid <identity>    Identity for SASL PLAIN authentication
+     --sasl-ir                    Initial response in SASL authentication
+     --ssl                        Try enabling TLS
+     --ssl-reqd                   Require SSL/TLS
+ -T, --upload-file <file>         Transfer local FILE to destination
+     --upload-flags <flags>       IMAP upload behavior
+@@ ldap
+ldap: LDAP protocol
+     --login-options <options>  Server login options
+     --oauth2-bearer <token>    OAuth 2 Bearer Token
+     --sasl-authzid <identity>  Identity for SASL PLAIN authentication
+     --sasl-ir                  Initial response in SASL authentication
+     --ssl                      Try enabling TLS
+     --ssl-reqd                 Require SSL/TLS
+ -B, --use-ascii                Use ASCII/text transfer
+@@ mqtt
+mqtt: MQTT protocol
+ -d, --data <data>           Post data
+     --max-filesize <bytes>  Maximum file size to download
+@@ output
+output: File system output
+     --create-dirs           Create necessary local directory hierarchy
+     --fail-with-body        Fail on HTTP errors but save the body
+ -N, --no-buffer             Disable buffering of the output stream
+     --no-clobber            Do not overwrite files that already exist
+     --out-null              Discard response data into the void
+ -o, --output <file>         Write to file instead of stdout
+     --output-dir <dir>      Directory to save files in
+ -J, --remote-header-name    Use the header-provided filename
+ -O, --remote-name           Write output to file named as remote file
+     --remote-name-all       Use the remote filename for all URLs
+ -R, --remote-time           Set remote file's time on local output
+     --remove-on-error       Remove output file on errors
+ -i, --show-headers          Show response headers in output
+     --skip-existing         Skip download if local file already exists
+     --upload-flags <flags>  IMAP upload behavior
+ -B, --use-ascii             Use ASCII/text transfer
+     --xattr                 Store metadata in extended file attributes
+@@ pop3
+pop3: POP3 protocol
+ -D, --dump-header <filename>   Write the received headers to <filename>
+ -l, --list-only                List only mode
+     --login-options <options>  Server login options
+     --oauth2-bearer <token>    OAuth 2 Bearer Token
+ -X, --request <method>         Specify request method to use
+     --sasl-authzid <identity>  Identity for SASL PLAIN authentication
+     --sasl-ir                  Initial response in SASL authentication
+     --ssl                      Try enabling TLS
+     --ssl-reqd                 Require SSL/TLS
+@@ post
+post: HTTP POST specific
+ -d, --data <data>                Post data
+     --data-ascii <data>          HTTP POST ASCII data
+     --data-binary <data>         HTTP POST binary data
+     --data-raw <data>            HTTP POST data, '@' allowed
+     --data-urlencode <data>      HTTP POST data URL encoded
+ -F, --form <name=content>        Specify multipart MIME data
+     --form-escape                Escape form fields using backslash
+     --form-string <name=string>  Specify multipart MIME data
+     --json <data>                HTTP POST JSON
+     --post301                    Do not switch to GET after a 301 redirect
+     --post302                    Do not switch to GET after a 302 redirect
+     --post303                    Do not switch to GET after a 303 redirect
+     --url-query <data>           Add a URL query part
+@@ proxy
+proxy: Options for proxies
+     --anyauth                     Pick any authentication method
+     --digest                      HTTP Digest Authentication
+     --dump-ca-embed            Write the embedded CA bundle to standard output
+     --haproxy-clientip <ip>       Set address in HAProxy PROXY
+     --haproxy-protocol            Send HAProxy PROXY protocol v1 header
+     --noproxy <no-proxy-list>     List of hosts which do not use proxy
+     --preproxy <[protocol://]host[:port]>  Use this proxy first
+ -x, --proxy <[protocol://]host[:port]>  Use this proxy
+     --proxy-anyauth               Pick any proxy authentication method
+     --proxy-basic                 Use Basic authentication on the proxy
+     --proxy-cacert <file>         CA certificates to verify proxy against
+     --proxy-capath <dir>          CA directory to verify proxy against
+     --proxy-cert <cert[:passwd]>  Set client certificate for proxy
+     --proxy-cert-type <type>      Client certificate type for HTTPS proxy
+     --proxy-ciphers <list>        TLS 1.2 (1.1, 1.0) ciphers to use for proxy
+     --proxy-crlfile <file>        Set a CRL list for proxy
+     --proxy-digest                Digest auth with the proxy
+     --proxy-header <header/@file>  Pass custom header(s) to proxy
+     --proxy-http2                 Use HTTP/2 with HTTPS proxy
+     --proxy-http3                 Use HTTP/3 with HTTPS proxy
+     --proxy-insecure              Skip HTTPS proxy cert verification
+     --proxy-key <key>             Private key for HTTPS proxy
+     --proxy-key-type <type>       Private key file type for proxy
+     --proxy-negotiate             HTTP Negotiate (SPNEGO) auth with the proxy
+     --proxy-ntlm                  NTLM authentication with the proxy
+     --proxy-pass <phrase>         Passphrase for private key for HTTPS proxy
+     --proxy-pinnedpubkey <hashes>  FILE/HASHES public key to verify proxy with
+     --proxy-service-name <name>   SPNEGO proxy service name
+     --proxy-ssl-allow-beast       Allow this security flaw for HTTPS proxy
+     --proxy-ssl-auto-client-cert  Auto client certificate for proxy
+     --proxy-tls13-ciphers <list>  TLS 1.3 proxy cipher suites
+     --proxy-tlsauthtype <type>    TLS authentication type for HTTPS proxy
+     --proxy-tlspassword <string>  TLS password for HTTPS proxy
+     --proxy-tlsuser <name>        TLS username for HTTPS proxy
+     --proxy-tlsv1                 TLSv1 for HTTPS proxy
+ -U, --proxy-user <user:password>  Proxy user and password
+     --proxy1.0 <host[:port]>      Use HTTP/1.0 proxy on given port
+ -p, --proxytunnel                 HTTP proxy tunnel (using CONNECT)
+     --socks4 <host[:port]>        SOCKS4 proxy on given host + port
+     --socks4a <host[:port]>       SOCKS4a proxy on given host + port
+     --socks5 <host[:port]>        SOCKS5 proxy on given host + port
+     --socks5-basic                Username/password auth for SOCKS5 proxies
+     --socks5-gssapi               Enable GSS-API auth for SOCKS5 proxies
+     --socks5-gssapi-nec           Compatibility with NEC SOCKS5 server
+     --socks5-gssapi-service <name>  SOCKS5 proxy service name for GSS-API
+     --socks5-hostname <host[:port]>  SOCKS5 proxy, pass hostname to proxy
+     --suppress-connect-headers    Suppress proxy CONNECT response headers
+@@ scp
+scp: SCP protocol
+     --compressed-ssh           Enable SSH compression
+     --create-file-mode <mode>  File mode for created files
+     --hostpubmd5 <md5>         Acceptable MD5 hash of host public key
+     --hostpubsha256 <sha256>   Acceptable SHA256 hash of host public key
+ -k, --insecure                 Allow insecure server connections
+     --key <key>                Private key filename
+     --knownhosts <file>        Specify knownhosts path
+     --pass <phrase>            Passphrase for the private key
+     --pubkey <key>             SSH Public key filename
+@@ sftp
+sftp: SFTP protocol
+ -a, --append                   Append to target file when uploading
+     --compressed-ssh           Enable SSH compression
+     --create-file-mode <mode>  File mode for created files
+     --ftp-create-dirs          Create the remote dirs if not present
+     --hostpubmd5 <md5>         Acceptable MD5 hash of host public key
+     --hostpubsha256 <sha256>   Acceptable SHA256 hash of host public key
+ -k, --insecure                 Allow insecure server connections
+     --key <key>                Private key filename
+     --knownhosts <file>        Specify knownhosts path
+ -l, --list-only                List only mode
+     --pass <phrase>            Passphrase for the private key
+     --pubkey <key>             SSH Public key filename
+ -Q, --quote <command>          Send command(s) to server before transfer
+ -r, --range <range>            Retrieve only the bytes within RANGE
+@@ smtp
+smtp: SMTP protocol
+     --crlf                       Convert LF to CRLF in upload
+ -D, --dump-header <filename>     Write the received headers to <filename>
+ -F, --form <name=content>        Specify multipart MIME data
+     --form-escape                Escape form fields using backslash
+     --form-string <name=string>  Specify multipart MIME data
+ -H, --header <header/@file>      Pass custom header(s) to server
+     --login-options <options>    Server login options
+     --mail-auth <address>        Originator address of the original email
+     --mail-from <address>        Mail from this address
+     --mail-rcpt <address>        Mail to this address
+     --mail-rcpt-allowfails       Allow RCPT TO command to fail
+     --oauth2-bearer <token>      OAuth 2 Bearer Token
+ -X, --request <method>           Specify request method to use
+     --sasl-authzid <identity>    Identity for SASL PLAIN authentication
+     --sasl-ir                    Initial response in SASL authentication
+     --ssl                        Try enabling TLS
+     --ssl-reqd                   Require SSL/TLS
+@@ ssh
+ssh: SSH protocol
+     --compressed-ssh          Enable SSH compression
+     --hostpubmd5 <md5>        Acceptable MD5 hash of host public key
+     --hostpubsha256 <sha256>  Acceptable SHA256 hash of host public key
+ -k, --insecure                Allow insecure server connections
+     --key <key>               Private key filename
+     --knownhosts <file>       Specify knownhosts path
+     --pass <phrase>           Passphrase for the private key
+     --pubkey <key>            SSH Public key filename
+@@ telnet
+telnet: TELNET protocol
+ -t, --telnet-option <opt=val>  Set telnet option
+@@ tftp
+tftp: TFTP protocol
+     --tftp-blksize <value>  Set TFTP BLKSIZE option
+     --tftp-no-options       Do not send any TFTP options
+ -B, --use-ascii             Use ASCII/text transfer
+@@ timeout
+timeout: Timeouts and delays
+     --connect-timeout <seconds>       Maximum time allowed to connect
+     --expect100-timeout <seconds>     How long to wait for 100-continue
+     --happy-eyeballs-timeout-ms <ms>  Time for IPv6 before IPv4
+     --keepalive-time <seconds>        Interval time for keepalive probes
+ -m, --max-time <seconds>              Maximum time allowed for transfer
+     --retry-delay <seconds>           Wait time between retries
+     --retry-max-time <seconds>        Retry only within this period
+ -y, --speed-time <seconds>         Trigger 'speed-limit' abort after this time
+@@ tls
+tls: TLS/SSL related
+     --ca-native                   Load CA certs from the OS
+     --cacert <file>               CA certificate to verify peer against
+     --capath <dir>                CA directory to verify peer against
+ -E, --cert <certificate[:password]>  Client certificate file and password
+     --cert-status                 Verify server cert status OCSP-staple
+     --cert-type <type>            Certificate type (DER/PEM/ENG/PROV/P12)
+     --ciphers <list>              TLS 1.2 (1.1, 1.0) ciphers to use
+     --crlfile <file>              Certificate Revocation list
+     --curves <list>               (EC) TLS key exchange algorithms to request
+     --doh-cert-status             Verify DoH server cert status OCSP-staple
+     --doh-insecure                Allow insecure DoH server connections
+     --dump-ca-embed            Write the embedded CA bundle to standard output
+     --ech <config>                Configure ECH
+     --engine <name>               Crypto engine to use
+     --ftp-ssl-ccc                 Send CCC after authenticating
+     --ftp-ssl-ccc-mode <active/passive>  Set CCC mode
+     --ftp-ssl-control             Require TLS for login, clear for transfer
+ -k, --insecure                    Allow insecure server connections
+     --key <key>                   Private key filename
+     --key-type <type>             Private key file type (DER/PEM/ENG)
+     --no-alpn                     Disable the ALPN TLS extension
+     --no-sessionid                Disable SSL session-ID reusing
+     --pass <phrase>               Passphrase for the private key
+     --pinnedpubkey <hashes>       Public key to verify peer against
+     --proxy-ca-native             Load CA certs from the OS to verify proxy
+     --proxy-cacert <file>         CA certificates to verify proxy against
+     --proxy-capath <dir>          CA directory to verify proxy against
+     --proxy-cert <cert[:passwd]>  Set client certificate for proxy
+     --proxy-cert-type <type>      Client certificate type for HTTPS proxy
+     --proxy-ciphers <list>        TLS 1.2 (1.1, 1.0) ciphers to use for proxy
+     --proxy-crlfile <file>        Set a CRL list for proxy
+     --proxy-digest                Digest auth with the proxy
+     --proxy-insecure              Skip HTTPS proxy cert verification
+     --proxy-key <key>             Private key for HTTPS proxy
+     --proxy-key-type <type>       Private key file type for proxy
+     --proxy-pass <phrase>         Passphrase for private key for HTTPS proxy
+     --proxy-pinnedpubkey <hashes>  FILE/HASHES public key to verify proxy with
+     --proxy-service-name <name>   SPNEGO proxy service name
+     --proxy-ssl-allow-beast       Allow this security flaw for HTTPS proxy
+     --proxy-ssl-auto-client-cert  Auto client certificate for proxy
+     --proxy-tls13-ciphers <list>  TLS 1.3 proxy cipher suites
+     --proxy-tlsauthtype <type>    TLS authentication type for HTTPS proxy
+     --proxy-tlspassword <string>  TLS password for HTTPS proxy
+     --proxy-tlsuser <name>        TLS username for HTTPS proxy
+     --proxy-tlsv1                 TLSv1 for HTTPS proxy
+     --sigalgs <list>              TLS signature algorithms to use
+     --ssl                         Try enabling TLS
+     --ssl-allow-beast             Allow security flaw to improve interop
+     --ssl-auto-client-cert        Use auto client certificate (Schannel)
+     --ssl-no-revoke               Disable cert revocation checks (Schannel)
+     --ssl-reqd                    Require SSL/TLS
+     --ssl-revoke-best-effort      Ignore missing cert CRL dist points
+     --ssl-sessions <filename>  Load/save SSL session tickets from/to this file
+     --tls-earlydata               Allow use of TLSv1.3 early data (0RTT)
+     --tls-max <VERSION>           Maximum allowed TLS version
+     --tls13-ciphers <list>        TLS 1.3 cipher suites to use
+     --tlsauthtype <type>          TLS authentication type
+     --tlspassword <string>        TLS password
+     --tlsuser <name>              TLS username
+ -1, --tlsv1                       TLSv1.0 or greater
+     --tlsv1.0                     TLSv1.0 or greater
+     --tlsv1.1                     TLSv1.1 or greater
+     --tlsv1.2                     TLSv1.2 or greater
+     --tlsv1.3                     TLSv1.3 or greater
+@@ upload
+upload: Upload, sending data
+     --create-file-mode <mode>    File mode for created files
+ -d, --data <data>                Post data
+     --data-ascii <data>          HTTP POST ASCII data
+     --data-binary <data>         HTTP POST binary data
+     --data-raw <data>            HTTP POST data, '@' allowed
+     --data-urlencode <data>      HTTP POST data URL encoded
+ -F, --form <name=content>        Specify multipart MIME data
+     --form-escape                Escape form fields using backslash
+     --form-string <name=string>  Specify multipart MIME data
+     --json <data>                HTTP POST JSON
+ -T, --upload-file <file>         Transfer local FILE to destination
+     --upload-flags <flags>       IMAP upload behavior
+     --url-query <data>           Add a URL query part
+@@ verbose
+verbose: Tracing, logging etc
+     --no-progress-meter      Do not show the progress meter
+ -#, --progress-bar           Display transfer progress as a bar
+ -i, --show-headers           Show response headers in output
+ -s, --silent                 Silent mode
+     --stderr <file>          Where to redirect stderr
+     --styled-output          Enable styled output for HTTP headers
+     --trace <file>           Write a debug trace to FILE
+     --trace-ascii <file>     Like --trace, but without hex output
+     --trace-config <string>  Details to log in trace/verbose output
+     --trace-ids              Transfer + connection ids in verbose output
+     --trace-time             Add time stamps to trace/verbose output
+ -v, --verbose                Make the operation more talkative
+ -w, --write-out <format>     Output FORMAT after completion

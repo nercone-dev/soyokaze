@@ -15,6 +15,7 @@ at first sight and a rejected alternative is worth knowing, it is written down.
 | [testing.md](testing.md) | How the test suites are organized, what a test must check, fuzzing |
 | [ci.md](ci.md) | Workflows, runner queueing, Dependabot, release process |
 | [security/](security/README.md) | Threats considered and what defends against each |
+| [soyocurl.md](soyocurl.md) | The curl-compatible client in `crates/soyocurl`: its design and the reasons for it |
 
 ## Getting a working tree
 

@@ -1,3 +1,12 @@
+[workspace]
+# The library is the root package; the tools built on it are members.
+# `cargo test` at the root still tests the library alone (the default
+# member); `--workspace` or `-p NAME` takes the tools too.
+members = [".", "crates/soyocurl"]
+default-members = ["."]
+# Agent worktrees and the fuzz crate (a workspace of its own) are not members.
+exclude = [".claude", "fuzz"]
+
 [package]
 name = "soyokaze"
 version = "1.1.0"

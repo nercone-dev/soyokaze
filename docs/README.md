@@ -25,6 +25,7 @@ the C library and the Python package expose the same names and shape.
 | Use the Python package | [Python](python.md) |
 | Use the C library | [C](c.md) |
 | Know what has been verified and how fast it is | [Conformance and performance](performance.md) |
+| Fetch URLs from the command line, with curl's options | [soyocurl](soyocurl.md) |
 
 ## What Soyokaze does
 
