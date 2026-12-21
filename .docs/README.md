@@ -16,6 +16,7 @@ at first sight and a rejected alternative is worth knowing, it is written down.
 | [ci.md](ci.md) | Workflows, runner queueing, Dependabot, release process |
 | [security/](security/README.md) | Threats considered and what defends against each |
 | [soyocurl.md](soyocurl.md) | The curl-compatible client in `crates/soyocurl`: its design and the reasons for it |
+| [soyox.md](soyox.md) | The server, reverse proxy and gateway in `crates/soyox`: its design, what was rejected, and the library changes it wants |
 
 ## Getting a working tree
 

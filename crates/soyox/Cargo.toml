@@ -1,0 +1,35 @@
+[package]
+name = "soyox"
+version = "1.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "An nginx-like HTTP server, reverse proxy and gateway built on Soyokaze"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/nercone-dev/soyokaze/"
+
+[[bin]]
+name = "soyox"
+path = "src/main.rs"
+
+[lib]
+name = "soyox"
+path = "src/lib.rs"
+
+[dependencies]
+soyokaze = { path = "../..", default-features = false, features = ["full"] }
+# The same BoringSSL the library is built on, pinned to the same version for
+# the same reason (see the root Cargo.toml): upstream connections are dialled
+# as a proxy, which the library's Client does not offer, so the TLS handshake
+# to an upstream is run here (see .docs/soyox.md).
+boring = "=5.7.2"
+tokio-boring = "=5.7.2"
+bytes = "1.12.1"
+# The configuration file is TOML, read through serde (see .docs/soyox.md for
+# why TOML and not a format of soyox's own).
+serde = { version = "1.0.228", features = ["derive"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+rcgen = "0.14.5"
