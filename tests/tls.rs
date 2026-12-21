@@ -1863,17 +1863,13 @@ fn a_directory_is_read_whatever_else_it_holds() {
     assert!(tls::PlatformRoots::read_file(&trusted_file).is_err(), "a TRUSTED CERTIFICATE block is not a certificate here");
     std::fs::create_dir(scratch.0.join("nested")).expect("no directory");
     std::fs::write(scratch.0.join("nested").join("ignored.pem"), issue_ca("nested").0.pem()).expect("no file");
-    #[cfg(unix)]
     std::os::unix::fs::symlink(scratch.0.join("b.pem"), scratch.0.join("1a2b3c4d.0")).expect("no link");
 
     let certificates = tls::PlatformRoots::read_directory(&scratch.0).expect("the directory was not read");
 
     // By name: the hash link `1a2b3c4d.0` (to `b.pem`) comes first, then
     // `a.der`; `b.pem` itself is the same file and is not read again.
-    #[cfg(unix)]
     let expected = vec![pem_root.der().to_vec(), der_root.der().to_vec()];
-    #[cfg(not(unix))]
-    let expected = vec![der_root.der().to_vec(), pem_root.der().to_vec()];
     assert!(chain_der(&certificates) == expected, "subdirectories and files that are not certificates are passed over, and a linked file is read once");
 }
 

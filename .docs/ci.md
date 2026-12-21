@@ -71,6 +71,19 @@ ref (`cancel-in-progress: true`); its group name is suffixed with `-test-` so th
 does not share a group with `release.yml`, which calls it (`github.workflow` is the
 caller's name under `workflow_call`).
 
+### Linux RISC-V 64
+
+`linux-riscv64` is in the Build and `test-rust` of `test.yml`, and in the Build and
+`build-rust` of `release.yml`. The shared workflows cross-compile it on an x86_64
+runner and run the tests under QEMU user-mode emulation (nercone-dev/workflows,
+`docs/platforms.md`), so a timing failure that appears only there may come from the
+emulator. They offer no Python, C ABI tests, Docker or benchmarks for a cross-built
+platform: there is no riscv64 wheel, and its release archive has no `wheel/` (the
+`?python/*.whl` line of `package-layout`). BoringSSL is C++, so the cross build needs
+`g++-riscv64-linux-gnu`, and the tests that start a built binary themselves need
+`QEMU_LD_PREFIX` and the binfmt_misc registration; the shared `actions/cross` provides
+all three.
+
 ## `conformance.yml`
 
 - **h2spec** (pinned to the commit tagged v2.6.0, installed with `go install` because its
@@ -124,22 +137,19 @@ half of the same harnesses.
 
 ## `bench.yml`
 
-Linux and macOS (the supported platforms) plus Windows (x86_64 and ARM64), which is
-supported only in part: its jobs may fail without failing the workflow
-(`experimental-platforms`), and results are still collected when they get that far. The
-shared `bench-rust` job installs BoringSSL's build tools (on Windows: CMake, Perl, LLVM,
-NASM), runs `cargo bench --locked --all-features` with `SOYOKAZE_BENCH_FORMAT=json`, and
+Linux and macOS, on x86_64 and AArch64 (not RISC-V 64, which has no native runner). The
+shared `bench-rust` job installs BoringSSL's build tools, runs `cargo bench --locked --all-features` with `SOYOKAZE_BENCH_FORMAT=json`, and
 then runs `.github/scripts/bench.sh`, which:
 
 1. summarizes the benchmarks with `ci.py bench` into the job summary;
 2. installs the load tools (`nghttp2`/`h2load`, `oha`; nginx on macOS);
 3. builds `bench_server` and `bench_client`, starts Soyokaze and drives it with
    `.github/scripts/load.sh`;
-4. on Linux and macOS, starts nginx and drives it the same way on the same runner;
+4. starts nginx and drives it the same way on the same runner;
 5. summarizes with `ci.py load`; the JSONL files and the server log are uploaded.
 
 Nothing gates a merge: shared runners are too noisy for a fixed threshold. A benchmark
-that **panics** (a regression in what it exercises) does fail the job. It takes six
+that **panics** (a regression in what it exercises) does fail the job. It takes four
 runners, so it is not run on every push; it runs by hand and at the end of a release.
 
 ## Dependabot
@@ -165,7 +175,7 @@ published. Publishing a release with a new tag sends both events; `plan` runs fi
 skips the tests and the release for the push (the release is already published) and for a
 prerelease, so only one run does the work. `release.yml`:
 
-0. **build**: every platform (Windows, experimental, for the benchmarks only), the `release` profile
+0. **build**: every platform, the `release` profile
    as the tests' and the release's, the feature sets, rustdoc, the manylinux builds of the library
    for the wheels, and the Python environments.
 1. **test**: the full `test.yml` in the `release` profile, without its own Build (a failure stops everything).

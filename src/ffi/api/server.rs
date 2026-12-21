@@ -1467,28 +1467,17 @@ pub extern "C" fn soyokaze_raw_socket_share(socket: Option<&RawSocket>, out: Opt
 /// caller that passes this on must keep the handle alive for as long as the
 /// descriptor is in use.
 ///
-/// `-1` for a null handle, and on a platform whose sockets are not file
-/// descriptors (Windows, where a socket is a 64-bit handle an `int` cannot
-/// carry).
+/// `-1` for a null handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_raw_socket_descriptor(socket: Option<&RawSocket>) -> i32 {
     crate::ffi::Guard::run(move || {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
+        use std::os::fd::AsRawFd;
 
-            match socket {
-                Some(RawSocket::UDS(listener)) => listener.as_raw_fd(),
-                Some(RawSocket::TCP(listener)) => listener.as_raw_fd(),
-                Some(RawSocket::QUIC(socket)) => socket.as_raw_fd(),
-                None => -1,
-            }
-        }
-
-        #[cfg(not(unix))]
-        {
-            let _ = socket;
-            -1
+        match socket {
+            Some(RawSocket::UDS(listener)) => listener.as_raw_fd(),
+            Some(RawSocket::TCP(listener)) => listener.as_raw_fd(),
+            Some(RawSocket::QUIC(socket)) => socket.as_raw_fd(),
+            None => -1,
         }
     })
 }
@@ -1500,8 +1489,7 @@ pub extern "C" fn soyokaze_raw_socket_descriptor(socket: Option<&RawSocket>) -> 
 /// which it is checked against. The descriptor is duplicated, so it stays the
 /// caller's whatever the result; freeing the handle closes the duplicate only.
 /// An unknown `transport`, a negative `descriptor` and a null `out` are refused
-/// with [`Status::Invalid`] before anything is duplicated. Unix only: elsewhere
-/// every call is refused with [`Status::IO`].
+/// with [`Status::Invalid`] before anything is duplicated.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_raw_socket_from_descriptor(transport: i32, descriptor: i32, out: Option<&mut MaybeUninit<*mut RawSocket>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
     crate::ffi::Guard::status(error, move |error| {
@@ -1517,21 +1505,11 @@ pub extern "C" fn soyokaze_raw_socket_from_descriptor(transport: i32, descriptor
             return ErrorHandle::refuse(error, Status::Invalid);
         }
 
-        #[cfg(unix)]
-        {
-            // SAFETY: the caller hands over an open descriptor, borrowed for
-            // this call only; it is duplicated before anything keeps it.
-            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(descriptor) };
-            let result = RawSocket::from_descriptor(transport.parse(), borrowed);
-            ErrorHandle::complete(out, error, result.map(|socket| Box::into_raw(Box::new(socket))))
-        }
-
-        #[cfg(not(unix))]
-        {
-            let _ = transport;
-            let unsupported = crate::versions::common::Error::IO(std::io::Error::new(std::io::ErrorKind::Unsupported, "a socket is handed over by descriptor on a unix platform only"));
-            ErrorHandle::complete::<*mut RawSocket>(out, error, Err(unsupported))
-        }
+        // SAFETY: the caller hands over an open descriptor, borrowed for
+        // this call only; it is duplicated before anything keeps it.
+        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(descriptor) };
+        let result = RawSocket::from_descriptor(transport.parse(), borrowed);
+        ErrorHandle::complete(out, error, result.map(|socket| Box::into_raw(Box::new(socket))))
     })
 }
 

@@ -164,7 +164,7 @@ fn bodies() {
 fn workers() {
     let mut group = Group::new("server workers under load");
 
-    let counts: Vec<usize> = if cfg!(windows) { vec![1] } else { vec![1, 2, 4, soyokaze::Cluster::cores()] };
+    let counts = [1, 2, 4, soyokaze::Cluster::cores()];
 
     for &workers in &counts {
         let name = format!("http/1.1 on {}", Figure::many(workers, "worker"));

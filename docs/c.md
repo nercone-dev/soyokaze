@@ -23,7 +23,8 @@ cargo rustc --release --lib --crate-type staticlib -- --print native-static-libs
 ```
 
 A release archive for each supported platform holds `lib/` (shared, static),
-`include/soyokaze.h`, the Python wheel, the README and the licence.
+`include/soyokaze.h`, the README, the licence and, except on RISC-V 64, the
+Python wheel.
 
 ## Conventions
 

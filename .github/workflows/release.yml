@@ -38,13 +38,10 @@ jobs:
     if: needs.plan.outputs.skip != 'true'
     uses: nercone-dev/workflows/.github/workflows/build.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
-      # The benchmarks only.
-      experimental-platforms: windows-x86_64 windows-aarch64
+      platforms: linux-x86_64 linux-aarch64 linux-riscv64 macos-x86_64 macos-aarch64
       apt-packages: cmake clang libclang-dev golang-go perl
       dnf-packages: cmake clang clang-devel golang perl
       brew-packages: cmake go
-      choco-packages: cmake strawberryperl llvm nasm
       rust-feature-sets: |
         --no-default-features
         --no-default-features --features tls
@@ -85,12 +82,10 @@ jobs:
       contents: write
     uses: nercone-dev/workflows/.github/workflows/release.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      platforms: linux-x86_64 linux-aarch64 linux-riscv64 macos-x86_64 macos-aarch64
       apt-packages: cmake clang libclang-dev golang-go perl
       dnf-packages: cmake clang clang-devel golang perl
       brew-packages: cmake go
-      # Only the Windows benchmarks use these (BoringSSL's build needs them).
-      choco-packages: cmake strawberryperl llvm nasm
 
       version: true
       version-files: Cargo.toml crates/soyocurl/Cargo.toml crates/soyox/Cargo.toml ports/python/pyproject.toml
@@ -118,13 +113,12 @@ jobs:
         lib/ rust/libsoyokaze.a
         lib/ rust/libsoyokaze.rlib
         include/ repo/include/soyokaze.h
-        wheel/ python/*.whl
+        wheel/ ?python/*.whl
         README.md repo/README.md
         LICENSE.md repo/LICENSE
 
       bench: true
       bench-rust: true
-      bench-experimental-platforms: windows-x86_64 windows-aarch64
       bench-env: |
         SOYOKAZE_BENCH_FORMAT=json
         SOYOKAZE_BENCH_TIME=0.2

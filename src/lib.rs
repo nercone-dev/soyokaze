@@ -101,6 +101,9 @@
 // Every `unsafe` block says why it is sound; see `.docs/security/unsafe.md`.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(not(unix))]
+compile_error!("Soyokaze supports Linux and macOS only; Windows is not supported");
+
 #[cfg(feature = "ffi")]
 pub mod ffi;
 pub mod types;

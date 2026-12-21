@@ -2278,8 +2278,7 @@ soyokaze_buffer_t soyokaze_raw_socket_address(const soyokaze_raw_socket_t *socke
 uint16_t soyokaze_raw_socket_port(const soyokaze_raw_socket_t *socket);
 soyokaze_status_t soyokaze_raw_socket_share(const soyokaze_raw_socket_t *socket,
                                             soyokaze_raw_socket_t **out, soyokaze_error_t **error);
-/* The socket's file descriptor; -1 for NULL and on Windows, whose sockets
- * are 64-bit handles rather than descriptors. */
+/* The socket's file descriptor; -1 for NULL. */
 int32_t soyokaze_raw_socket_descriptor(const soyokaze_raw_socket_t *socket);
 /* Takes up a socket opened elsewhere and handed over by its descriptor (one a
  * parent process opened with soyokaze_server_open, say). `transport` is a
@@ -2287,8 +2286,7 @@ int32_t soyokaze_raw_socket_descriptor(const soyokaze_raw_socket_t *socket);
  * must be a listening TCP or Unix one, a QUIC socket a UDP one; anything else
  * is refused with SOYOKAZE_INVALID. The descriptor is duplicated, so it stays
  * the caller's whatever the result, and it turns non-blocking, as the
- * duplicate shares its open file description. Unix only: elsewhere refused
- * with SOYOKAZE_IO. */
+ * duplicate shares its open file description. */
 soyokaze_status_t soyokaze_raw_socket_from_descriptor(int32_t transport, int32_t descriptor,
                                                       soyokaze_raw_socket_t **out, soyokaze_error_t **error);
 /* soyokaze_server_serve for sockets already open: each socket serves the port

@@ -30,7 +30,6 @@ use boring::ssl::SslConnector;
 use boring::x509::store::X509Store;
 use bytes::Bytes;
 use tokio::net::TcpStream;
-#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use crate::altsvc::{AltService, AltSvc, AltSvcCache, AltSvcLimits};
@@ -983,14 +982,10 @@ impl Client {
                     self.connect_stream(host, Box::new(transport), id, &authority).await
                 }
 
-                #[cfg(unix)]
                 Port::UDS(ref path) => {
                     let transport = UnixStream::connect(path).await?;
                     self.assemble(self.prior_version()?, Box::new(transport), id, &authority).await
                 }
-
-                #[cfg(not(unix))]
-                Port::UDS(_) => Err(Error::IO(std::io::Error::new(std::io::ErrorKind::Unsupported, "unix domain sockets need a unix platform"))),
             }
         })
         .await?
@@ -1055,23 +1050,13 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::IO`] when the socket cannot be reached, or on a
-    /// platform without Unix sockets, and otherwise as
+    /// Returns [`Error::IO`] when the socket cannot be reached, and otherwise as
     /// [`Client::connect_stream_tls`] and [`Client::assemble`].
     pub async fn connect_unix(&self, url: &URL, path: &std::path::Path, id: ConnectionID, authority: &str) -> Result<AnyConnection, Error> {
-        #[cfg(unix)]
-        {
-            let transport: Box<dyn Transport> = Box::new(UnixStream::connect(path).await?);
-            match url.is_secure() {
-                true => self.connect_stream_tls(&url.host, transport, id, authority).await,
-                false => self.assemble(self.prior_version()?, transport, id, authority).await,
-            }
-        }
-
-        #[cfg(not(unix))]
-        {
-            let _ = (url, path, id, authority);
-            Err(Error::IO(std::io::Error::new(std::io::ErrorKind::Unsupported, "unix domain sockets need a unix platform")))
+        let transport: Box<dyn Transport> = Box::new(UnixStream::connect(path).await?);
+        match url.is_secure() {
+            true => self.connect_stream_tls(&url.host, transport, id, authority).await,
+            false => self.assemble(self.prior_version()?, transport, id, authority).await,
         }
     }
 

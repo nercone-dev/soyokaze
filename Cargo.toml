@@ -53,14 +53,12 @@ brotli = { version = "9", optional = true }
 bytes = "1.12.1"
 flate2 = { version = "1", optional = true }
 foreign-types = { version = "0.5", optional = true }
+libc = "0.2"
 quiche = { version = "0.30", default-features = false, features = ["boringssl-boring-crate"], optional = true }
 socket2 = "0.6.5"
 tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-boring = { version = "=5.7.2", optional = true }
 zstd = { version = "0.14", optional = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 # The roots macOS trusts live in its keychains, not in a file BoringSSL can
 # read; PlatformRoots reads them through the Security framework. The -sys

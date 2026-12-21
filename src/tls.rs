@@ -548,10 +548,11 @@ impl PlatformRoots {
     ///
     /// Returns [`Error::TLS`] naming the directory when it cannot be listed.
     pub fn read_directory(directory: &std::path::Path) -> Result<Vec<X509>, Error> {
+        use std::os::unix::fs::MetadataExt;
+
         let entries = std::fs::read_dir(directory).map_err(|err| Error::TLS(format!("{} cannot be listed: {err}", directory.display())))?;
 
         let mut certificates = Vec::new();
-        #[cfg(unix)]
         let mut seen = std::collections::HashSet::new();
 
         let mut paths: Vec<std::path::PathBuf> = entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect();
@@ -564,12 +565,8 @@ impl PlatformRoots {
             if !metadata.is_file() {
                 continue;
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if !seen.insert((metadata.dev(), metadata.ino())) {
-                    continue;
-                }
+            if !seen.insert((metadata.dev(), metadata.ino())) {
+                continue;
             }
             if let Ok(found) = Self::read_file(&path) {
                 certificates.extend(found);

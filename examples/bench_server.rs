@@ -98,12 +98,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..ServerConfig::default()
     });
 
-    // A QUIC port runs on as many workers only where SO_REUSEPORT gives each
-    // its own socket; elsewhere (Windows) it runs on one.
-    let quic_workers = if cfg!(unix) { arguments.workers } else { 1 };
-
     let plain = plain.run(Fixed { body: body.clone() }, &[Port::TCP(arguments.port)], arguments.workers)?;
-    let quic = secure.run(Fixed { body: body.clone() }, &[Port::QUIC(arguments.port + 1)], quic_workers)?;
+    let quic = secure.run(Fixed { body: body.clone() }, &[Port::QUIC(arguments.port + 1)], arguments.workers)?;
     let secure = secure.run(Fixed { body }, &[Port::TCP(arguments.port + 1)], arguments.workers)?;
 
     println!("plaintext {:?}, secure {:?} and {:?}, certificate in {}", plain.addresses(), secure.addresses(), quic.addresses(), arguments.output.display());

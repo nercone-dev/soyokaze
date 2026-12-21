@@ -312,10 +312,6 @@ bind failure surfaces from `run` and not in a thread nobody watches.
 - Where reuseport cannot apply (a Unix socket, or reuseport off), the descriptor
   is duplicated and the workers accept from the one socket. A QUIC port with
   several workers needs reuseport.
-- **On Windows `run` starts one worker, whatever `workers` asks for.** Windows has no
-  `SO_REUSEPORT`, and workers that accept from one shared socket there get stuck in
-  `accept` now and then, which leaves `Cluster::close` waiting for ever. `Cluster::workers()`
-  returns the number actually started.
 - A socket that is the only one on its port (`bind`, `serve`, or `run` with one
   worker) never uses `SO_REUSEPORT`, whatever the configuration says. On Linux
   it would let any other process of the same user bind the same port and take a
@@ -756,7 +752,7 @@ configured limits on themselves. See
 | h2c via `Upgrade: h2c` | Removed by RFC 9113 §3.1; plaintext HTTP/2 with prior knowledge (the preface) is supported |
 | RFC 7540 priorities | Deprecated by RFC 9113 §5.3.2; the frames are read and ignored. RFC 9218's scheme replaces them (see [Priorities](#priorities)) |
 | WebTransport | Its drafts are still changing. HTTP Datagrams, capsules and extended CONNECT, which it would build on, are in place (see [Proxying UDP](#proxying-udp)) |
-| Windows | Unix sockets, `SO_REUSEPORT` and the process model are POSIX; supporting Windows would mean a second set of each |
+| Windows | Unix sockets, `SO_REUSEPORT` and the process model are POSIX; supporting Windows would mean a second set of each. Not planned; building for it is a compile error |
 | `no_std` | The library needs a runtime, sockets and a TLS stack |
 
 ## Python

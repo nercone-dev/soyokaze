@@ -700,8 +700,6 @@ class Library:
         """The shared library's file name on this platform."""
         if sys.platform == "darwin":
             return "libsoyokaze.dylib"
-        if sys.platform in ("win32", "cygwin"):
-            return "soyokaze.dll"
         return "libsoyokaze.so"
 
     @classmethod

@@ -188,7 +188,7 @@ differently: workers on one socket wake for the same connections.
 ### Where the results are
 
 The `Bench` workflow runs by hand and on release, on Linux and macOS (x86_64 and
-AArch64) and, best-effort, on Windows. It writes results to the job summary and as
+AArch64). It writes results to the job summary and as
 artifacts. **Nothing in it gates a merge**; a benchmark that panics (a regression in
 what it exercises) fails its job.
 

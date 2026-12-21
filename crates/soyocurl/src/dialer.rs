@@ -637,29 +637,22 @@ impl<'a> Dialer<'a> {
     ///
     /// [`Failure::COULDNT_CONNECT`].
     pub async fn unix(path: &str, is_abstract: bool) -> Result<Box<dyn Transport>, Failure> {
-        #[cfg(unix)]
-        {
-            let fail = |error: std::io::Error| Failure::new(Failure::COULDNT_CONNECT, format!("Failed to connect to {}: {}", path, error));
-            if is_abstract {
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                {
-                    use std::os::linux::net::SocketAddrExt;
-                    let address = std::os::unix::net::SocketAddr::from_abstract_name(path.as_bytes()).map_err(fail)?;
-                    let stream = std::os::unix::net::UnixStream::connect_addr(&address).map_err(fail)?;
-                    stream.set_nonblocking(true).map_err(fail)?;
-                    return Ok(Box::new(tokio::net::UnixStream::from_std(stream).map_err(fail)?));
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                return Err(Failure::new(Failure::NOT_BUILT_IN, "abstract Unix sockets exist only on Linux"));
+        let fail = |error: std::io::Error| Failure::new(Failure::COULDNT_CONNECT, format!("Failed to connect to {}: {}", path, error));
+        if is_abstract {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                use std::os::linux::net::SocketAddrExt;
+                let address = std::os::unix::net::SocketAddr::from_abstract_name(path.as_bytes()).map_err(fail)?;
+                let stream = std::os::unix::net::UnixStream::connect_addr(&address).map_err(fail)?;
+                stream.set_nonblocking(true).map_err(fail)?;
+                return Ok(Box::new(tokio::net::UnixStream::from_std(stream).map_err(fail)?));
             }
-            let stream = tokio::net::UnixStream::connect(path).await.map_err(fail)?;
-            Ok(Box::new(stream))
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            return Err(Failure::new(Failure::NOT_BUILT_IN, "abstract Unix sockets exist only on Linux"));
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (path, is_abstract);
-            Err(Failure::new(Failure::NOT_BUILT_IN, "Unix sockets are not supported here"))
-        }
+
+        let stream = tokio::net::UnixStream::connect(path).await.map_err(fail)?;
+        Ok(Box::new(stream))
     }
 
     /// Opens a connection through a proxy.

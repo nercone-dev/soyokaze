@@ -10,8 +10,7 @@
 # is skipped, so the same script runs everywhere: h2load and oha where they
 # exist, and this crate's own client (examples/bench_client.rs) on every
 # platform. LOAD_TIME sets the seconds per run (default 5), BENCH_CLIENT the
-# client binary, and PYTHON the interpreter (python3 by default; Windows names
-# it python).
+# client binary, and PYTHON the interpreter (python3 by default).
 
 set -uo pipefail
 

@@ -2228,7 +2228,6 @@ mod multiplexing {
 
 // ------------------------------------------------------------ 12. Unix sockets
 
-#[cfg(unix)]
 mod unix_sockets {
     use super::*;
 
@@ -2255,7 +2254,6 @@ mod unix_sockets {
     /// RFC 6455 §3 and §4.1: a `ws` URL's handshake is an HTTP request to
     /// the `http` origin of the same host and port, so a socket listed for
     /// that origin carries it.
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_websocket_url_reaches_the_socket_of_its_http_origin() {
         const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";

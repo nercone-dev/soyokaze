@@ -14,9 +14,6 @@
 
 set -euo pipefail
 
-if [ "$BENCH_OS" = windows ]; then
-    export PYTHON=python
-fi
 python=${PYTHON:-python3}
 title="($BENCH_ARCH-$BENCH_OS)"
 server="$RUNNER_TEMP/server"
@@ -67,9 +64,6 @@ case "$BENCH_OS" in
     macos)
         sed -e "s|@CERTS@|$server|g" -e "s|@PREFIX@|$nginx|g" .github/scripts/nginx.conf > "$nginx/nginx.conf"
         nginx -g "daemon off;" -c "$nginx/nginx.conf" -p "$nginx" &
-        ;;
-    *)
-        exit 0
         ;;
 esac
 "$python" -I .github/scripts/ci.py wait http://127.0.0.1:28080/

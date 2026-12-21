@@ -50,14 +50,12 @@ async fn probe(port: u16) -> String {
     String::from_utf8_lossy(&response).into_owned()
 }
 
-#[cfg(unix)]
 fn socket_path(name: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("soyokaze-{name}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     path
 }
 
-#[cfg(unix)]
 fn mode_of(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).expect("the socket was not created").mode() & 0o7777
@@ -82,7 +80,6 @@ fn reuseport_is_the_default() {
 }
 
 #[test]
-#[cfg(unix)]
 fn workers_share_one_reused_port() {
     let recorder = Recorder::new();
     let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
@@ -99,7 +96,6 @@ fn workers_share_one_reused_port() {
 }
 
 #[test]
-#[cfg(unix)]
 fn workers_share_one_descriptor_without_reuseport() {
     let recorder = Recorder::new();
     let server = Server::new(ServerConfig {
@@ -118,23 +114,10 @@ fn workers_share_one_descriptor_without_reuseport() {
     assert!(recorder.threads() >= 1);
 }
 
-/// Workers sharing one listener stop intermittently on Windows, which has no
-/// SO_REUSEPORT to give each its own, so there a cluster is one worker.
-#[test]
-#[cfg(windows)]
-fn a_cluster_on_windows_is_one_worker() {
-    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
-    let cluster = server.run(Recorder::new(), &[Port::TCP(0)], 4).expect("the cluster did not start");
-
-    assert_eq!(cluster.workers(), 1);
-    cluster.close(Some(5.0));
-}
-
 #[test]
 fn a_shared_listener_does_not_block_in_accept() {
     // A runtime adopts a listener as it is, so a duplicate that blocks in
     // accept stops the worker thread where no timer or shutdown reaches it.
-    // Windows duplicates a socket as a blocking one.
     let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], reuseport: false, ..ServerConfig::default() });
 
     let original = server.open_with(&Port::TCP(0), false).expect("no socket was opened");
@@ -409,7 +392,6 @@ fn a_served_request_carries_the_address_it_came_from() {
     });
 }
 
-#[cfg(unix)]
 /// The address of an accepted Unix socket names nothing, so there is nothing to
 /// report and nothing for the gate to limit by.
 #[test]
@@ -446,7 +428,6 @@ fn a_unix_socket_connection_reports_no_client_address() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[cfg(unix)]
 /// Connecting to a Unix socket asks for write permission on it, so its mode
 /// is who may talk to the server. By default that is the owner and the
 /// owner's group — a reverse proxy running as another user is let in by
@@ -464,7 +445,6 @@ fn a_unix_socket_is_bound_at_the_default_mode() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[cfg(unix)]
 /// The mode is the caller's to pick, for a socket that is nobody else's business.
 #[test]
 fn a_unix_socket_is_bound_at_the_configured_mode() {
@@ -478,7 +458,6 @@ fn a_unix_socket_is_bound_at_the_configured_mode() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[cfg(unix)]
 /// Zero asks for no mode of its own, so the socket keeps the one the process
 /// umask gave it, exactly as a bare bind leaves it.
 #[test]
@@ -806,7 +785,6 @@ async fn a_quic_connection_over_the_ceiling_is_refused() {
     drop(held);
 }
 
-#[cfg(unix)]
 /// A socket file left behind by a server that has exited is not a reason to
 /// refuse to start: nothing answers on it, so it is replaced.
 #[test]
@@ -822,7 +800,6 @@ fn a_stale_unix_socket_is_replaced() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[cfg(unix)]
 /// A socket something still answers on belongs to a running server, and
 /// taking it over would cut that server off.
 #[test]
@@ -838,7 +815,6 @@ fn a_live_unix_socket_is_not_taken_over() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[cfg(unix)]
 /// Only a socket is ever removed to make way: a file of any other kind at the
 /// path is left exactly as it was.
 #[test]
@@ -853,7 +829,6 @@ fn a_file_that_is_not_a_socket_is_never_removed() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[cfg(unix)]
 /// A link to a stale socket is not itself a socket, so it is not followed
 /// and nothing is removed through it.
 #[test]
@@ -1147,7 +1122,6 @@ fn private_parent(name: &str) -> std::path::PathBuf {
     path
 }
 
-#[cfg(unix)]
 /// The socket is bound in a private directory and linked into place, and
 /// the private directory is gone once the socket is: only the socket is left
 /// beside it, at its mode, and it answers.
@@ -1168,7 +1142,6 @@ fn a_unix_socket_leaves_nothing_but_itself_behind() {
     let _ = std::fs::remove_dir_all(&parent);
 }
 
-#[cfg(unix)]
 /// The private directory is only trusted when it is one: a link in its place,
 /// or a directory others may enter, is refused rather than used.
 #[test]
@@ -1194,7 +1167,6 @@ fn a_private_directory_must_be_private_and_not_a_link() {
     let _ = std::fs::remove_dir_all(&parent);
 }
 
-#[cfg(unix)]
 /// An entry name cannot reach outside the private directory.
 #[test]
 fn a_private_directory_entry_cannot_name_another_directory() {
@@ -1202,7 +1174,6 @@ fn a_private_directory_entry_cannot_name_another_directory() {
     assert!(soyokaze::api::server::PrivateDirectory::entry("s").is_ok());
 }
 
-#[cfg(unix)]
 /// A socket path with no room left for the private directory's longer name
 /// fails rather than being bound some other way.
 #[test]
@@ -1559,7 +1530,6 @@ async fn an_open_websocket_is_closed_with_1001_when_the_server_closes() {
     tokio::time::timeout(std::time::Duration::from_secs(10), closing).await.expect("close did not finish").expect("close panicked");
 }
 
-#[cfg(unix)]
 /// The descriptor of a socket one process opened is what another process
 /// inherits; taking it up must serve exactly as binding the port would.
 #[tokio::test]
@@ -1585,7 +1555,6 @@ async fn a_socket_handed_over_by_descriptor_is_served() {
     handle.close(Some(5.0)).await;
 }
 
-#[cfg(unix)]
 /// A Unix socket cannot be bound twice, which is why it is handed over; the
 /// address family, not the caller, says it is one.
 #[tokio::test]
@@ -1615,7 +1584,6 @@ async fn a_unix_socket_handed_over_by_descriptor_is_served() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[cfg(unix)]
 /// A descriptor is checked against what it is to carry, so one handed over by
 /// mistake is refused rather than served as something it is not.
 #[test]

@@ -31,7 +31,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::net::TcpListener;
-#[cfg(unix)]
 use tokio::net::UnixListener;
 
 use crate::api::common::VERSIONS;
@@ -511,10 +510,7 @@ impl Server {
     /// kernel spreads connections between them, which avoids the single accept
     /// loop that one shared listener would make. Where that is not possible —
     /// a Unix socket, or reuseport turned off — the descriptor is duplicated
-    /// and the workers accept from the one socket. Windows has no
-    /// `SO_REUSEPORT`, and workers sharing one socket there intermittently get
-    /// stuck in `accept`, so on Windows `workers` is ignored and the cluster
-    /// is one worker ([`Cluster::workers`] says how many there are).
+    /// and the workers accept from the one socket.
     ///
     /// Every port is opened before any thread starts, and this waits for all
     /// the workers to report ready, so a bind failure surfaces here rather
@@ -541,20 +537,11 @@ impl Server {
 
         // A QUIC connection lives on the worker holding its state, so the
         // workers cannot share one UDP socket; each needs its own, which only
-        // SO_REUSEPORT allows, and Windows has none.
-        if workers > 1 && !(self.config.reuseport && cfg!(unix)) && ports.iter().any(|port| matches!(port, Port::QUIC(_))) {
-            let reason = "a QUIC port needs reuseport, which this platform may not have, to run on more than one worker";
+        // SO_REUSEPORT allows.
+        if workers > 1 && !self.config.reuseport && ports.iter().any(|port| matches!(port, Port::QUIC(_))) {
+            let reason = "a QUIC port needs reuseport to run on more than one worker";
             return Err(Error::IO(std::io::Error::other(reason)));
         }
-
-        // Several workers accepting from one duplicated listener stop
-        // intermittently on Windows: a worker is left blocked inside `accept`
-        // on a socket that is non-blocking, where neither its timers nor a
-        // shutdown reach it, so `Cluster::close` never returns. The chance
-        // grows with the number of workers (see .docs/architecture.md), and
-        // Windows has no SO_REUSEPORT to give each worker a socket of its own,
-        // so there a cluster is one worker.
-        let workers = if cfg!(windows) { 1 } else { workers };
 
         let handler = Arc::new(handler);
         let gate = self.config.gate();
@@ -577,8 +564,7 @@ impl Server {
 
             addresses.extend(address);
 
-            // Without SO_REUSEPORT (Windows) every worker shares one socket.
-            let independent = reuseport && cfg!(unix) && !matches!(target, Port::UDS(_));
+            let independent = reuseport && !matches!(target, Port::UDS(_));
 
             let mut queue = Vec::with_capacity(workers);
             queue.push(opened);
@@ -723,16 +709,12 @@ impl Server {
     /// a Unix socket, given [`ServerConfig::uds_mode`].
     pub fn open_with(&self, target: &Port, reuseport: bool) -> Result<RawSocket, Error> {
         Ok(match target {
-            #[cfg(unix)]
             Port::UDS(path) => RawSocket::UDS(self.unix_socket(std::path::Path::new(path))?),
-            #[cfg(not(unix))]
-            Port::UDS(_) => return Err(Error::IO(std::io::Error::new(std::io::ErrorKind::Unsupported, "unix domain sockets need a unix platform"))),
             Port::TCP(port) => RawSocket::TCP(self.socket(*port, socket2::Type::STREAM, reuseport)?.into()),
             Port::QUIC(port) => RawSocket::QUIC(self.socket(*port, socket2::Type::DGRAM, reuseport)?.into()),
         })
     }
 
-    #[cfg(unix)]
     /// Binds a Unix socket and gives it [`ServerConfig::uds_mode`].
     ///
     /// A socket file left behind by a server that is gone is replaced, but
@@ -791,7 +773,6 @@ impl Server {
         Self::unblock(listener)
     }
 
-    #[cfg(unix)]
     /// Puts a freshly bound listener in non-blocking mode, as a runtime
     /// adopting it needs.
     ///
@@ -803,7 +784,6 @@ impl Server {
         Ok(listener)
     }
 
-    #[cfg(unix)]
     /// Whether a path is a Unix socket nothing is listening on any more.
     ///
     /// True only when the path itself, not a link, is a socket, and
@@ -844,14 +824,9 @@ impl Server {
             socket.set_only_v6(false)?;
         }
 
-        // Windows has no SO_REUSEPORT; there every worker shares one socket
-        // instead (see `Server::run`), so the option is simply not set.
-        #[cfg(unix)]
         if reuseport {
             socket.set_reuse_port(true)?;
         }
-        #[cfg(not(unix))]
-        let _ = reuseport;
 
         socket.set_nonblocking(true)?;
 
@@ -928,7 +903,6 @@ impl Server {
         }
 
         let socket = match socket {
-            #[cfg(unix)]
             RawSocket::UDS(listener) => Socket::UDS(UnixListener::from_std(listener)?),
 
             RawSocket::TCP(listener) => Socket::TCP(TcpListener::from_std(listener)?),
@@ -1091,7 +1065,6 @@ impl Server {
     }
 }
 
-#[cfg(unix)]
 /// A fresh directory only this process's user can enter or change, reached
 /// through a descriptor rather than by its name.
 ///
@@ -1112,7 +1085,6 @@ pub struct PrivateDirectory {
     descriptor: std::os::fd::OwnedFd,
 }
 
-#[cfg(unix)]
 impl PrivateDirectory {
     /// The name [`Server::unix_socket`] binds its socket at inside one.
     pub const ENTRY: &'static str = "s";
@@ -1256,7 +1228,6 @@ impl PrivateDirectory {
     }
 }
 
-#[cfg(unix)]
 impl Drop for PrivateDirectory {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
@@ -1278,7 +1249,6 @@ impl Drop for PrivateDirectory {
 /// runtime-free; [`Server::attach`] turns one into a [`Socket`].
 pub enum RawSocket {
     /// A bound Unix domain socket.
-    #[cfg(unix)]
     UDS(std::os::unix::net::UnixListener),
     /// A bound and listening TCP socket.
     TCP(std::net::TcpListener),
@@ -1297,7 +1267,6 @@ impl RawSocket {
         match self {
             Self::TCP(listener) => Ok(listener.local_addr()?),
             Self::QUIC(socket) => Ok(socket.local_addr()?),
-            #[cfg(unix)]
             Self::UDS(_) => Err(Error::IO(std::io::Error::other("a unix socket has no address"))),
         }
     }
@@ -1307,12 +1276,8 @@ impl RawSocket {
     /// This is the fallback when `SO_REUSEPORT` is off, or for a Unix socket,
     /// which cannot be bound twice.
     ///
-    /// The duplicate is made non-blocking here rather than left to follow the
-    /// original: a Unix descriptor shares its flags with the one it was
-    /// duplicated from, but a Windows socket duplicated with
-    /// `WSADuplicateSocket` starts out blocking. A runtime that adopts a
-    /// blocking listener has its thread stopped inside `accept`, where neither
-    /// a timer nor a shutdown can reach it.
+    /// The duplicate is made non-blocking here, so that it can be adopted by a
+    /// runtime whatever the mode of the original was.
     ///
     /// # Errors
     ///
@@ -1320,7 +1285,6 @@ impl RawSocket {
     /// non-blocking.
     pub fn share(&self) -> Result<Self, Error> {
         Ok(match self {
-            #[cfg(unix)]
             Self::UDS(listener) => {
                 let shared = listener.try_clone()?;
                 shared.set_nonblocking(true)?;
@@ -1352,7 +1316,6 @@ impl RawSocket {
     /// Returns [`Error::IO`] when the bound address cannot be read.
     pub fn target(&self) -> Result<Port, Error> {
         Ok(match self {
-            #[cfg(unix)]
             Self::UDS(listener) => {
                 let address = listener.local_addr()?;
                 Port::UDS(address.as_pathname().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default())
@@ -1362,7 +1325,6 @@ impl RawSocket {
         })
     }
 
-    #[cfg(unix)]
     /// Takes up a socket opened elsewhere and handed over by its descriptor:
     /// one a parent process opened with [`Server::open`] and left to its
     /// children, so that several processes accept from one Unix socket, which
@@ -1433,7 +1395,6 @@ impl RawSocket {
         Ok(socket)
     }
 
-    #[cfg(unix)]
     /// Whether a stream socket is listening (`SO_ACCEPTCONN`), which is what
     /// accepting from it needs, or `None` where the platform does not say:
     /// Linux and FreeBSD answer, macOS refuses the option (`ENOPROTOOPT`).
@@ -1466,7 +1427,6 @@ impl RawSocket {
 /// A listening socket a runtime has adopted.
 pub enum Socket {
     /// A Unix domain socket.
-    #[cfg(unix)]
     UDS(UnixListener),
     /// A TCP socket.
     TCP(TcpListener),
@@ -1503,7 +1463,6 @@ impl Socket {
             Self::TCP(listener) => Ok(listener.local_addr()?),
             #[cfg(feature = "http3")]
             Self::QUIC { address, .. } => Ok(*address),
-            #[cfg(unix)]
             Self::UDS(_) => Err(Error::IO(std::io::Error::other("a unix socket has no address"))),
         }
     }
@@ -1529,7 +1488,6 @@ impl Socket {
                 Ok(Incoming::Stream { transport: Box::new(transport), id, client: Some(address) })
             }
 
-            #[cfg(unix)]
             Self::UDS(listener) => {
                 let (transport, _) = listener.accept().await?;
                 let id = ConnectionID(Bytes::from_static(b"unix"));

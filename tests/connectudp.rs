@@ -482,13 +482,11 @@ fn only_errors_that_leave_the_socket_usable_are_passed_over() {
     let message_too_long = 90;
     #[cfg(not(target_os = "linux"))]
     let message_too_long = 40;
-    #[cfg(unix)]
     assert!(UDPForwarder::transient(&IOError::from_raw_os_error(message_too_long)), "EMSGSIZE drops one datagram");
 
     for kind in [ErrorKind::NetworkDown, ErrorKind::NotConnected, ErrorKind::BrokenPipe, ErrorKind::PermissionDenied, ErrorKind::Other] {
         assert!(!UDPForwarder::transient(&IOError::from(kind)), "{kind:?}");
     }
-    #[cfg(unix)]
     assert!(!UDPForwarder::transient(&IOError::from_raw_os_error(9)), "EBADF");
 }
 

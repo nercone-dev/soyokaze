@@ -917,36 +917,28 @@ impl UDPForwarder {
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly")))]
         let (v4_option, v6_option) = (None::<(i32, i32)>, None::<(i32, i32)>);
 
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
+        use std::os::fd::AsRawFd;
 
-            let set = |level: i32, (name, value): (i32, i32)| {
-                // SAFETY: `value` lives for the call, and its size is the
-                // length passed; the descriptor is the socket's own, open
-                // for as long as `socket` is borrowed.
-                let done = unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&value as *const i32).cast(), std::mem::size_of::<i32>() as libc::socklen_t) };
-                if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
-            };
+        let set = |level: i32, (name, value): (i32, i32)| {
+            // SAFETY: `value` lives for the call, and its size is the
+            // length passed; the descriptor is the socket's own, open
+            // for as long as `socket` is borrowed.
+            let done = unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&value as *const i32).cast(), std::mem::size_of::<i32>() as libc::socklen_t) };
+            if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        };
 
-            match (v6, v4_option, v6_option) {
-                (false, Some(v4), _) => set(libc::IPPROTO_IP, v4),
-                (true, v4, Some(v6)) => {
-                    set(libc::IPPROTO_IPV6, v6)?;
-                    // Only an IPv4-mapped peer needs it, and a kernel may
-                    // refuse it on an IPv6 socket.
-                    if let Some(v4) = v4 {
-                        let _ = set(libc::IPPROTO_IP, v4);
-                    }
-                    Ok(())
+        match (v6, v4_option, v6_option) {
+            (false, Some(v4), _) => set(libc::IPPROTO_IP, v4),
+            (true, v4, Some(v6)) => {
+                set(libc::IPPROTO_IPV6, v6)?;
+                // Only an IPv4-mapped peer needs it, and a kernel may
+                // refuse it on an IPv6 socket.
+                if let Some(v4) = v4 {
+                    let _ = set(libc::IPPROTO_IP, v4);
                 }
-                _ => Err(std::io::ErrorKind::Unsupported.into()),
+                Ok(())
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (v6, v4_option, v6_option);
-            Err(std::io::ErrorKind::Unsupported.into())
+            _ => Err(std::io::ErrorKind::Unsupported.into()),
         }
     }
 
@@ -1015,7 +1007,6 @@ impl UDPForwarder {
     pub fn transient(error: &std::io::Error) -> bool {
         use std::io::ErrorKind;
 
-        #[cfg(unix)]
         if matches!(error.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) {
             return true;
         }

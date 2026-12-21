@@ -40,10 +40,7 @@ impl Sink {
         } else {
             options.truncate(true);
         }
-        #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
-        #[cfg(not(unix))]
-        let _ = mode;
         if !clobber && !append {
             options.truncate(false).create_new(true);
             match options.open(path) {

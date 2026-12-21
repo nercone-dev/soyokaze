@@ -2,10 +2,9 @@ name: Bench
 
 # Benchmarks through nercone-dev/workflows: benches/ with cargo bench, then
 # .github/scripts/bench.sh (examples/bench_server under load, and nginx for a
-# comparison on the same runner). Windows is supported only in part, so its
-# jobs may fail without failing the workflow. Runs by hand and from
-# release.yml; not on pushes or pull requests, since it takes six runners and
-# its numbers gate nothing. docs/performance.md describes the method.
+# comparison on the same runner). Runs by hand and from release.yml; not on
+# pushes or pull requests, since it takes four runners and its numbers gate
+# nothing. docs/performance.md describes the method.
 
 on:
   workflow_dispatch:
@@ -31,10 +30,8 @@ jobs:
     uses: nercone-dev/workflows/.github/workflows/build.yml@main
     with:
       platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
-      experimental-platforms: windows-x86_64 windows-aarch64
       apt-packages: cmake clang libclang-dev golang-go perl
       brew-packages: cmake go
-      choco-packages: cmake strawberryperl llvm nasm
       build-rust: true
       rust-profiles: release
 
@@ -44,11 +41,9 @@ jobs:
     uses: nercone-dev/workflows/.github/workflows/bench.yml@main
     with:
       platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
-      experimental-platforms: windows-x86_64 windows-aarch64
       # What BoringSSL's build needs. bench.sh installs the load tools.
       apt-packages: cmake clang libclang-dev golang-go perl
       brew-packages: cmake go
-      choco-packages: cmake strawberryperl llvm nasm
       bench-rust: true
       bench-env: |
         SOYOKAZE_BENCH_FORMAT=json

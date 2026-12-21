@@ -298,28 +298,6 @@ shared, `RawSocket::share` duplicates the descriptor. On macOS the kernel does n
 balance reuseport sockets, which is why `reuseport = false` exists (see
 [docs/server.md](../docs/server.md#several-worker-threads)).
 
-**Windows runs one worker.** Windows has no `SO_REUSEPORT`, so the workers would share
-one duplicated listener, and that hangs. Found through the benchmark (the Windows
-x86_64 job of the 0.8.0 release ran into its 90 minute timeout in `benches/load.rs`):
-with the debugger attached, a worker thread sat in `ws2_32!accept`, which blocked the
-thread that also drives its runtime, so no timer and no shutdown ran and
-`Cluster::close` never returned. What was tried, in order:
-
-- `RawSocket::share` sets the duplicate non-blocking, because a socket duplicated with
-  `WSADuplicateSocket` starts out blocking and tokio's `from_std` does not change that.
-  This was a real bug and is kept, but the hang remained, less often.
-- Closing a duplicate while other workers run does not flip the others to blocking:
-  holding every duplicate until all workers had ended gave the same rate of hangs.
-- A standalone program (tokio and socket2 only, no soyokaze) with 40 rounds per worker
-  count, 64 clients opening and dropping connections, then stopping the workers:
-  1 worker never got stuck, 2 workers 2 rounds, 4 workers 6 rounds, 8 workers did not
-  finish. It is therefore Windows's accept on a shared listener (mio on Windows
-  included), not anything in this crate.
-- Not done: one accepting thread that hands each connection to the workers. It would
-  keep the cores busy on Windows but is a second accept path to maintain for a
-  platform that is best-effort; the priority order (safety before speed) picked the
-  single worker. The QUIC port already needed one worker there.
-
 ### Client features and why they are shaped as they are
 
 The client-side modules `auth`, `proxy`, `altsvc` and `sse` stand alone (each is
@@ -999,8 +977,22 @@ from the caller's thread.
 | h2c via `Upgrade` | Removed from HTTP/2 by RFC 9113 §3.1, and an upgrade path is a second negotiation to keep correct | Prior knowledge (the preface), which the plaintext port sniffs |
 | RFC 7540 priorities | Deprecated by RFC 9113 §5.3.2; few clients sent a consistent tree | PRIORITY frames are parsed and checked, and otherwise ignored; RFC 9218 (above) |
 | WebTransport | Still a draft whose wire format has changed between versions; implementing it now means re-implementing it later | WebSocket over HTTP/1.1, HTTP/2 and HTTP/3 (RFC 6455, 8441, 9220); the pieces it would build on (extended CONNECT for any protocol, capsules, HTTP Datagrams) are in place |
-| Windows | POSIX sockets, `SO_REUSEPORT` and Unix sockets are assumed throughout; see "Workers" above for what Windows did to the accept loop | Builds and runs one worker, best effort |
+| Windows | POSIX sockets, `SO_REUSEPORT` and Unix sockets are assumed throughout; see "Windows" below | Not planned; `cfg(not(unix))` is a `compile_error!` |
 | `no_std` | Needs an async runtime, sockets and BoringSSL | none |
+
+#### Windows
+
+Windows was once built on a best-effort basis, in the benchmarks only, and ran a
+cluster as one worker: it has no `SO_REUSEPORT`, and workers accepting from one
+duplicated listener got stuck in `accept` now and then, which left `Cluster::close`
+waiting for ever. A program with only tokio and socket2 did the same, so the fault
+was not in this crate, and the way round it (one accepting thread handing connections
+to the workers) would have been a second accept path to maintain.
+
+Rejected: keeping the best-effort build. It carried a second branch beside every Unix
+socket, descriptor and `SO_REUSEPORT` call, none of which any test on a supported
+platform could run. The branches were removed, and the build is refused instead of
+left to compile into something untested.
 
 ## Cross-cutting decisions
 
