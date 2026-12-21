@@ -34,8 +34,8 @@ from ..ffi import library
 from ..hsts import HSTSPolicy
 from ..tls import ECHKeys, Identity, TLSConfig
 from ..proxyprotocol import ProxyProtocol
-from ..types import Limits, Message, Method, Port, Request, Response, TransportKind, Version
-from ..runtime import Handle, Runtime, resolved
+from ..types import ExtensionMethod, Limits, Message, Method, Port, Request, Response, TransportKind, Version
+from ..runtime import Handle, Runtime
 from ..websocket import CloseCode, WebSocketConnection
 from ..connectudp import UDPProxyRequest, UDPTemplate
 from .client import Connection
@@ -127,13 +127,13 @@ class ServerEvent:
     open or a finished exchange took.
     """
 
-    def __init__(self, kind: EventKind, connection_id: bytes, client: Optional[str], version: Version, stream_id: Optional[int] = None, method: Optional[Method] = None, target: Optional[str] = None, status_code: Optional[int] = None, request_bytes: int = 0, response_bytes: Optional[int] = None, duration: float = 0.0, error: Optional[str] = None) -> None:
+    def __init__(self, kind: EventKind, connection_id: bytes, client: Optional[str], version: Version, stream_id: Optional[int] = None, method: Optional[Union[Method, ExtensionMethod]] = None, target: Optional[str] = None, status_code: Optional[int] = None, request_bytes: int = 0, response_bytes: Optional[int] = None, duration: float = 0.0, error: Optional[str] = None) -> None:
         self.kind: EventKind = kind
         self.connection_id: bytes = connection_id
         self.client: Optional[str] = client
         self.version: Version = version
         self.stream_id: Optional[int] = stream_id
-        self.method: Optional[Method] = method
+        self.method: Optional[Union[Method, ExtensionMethod]] = method
         self.target: Optional[str] = target
         self.status_code: Optional[int] = status_code
         self.request_bytes: int = request_bytes
@@ -150,7 +150,7 @@ class ServerEvent:
             struct.client.text(),
             Version(struct.version),
             None if struct.stream_id < 0 else struct.stream_id,
-            None if struct.method < 0 else Method(struct.method),
+            Method.of(struct.method, struct.method_name.text()),
             struct.target.text(),
             None if struct.status_code == 0 else struct.status_code,
             struct.request_bytes,
@@ -810,7 +810,7 @@ class Server:
         def answer(context: Optional[int], pointer: int) -> Optional[int]:
             try:
                 request = Request.from_message(Message.adopt(pointer))
-                response = resolved(handler.on_request(request), loop)
+                response = Runtime.resolved(handler.on_request(request), loop)
                 if not isinstance(response, Response):
                     raise InvalidError(f"on_request returned {type(response).__name__}, not a Response")
                 return Message.from_response(response).take()
@@ -830,7 +830,7 @@ class Server:
                     request = Request.from_message(borrowed)
                 finally:
                     borrowed.take()
-                return bool(resolved(handler.accept_websocket(request), loop))
+                return bool(Runtime.resolved(handler.accept_websocket(request), loop))
             except Server.CANCELLED:
                 return False
             except BaseException:
@@ -841,7 +841,7 @@ class Server:
             connection = WebSocketConnection(socket)
             try:
                 request = Request.from_message(Message.adopt(pointer))
-                resolved(handler.on_websocket(connection, request), loop)
+                Runtime.resolved(handler.on_websocket(connection, request), loop)
             except Server.CANCELLED:
                 pass
             except BaseException:
@@ -852,14 +852,14 @@ class Server:
         def connect(context: Optional[int], pointer: int) -> None:
             connection = Connection(pointer, runtime)
             try:
-                resolved(handler.on_connection(connection), loop)
+                Runtime.resolved(handler.on_connection(connection), loop)
             except Server.CANCELLED:
                 pass
             except BaseException:
                 traceback.print_exc()
             finally:
                 try:
-                    resolved(connection.close(), loop)
+                    Runtime.resolved(connection.close(), loop)
                 except BaseException:
                     pass
 
@@ -870,7 +870,7 @@ class Server:
                     request = Request.from_message(borrowed)
                 finally:
                     borrowed.take()
-                return bool(resolved(handler.accept_udp_proxy(request), loop))
+                return bool(Runtime.resolved(handler.accept_udp_proxy(request), loop))
             except Server.CANCELLED:
                 return False
             except BaseException:
@@ -880,7 +880,7 @@ class Server:
         def proxy_udp(context: Optional[int], pointer: int) -> None:
             proxy = UDPProxyRequest(pointer)
             try:
-                resolved(handler.on_udp_proxy(proxy), loop)
+                Runtime.resolved(handler.on_udp_proxy(proxy), loop)
             except Server.CANCELLED:
                 pass
             except BaseException:

@@ -114,3 +114,10 @@ def test_the_limits_bound_what_is_kept() -> None:
 def test_the_same_alternative_ignores_freshness_and_persist() -> None:
     assert AltService("h3", None, 443, 10, True).same(AltService("h3", None, 443, 99, False))
     assert not AltService("h3", None, 443).same(AltService("h2", None, 443))
+
+def test_alt_used_names_the_alternative() -> None:
+    # RFC 7838 §5: Alt-Used = uri-host [ ":" port ]; an empty host in the
+    # alt-authority is the origin's own (§3).
+    assert AltService("h3", None, 8443).alt_used("example.com") == "example.com:8443"
+    assert AltService("h3", "alt.example", 443).alt_used("example.com") == "alt.example:443"
+    assert AltService("h3", "2001:db8::1", 443).alt_used("example.com") == "[2001:db8::1]:443"

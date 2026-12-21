@@ -951,8 +951,8 @@ impl Server {
                     idle_timeout: self.config.limits.message.read_timeout,
                     handshake_timeout: self.config.limits.message.handshake_timeout,
                     max_streams_bidi: Some(self.config.limits.message.max_concurrent_streams as u64),
-                    // RFC 9297 §2.1.1: SETTINGS_H3_DATAGRAM is advertised,
-                    // so the QUIC transport parameter must be too.
+                    // SETTINGS_H3_DATAGRAM is advertised, and HTTP/3
+                    // Datagrams travel only in QUIC DATAGRAM frames (RFC 9297 §2.1).
                     enable_dgram: true,
                     dgram_queue: self.config.limits.message.max_queued_datagrams as usize,
                     backlog: usize::try_from(self.config.limits.backlog).unwrap_or(usize::MAX),
@@ -2345,20 +2345,15 @@ impl Exchange {
             tokio::select! {
                 biased;
 
-                response = &mut answering => return response,
-
-                (mut message, reply) = interims.receive() => {
-                    let continuing = message.status_code == Some(crate::versions::h1::Expectation::STATUS);
-                    let sent = match continuing && interims.mark_continued() {
-                        true => Ok(()),
-                        false => {
-                            message.version = connection.version();
-                            message.stream_id = stream_id;
-                            connection.send(message).await
-                        }
-                    };
-                    let _ = reply.send(sent);
+                response = &mut answering => {
+                    // Posted ahead of the final response, so sent ahead of it.
+                    while let Some((message, reply)) = interims.try_receive() {
+                        Self::send_interim(connection, stream_id, interims, message, reply).await;
+                    }
+                    return response;
                 }
+
+                (message, reply) = interims.receive() => Self::send_interim(connection, stream_id, interims, message, reply).await,
 
                 () = async { if let Some(progress) = expecting { progress.wait_demand().await } }, if expecting.is_some() => {
                     expecting = None;
@@ -2370,6 +2365,24 @@ impl Exchange {
                 }
             }
         }
+    }
+
+    /// Sends one informational response a handler sent through an
+    /// [`Interim`](crate::types::Interim) on `connection`, on `stream_id`,
+    /// and tells the handler how that went. A `100 Continue` already sent is
+    /// not sent again.
+    pub async fn send_interim(connection: &mut AnyConnection, stream_id: Option<crate::types::StreamID>, interims: &crate::types::InterimReceiver, message: Message, reply: tokio::sync::oneshot::Sender<Result<(), Error>>) {
+        let mut message = message;
+        let continuing = message.status_code == Some(crate::versions::h1::Expectation::STATUS);
+        let sent = match continuing && interims.mark_continued() {
+            true => Ok(()),
+            false => {
+                message.version = connection.version();
+                message.stream_id = stream_id;
+                connection.send(message).await
+            }
+        };
+        let _ = reply.send(sent);
     }
 
     /// The final status `response` carries, and how its body's octets are

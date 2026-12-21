@@ -13,7 +13,7 @@ use bytes::Bytes;
 use crate::errors::Error;
 use crate::codecs::compression::{Compression, EncoderSettings};
 use crate::codecs::fields::HeaderField;
-use crate::helpers::scan;
+use crate::helpers::scan::Scan;
 use crate::helpers::octets::Octets;
 use crate::helpers::text::Text;
 use crate::tls::Security;
@@ -121,7 +121,7 @@ impl URL {
     ///
     /// [`Octets::is_target_bytes`]: crate::versions::h1::Octets::is_target_bytes
     pub fn is_target(target: &str) -> bool {
-        !target.is_empty() && scan::all_visible(target.as_bytes())
+        !target.is_empty() && Scan::all_visible(target.as_bytes())
     }
 
     /// Whether a string may be sent as an authority.
@@ -258,6 +258,16 @@ impl URL {
         target.split_once('?').map(|(_, query)| query)
     }
 
+    /// The name and value pairs in a request target's query, decoded, in
+    /// order: [`URL::target_query`] read as
+    /// `application/x-www-form-urlencoded` (see [`Form::parse`]). Empty when
+    /// there is no query. A name may appear more than once.
+    ///
+    /// [`Form::parse`]: crate::codecs::percent::Form::parse
+    pub fn target_params(target: &str) -> Vec<(String, String)> {
+        Self::target_query(target).map(crate::codecs::percent::Form::parse).unwrap_or_default()
+    }
+
     /// Whether the scheme asks for TLS.
     pub fn is_secure(&self) -> bool {
         matches!(self.scheme.as_str(), "https" | "wss")
@@ -389,6 +399,31 @@ impl URL {
         match self.host.contains(':') {
             true => format!("{}://[{}]:{}", self.scheme, self.host, self.port),
             false => format!("{}://{}:{}", self.scheme, self.host, self.port),
+        }
+    }
+
+    /// The scheme of the HTTP exchange this URL is reached with: `http` for
+    /// `ws` and `https` for `wss`, whose opening handshake is an HTTP request
+    /// (RFC 6455 §3, §4.1), and the scheme itself otherwise.
+    pub fn http_scheme(&self) -> &str {
+        match self.scheme.as_str() {
+            "ws" => "http",
+            "wss" => "https",
+            scheme => scheme,
+        }
+    }
+
+    /// [`URL::origin`] with [`URL::http_scheme`] in place of the scheme:
+    /// the origin of the HTTP exchange this URL is reached with, so
+    /// `wss://example.com/chat` and `https://example.com/` share one.
+    ///
+    /// What per-origin client state — credentials, Unix sockets — is keyed
+    /// by, so that it reaches a WebSocket handshake as it does any other
+    /// request to the origin.
+    pub fn http_origin(&self) -> String {
+        match self.host.contains(':') {
+            true => format!("{}://[{}]:{}", self.http_scheme(), self.host, self.port),
+            false => format!("{}://{}:{}", self.http_scheme(), self.host, self.port),
         }
     }
 
@@ -663,8 +698,27 @@ impl ALPN {
 }
 
 /// A request method.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// RFC 9110 §9.1: a method is a case-sensitive token, and the set of them is
+/// open (§16.1). The nine methods RFC 9110 and RFC 5789 define are variants
+/// of their own, cheap to compare and match; any other token is
+/// [`Method::Other`], held inline as an [`ExtensionMethod`] so that a method
+/// stays [`Copy`] and costs no allocation.
+///
+/// ```
+/// use soyokaze::Method;
+///
+/// assert_eq!("GET".parse::<Method>(), Ok(Method::GET));
+///
+/// let propfind: Method = "PROPFIND".parse().unwrap();
+/// assert_eq!(propfind.as_str(), "PROPFIND");
+/// assert!(!propfind.is_safe() && !propfind.is_idempotent());
+///
+/// // Methods are case-sensitive: `get` is a method of its own, not `GET`.
+/// assert_ne!("get".parse::<Method>(), Ok(Method::GET));
+/// assert!("GET /".parse::<Method>().is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
     /// `GET`.
     GET,
@@ -684,11 +738,15 @@ pub enum Method {
     TRACE,
     /// `PATCH`.
     PATCH,
+    /// Any other method: `PROPFIND`, `QUERY`, or a token of the
+    /// application's own. Never one of the nine above, so that a method has
+    /// exactly one form and equality is by name.
+    Other(ExtensionMethod),
 }
 
 impl Method {
     /// The method name as it appears on the wire.
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::GET => "GET",
             Self::HEAD => "HEAD",
@@ -699,17 +757,61 @@ impl Method {
             Self::OPTIONS => "OPTIONS",
             Self::TRACE => "TRACE",
             Self::PATCH => "PATCH",
+            Self::Other(method) => method.as_str(),
         }
     }
 
+    /// The method a name spells out, exactly as written (RFC 9110 §9.1: no
+    /// case folding).
+    ///
+    /// One of the nine names gives its own variant, any other token
+    /// [`Method::Other`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `name` is not a token (RFC 9110
+    /// §5.6.2), and [`Error::Limit`] when it is one longer than
+    /// [`ExtensionMethod::CAPACITY`] octets.
+    pub fn from_bytes(name: &[u8]) -> Result<Self, Error> {
+        match Self::standard(name) {
+            Some(method) => Ok(method),
+            None => ExtensionMethod::from_bytes(name).map(Self::Other),
+        }
+    }
+
+    /// The one of the nine variants other than [`Method::Other`] that `name`
+    /// spells exactly, or `None`.
+    pub fn standard(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b"GET" => Self::GET,
+            b"HEAD" => Self::HEAD,
+            b"POST" => Self::POST,
+            b"PUT" => Self::PUT,
+            b"DELETE" => Self::DELETE,
+            b"CONNECT" => Self::CONNECT,
+            b"OPTIONS" => Self::OPTIONS,
+            b"TRACE" => Self::TRACE,
+            b"PATCH" => Self::PATCH,
+            _ => return None,
+        })
+    }
+
     /// Whether the method is read-only, so that issuing it changes nothing.
+    ///
+    /// RFC 9110 §9.2.1: `GET`, `HEAD`, `OPTIONS` and `TRACE`. An
+    /// [`Method::Other`] is not: this end does not know what it does, so it
+    /// must not assume it is harmless.
     pub fn is_safe(&self) -> bool {
         matches!(self, Self::GET | Self::HEAD | Self::OPTIONS | Self::TRACE)
     }
 
     /// Whether repeating the method has the same effect as issuing it once.
     ///
-    /// Every safe method is idempotent, as are `PUT` and `DELETE`.
+    /// Every safe method is idempotent, as are `PUT` and `DELETE` (RFC 9110
+    /// §9.2.2). An [`Method::Other`] is not, whatever its own specification
+    /// says, so a client never repeats it on its own (§9.2.2: a client
+    /// SHOULD NOT retry a non-idempotent request automatically unless it
+    /// knows the request is in fact idempotent).
     pub fn is_idempotent(&self) -> bool {
         self.is_safe() || matches!(self, Self::PUT | Self::DELETE)
     }
@@ -724,19 +826,101 @@ impl fmt::Display for Method {
 impl FromStr for Method {
     type Err = ();
 
+    /// As [`Method::from_bytes`], with no reason given for a refusal.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "GET" => Ok(Self::GET),
-            "HEAD" => Ok(Self::HEAD),
-            "POST" => Ok(Self::POST),
-            "PUT" => Ok(Self::PUT),
-            "DELETE" => Ok(Self::DELETE),
-            "CONNECT" => Ok(Self::CONNECT),
-            "OPTIONS" => Ok(Self::OPTIONS),
-            "TRACE" => Ok(Self::TRACE),
-            "PATCH" => Ok(Self::PATCH),
-            _ => Err(()),
+        Self::from_bytes(text.as_bytes()).map_err(|_| ())
+    }
+}
+
+/// A method other than the nine [`Method`] has variants for, as
+/// [`Method::Other`] holds it: a token (RFC 9110 §5.6.2) of at most
+/// [`ExtensionMethod::CAPACITY`] octets, kept inline.
+///
+/// Inline so that [`Method`] stays [`Copy`] and a request with an extension
+/// method costs no allocation; bounded so that the inline storage is small.
+/// See `.docs/architecture.md` for why the bound is 32.
+///
+/// ```
+/// use soyokaze::ExtensionMethod;
+///
+/// let method = ExtensionMethod::new("PROPFIND").unwrap();
+/// assert_eq!(method.as_str(), "PROPFIND");
+///
+/// assert!(ExtensionMethod::new("GET").is_err(), "GET is Method::GET");
+/// assert!(ExtensionMethod::new("NOT A TOKEN").is_err());
+/// assert!(ExtensionMethod::new(&"A".repeat(33)).is_err());
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExtensionMethod {
+    length: u8,
+    // Octets past `length` are always zero, so the derived equality and hash
+    // are those of the name.
+    octets: [u8; ExtensionMethod::CAPACITY],
+}
+
+impl ExtensionMethod {
+    /// The longest method name held, in octets.
+    ///
+    /// The longest method in the IANA HTTP Method Registry,
+    /// `UPDATEREDIRECTREF`, is 17 octets; 32 leaves room for private and
+    /// future ones while keeping a [`Method`] at 34 octets. RFC 9112 §3 has
+    /// a server answer a method longer than any it implements with 501,
+    /// which is what a longer one gets.
+    pub const CAPACITY: usize = 32;
+
+    /// An extension method named `name`, exactly as written.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExtensionMethod::from_bytes`].
+    pub fn new(name: &str) -> Result<Self, Error> {
+        Self::from_bytes(name.as_bytes())
+    }
+
+    /// [`ExtensionMethod::new`] over raw octets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] when `name` is not a token or is one of
+    /// the nine names [`Method`] has variants for (which have one form
+    /// only: [`Method::from_bytes`] gives them), and [`Error::Limit`] when it
+    /// is longer than [`ExtensionMethod::CAPACITY`].
+    pub fn from_bytes(name: &[u8]) -> Result<Self, Error> {
+        if !crate::versions::h1::Octets::is_token_bytes(name) {
+            return Err(Error::Invalid(format!("method {:?} is not a token", String::from_utf8_lossy(name))));
         }
+
+        if name.len() > Self::CAPACITY {
+            return Err(Error::Limit(format!("method of {} octets is longer than the {} held", name.len(), Self::CAPACITY)));
+        }
+
+        if Method::standard(name).is_some() {
+            return Err(Error::Invalid(format!("method {:?} has a variant of its own", String::from_utf8_lossy(name))));
+        }
+
+        let mut octets = [0; Self::CAPACITY];
+        octets[..name.len()].copy_from_slice(name);
+
+        // The length was checked against CAPACITY, which fits in a u8.
+        Ok(Self { length: name.len() as u8, octets })
+    }
+
+    /// The method name as it appears on the wire.
+    pub fn as_str(&self) -> &str {
+        // Only tokens are stored, and every token octet is ASCII.
+        std::str::from_utf8(&self.octets[..usize::from(self.length)]).unwrap_or_default()
+    }
+}
+
+impl fmt::Debug for ExtensionMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for ExtensionMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -802,7 +986,7 @@ impl HeaderCase {
             }
 
             let mut at = 0;
-            while let Some(offset) = scan::find(&written[at..], b'-') {
+            while let Some(offset) = Scan::find(&written[at..], b'-') {
                 at += offset + 1;
 
                 match written.get_mut(at) {
@@ -1010,9 +1194,9 @@ pub struct BodyStream {
 /// Where a [`BodyStream`]'s octets come from.
 enum Source {
     Reader(std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>),
-    /// The pieces, the reason the producer gave if it aborted, and what the
-    /// producer may still send.
-    Channel(tokio::sync::mpsc::Receiver<Bytes>, std::sync::Arc<std::sync::OnceLock<String>>, std::sync::Arc<std::sync::Mutex<SendBudget>>),
+    /// The pieces, the reason the producer gave if it aborted, what the
+    /// producer may still send, and the trailer section it set.
+    Channel(tokio::sync::mpsc::Receiver<Bytes>, std::sync::Arc<std::sync::OnceLock<String>>, std::sync::Arc<std::sync::Mutex<SendBudget>>, std::sync::Arc<std::sync::OnceLock<Headers>>),
     /// A body arriving from a peer.
     Incoming(crate::body::IncomingBody),
 }
@@ -1021,7 +1205,7 @@ impl Source {
     /// Tells the producer of a channel how many octets it may send in all;
     /// any other source is bounded where it is read.
     fn hold_to(&self, length: u64) {
-        if let Self::Channel(_, _, budget) = self {
+        if let Self::Channel(_, _, budget, _) = self {
             crate::helpers::sync::Lock::on(budget).limit = Some(length);
         }
     }
@@ -1051,9 +1235,10 @@ impl BodyStream {
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS));
         let aborted = std::sync::Arc::new(std::sync::OnceLock::new());
         let budget = std::sync::Arc::new(std::sync::Mutex::new(SendBudget::new(length)));
-        let source = Source::Channel(receiver, std::sync::Arc::clone(&aborted), std::sync::Arc::clone(&budget));
+        let trailers = std::sync::Arc::new(std::sync::OnceLock::new());
+        let source = Source::Channel(receiver, std::sync::Arc::clone(&aborted), std::sync::Arc::clone(&budget), std::sync::Arc::clone(&trailers));
         let stream = Self { source: std::sync::Mutex::new(source), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None };
-        (BodySender { sender, aborted, budget }, stream)
+        (BodySender { sender, aborted, budget, trailers }, stream)
     }
 
     /// A stream over a body arriving from a peer, as long as the peer
@@ -1156,11 +1341,51 @@ impl BodyStream {
     /// As [`BodyStream::file`], and [`std::io::ErrorKind::InvalidInput`] when
     /// the range reaches past the end of the file.
     pub async fn file_range(path: &str, start: u64, length: Option<u64>) -> Result<Self, std::io::Error> {
-        let file = tokio::fs::File::open(path).await?;
+        let file = Self::open_file(path).await?;
         let size = file.metadata().await?.len();
         let length = length.unwrap_or(size.saturating_sub(start));
 
         Self::open_range(file, start, length).await
+    }
+
+    /// Opens the regular file at `path` for reading, refusing anything else
+    /// without waiting on it.
+    ///
+    /// A plain open of a FIFO waits until something opens its other end,
+    /// and one of a device may wait on the device; either would hold a
+    /// thread of the blocking pool for as long. The file is opened with
+    /// `O_NONBLOCK`, so that open returns at once whatever the path names,
+    /// and `O_NOCTTY`, so that a terminal never becomes the process's
+    /// controlling one; its type is then checked on the open descriptor,
+    /// and a regular file is put back into blocking mode before it is
+    /// returned. Links are followed, as a plain open follows them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error from opening or inspecting the file, and
+    /// [`std::io::ErrorKind::InvalidInput`] when `path` is not a regular file.
+    pub async fn open_file(path: &str) -> Result<tokio::fs::File, std::io::Error> {
+        use std::os::fd::AsRawFd;
+
+        let file = tokio::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).await?;
+
+        if !file.metadata().await?.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+
+        // O_NONBLOCK has no effect on a regular file on Linux or macOS, but
+        // POSIX leaves it unspecified there, so it is cleared rather than
+        // carried into every read.
+        let descriptor = file.as_raw_fd();
+        // SAFETY: `descriptor` belongs to `file`, which stays open across
+        // both calls; F_GETFL and F_SETFL touch no memory of ours.
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+        // SAFETY: as above.
+        if flags < 0 || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        Ok(file)
     }
 
     /// A stream over `length` octets from `start` of a file already open.
@@ -1288,6 +1513,7 @@ pub struct BodySender {
     sender: tokio::sync::mpsc::Sender<Bytes>,
     aborted: std::sync::Arc<std::sync::OnceLock<String>>,
     budget: std::sync::Arc<std::sync::Mutex<SendBudget>>,
+    trailers: std::sync::Arc<std::sync::OnceLock<Headers>>,
 }
 
 impl BodySender {
@@ -1335,6 +1561,39 @@ impl BodySender {
     /// alive it fails on the next piece or end instead.
     pub fn abort(self, reason: impl Into<String>) {
         let _ = self.aborted.set(reason.into());
+    }
+
+    /// Sets the trailer section the body ends with (RFC 9110 §6.5): the
+    /// connection sending the body sends it after the last piece, as the
+    /// trailer section of HTTP/1.1's chunked coding (RFC 9112 §7.1.2) or
+    /// as a trailing HEADERS frame over HTTP/2 (RFC 9113 §8.1) and HTTP/3
+    /// (RFC 9114 §4.1). It follows any [`Message::trailers`] the message
+    /// itself carries.
+    ///
+    /// It is read when the body ends, so it must be set before then: before
+    /// every handle is dropped, for a stream without a length; and before
+    /// the last piece is sent, for one with a length, which ends as soon as
+    /// that many octets have been read. An HTTP/1.1 body framed with
+    /// `Content-Length`, and any body sent to or as HTTP/1.0, has no place
+    /// for a trailer section, and it is not sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] for a section carrying a field
+    /// [`Fields::check_trailer`] refuses — a framing, routing or
+    /// authentication field, say, which RFC 9110 §6.5.1 forbids in a
+    /// trailer — and when a section was set already, by this handle or
+    /// another on the same stream; and [`Error::Closed`] once the stream has
+    /// been dropped.
+    ///
+    /// [`Fields::check_trailer`]: crate::versions::common::Fields::check_trailer
+    pub fn set_trailers(&self, trailers: Headers) -> Result<(), Error> {
+        if self.sender.is_closed() {
+            return Err(Error::Closed);
+        }
+
+        crate::versions::common::Fields::check_trailers(&trailers).map_err(|error| Error::Invalid(error.to_string()))?;
+        self.trailers.set(trailers).map_err(|_| Error::Invalid("the body's trailer section was set already".into()))
     }
 
     /// Whether the stream is gone, so that nothing sent would be read.
@@ -1418,6 +1677,8 @@ pub struct BodyReader {
     buffer: bytes::BytesMut,
     ended: bool,
     tally: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Whether [`BodyReader::trailers`] has handed the section over.
+    trailed: bool,
 }
 
 impl BodyReader {
@@ -1434,7 +1695,47 @@ impl BodyReader {
         let encoder = stream.coding.map(|coding| crate::codecs::compression::Encoder::with_settings(coding, &stream.encoder)).transpose()?;
         let source = stream.source.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        Ok(Self { source, remaining: stream.length, encoder, unflushed: false, steady: stream.steady, chunk_size: chunk_size.max(1), buffer: bytes::BytesMut::new(), ended: false, tally: stream.tally })
+        Ok(Self { source, remaining: stream.length, encoder, unflushed: false, steady: stream.steady, chunk_size: chunk_size.max(1), buffer: bytes::BytesMut::new(), ended: false, tally: stream.tally, trailed: false })
+    }
+
+    /// The trailer section the body ended with, once [`BodyReader::next`]
+    /// has given [`Piece::End`]: for a body arriving from a peer, the one
+    /// the peer ended it with; for a [`BodyStream::channel`], the one set
+    /// with [`BodySender::set_trailers`]. `None` before the end, for a source
+    /// that has none, and after the first call, which takes it.
+    ///
+    /// What lets a body be passed on with its trailer section while it is
+    /// still arriving: a proxy that sends a body arriving from a peer as the
+    /// body of a message of its own sends that peer's trailers after it.
+    pub fn trailers(&mut self) -> Option<Headers> {
+        if !self.ended || self.trailed {
+            return None;
+        }
+
+        self.trailed = true;
+        match &self.source {
+            Source::Incoming(body) => body.trailers(),
+            Source::Channel(_, _, _, trailers) => trailers.get().cloned(),
+            Source::Reader(_) => None,
+        }
+        .filter(|trailers| !trailers.is_empty())
+    }
+
+    /// The trailer section to end the body with once it has been read to
+    /// its end: `held`, the message's own [`Message::trailers`], followed by
+    /// the source's own ([`BodyReader::trailers`]). `None` when both are
+    /// absent or empty.
+    pub fn end_trailers(&mut self, held: Option<Headers>) -> Option<Headers> {
+        let held = held.filter(|held| !held.is_empty());
+        match (held, self.trailers()) {
+            (Some(mut held), Some(trailers)) => {
+                for field in trailers.fields() {
+                    held.append(field.name.clone(), field.value.clone());
+                }
+                Some(held)
+            }
+            (held, trailers) => held.or(trailers),
+        }
     }
 
     /// Whether the octets are being coded on the way.
@@ -1529,7 +1830,8 @@ impl BodyReader {
     /// its length, or when coding fails.
     ///
     /// A stream with a length ends as soon as that many octets have been
-    /// read, without waiting on the source. Octets past it fail the read when
+    /// read, without waiting on the source, except a body arriving from a
+    /// peer, which ends with the peer's own end of it. Octets past it fail the read when
     /// they arrive in the same piece; and, at the end, when a reader already
     /// has more ready, or a channel was sent more before its length was set.
     /// A channel's [`BodySender`] is refused anything past the length, and
@@ -1612,7 +1914,10 @@ impl BodyReader {
     /// exactly its length need not end — a [`BodySender`] kept alive, a
     /// socket left open — and waiting for it would hold the message open for
     /// good. What can be learnt without waiting is still checked; see
-    /// [`BodyReader::next`].
+    /// [`BodyReader::next`]. A body arriving from a peer is the exception:
+    /// it is read to the end its framing gives it, which is bounded, so that
+    /// its trailer section is in hand and a body the peer cut off after its
+    /// last octet is not taken for a complete one.
     fn poll_read(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<Option<Bytes>, std::io::Error>> {
         use std::task::Poll;
 
@@ -1626,8 +1931,20 @@ impl BodyReader {
                     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
                     matches!(reader.as_mut().poll_read(&mut context, &mut window), Poll::Ready(Ok(())) if !window.filled().is_empty())
                 }
-                Source::Channel(_, _, budget) => crate::helpers::sync::Lock::on(budget).overspent(),
-                Source::Incoming(_) => false,
+                Source::Channel(_, _, budget, _) => crate::helpers::sync::Lock::on(budget).overspent(),
+                // A body arriving from a peer is read to its end, which its
+                // own framing bounds: it may still bring a trailer section
+                // (an HTTP/2 or HTTP/3 one after a Content-Length body), and
+                // it is not complete until the peer has ended it.
+                Source::Incoming(body) => loop {
+                    match body.poll_next(context) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Some(Ok(data))) if data.is_empty() => continue,
+                        Poll::Ready(Some(Ok(_))) => break true,
+                        Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(std::io::Error::other(error))),
+                        Poll::Ready(None) => break false,
+                    }
+                },
             };
 
             return Poll::Ready(match overrun {
@@ -1659,7 +1976,7 @@ impl BodyReader {
             }
             // A loop rather than a recursive call, so that any number of
             // empty pieces in a row costs no stack.
-            Source::Channel(receiver, aborted, _) => loop {
+            Source::Channel(receiver, aborted, _, _) => loop {
                 if let Some(reason) = aborted.get() {
                     return Poll::Ready(Err(std::io::Error::other(reason.clone())));
                 }
@@ -1821,7 +2138,7 @@ impl Headers {
             _ => {}
         }
 
-        scan::same(stored.as_bytes(), name.as_bytes()) || stored.eq_ignore_ascii_case(name)
+        Scan::same(stored.as_bytes(), name.as_bytes()) || stored.eq_ignore_ascii_case(name)
     }
 
     /// Whether the presence bits prove `name` is not here.
@@ -2166,6 +2483,14 @@ pub struct Message {
     /// Where informational responses to this request go ahead of the final
     /// one; see [`Interim`]. Set on a request a server's default loop
     /// receives over HTTP/1.1, HTTP/2 or HTTP/3, and `None` otherwise.
+    ///
+    /// On a request a client sends, it is where the informational
+    /// responses that answer it are posted as they arrive; see
+    /// [`AnyConnection::request`]. A request a server received keeps its
+    /// own when it is sent on, so a proxy passes the next hop's interim
+    /// responses back to its client.
+    ///
+    /// [`AnyConnection::request`]: crate::versions::connection::AnyConnection::request
     pub interim: Option<Interim>,
 }
 
@@ -2814,9 +3139,37 @@ pub type InterimSend = (Message, tokio::sync::oneshot::Sender<Result<(), Error>>
 /// out through here first, and never when the handler answers without
 /// reading it (RFC 9110 §10.1.1). [`Interim::continued`] says whether it has
 /// gone.
-#[derive(Debug, Clone)]
+///
+/// On a request a client sends, it is where the informational responses to
+/// that request are delivered as they arrive, ahead of the final response
+/// ([`AnyConnection::request`]). A proxy that sends a request it received
+/// on as one of its own, its `interim` with it, so passes the next hop's
+/// interim responses back as they come, as RFC 9110 §15.2 asks of it; one
+/// that wants to see them first gives its request an [`Interim::channel`]
+/// or an [`Interim::hook`] of its own.
+///
+/// [`AnyConnection::request`]: crate::versions::connection::AnyConnection::request
+#[derive(Clone)]
 pub struct Interim {
-    shared: std::sync::Arc<InterimShared>,
+    delivery: InterimDelivery,
+}
+
+/// Where an [`Interim`] puts what it is given.
+#[derive(Clone)]
+enum InterimDelivery {
+    /// Queued for an [`InterimReceiver`].
+    Queue(std::sync::Arc<InterimShared>),
+    /// Handed to a function there and then.
+    Hook(std::sync::Arc<dyn Fn(Response) + Send + Sync>),
+}
+
+impl fmt::Debug for Interim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.delivery {
+            InterimDelivery::Queue(shared) => f.debug_struct("Interim").field("shared", shared).finish(),
+            InterimDelivery::Hook(_) => f.debug_struct("Interim").field("hook", &"Fn(Response)").finish(),
+        }
+    }
 }
 
 /// What an [`Interim`] and its [`InterimReceiver`] share.
@@ -2834,7 +3187,11 @@ struct InterimShared {
 
 impl PartialEq for Interim {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.shared, &other.shared)
+        match (&self.delivery, &other.delivery) {
+            (InterimDelivery::Queue(one), InterimDelivery::Queue(other)) => std::sync::Arc::ptr_eq(one, other),
+            (InterimDelivery::Hook(one), InterimDelivery::Hook(other)) => std::sync::Arc::ptr_eq(one, other),
+            _ => false,
+        }
     }
 }
 
@@ -2846,15 +3203,33 @@ impl Interim {
     /// One small allocation; nothing more is held until something is sent.
     pub fn channel() -> (Self, InterimReceiver) {
         let shared = std::sync::Arc::new(InterimShared::default());
-        (Self { shared: shared.clone() }, InterimReceiver { shared })
+        (Self { delivery: InterimDelivery::Queue(shared.clone()) }, InterimReceiver { shared })
+    }
+
+    /// A sending end that hands each response to `hook` as it is sent, on
+    /// the sender's own thread, and has nothing to receive it.
+    ///
+    /// For whoever only needs to see interim responses: a client that
+    /// shows a `103 Early Hints` to its user, or passes one on by a means of
+    /// its own. `hook` must not block, since it runs where the response was
+    /// sent from, which for a client is the task reading the connection. A
+    /// `100 Continue` is handed over as often as it is sent;
+    /// [`Interim::continued`] stays `false`.
+    pub fn hook(hook: impl Fn(Response) + Send + Sync + 'static) -> Self {
+        Self { delivery: InterimDelivery::Hook(std::sync::Arc::new(hook)) }
     }
 
     /// Sends `response`, an informational response, and waits until it has
     /// gone out.
     ///
     /// Its body, if it has one, is not sent: an informational response has
-    /// none (RFC 9110 §15.2). A `100 Continue` already sent is not sent
-    /// again.
+    /// none (RFC 9110 §15.2). Nor are pseudo-header fields, which a response
+    /// received over HTTP/2 or HTTP/3 carries and which belong to the version
+    /// it arrived in, nor connection-specific fields (`Connection`, the
+    /// fields it names, `Keep-Alive`, `Transfer-Encoding`, `Upgrade`,
+    /// `Proxy-Connection`; RFC 9110 §7.6.1), which belonged to the
+    /// connection it arrived on. A `100 Continue` already sent is not sent
+    /// again. Adding `Via` to one passed on is the proxy's business.
     ///
     /// # Errors
     ///
@@ -2863,36 +3238,97 @@ impl Interim {
     /// [`Error::Closed`] once the final response has been sent. Otherwise the
     /// error sending it on the connection failed with.
     pub async fn send(&self, response: Response) -> Result<(), Error> {
+        self.post(response)?.await.map_err(|_| Error::Closed)?
+    }
+
+    /// [`Interim::send`] without the wait: queues `response` and returns at
+    /// once, with where to learn how sending it went.
+    ///
+    /// For a sender that cannot wait — a connection reading what a server
+    /// sent, which must go on reading — and for one that sends several and
+    /// waits once. Responses go out in the order they were posted, and any
+    /// still queued when the final response is ready go out before it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Interim::send`], for what can be known before it is sent.
+    pub fn post(&self, response: Response) -> Result<tokio::sync::oneshot::Receiver<Result<(), Error>>, Error> {
         let status = response.status_code;
         if !(100..=199).contains(&status) || status == 101 {
             return Err(Error::Invalid(format!("{status} is not an informational status a handler can send")));
         }
 
+        // The start line of the version it arrived in, if it arrived, and
+        // what belonged to that connection alone (RFC 9110 §7.6.1): the
+        // status says the one, and whatever sends it frames its own and
+        // speaks for its own connection.
+        let mut response = response;
+        let named: Vec<String> = response.headers.get_all("connection").flat_map(|value| value.split(',')).map(|name| name.trim().to_ascii_lowercase()).filter(|name| !name.is_empty()).collect();
+        let dropped: Vec<Text> = response
+            .headers
+            .fields()
+            .iter()
+            .map(|field| field.name.clone())
+            .filter(|name| crate::versions::common::Fields::pseudo(name) || crate::versions::common::Fields::connection_specific(name) || named.iter().any(|named| named == name.as_str()))
+            .collect();
+        for name in dropped {
+            while response.headers.remove(&name) {}
+        }
+
+        let (reply, replied) = tokio::sync::oneshot::channel();
+
+        let shared = match &self.delivery {
+            InterimDelivery::Hook(hook) => {
+                hook(Response { body: None, trailers: None, informational: Vec::new(), ..response });
+                let _ = reply.send(Ok(()));
+                return Ok(replied);
+            }
+            InterimDelivery::Queue(shared) => shared,
+        };
+
         if status == 100 && self.continued() {
-            return Ok(());
+            let _ = reply.send(Ok(()));
+            return Ok(replied);
         }
 
         let mut message = Message::from(response);
         message.body = None;
         message.trailers = None;
         message.interim = None;
+        message.informational = Vec::new();
 
-        let (reply, replied) = tokio::sync::oneshot::channel();
         {
-            let mut queue = crate::helpers::sync::Lock::on(&self.shared.queue);
-            if self.shared.closed.load(std::sync::atomic::Ordering::Acquire) {
+            let mut queue = crate::helpers::sync::Lock::on(&shared.queue);
+            if shared.closed.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(Error::Closed);
             }
             queue.push_back((message, reply));
         }
-        self.shared.queued.notify_one();
+        shared.queued.notify_one();
 
-        replied.await.map_err(|_| Error::Closed)?
+        Ok(replied)
+    }
+
+    /// [`Interim::post`] for an interim response a connection received,
+    /// copied out of `message` (its fields, without its body); for a client
+    /// that keeps the message as well. Whether it was taken is not
+    /// reported: one that is not interim, or arrives once the final
+    /// response has gone, is simply not posted.
+    pub fn post_message(&self, message: &Message) {
+        let Some(status_code) = message.status_code else {
+            return;
+        };
+
+        let response = Response { status_code, version: message.version, headers: message.headers.clone(), ..Response::new(status_code) };
+        let _ = self.post(response);
     }
 
     /// Whether `100 Continue` has been sent.
     pub fn continued(&self) -> bool {
-        self.shared.continued.load(std::sync::atomic::Ordering::Acquire)
+        match &self.delivery {
+            InterimDelivery::Queue(shared) => shared.continued.load(std::sync::atomic::Ordering::Acquire),
+            InterimDelivery::Hook(_) => false,
+        }
     }
 }
 
@@ -2915,6 +3351,15 @@ impl InterimReceiver {
             }
             queued.await;
         }
+    }
+
+    /// The next informational response to send, if one is queued; never
+    /// waits.
+    ///
+    /// For whoever is about to send the final response, which must not
+    /// overtake one sent ahead of it.
+    pub fn try_receive(&self) -> Option<InterimSend> {
+        crate::helpers::sync::Lock::on(&self.shared.queue).pop_front()
     }
 
     /// Records that `100 Continue` has been sent, and says whether it had
@@ -2983,7 +3428,9 @@ pub struct Request {
     /// What the transport the request crossed turned out to be.
     pub security: Security,
     /// Where informational responses go ahead of the final one; see
-    /// [`Request::send_interim`].
+    /// [`Request::send_interim`]. On a request a client sends, where the
+    /// informational responses that answer it are posted as they arrive;
+    /// see [`Message::interim`].
     pub interim: Option<Interim>,
 }
 
@@ -3089,7 +3536,7 @@ impl Request {
     ///
     /// [`Form::parse`]: crate::codecs::percent::Form::parse
     pub fn params(&self) -> Vec<(String, String)> {
-        self.query().map(crate::codecs::percent::Form::parse).unwrap_or_default()
+        URL::target_params(self.target.as_str())
     }
 
     /// The decoded value of the first query parameter called `name`.
@@ -3751,8 +4198,30 @@ pub struct Limits {
     /// good; §10 asks that no stream be starved. Each such turn costs the
     /// urgent streams one frame in this many.
     pub h2_fair_share:              u32,
+    /// In bytes, the flow control window each HTTP/2 stream gives the peer, advertised as `SETTINGS_INITIAL_WINDOW_SIZE` (RFC 9113 §6.5.2).
+    ///
+    /// How much of one body may be in flight before its reader has taken
+    /// any, and so how fast one stream can go over a long path: a window of
+    /// 64 KiB caps an upload 100 ms away at about 650 KB/s. The default,
+    /// 1 MiB, is what Go's HTTP/2 server gives each stream
+    /// (`MaxUploadBufferPerStream`); the connection's window,
+    /// [`Limits::max_connection_buffer_size`], still bounds what all of them
+    /// hold together. Values are held to 1 and 2^31-1 (RFC 9113 §6.9.1).
+    /// One below 65,535 takes effect once the peer acknowledges it: until
+    /// then the peer may send by RFC 9113 §6.9.2's 65,535, which this end
+    /// accepts (§6.9.3).
+    pub h2_initial_window_size:     u32,
+    /// In bytes, the largest HTTP/2 frame this end sends, below whatever the peer's `SETTINGS_MAX_FRAME_SIZE` allows (0 is read as one octet).
+    ///
+    /// A peer may allow frames of up to 16 MiB, but one frame is written
+    /// whole before any other stream's, so a large one holds every other
+    /// stream back for as long as it takes to send, and costs as much memory
+    /// in the output buffer. The default, 16,384, is the size every peer
+    /// accepts (RFC 9113 §4.2); nginx sends DATA in pieces of half that
+    /// (`http2_chunk_size`). A larger frame saves only its nine-octet header.
+    pub h2_max_send_frame_size:     u32,
 
-    // HTTP/3
+    // HTTP/2 and HTTP/3
     /// The number of requests one connection may serve over its lifetime before it is wound down with GOAWAY (0 serves forever).
     ///
     /// Distinct from [`Limits::max_concurrent_streams`], which bounds how many
@@ -3760,8 +4229,15 @@ pub struct Limits {
     /// keeps a trace of every stream a connection has ever closed, so a
     /// connection that never ends grows without bound under continuous load;
     /// winding it down lets a well-behaved peer reconnect and gives all of
-    /// that back.
+    /// that back. Over HTTP/2 every stream the peer opens counts, refused or
+    /// not, so the streams one connection can make this end decode and reset
+    /// are bounded too. Only a server winds a connection down this way; the
+    /// GOAWAY names the last stream it took, so none of those is abandoned
+    /// (RFC 9113 §6.8, RFC 9114 §5.2). The default, 10,000, is above nginx's
+    /// `keepalive_requests` (1000).
     pub max_requests_per_connection: u64,
+
+    // HTTP/3
     /// In seconds, how long to wait for a blocking QPACK reference to resolve before failing the connection.
     pub qpack_block_timeout:        f64,
     /// In seconds, how long QPACK decoder feedback waits to be batched before it goes out with the next acknowledgement (0 sends it at once).
@@ -3789,6 +4265,13 @@ pub struct Limits {
     ///
     /// [`QUICConfig::ack_hold`]: crate::versions::quic::QUICConfig::ack_hold
     pub quic_ack_hold:              f64,
+    /// Whether this end sends values of no meaning where a protocol reserves them, so a peer that gives them one is found out rather than relied upon; on by default.
+    ///
+    /// For HTTP/3 this is a reserved setting in SETTINGS, of a random
+    /// identifier `0x1f * N + 0x21` and a random value, which RFC 9114
+    /// §7.2.4.1 says an endpoint SHOULD send. Off only to talk to a peer
+    /// that fails on one, which is that peer's bug.
+    pub grease:                     bool,
     /// The number of unidirectional streams a peer may open at once, per connection.
     pub max_peer_uni_streams:       u32,
     /// The number of unacknowledged QPACK field sections the encoder may track before it stops referencing the dynamic table.
@@ -3842,7 +4325,10 @@ pub struct Limits {
     // Client state
     /// The number of cookies one jar may hold across all origins.
     pub max_cookies:            u32,
-    /// The number of cookies one jar may hold for a single domain.
+    /// The number of cookies one jar may hold for a single registrable
+    /// domain; see [`CookieLimits::max_cookies_per_domain`].
+    ///
+    /// [`CookieLimits::max_cookies_per_domain`]: crate::cookies::CookieLimits::max_cookies_per_domain
     pub max_cookies_per_domain: u16,
     /// The number of hosts one HSTS store may remember.
     pub max_hsts_entries:       u32,
@@ -3859,6 +4345,19 @@ pub struct Limits {
     pub brotli_window:  u32,
     /// The gzip and deflate level a body this end codes is encoded at, and the level permessage-deflate compresses WebSocket messages at; see [`EncoderSettings::deflate_level`].
     pub deflate_level:  u32,
+    /// Whether a client connection negotiates content codings on its own; on by default.
+    ///
+    /// On, a [`Role::UserAgent`] connection adds `Accept-Encoding` naming
+    /// every coding this crate decodes to a request that has none
+    /// ([`Message::finalize_request`]), and decodes a coded response before
+    /// handing it over ([`Message::decode_received`]). Off, it does neither:
+    /// a request goes out with the fields the caller gave it, and a response
+    /// comes back as it was sent, body and `Content-Encoding` included,
+    /// whatever the request asked for. For a caller that stores or forwards
+    /// the coded representation, checks a digest of it (RFC 9530), or
+    /// decodes for itself. Nothing else reads it: a server never decodes a
+    /// request on its own, nor a proxy a response.
+    pub content_codings: bool,
 }
 
 impl Limits {
@@ -3877,6 +4376,7 @@ impl Limits {
     /// | [`max_pending_handshakes`](Limits::max_pending_handshakes) | 256 | 64 | handshakes in flight per port, each holding a TLS state |
     /// | [`max_concurrent_streams`](Limits::max_concurrent_streams) | 100 | 32 | below the 100 RFC 9113 §6.5.2 recommends, on purpose: each open stream is a task and its buffers; a browser opens few at once on one page |
     /// | [`max_connection_buffer_size`](Limits::max_connection_buffer_size) | 64 MiB | 1 MiB | the unread data one connection may hold; it bounds the flow-control window, so a fast, distant peer sends slower |
+    /// | [`h2_initial_window_size`](Limits::h2_initial_window_size) | 1 MiB | 65,535 | RFC 9113 §6.9.2's initial window; a stream's unread body is held to it |
     /// | [`max_encoder_table_size`](Limits::max_encoder_table_size) | 64 KiB | 4 KiB | the 4096 octets an HPACK table starts at (`SETTINGS_HEADER_TABLE_SIZE`, RFC 9113 §6.5.2) |
     /// | [`max_outstanding_sections`](Limits::max_outstanding_sections) | 512 | 64 | QPACK sections tracked until acknowledged |
     /// | [`tunnel_backlog`](Limits::tunnel_backlog) | 32 | 8 | reads or writes a tunnel queues |
@@ -3903,6 +4403,7 @@ impl Limits {
             inline_body_size: 16 * 1024,
             max_concurrent_streams: 32,
             max_connection_buffer_size: 1024 * 1024,
+            h2_initial_window_size: 65_535,
             max_encoder_table_size: 4 * 1024,
             output_high_water: 16 * 1024,
             max_outstanding_sections: 64,
@@ -3965,12 +4466,15 @@ impl Default for Limits {
             h2_linger_timeout: 1.0,
             output_high_water: 64 * 1024,
             h2_fair_share: 8,
+            h2_initial_window_size: 1024 * 1024,
+            h2_max_send_frame_size: 16_384,
 
             max_requests_per_connection: 10_000,
             qpack_block_timeout: 5.0,
             qpack_feedback_delay: 0.002,
             qpack_feedback_timeout: 0.1,
             quic_ack_hold: 0.001,
+            grease: true,
             max_peer_uni_streams: 32,
             max_outstanding_sections: 512,
             max_blocked_streams: 16,
@@ -3994,6 +4498,7 @@ impl Default for Limits {
             brotli_quality: Compression::BROTLI_QUALITY as u32,
             brotli_window: Compression::BROTLI_WINDOW as u32,
             deflate_level: Compression::DEFLATE_LEVEL,
+            content_codings: true,
         }
     }
 }

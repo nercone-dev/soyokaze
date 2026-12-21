@@ -268,6 +268,15 @@ impl AnyConnection {
     /// [`Message::informational`], so a `103 Early Hints` reaches the
     /// caller.
     ///
+    /// Those same ones are also posted, as each arrives, to the request's
+    /// [`Message::interim`] when it has one ([`Interim::post`]), so a caller
+    /// can act on a `103 Early Hints` before the final response — and a
+    /// proxy pass it on then, as RFC 9110 §15.2 asks. Nothing waits for
+    /// them to be taken; a `101`, which only an upgrade answers with, is
+    /// not posted.
+    ///
+    /// [`Interim::post`]: crate::types::Interim::post
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Limit`] when the server sends more interim responses
@@ -284,6 +293,7 @@ impl AnyConnection {
         }
 
         let stream = request.stream_id;
+        let delivery = request.interim.clone().filter(|_| request.is_request());
         self.send(request).await?;
 
         let mut interim: u32 = 0;
@@ -303,7 +313,12 @@ impl AnyConnection {
                     response.informational = informational;
                     return Ok(response);
                 }
-                Some(response) if informational.len() < Message::MAX_INFORMATIONAL => informational.push(response),
+                Some(response) if informational.len() < Message::MAX_INFORMATIONAL => {
+                    if let Some(delivery) = &delivery {
+                        delivery.post_message(&response);
+                    }
+                    informational.push(response);
+                }
                 Some(_) | None => {}
             }
 
@@ -389,6 +404,20 @@ impl AnyConnection {
             Self::H2(connection) => Self::H2(connection.with_security(security)),
             #[cfg(feature = "http3")]
             Self::H3(connection) => Self::H3(connection),
+        }
+    }
+
+    /// Attaches the finalisation applied to requests on the way out, in
+    /// place of the one the connection was built with; see
+    /// [`RequestFinalizer`].
+    ///
+    /// [`RequestFinalizer`]: crate::finalizer::RequestFinalizer
+    pub fn with_request_finalizer(self, finalizer: crate::finalizer::RequestFinalizer) -> Self {
+        match self {
+            Self::H1(connection) => Self::H1(connection.with_request_finalizer(finalizer)),
+            Self::H2(connection) => Self::H2(connection.with_request_finalizer(finalizer)),
+            #[cfg(feature = "http3")]
+            Self::H3(connection) => Self::H3(connection.with_request_finalizer(finalizer)),
         }
     }
 }

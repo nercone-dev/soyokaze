@@ -53,6 +53,11 @@ class H2Limits:
     deflate_level: int
     keepalive_interval: float
     keepalive_timeout: float
+    fair_share: int
+    initial_window_size: int
+    max_send_frame_size: int
+    max_requests_per_connection: int
+    content_codings: bool
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         defaults = library.soyokaze_h2_limits_default()

@@ -41,14 +41,19 @@ def test_a_quic_handshake_settles_on_the_version_its_alpn_names():
     with pytest.raises(soyokaze.VersionError):
         quic.QUICNegotiated(b"h2", 1).negotiated([Version.V3_0]), "an identifier outside the offered versions is refused"
 
-def test_a_quic_handshake_that_agreed_on_nothing_falls_back_only_to_an_offered_http_1():
-    """The crate's ``QUICNegotiated::negotiated`` reads as ``ALPN::negotiated``:
-    a peer that selected nothing settles on HTTP/1.x when that was offered,
-    and is refused otherwise."""
+def test_a_quic_handshake_that_agreed_on_nothing_is_refused():
+    """RFC 9001 §8.1: QUIC requires an application protocol by ALPN, so a
+    handshake that settled on none is refused rather than taken for HTTP/1.x,
+    which does not run over QUIC; so is one that settled on a version that
+    does not."""
     with pytest.raises(soyokaze.VersionError):
         quic.QUICNegotiated(b"", 1).negotiated([Version.V3_0])
 
-    assert quic.QUICNegotiated(b"", 1).negotiated([Version.V3_0, Version.V1_1]) == Version.V1_1
+    with pytest.raises(soyokaze.VersionError):
+        quic.QUICNegotiated(b"", 1).negotiated([Version.V3_0, Version.V1_1])
+
+    with pytest.raises(soyokaze.VersionError):
+        quic.QUICNegotiated(b"h2", 1).negotiated([Version.V2_0, Version.V3_0])
 
 def test_a_quic_negotiation_keeps_its_alpn_and_version():
     negotiated = quic.QUICNegotiated(b"h3", 0x00000001)
@@ -115,7 +120,10 @@ def test_an_http_1_start_line_round_trips():
     assert response.status_code == 204
 
 def test_a_malformed_start_line_earns_the_status_its_fault_calls_for():
-    assert h1.StartLine.error_status("BAD~METHOD / HTTP/1.1") == 501, "an unknown method"
+    # RFC 9112 §3: a method longer than any implemented SHOULD get 501; one
+    # that is not a token makes an invalid request-line, answered 400.
+    assert h1.StartLine.error_status("M" * 33 + " / HTTP/1.1") == 501, "a method longer than any held"
+    assert h1.StartLine.error_status("BAD(METHOD / HTTP/1.1") == 400, "a method that is not a token"
     assert h1.StartLine.error_status("GET / HTTP/9.9") == 505, "a version this end will not speak"
     assert h1.StartLine.error_status("GET  HTTP/1.1") == 400, "an empty target"
     assert h1.StartLine.error_status("nonsense") == 400

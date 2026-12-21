@@ -33,6 +33,7 @@ println!("{}", response.text().await?);
 |---|---|
 | `get`, `head`, `delete`, `options` | A request with no body, from a URL string |
 | `post`, `put`, `patch` | A request with a body (`impl Into<Body>`) |
+| `fetch(method, url)` | A request of any `Method`, an extension method such as `PROPFIND` included; `.body(..)` gives it content |
 | `send(Request)` | Any method, headers and body. `request.target` is the absolute URL |
 | `send_with(Request, RequestOptions)` | `send` with per-request timeouts |
 | `websocket(url)` | Opens a WebSocket (see [WebSocket](websocket.md)) |
@@ -64,6 +65,14 @@ Python takes the same settings as keyword arguments:
 response = await client.get(url, headers={"accept": "application/json"}, params={"q": "soyokaze"}, timeout=10.0)
 response = await client.send(request, total_timeout=60.0)
 ```
+
+Any token is a method (RFC 9110 §9.1), sent exactly as written: parse the name
+(`"PROPFIND".parse::<Method>()`) and pass it to `fetch` or `Request::new`. A
+method other than the nine `Method` has variants for is `Method::Other`, is
+never retried on its own (it is not known to be idempotent), and keeps itself
+across a 301, 302, 307 or 308 redirect; only a 303 turns it into `GET`. Python
+passes the name (`await client.fetch("PROPFIND", url, body=...)`); C builds the
+request with `soyokaze_request_new_named`.
 
 C builds the request with `soyokaze_request_new` and
 `soyokaze_message_add_param`, and sends it with `soyokaze_client_send_with` and a
@@ -102,7 +111,14 @@ cookies, HSTS and redirects.
   `wss`, port 80 becomes 443) when the store knows the host.
 - **Cookies**: `Cookie` is filled in from the jar unless the request already has
   one; `Set-Cookie` on the response is learned.
-- **`Host`/`:authority`** is filled in from the connection.
+- **`Host`/`:authority`** is filled in from the connection. Over HTTP/1.x a
+  target in absolute form (`http://host/path`) or a `CONNECT`'s `host:port` names
+  its own authority, which replaces any `Host` given (RFC 9112 §3.2 asks `Host` to
+  be identical to it). An HTTP/1.1 request on a connection built over your own
+  transport, with no `Host` and no authority to take one from, is refused with
+  `Error::Invalid` rather than sent without one.
+- **An empty `POST`, `PUT` or `PATCH`** says `Content-Length: 0` (RFC 9110 §8.6);
+  other methods with nothing to send say nothing.
 - **Connection reuse**: an idle connection to the same origin is taken from the
   pool and returned after the exchange (for HTTP/1.x, once the response body has
   been read or dropped). A run of requests to one origin pays for one handshake.
@@ -118,11 +134,58 @@ cookies, HSTS and redirects.
   answered once with Basic or Digest (see [Authentication](#authentication)).
 - **Interim responses** (1xx) are kept on the final response as
   `response.informational`, up to 16 of them, `103 Early Hints` included.
+  To act on them as they arrive, before the final response, give the request
+  an `interim`: an `Interim::hook` is called with each one on the task
+  reading the connection (it must not block), and an `Interim::channel`
+  queues them for its receiver. A request a server received keeps its own
+  `interim`, so a handler that sends it on through a `Client` passes the
+  next hop's interim responses back to its client as they come, as
+  RFC 9110 §15.2 asks of a proxy. C uses
+  `soyokaze_message_set_interim_callback`; Python sets `request.interim` to a
+  function:
+
+  ```rust
+  let mut request = Request::new(Method::GET, "https://example.com/");
+  request.interim = Some(Interim::hook(|hint| preload(hint.headers.get_all("link"))));
+  let response = client.send(request).await?;
+  ```
+
+  ```python
+  request = Request("GET", "https://example.com/")
+  request.interim = lambda hint: print(hint.headers.get("link"))
+  response = await client.send(request)
+  ```
 - **`Alt-Svc`** from a secure response is learnt, and later connections to
   the origin try HTTP/3 (see [HTTP/3 through Alt-Svc](#http3-through-alt-svc)).
 - **Compression**: `Accept-Encoding: zstd, br, gzip, deflate` is added unless the
   request has one (never on `CONNECT`), and a compressed response is handed to
-  you decoded, within `Limits::max_decompressed_body_size`.
+  you decoded, within `Limits::max_decompressed_body_size`. Setting
+  `Limits::content_codings` to `false` (in `ClientLimits::message`) turns
+  both off for every connection the client makes: nothing is added, an
+  `Accept-Encoding` you wrote is sent as written, and the response comes back
+  as it was sent, with its `Content-Encoding` and coded body, so it is yours to
+  decode, store or pass on. C sets `disable_content_codings` in
+  `soyokaze_limits_t`; Python `Limits(content_codings=False)`:
+
+  ```rust
+  let mut limits = ClientLimits::default();
+  limits.message.content_codings = false;
+  let client = Client::new(ClientConfig { limits, ..ClientConfig::default() });
+  ```
+
+  ```python
+  client = Client(ClientConfig(limits=ClientLimits(Limits(content_codings=False))))
+  ```
+- **Acting as a proxy**: `ClientConfig::role` is `Role::UserAgent` by
+  default. `Role::Proxy` is for a gateway or reverse proxy that forwards its
+  own clients' requests: its connections never add `Accept-Encoding` and
+  never decode a response, whatever `content_codings` says, since coding or
+  decoding on a client's behalf would transform the content it asked for
+  (RFC 9110 §7.7). Cookies, HSTS, `Alt-Svc` and redirects keep their own
+  settings, which a proxy usually turns off. A role that sends no requests
+  (`Origin`, `Gateway`, `Tunnel`) fails every connection with
+  `Error::Invalid`. C sets `role` in `soyokaze_client_config_t`; Python
+  `ClientConfig(role=Role.PROXY)`.
 
 ## Redirects
 
@@ -135,7 +198,8 @@ against the current URL and followed only to `http` or `https`. The request is
 rewritten as RFC 9110 §15.4 describes:
 
 - a 303 becomes `GET` (a `HEAD` stays `HEAD`), and so does a 301 or 302 answering
-  a `POST`; the body and content fields go with it;
+  a `POST`; the body and content fields go with it, and so does `Expect`,
+  since `100-continue` may not be sent without content (RFC 9110 §10.1.1);
 - otherwise the method and body are sent again, which needs a body that can be
   copied. **A streamed body cannot, so that redirect is not followed;**
 - sent to another origin, `Authorization`, `Proxy-Authorization`, `Cookie` and
@@ -191,6 +255,7 @@ let config = ClientConfig {
 | `credentials` | none | Origin → `Credentials` for `401` challenges |
 | `basic_over_plaintext` | `false` | Let Basic go over plain `http` |
 | `expect_timeout` | 1 s | How long `Expect: 100-continue` waits for `100 Continue` (HTTP/1.1) |
+| `role` | `Role::UserAgent` | What connections act as; `Role::Proxy` neither adds `Accept-Encoding` nor decodes |
 
 `ClientLimits` holds `message` (the [`Limits`](limits.md) each connection holds
 itself to) and `connection_timeout` (10 s: establishing one connection, TLS
@@ -246,8 +311,11 @@ let response = Client::new(config).get("http://docker/v1.47/info").send().await?
 The URL stays as written, so `Host`, cookies, HSTS and redirects see the
 origin, not the socket, and an `https` origin runs TLS over the socket with
 the certificate checked against the URL's host. Neither a proxy nor HTTP/3
-is used for it. A `http+unix://` URL scheme was not chosen: it puts a path
-where the host goes, which breaks `Host`, cookies and redirects.
+is used for it. A `ws` or `wss` URL uses the socket listed for the `http` or
+`https` origin of the same host and port, since its handshake is an HTTP
+request to that origin (RFC 6455 §3); the same holds for `credentials`. A
+`http+unix://` URL scheme was not chosen: it puts a path where the host goes,
+which breaks `Host`, cookies and redirects.
 
 ### Proxies
 
@@ -294,8 +362,10 @@ for its `ma` (RFC 7838). The next connection to that origin tries QUIC first
 and starts TCP too once `connection_attempt_delay` passes; whichever connects
 first carries the request. An alternative that fails, or loses the race, is
 forgotten, so a network that blocks UDP costs one delay, not one per request.
-The certificate is always checked against the origin's host. `Alt-Svc: clear`
-forgets the origin's alternatives.
+The certificate is always checked against the origin's host. Every request
+over a connection that reached an alternative carries `Alt-Used: host:port`
+naming it (RFC 7838 §5), so the server can tell. `Alt-Svc: clear` forgets the
+origin's alternatives.
 
 ### Retries
 
@@ -389,7 +459,16 @@ that was not offered fails the handshake.
 `Option<Arc<_>>`; `None` when turned off).
 
 - A `CookieJar` holds at most `max_cookies` (3000) cookies overall and
-  `max_cookies_per_domain` (50) per domain, evicting beyond that. Which domains a
+  `max_cookies_per_domain` (50) per registrable domain (`example.com` and every
+  host under it share one allowance). Past the first, the oldest cookie of
+  that registrable domain gives way; past the second, the oldest cookie of
+  whichever registrable domain holds the most. A site with wildcard DNS can
+  make up any number of host names, but they all count against it, so it
+  cannot push other sites' cookies out. Cookies follow RFC 6265bis: a
+  `Set-Cookie` with no `=` sets a nameless cookie, sent back as its bare value
+  (one whose value begins with `__Secure-` or `__Host-` is refused), and a
+  host-only cookie and a `Domain` cookie of the same name and path are two
+  cookies. Which domains a
   cookie may be scoped to is decided by a `PublicSuffixes`. With the `psl`
   feature (in `full` and the default), a new jar uses `BundledSuffixes`, the
   Public Suffix List built into the library, so a cookie for `co.uk` or

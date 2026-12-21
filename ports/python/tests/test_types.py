@@ -177,6 +177,7 @@ def test_a_count_of_days_falls_on_its_gregorian_date():
 def test_the_date_cache_writes_the_current_time():
     cache = soyokaze.DateCache()
     now = cache.now()
+    assert now is not None, "a working clock gives a date"
     assert len(now) == HTTPDate.LENGTH and now.endswith(" GMT")
     assert now[:3] in HTTPDate.DAYS
 

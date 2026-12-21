@@ -359,6 +359,13 @@ soyokaze_client_send_with(runtime, client, request, &options, &response, &error)
 `soyokaze_request_new` frames the request as HTTP/1.1, as `Request::new` does;
 the client replaces the version with the one it negotiates.
 `soyokaze_message_request` takes the version, for the connection level.
+A method other than the nine `soyokaze_method_t` names (any token of at most
+`SOYOKAZE_METHOD_CAPACITY` octets, exactly as written, RFC 9110 §9.1) is sent
+with `soyokaze_request_new_named(LIT("PROPFIND"), LIT(url))`; a message holding
+one reports `SOYOKAZE_METHOD_OTHER` from `soyokaze_message_method`, and
+`soyokaze_message_method_name` gives its name. Setting
+`disable_content_codings` in the client's `soyokaze_limits_t` stops it adding
+`Accept-Encoding` and decoding responses (see [Limits](limits.md#content-codings)).
 
 ### Client features
 
@@ -378,6 +385,7 @@ the switches that are on by default are spelled as `disable_*`:
 | `credentials`, `credential_count`, `basic_over_plaintext` | the same, as `soyokaze_origin_credentials_t {origin, username, password}` |
 | `expect_timeout` | the same (0 takes 1 s, negative sends at once) |
 | `redirect_policy`, `redirect_context` | `redirect_policy` (see below) |
+| `role` | the same, a `soyokaze_role_t` (0, a user agent; `SOYOKAZE_ROLE_PROXY` neither adds `Accept-Encoding` nor decodes); a number naming no role makes `soyokaze_client_new` return NULL |
 
 The two callbacks are called from the client's own threads, several at once,
 with the context passed as given; it must stay valid while the client lives.
@@ -399,7 +407,11 @@ handshake; `soyokaze_websocket_subprotocol` reads the one the server chose.
 `soyokaze_limits_t`; `soyokaze_websocket_deflate` says whether a socket agreed
 it (see [WebSocket](websocket.md#compression-permessage-deflate)).
 `soyokaze_message_informational_count`/`_at` read the interim responses kept
-on a final one (borrowed from it), and `soyokaze_message_peer_certificate` the
+on a final one (borrowed from it); `soyokaze_message_set_interim_callback`
+on a request has each one handed to a callback as it arrives, ahead of the
+final response (borrowed for the call, on the runtime: it must not block).
+A request a server received passes them back to that server's client when
+sent on, unless a NULL callback takes that off. And `soyokaze_message_peer_certificate` the
 peer's certificate as DER. `soyokaze_client_alternative_count`,
 `soyokaze_client_clear_alternatives` and `soyokaze_client_network_changed`
 reach the `Alt-Svc` cache and the TLS session cache.
@@ -449,6 +461,11 @@ HTTP/3 frame and field handling including `PRIORITY_UPDATE` and the
 `SETTINGS_NO_RFC7540_PRIORITIES` and `SETTINGS_H3_DATAGRAM` settings,
 capsules, compression, SHA-1, MD5, SHA-256, text and scan helpers). The
 header is the index.
+
+A body fed a piece at a time (`soyokaze_message_set_body_channel`) can end
+with a trailer section: `soyokaze_body_sender_set_trailers` copies one to
+send after the last piece (see
+[Trailers on a streamed body](messages.md#trailers-on-a-streamed-body)).
 
 The Rust crate's `blocking` module has no C counterpart. Every C call already
 blocks the calling thread until it is done.

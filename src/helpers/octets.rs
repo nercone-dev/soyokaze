@@ -19,7 +19,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::helpers::scan;
+use crate::helpers::scan::Scan;
 
 /// The longest run of octets held without allocating.
 ///
@@ -247,65 +247,65 @@ impl Eq for Octets {}
 impl PartialEq<[u8]> for Octets {
     #[inline]
     fn eq(&self, other: &[u8]) -> bool {
-        scan::same(self.as_bytes(), other)
+        Scan::same(self.as_bytes(), other)
     }
 }
 
 impl PartialEq<&[u8]> for Octets {
     #[inline]
     fn eq(&self, other: &&[u8]) -> bool {
-        scan::same(self.as_bytes(), other)
+        Scan::same(self.as_bytes(), other)
     }
 }
 
 impl<const N: usize> PartialEq<&[u8; N]> for Octets {
     #[inline]
     fn eq(&self, other: &&[u8; N]) -> bool {
-        scan::same(self.as_bytes(), other.as_slice())
+        Scan::same(self.as_bytes(), other.as_slice())
     }
 }
 
 impl PartialEq<str> for Octets {
     #[inline]
     fn eq(&self, other: &str) -> bool {
-        scan::same(self.as_bytes(), other.as_bytes())
+        Scan::same(self.as_bytes(), other.as_bytes())
     }
 }
 
 impl PartialEq<&str> for Octets {
     #[inline]
     fn eq(&self, other: &&str) -> bool {
-        scan::same(self.as_bytes(), other.as_bytes())
+        Scan::same(self.as_bytes(), other.as_bytes())
     }
 }
 
 impl PartialEq<String> for Octets {
     fn eq(&self, other: &String) -> bool {
-        scan::same(self.as_bytes(), other.as_bytes())
+        Scan::same(self.as_bytes(), other.as_bytes())
     }
 }
 
 impl PartialEq<Octets> for [u8] {
     fn eq(&self, other: &Octets) -> bool {
-        scan::same(self, other.as_bytes())
+        Scan::same(self, other.as_bytes())
     }
 }
 
 impl PartialEq<Octets> for &[u8] {
     fn eq(&self, other: &Octets) -> bool {
-        scan::same(self, other.as_bytes())
+        Scan::same(self, other.as_bytes())
     }
 }
 
 impl PartialEq<Octets> for str {
     fn eq(&self, other: &Octets) -> bool {
-        scan::same(self.as_bytes(), other.as_bytes())
+        Scan::same(self.as_bytes(), other.as_bytes())
     }
 }
 
 impl PartialEq<Octets> for &str {
     fn eq(&self, other: &Octets) -> bool {
-        scan::same(self.as_bytes(), other.as_bytes())
+        Scan::same(self.as_bytes(), other.as_bytes())
     }
 }
 

@@ -14,9 +14,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::codecs::huffman;
+use crate::codecs::huffman::{self, Huffman};
 use crate::helpers::octets::Octets;
-use crate::helpers::scan;
+use crate::helpers::scan::Scan;
 use crate::helpers::text::Text;
 
 /// One field: a name and a value, and whether it must never be indexed.
@@ -192,7 +192,7 @@ impl HeaderField {
     /// this is the part every version shares.
     #[inline]
     pub fn is_name(name: &str) -> bool {
-        !name.is_empty() && scan::all_in_class(name.as_bytes(), Self::TOKENS, Self::TOKEN)
+        !name.is_empty() && Scan::all_in_class(name.as_bytes(), Self::TOKENS, Self::TOKEN)
     }
 
     /// [`HeaderField::is_name`], and lowercase as the binary versions require.
@@ -201,7 +201,7 @@ impl HeaderField {
     /// octets that are both, so the table answers the whole question.
     #[inline]
     pub fn is_lowercase_name(name: &str) -> bool {
-        !name.is_empty() && scan::all_in_class(name.as_bytes(), Self::TOKENS, Self::LOWERCASE)
+        !name.is_empty() && Scan::all_in_class(name.as_bytes(), Self::TOKENS, Self::LOWERCASE)
     }
 
     /// Whether a field value may be sent or accepted.
@@ -218,7 +218,7 @@ impl HeaderField {
             return false;
         }
 
-        scan::is_field_value(octets)
+        Scan::is_field_value(octets)
     }
 }
 
@@ -369,6 +369,20 @@ impl Mark {
         hasher.write(name.as_bytes());
         Self(hasher.finish())
     }
+
+    /// The mark of a whole field: its name's mark, `name`, and its value.
+    ///
+    /// What a table indexed by name and value ([`Table::indexed`]) is keyed
+    /// by. Like any mark it is a hash, so a match is still confirmed against
+    /// the field.
+    ///
+    /// [`Table::indexed`]: crate::codecs::table::Table::indexed
+    #[inline]
+    pub fn of_field(name: Mark, value: &[u8]) -> Self {
+        let mut hasher = FieldHasher(name.0);
+        hasher.write(value);
+        Self(hasher.finish())
+    }
 }
 
 /// One entry of a dynamic table: the field, and the [`Mark`] it is searched by.
@@ -457,11 +471,11 @@ impl StaticIndex {
         // the table — which is most of what a connection sends — is turned
         // away on a word comparison, and one that is costs only the single
         // comparison that confirms the mark.
-        let Some(entry) = self.by_name.get(&Mark::of(name)).filter(|entry| scan::same(entry.name.as_bytes(), name.as_bytes())) else {
+        let Some(entry) = self.by_name.get(&Mark::of(name)).filter(|entry| Scan::same(entry.name.as_bytes(), name.as_bytes())) else {
             return (None, None);
         };
 
-        let exact = entry.values.iter().find(|(candidate, _)| scan::same(candidate, value)).map(|(_, index)| *index);
+        let exact = entry.values.iter().find(|(candidate, _)| Scan::same(candidate, value)).map(|(_, index)| *index);
         (Some(entry.first), exact)
     }
 }
@@ -646,9 +660,9 @@ impl StringLiteral {
         let prefix_bits = prefix_bits.min(Self::MAX_PREFIX_BITS);
 
         if huffman {
-            let encoded = huffman::encoded_len(value);
+            let encoded = Huffman::encoded_len(value);
             Integer::encode(out, encoded as u64, prefix_bits, flags | Self::huffman_mark(prefix_bits));
-            huffman::encode_sized(value, encoded, out);
+            Huffman::encode_sized(value, encoded, out);
         } else {
             Integer::encode(out, value.len() as u64, prefix_bits, flags);
             out.extend_from_slice(value);
@@ -662,11 +676,11 @@ impl StringLiteral {
     /// path every field goes down.
     pub fn encode_shorter(out: &mut Vec<u8>, value: &[u8], prefix_bits: u8, flags: u8) {
         let prefix_bits = prefix_bits.min(Self::MAX_PREFIX_BITS);
-        let encoded = huffman::encoded_len(value);
+        let encoded = Huffman::encoded_len(value);
 
         if encoded < value.len() {
             Integer::encode(out, encoded as u64, prefix_bits, flags | Self::huffman_mark(prefix_bits));
-            huffman::encode_sized(value, encoded, out);
+            Huffman::encode_sized(value, encoded, out);
         } else {
             Integer::encode(out, value.len() as u64, prefix_bits, flags);
             out.extend_from_slice(value);
@@ -675,7 +689,7 @@ impl StringLiteral {
 
     /// Whether Huffman coding this value would make it shorter.
     pub fn prefers_huffman(value: &[u8]) -> bool {
-        huffman::encoded_len(value) < value.len()
+        Huffman::encoded_len(value) < value.len()
     }
 
     /// Reads a string, returning how many octets it took.
@@ -711,7 +725,7 @@ impl StringLiteral {
 
         scratch.clear();
         match huffman {
-            true => huffman::decode_into(octets, scratch)?,
+            true => Huffman::decode_into(octets, scratch)?,
             false => scratch.extend_from_slice(octets),
         }
 

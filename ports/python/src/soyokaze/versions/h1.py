@@ -14,7 +14,7 @@ from typing import ClassVar, List, Optional, Tuple, Union
 from .. import ffi
 from ..errors import Error, Status
 from ..ffi import library
-from ..types import HeaderCase, Headers, Limits, Message, Method, Version
+from ..types import ExtensionMethod, HeaderCase, Headers, Limits, Message, Method, Version
 from ..runtime import Handle
 
 class H1Limits:
@@ -48,6 +48,7 @@ class H1Limits:
     brotli_quality: int
     brotli_window: int
     deflate_level: int
+    content_codings: bool
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         defaults = library.soyokaze_h1_limits_default()
@@ -147,8 +148,9 @@ class StartLine:
     def error_status(cls, line: Union[str, bytes]) -> int:
         """The status code a malformed start line is answered with.
 
-        A method this end does not know earns ``501``, a version it will not
-        speak ``505``, and everything else ``400``.
+        A method longer than any this end implements earns ``501``, a
+        version it will not speak ``505``, and everything else ``400``, a
+        method that is not a token included.
         """
         encoded = ffi.Library.encoded(line)
         return int(library.soyokaze_h1_start_line_error_status(encoded, len(encoded)))
@@ -312,7 +314,7 @@ class BodyLength:
         self.length = length
 
     @classmethod
-    def of(cls, message: Message, method: Optional[Method]) -> "BodyLength":
+    def of(cls, message: Message, method: Optional[Union[Method, ExtensionMethod]]) -> "BodyLength":
         """How a message's body is framed.
 
         ``method`` is the method of the request a response answers, which some
@@ -323,7 +325,7 @@ class BodyLength:
         """
         kind, length, error = ctypes.c_int32(), ctypes.c_uint64(), Error.out()
         Error.raise_for(
-            library.soyokaze_h1_body_length(message.handle, -1 if method is None else int(Method(method)), ctypes.byref(kind), ctypes.byref(length), ctypes.byref(error)),
+            library.soyokaze_h1_body_length(message.handle, -1 if method is None else Method.code(method), ctypes.byref(kind), ctypes.byref(length), ctypes.byref(error)),
             error,
         )
         return cls(BodyLength.Kind(kind.value), length.value)

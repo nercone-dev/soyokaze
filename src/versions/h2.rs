@@ -111,6 +111,14 @@ pub struct H2Limits {
     pub keepalive_timeout: f64,
     /// One frame in this many goes to the stream that has waited longest, whatever its priority (0 leaves the order to priority alone); see [`Limits::h2_fair_share`].
     pub fair_share: u32,
+    /// In bytes, the flow control window each stream gives the peer, advertised as `SETTINGS_INITIAL_WINDOW_SIZE`; see [`Limits::h2_initial_window_size`].
+    pub initial_window_size: u32,
+    /// In bytes, the largest DATA or field block frame this end sends, below whatever the peer's `SETTINGS_MAX_FRAME_SIZE` allows; see [`Limits::h2_max_send_frame_size`].
+    pub max_send_frame_size: u32,
+    /// The number of streams the peer may open over the connection's lifetime before it is wound down with GOAWAY (0 serves forever); see [`Limits::max_requests_per_connection`].
+    pub max_requests_per_connection: u64,
+    /// Whether a client connection adds `Accept-Encoding` and decodes what comes back; see [`Limits::content_codings`].
+    pub content_codings: bool,
 }
 
 impl Default for H2Limits {
@@ -149,6 +157,10 @@ impl From<Limits> for H2Limits {
             keepalive_interval: limits.keepalive_interval,
             keepalive_timeout: limits.keepalive_timeout,
             fair_share: limits.h2_fair_share,
+            initial_window_size: limits.h2_initial_window_size,
+            max_send_frame_size: limits.h2_max_send_frame_size,
+            max_requests_per_connection: limits.max_requests_per_connection,
+            content_codings: limits.content_codings,
         }
     }
 }
@@ -160,7 +172,7 @@ pub use frames::{Code, Flag, Frame, FrameHeader, FrameType, Settings, PREFACE};
 use crate::body::{BodyFeed, BodySignal, IncomingBody};
 use crate::codecs::compression::{Compression, EncoderSettings};
 use crate::codecs::fields::HeaderField;
-use crate::codecs::hpack::{Decoder as HPACKDecoder, Encoder as HPACKEncoder};
+use crate::codecs::hpack::{Decoder as HPACKDecoder, Encoder as HPACKEncoder, Error as HPACKError};
 use crate::priority::Priority;
 use crate::types::{Body, BodyStream, ConnectionID, Limits, Message, Method, Piece, Role, StreamID, Version};
 use crate::tls::Security;
@@ -345,6 +357,10 @@ pub struct Head {
     pub open: bool,
     /// Where a client wants the response to this request.
     pub responder: Option<Responder>,
+    /// Where a client wants the interim (1xx) responses to this request as
+    /// they arrive, ahead of the final one sent to `responder`; see
+    /// [`Message::interim`].
+    pub interim: Option<crate::types::Interim>,
     /// Whether the stream this opens was reserved with
     /// [`H2Connection::reserve`], which the driver lets go of once the
     /// stream counts among the open ones.
@@ -427,6 +443,9 @@ pub struct H2Stream {
     /// The informational responses that arrived for a responder's request,
     /// handed over with the final one as [`Message::informational`].
     informational: Vec<Message>,
+    /// Where a responder's request wants its informational responses as
+    /// they arrive; see [`Head::interim`].
+    interim: Option<crate::types::Interim>,
     outgoing: VecDeque<Outgoing>,
     /// Told the stream's failure; see [`Command::Watch`].
     watch: Option<oneshot::Sender<Error>>,
@@ -463,6 +482,7 @@ impl H2Stream {
             feed: None,
             responder: None,
             informational: Vec::new(),
+            interim: None,
             outgoing: VecDeque::new(),
             watch: None,
             stop_after_response: false,
@@ -573,12 +593,21 @@ pub struct H2Session {
     settings_remote: Settings,
     preface_received: bool,
     settings_received: bool,
+    /// Whether the peer has acknowledged this end's SETTINGS, after which it
+    /// holds new streams to the window this end advertised (RFC 9113 §6.9.3).
+    settings_acked: bool,
 
     receive_window: i64,
     send_window: i64,
 
     next_stream_id: u64,
     highest_peer_stream_id: u64,
+    /// How many streams the peer has opened, for
+    /// [`H2Limits::max_requests_per_connection`].
+    peer_streams: u64,
+    /// How many of `streams` are closed and kept only until their body is
+    /// read, which RFC 9113 §5.1.2 does not count as open.
+    closed_streams: usize,
     /// The highest stream the peer opened whose message was handed over,
     /// which is what GOAWAY names as possibly processed.
     delivered_peer_stream_id: u64,
@@ -634,11 +663,15 @@ impl H2Session {
     /// once. `SETTINGS_MAX_HEADER_LIST_SIZE` is advertised as
     /// [`Limits::max_headers_size`], which is what the HPACK decoder is held
     /// to, so a peer is told the ceiling it will be refused past rather than
-    /// discovering it.
+    /// discovering it. `SETTINGS_INITIAL_WINDOW_SIZE` is
+    /// [`H2Limits::initial_window_size`], held to 1 and
+    /// [`Settings::MAXIMUM_WINDOW_SIZE`]: a window of zero would stall every
+    /// body until a WINDOW_UPDATE nothing would send.
     pub fn new(role: Role, limits: impl Into<H2Limits>, buffer: Buffer, signal: Arc<BodySignal>) -> Self {
         let limits = limits.into();
         let settings_local = Settings {
             max_concurrent_streams: Some(limits.max_concurrent_streams),
+            initial_window_size: limits.initial_window_size.clamp(1, Settings::MAXIMUM_WINDOW_SIZE),
             max_header_list_size: Some(limits.max_headers_size.min(u32::MAX as u64) as u32),
             ..Settings::default()
         };
@@ -667,10 +700,13 @@ impl H2Session {
             settings_remote: Settings::peer(),
             preface_received: role.is_client(),
             settings_received: false,
+            settings_acked: false,
             receive_window: Settings::DEFAULT_INITIAL_WINDOW_SIZE as i64,
             send_window: Settings::DEFAULT_INITIAL_WINDOW_SIZE as i64,
             next_stream_id: if role.is_client() { 1 } else { 2 },
             highest_peer_stream_id: 0,
+            peer_streams: 0,
+            closed_streams: 0,
             delivered_peer_stream_id: 0,
             goaway: None,
             goaway_sent: false,
@@ -791,8 +827,29 @@ impl H2Session {
     }
 
     /// How many streams are open, in any state short of closed.
+    ///
+    /// A closed stream whose body a reader is still taking is held until it
+    /// has, but no longer counts: RFC 9113 §5.1.2 counts only streams that
+    /// are open or half-closed against `SETTINGS_MAX_CONCURRENT_STREAMS`.
     pub fn open_streams(&self) -> usize {
-        self.streams.len()
+        self.streams.len().saturating_sub(self.closed_streams)
+    }
+
+    /// The window a stream starts with for what the peer sends on it.
+    ///
+    /// What this end advertised as `SETTINGS_INITIAL_WINDOW_SIZE`, except
+    /// that until the peer acknowledges it a window below RFC 9113 §6.9.2's
+    /// 65,535 is not yet in force: the peer may send by 65,535 until it has
+    /// applied the smaller one, and §6.9.3 has the receiver accept that.
+    pub fn initial_receive_window(&self) -> i64 {
+        let advertised = self.settings_local.initial_window_size as i64;
+        if self.settings_acked { advertised } else { advertised.max(Settings::DEFAULT_INITIAL_WINDOW_SIZE as i64) }
+    }
+
+    /// The largest frame payload this end sends: the peer's
+    /// `SETTINGS_MAX_FRAME_SIZE`, held to [`H2Limits::max_send_frame_size`].
+    pub fn send_frame_size(&self) -> usize {
+        self.settings_remote.max_frame_size.min(self.limits.max_send_frame_size.max(1)) as usize
     }
 
     /// Whether the connection should stop waiting for input it is owed: a
@@ -883,6 +940,11 @@ impl H2Session {
                 // there), and inside a field block nothing else may come at
                 // all (§6.10), so either fails the connection instead.
                 Err(Error::Stream { id, code, reason }) => {
+                    // RFC 9113 §3.4: the peer's preface ends in SETTINGS,
+                    // so nothing else, broken or not, may come first.
+                    if !self.settings_received {
+                        return Err(Error::Protocol(format!("the peer opened with a frame other than SETTINGS: {reason}")));
+                    }
                     if self.idle_stream(id) || self.gathering.is_some() {
                         return Err(self.fault(code as u32, Error::Protocol(reason)));
                     }
@@ -900,6 +962,9 @@ impl H2Session {
                 // Frames of unknown type are ignored (RFC 9113 §4.1), except
                 // inside a field block, where nothing else may come at all.
                 (Err(kind), true) => return Err(Error::Protocol(format!("a frame of type {kind:#x} interrupted a field block"))),
+                // RFC 9113 §3.4: not even a frame of unknown type may come
+                // before the peer's SETTINGS.
+                (Err(kind), false) if !self.settings_received => return Err(Error::Protocol(format!("the peer opened with a frame of type {kind:#x} rather than SETTINGS"))),
                 (Err(_), false) => {}
             }
         }
@@ -941,6 +1006,7 @@ impl H2Session {
                 // once it acknowledges them, so the decoder's ceiling changes
                 // here and not before.
                 self.hpack_decoder.set_max_capacity(self.settings_local.header_table_size as usize);
+                self.acknowledged();
                 Ok(())
             }
 
@@ -1263,7 +1329,7 @@ impl H2Session {
         }
 
         let ceiling = self.settings_local.max_concurrent_streams.map_or(usize::MAX, |max| max as usize);
-        if self.early_priorities.len() + self.streams.len() >= ceiling {
+        if self.early_priorities.len() + self.open_streams() >= ceiling {
             return Err(Error::Protocol("PRIORITY_UPDATE left more streams prioritised or open than SETTINGS_MAX_CONCURRENT_STREAMS".into()));
         }
 
@@ -1560,6 +1626,7 @@ impl H2Session {
             return Err(Error::Protocol(format!("stream {} does not exceed the last stream the peer opened", stream_id.0)));
         }
         self.highest_peer_stream_id = stream_id.0;
+        self.peer_streams = self.peer_streams.saturating_add(1);
 
         // RFC 9113 §6.8: past the GOAWAY this end sent, a stream is not
         // processed, and the peer was told so; it may retry it elsewhere.
@@ -1571,14 +1638,15 @@ impl H2Session {
         }
 
         if let Some(max) = self.settings_local.max_concurrent_streams
-            && self.streams.len() as u32 >= max
+            && self.open_streams() as u64 >= u64::from(max)
         {
             self.remember_reset(stream_id);
             self.queue(&Frame::RstStream { stream_id, error_code: Code::REFUSED_STREAM });
+            self.wind_down();
             return self.spend_reset();
         }
 
-        let receive_window = self.settings_local.initial_window_size as i64;
+        let receive_window = self.initial_receive_window();
         let send_window = self.settings_remote.initial_window_size as i64;
         let mut stream = H2Stream::new(stream_id, receive_window, send_window);
 
@@ -1592,8 +1660,53 @@ impl H2Session {
         self.early_priorities.retain(|(waiting, _)| waiting.0 > stream_id.0);
 
         self.streams.insert(stream_id, stream);
+        self.wind_down();
 
         Ok(())
+    }
+
+    /// Winds the connection down once the peer has opened
+    /// [`H2Limits::max_requests_per_connection`] streams.
+    ///
+    /// A GOAWAY with `NO_ERROR` names the last stream the peer opened, so
+    /// every stream already taken in is still served (RFC 9113 §6.8); any
+    /// opened after it is refused with `REFUSED_STREAM`, which tells the peer
+    /// it may retry it on a new connection. The connection ends once its
+    /// last stream has. Only a server does this: a client opens the streams
+    /// itself, and decides for itself when to stop.
+    pub fn wind_down(&mut self) {
+        let limit = self.limits.max_requests_per_connection;
+
+        if self.role.is_client() || self.goaway_sent || limit == 0 || self.peer_streams < limit {
+            return;
+        }
+
+        self.goaway_sent = true;
+        let last_stream_id = StreamID(self.highest_peer_stream_id);
+        self.queue(&Frame::GoAway { last_stream_id, error_code: Code::NO_ERROR, debug_data: Vec::new() });
+    }
+
+    /// Takes in the peer's acknowledgement of this end's SETTINGS.
+    ///
+    /// The first one puts this end's `SETTINGS_INITIAL_WINDOW_SIZE` in force
+    /// (see [`H2Session::initial_receive_window`]). The peer has moved every
+    /// stream's window by the difference from 65,535 as it applied the
+    /// setting (RFC 9113 §6.9.2), so a smaller window shrinks the windows of
+    /// the streams opened before here by as much.
+    pub fn acknowledged(&mut self) {
+        if self.settings_acked {
+            return;
+        }
+
+        let before = self.initial_receive_window();
+        self.settings_acked = true;
+        let shrink = before - self.initial_receive_window();
+
+        if shrink > 0 {
+            for stream in self.streams.values_mut() {
+                stream.receive_window -= shrink;
+            }
+        }
     }
 
     /// Decodes a complete field section and folds it into the stream.
@@ -1617,6 +1730,12 @@ impl H2Session {
     pub fn finish_headers(&mut self, stream_id: StreamID, block: &[u8], end_stream: bool) -> Result<(), Error> {
         let decoded = match self.hpack_decoder.decode(block) {
             Ok(decoded) => decoded,
+            // Decoded to its end, so the tables are in step and the section
+            // costs only its stream (RFC 9113 §10.5.1).
+            Err(HPACKError::DecodedSizeExceeded) => {
+                let reason = format!("field section decodes past {} octets", self.limits.max_headers_size);
+                return self.too_large(stream_id, end_stream, reason);
+            }
             Err(error) => return Err(self.fault(Code::COMPRESSION_ERROR, error.into())),
         };
 
@@ -1633,7 +1752,7 @@ impl H2Session {
         // The section is decoded and the HPACK tables are in step, so a limit
         // passed concerns this stream alone.
         if decoded.len() > self.limits.max_header_count as usize {
-            return self.exceeded(stream_id, format!("more than {} header fields", self.limits.max_header_count));
+            return self.too_large(stream_id, end_stream, format!("more than {} header fields", self.limits.max_header_count));
         }
 
         if received > self.limits.max_message_size {
@@ -1721,6 +1840,13 @@ impl H2Session {
             } else if let Some(stream) = self.streams.get_mut(&stream_id)
                 && stream.informational.len() < Message::MAX_INFORMATIONAL
             {
+                // Posted, not sent: the session must go on reading. Only
+                // those kept are posted, so what waits to be sent on is
+                // bounded however many the peer sends.
+                if let Some(interim) = &stream.interim {
+                    interim.post_message(&message);
+                }
+
                 stream.informational.push(message);
             }
 
@@ -1816,7 +1942,9 @@ impl H2Session {
         }
 
         if let Some(stream) = self.streams.get_mut(&stream_id) {
+            let before = stream.state;
             stream.state = stream.state.close_remote();
+            self.closed_streams += usize::from(before != StreamState::Closed && stream.state == StreamState::Closed);
 
             if let Some(feed) = &stream.feed
                 && !feed.ended()
@@ -1969,7 +2097,7 @@ impl H2Session {
     /// Takes on a [`Command::Head`]: writes the field section, and queues the
     /// body octets and trailer section that came with it.
     pub fn head(&mut self, head: Head) {
-        let Head { stream_id, method, fields, data, trailers, streamed, open, responder, reply, reserved: _ } = head;
+        let Head { stream_id, method, fields, data, trailers, streamed, open, responder, interim, reply, reserved: _ } = head;
 
         // Checked before a stream is opened for it, so a request the peer
         // will not take leaves nothing behind. A response's stream the peer
@@ -2001,6 +2129,7 @@ impl H2Session {
 
         if responder.is_some() {
             stream.responder = responder;
+            stream.interim = interim;
         }
 
         // RFC 9218 §8: a server's own `Priority` field overrides the
@@ -2126,7 +2255,7 @@ impl H2Session {
         }
 
         let ceiling = self.local_stream_ceiling();
-        if self.streams.len() >= ceiling {
+        if self.open_streams() >= ceiling {
             return Err(Error::Limit(format!("more than {ceiling} streams are open at once")));
         }
 
@@ -2141,7 +2270,7 @@ impl H2Session {
         let stream_id = StreamID(self.next_stream_id);
         self.next_stream_id += 2;
 
-        let receive_window = self.settings_local.initial_window_size as i64;
+        let receive_window = self.initial_receive_window();
         let send_window = self.settings_remote.initial_window_size as i64;
         self.streams.insert(stream_id, H2Stream::new(stream_id, receive_window, send_window));
         Ok(stream_id)
@@ -2161,6 +2290,21 @@ impl H2Session {
             return;
         };
 
+        // RFC 9113 §5.1: once this end has sent END_STREAM, or queued what
+        // will carry it, nothing more may follow on the stream.
+        let ended = !stream.state.sendable() || matches!(stream.outgoing.back(), Some(Outgoing::Data { end_stream: true, .. } | Outgoing::Trailers { .. }));
+        if ended {
+            let reply = match outgoing {
+                Outgoing::Data { reply, .. } | Outgoing::Trailers { reply, .. } => reply,
+            };
+
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(Error::Invalid(format!("stream {} has already ended this end's side", stream_id.0))));
+            }
+
+            return;
+        }
+
         stream.outgoing.push_back(outgoing);
 
         if !self.sending.contains(&stream_id) {
@@ -2178,7 +2322,7 @@ impl H2Session {
     /// tunnels in turn, and every [`H2Limits::fair_share`]th frame to the
     /// stream that has waited longest.
     pub fn send_queued(&mut self) {
-        let max_frame_size = self.settings_remote.max_frame_size.max(1) as usize;
+        let max_frame_size = self.send_frame_size();
 
         while !self.output_full() {
             let Some(stream_id) = self.next_sender() else {
@@ -2312,7 +2456,9 @@ impl H2Session {
             return;
         };
 
+        let before = stream.state;
         stream.state = stream.state.close_local();
+        self.closed_streams += usize::from(before != StreamState::Closed && stream.state == StreamState::Closed);
 
         if stream.stop_after_response && stream.state.receivable() {
             self.reset(stream_id, Code::NO_ERROR);
@@ -2373,6 +2519,53 @@ impl H2Session {
     /// As [`H2Session::spend_reset`].
     pub fn exceeded(&mut self, stream_id: StreamID, reason: String) -> Result<(), Error> {
         self.cancel(stream_id, Code::CANCEL, || Error::Limit(reason.clone()));
+        self.spend_reset()
+    }
+
+    /// Answers a field section larger than this end takes, which has been
+    /// decoded (so the HPACK tables are in step) but not kept.
+    ///
+    /// `SETTINGS_MAX_HEADER_LIST_SIZE` is advisory (RFC 9113 §6.5.2), so a
+    /// section past it costs its stream, never the connection. A server
+    /// answers a request head with `431 Request Header Fields Too Large`
+    /// (RFC 6585 §5), which RFC 9113 §10.5.1 names for this, and then asks
+    /// the peer to stop sending the request with `RST_STREAM(NO_ERROR)` if it
+    /// has not finished it (§8.1). Anything else — a trailer section, a
+    /// response, a stream already answering — is reset as
+    /// [`H2Session::exceeded`] does. A section on a stream this end already
+    /// refused or reset is charged to the idle budget, as
+    /// [`H2Session::finish_headers`] charges any such section.
+    ///
+    /// Either way the reset counts against [`Limits::max_premature_resets`],
+    /// since the peer made this end decode the whole section for nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`H2Session::spend_reset`] and [`H2Session::idle`].
+    pub fn too_large(&mut self, stream_id: StreamID, end_stream: bool, reason: String) -> Result<(), Error> {
+        let Some(stream) = self.streams.get(&stream_id) else {
+            return self.idle();
+        };
+
+        let answerable = self.role.is_server() && !stream.final_head && stream.state.sendable() && stream.outgoing.is_empty();
+        if !answerable {
+            return self.exceeded(stream_id, reason);
+        }
+
+        self.block.clear();
+        self.hpack_encoder.encode_into(&mut self.block, &[HeaderField::new(":status", "431")]);
+        let block = std::mem::take(&mut self.block);
+        self.write_block(stream_id, &block, true);
+        self.block = block;
+
+        if end_stream {
+            // Both sides have now ended: the stream is closed, and there is
+            // nothing to reset.
+            self.forget(stream_id, || Error::Limit(reason.clone()));
+        } else {
+            self.cancel(stream_id, Code::NO_ERROR, || Error::Limit(reason.clone()));
+        }
+
         self.spend_reset()
     }
 
@@ -2446,6 +2639,15 @@ impl H2Session {
     }
 
     /// Counts one stream that ended early against [`Limits::max_premature_resets`].
+    ///
+    /// The budget is a balance rather than a lifetime total: every stream
+    /// that finishes normally gives one back as it is dropped, so
+    /// a long-lived connection that cancels now and then — a browser
+    /// navigating away, a client giving up on a slow response — never runs
+    /// out, while a peer that resets streams faster than it completes them
+    /// still does. A peer can then make this end reset no more streams than
+    /// it has had served in full, plus the budget, and
+    /// [`H2Limits::max_requests_per_connection`] bounds those.
     ///
     /// # Errors
     ///
@@ -2596,6 +2798,7 @@ impl H2Session {
         for (_, mut stream) in self.streams.drain() {
             stream.fail(&make);
         }
+        self.closed_streams = 0;
 
         self.sending.clear();
         self.undelivered.clear();
@@ -2689,6 +2892,9 @@ impl H2Session {
 
         let target = self.settings_local.initial_window_size as i64;
 
+        // Before the peer has applied a smaller window, its streams start at
+        // 65,535 (see `H2Session::initial_receive_window`) and stay above the
+        // target, so no credit is owed until it has.
         let owed = stream_id.and_then(|stream_id| self.streams.get_mut(&stream_id)).and_then(|stream| {
             if !stream.state.receivable() {
                 return None;
@@ -2711,6 +2917,7 @@ impl H2Session {
     /// Drops a stream, failing whatever still waits on it with `make`.
     fn forget(&mut self, stream_id: StreamID, make: impl Fn() -> Error) {
         if let Some(mut stream) = self.streams.remove(&stream_id) {
+            self.closed_streams -= usize::from(stream.state == StreamState::Closed);
             self.held = self.held.saturating_sub(stream.counted());
             stream.fail(make);
         }
@@ -2720,13 +2927,17 @@ impl H2Session {
     ///
     /// A stream whose message has not been handed over, or whose body a
     /// reader is still taking, has not finished for this purpose: the body's
-    /// octets still count until they are read.
+    /// octets still count until they are read. A stream that finishes here
+    /// ended as it should, both sides closed without a reset, and gives one
+    /// back to the budget [`H2Session::spend_reset`] draws on.
     fn retire(&mut self, stream_id: StreamID) {
         let finished = self.streams.get(&stream_id).is_some_and(|stream| {
             stream.state == StreamState::Closed && stream.pending.is_none() && stream.outgoing.is_empty() && stream.feed.as_ref().is_none_or(|feed| feed.queued() == 0)
         });
 
         if finished && let Some(stream) = self.streams.remove(&stream_id) {
+            self.closed_streams -= 1;
+            self.premature_resets = self.premature_resets.saturating_sub(1);
             // Octets the reader took and the connection has not counted off
             // yet are counted off here, since the stream will not be marked
             // again. A finished feed is dropped without failing its body; the
@@ -2740,8 +2951,7 @@ impl H2Session {
     ///
     /// Field sections are not flow controlled, so this never waits.
     pub fn write_block(&mut self, stream_id: StreamID, block: &[u8], end_stream: bool) {
-        let size = self.settings_remote.max_frame_size as usize;
-        let mut chunks = block.chunks(size.max(1));
+        let mut chunks = block.chunks(self.send_frame_size());
 
         let first = chunks.next().unwrap_or_default();
         let mut rest = chunks.peekable();
@@ -3506,6 +3716,10 @@ impl H2Connection {
     /// every message this connection hands over takes.
     fn stamp(&self, message: &mut Message) -> Result<(), Error> {
         message.stamp(self.id.clone(), self.client, self.security.clone());
+        if !self.limits.content_codings {
+            return Ok(());
+        }
+
         message.decode_received(self.role, self.limits.max_decompressed_body_size, self.limits.stream_chunk_size)
     }
 
@@ -3571,7 +3785,7 @@ impl H2Connection {
     /// the [`Sending`] that sends the rest.
     async fn start(&self, message: Message, responder: Option<Responder>) -> Result<(StreamID, Option<Sending>), Error> {
         let mut message = message;
-        self.request_finalizer.finalize(self.role, &mut message);
+        self.request_finalizer.finalize_with(self.role, self.limits.content_codings, &mut message);
         self.response_finalizer.finalize(self.role, self.security.secure, &mut message);
 
         // Checked before a stream is opened or anything written, so a refused
@@ -3619,6 +3833,7 @@ impl H2Connection {
             trailers,
             streamed,
             open,
+            interim: message.interim.take().filter(|_| responder.is_some() && message.is_request()),
             responder,
             reserved: message.stream_id.is_none() && self.reservation.swap(false, Ordering::Relaxed),
             reply: oneshot::channel().0,
@@ -3649,8 +3864,9 @@ impl H2Connection {
     ///
     /// Each piece is handed over only once the connection has framed the one
     /// before, so the peer's flow control paces how fast the source is read
-    /// and about two pieces are held at a time. The body ends with
-    /// `trailers` when there are some. Once the stream is gone — reset by
+    /// and about two pieces are held at a time. The body ends with a
+    /// trailer section when there is one: `trailers`, followed by the one
+    /// the source ended with ([`BodyReader::end_trailers`]). Once the stream is gone — reset by
     /// either end, or the connection closed — the source is not read again.
     ///
     /// # Errors
@@ -3698,6 +3914,13 @@ impl H2Connection {
                 }
             }
         }
+
+        // The message's own section, then the one the source ended with.
+        let held = trailers.map(|fields| fields.into_iter().fold(crate::types::Headers::new(), |mut held, field| {
+            held.append(field.name, field.value);
+            held
+        }));
+        let trailers = reader.end_trailers(held).map(|trailers| trailers.fields().to_vec());
 
         ended(match trailers {
             Some(fields) => Self::ask(commands, |reply| Command::Trailers { stream_id, fields, reply }).await,

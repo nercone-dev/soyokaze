@@ -48,7 +48,7 @@ impl UDPBatching {
     pub fn enable(socket: &UdpSocket) -> Self {
         #[cfg(target_os = "linux")]
         {
-            linux::enable(socket)
+            linux::Syscalls::enable(socket)
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -89,9 +89,9 @@ impl UDPBatching {
 
         #[cfg(target_os = "linux")]
         if self.segmentation() && data.len() > segment {
-            match linux::send_segmented(socket, data, segment, to).await {
+            match linux::Syscalls::send_segmented(socket, data, segment, to).await {
                 Ok(()) => return Ok(()),
-                Err(error) if linux::refused(&error) => self.segmentation.store(false, Ordering::Relaxed),
+                Err(error) if linux::Syscalls::refused(&error) => self.segmentation.store(false, Ordering::Relaxed),
                 Err(_) => {}
             }
         }
@@ -123,7 +123,7 @@ impl UDPBatching {
     pub fn try_receive(&self, socket: &UdpSocket, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr, usize)> {
         #[cfg(target_os = "linux")]
         if self.coalescing {
-            return linux::try_receive_coalesced(socket, buffer);
+            return linux::Syscalls::try_receive_coalesced(socket, buffer);
         }
 
         let (len, from) = socket.try_recv_from(buffer)?;
@@ -230,142 +230,147 @@ mod linux {
     /// for one control message carrying an `int`, with some to spare.
     const CONTROL_WORDS: usize = 8;
 
-    /// Sets an integer socket option, saying whether the kernel took it.
-    fn set(fd: i32, level: i32, name: i32, value: i32) -> bool {
-        // SAFETY: `value` lives for the call, and its size is what is passed.
-        unsafe { libc::setsockopt(fd, level, name, (&value as *const i32).cast(), std::mem::size_of::<i32>() as libc::socklen_t) == 0 }
-    }
+    /// The calls themselves, one associated function each.
+    pub(super) struct Syscalls;
 
-    pub(super) fn enable(socket: &UdpSocket) -> UDPBatching {
-        let fd = socket.as_raw_fd();
-        let v6 = socket.local_addr().is_ok_and(|address| address.is_ipv6());
-
-        // RFC 9000 §14: never fragment. `PROBE` sets DF and ignores the
-        // path MTU the kernel has cached, as other QUIC stacks do.
-        if v6 {
-            set(fd, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_PROBE);
+    impl Syscalls {
+        /// Sets an integer socket option, saying whether the kernel took it.
+        fn set(fd: i32, level: i32, name: i32, value: i32) -> bool {
+            // SAFETY: `value` lives for the call, and its size is what is passed.
+            unsafe { libc::setsockopt(fd, level, name, (&value as *const i32).cast(), std::mem::size_of::<i32>() as libc::socklen_t) == 0 }
         }
-        set(fd, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_PROBE);
 
-        // A kernel without UDP_SEGMENT (before 4.18) refuses to report it.
-        let mut segment: i32 = 0;
-        let mut length = std::mem::size_of::<i32>() as libc::socklen_t;
-        // SAFETY: `segment` and `length` live for the call, sized as passed.
-        let segmentation = unsafe { libc::getsockopt(fd, libc::SOL_UDP, libc::UDP_SEGMENT, (&mut segment as *mut i32).cast(), &mut length) } == 0;
+        pub(super) fn enable(socket: &UdpSocket) -> UDPBatching {
+            let fd = socket.as_raw_fd();
+            let v6 = socket.local_addr().is_ok_and(|address| address.is_ipv6());
 
-        let coalescing = set(fd, libc::SOL_UDP, libc::UDP_GRO, 1);
+            // RFC 9000 §14: never fragment. `PROBE` sets DF and ignores the
+            // path MTU the kernel has cached, as other QUIC stacks do.
+            if v6 {
+                Self::set(fd, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_PROBE);
+            }
+            Self::set(fd, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_PROBE);
 
-        UDPBatching { segmentation: AtomicBool::new(segmentation), coalescing }
-    }
+            // A kernel without UDP_SEGMENT (before 4.18) refuses to report it.
+            let mut segment: i32 = 0;
+            let mut length = std::mem::size_of::<i32>() as libc::socklen_t;
+            // SAFETY: `segment` and `length` live for the call, sized as passed.
+            let segmentation = unsafe { libc::getsockopt(fd, libc::SOL_UDP, libc::UDP_SEGMENT, (&mut segment as *mut i32).cast(), &mut length) } == 0;
 
-    /// Whether a failed segmented send means the kernel or the device will
-    /// not segment, rather than that the network failed: `EIO` when the
-    /// device cannot offload the checksum, `EINVAL` or `EOPNOTSUPP` when
-    /// segmentation is refused outright.
-    pub(super) fn refused(error: &std::io::Error) -> bool {
-        matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL | libc::EOPNOTSUPP))
-    }
+            let coalescing = Self::set(fd, libc::SOL_UDP, libc::UDP_GRO, 1);
 
-    pub(super) async fn send_segmented(socket: &UdpSocket, data: &[u8], segment: usize, to: Option<SocketAddr>) -> std::io::Result<()> {
-        let segment = u16::try_from(segment).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "a segment is at most 65535 octets"))?;
-        let fd = socket.as_raw_fd();
-        let address = to.map(socket2::SockAddr::from);
+            UDPBatching { segmentation: AtomicBool::new(segmentation), coalescing }
+        }
 
-        socket
-            .async_io(Interest::WRITABLE, || {
-                let mut iov = libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() };
-                let mut control = [0u64; CONTROL_WORDS];
+        /// Whether a failed segmented send means the kernel or the device will
+        /// not segment, rather than that the network failed: `EIO` when the
+        /// device cannot offload the checksum, `EINVAL` or `EOPNOTSUPP` when
+        /// segmentation is refused outright.
+        pub(super) fn refused(error: &std::io::Error) -> bool {
+            matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL | libc::EOPNOTSUPP))
+        }
 
-                // SAFETY: a zeroed `msghdr` is a valid empty one.
-                let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-                if let Some(address) = &address {
-                    message.msg_name = address.as_ptr().cast_mut().cast();
-                    message.msg_namelen = address.len();
-                }
-                message.msg_iov = &mut iov;
-                message.msg_iovlen = 1;
-                message.msg_control = control.as_mut_ptr().cast();
+        pub(super) async fn send_segmented(socket: &UdpSocket, data: &[u8], segment: usize, to: Option<SocketAddr>) -> std::io::Result<()> {
+            let segment = u16::try_from(segment).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "a segment is at most 65535 octets"))?;
+            let fd = socket.as_raw_fd();
+            let address = to.map(socket2::SockAddr::from);
 
-                // SAFETY: `control` is aligned for `cmsghdr` and holds
-                // `CMSG_SPACE` of a `u16`, which `CMSG_FIRSTHDR` then
-                // points into; `data`, `iov`, `address` and `control` all
-                // outlive `sendmsg`, which only reads them.
-                let sent = unsafe {
-                    message.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as _;
-                    let header = libc::CMSG_FIRSTHDR(&message);
-                    (*header).cmsg_level = libc::SOL_UDP;
-                    (*header).cmsg_type = libc::UDP_SEGMENT;
-                    (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
-                    std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<u16>(), segment);
-                    libc::sendmsg(fd, &message, 0)
-                };
+            socket
+                .async_io(Interest::WRITABLE, || {
+                    let mut iov = libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() };
+                    let mut control = [0u64; CONTROL_WORDS];
 
-                match sent {
-                    sent if sent < 0 => Err(std::io::Error::last_os_error()),
-                    sent if sent as usize != data.len() => Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "the kernel took part of a segmented send")),
-                    _ => Ok(()),
-                }
-            })
-            .await
-    }
-
-    pub(super) fn try_receive_coalesced(socket: &UdpSocket, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr, usize)> {
-        let fd = socket.as_raw_fd();
-
-        socket.try_io(Interest::READABLE, || {
-            let mut control = [0u64; CONTROL_WORDS];
-            let mut iov = libc::iovec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() };
-
-            // SAFETY: `try_init` hands over zeroed address storage and its
-            // length, which `recvmsg` fills; every other buffer `message`
-            // points into lives for the call and is as long as it says.
-            let ((len, controlled), from) = unsafe {
-                socket2::SockAddr::try_init(|storage, length| {
-                    let mut message: libc::msghdr = std::mem::zeroed();
-                    message.msg_name = storage.cast();
-                    message.msg_namelen = *length;
+                    // SAFETY: a zeroed `msghdr` is a valid empty one.
+                    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+                    if let Some(address) = &address {
+                        message.msg_name = address.as_ptr().cast_mut().cast();
+                        message.msg_namelen = address.len();
+                    }
                     message.msg_iov = &mut iov;
                     message.msg_iovlen = 1;
                     message.msg_control = control.as_mut_ptr().cast();
-                    message.msg_controllen = std::mem::size_of_val(&control) as _;
 
-                    let received = libc::recvmsg(fd, &mut message, 0);
-                    if received < 0 {
-                        return Err(std::io::Error::last_os_error());
+                    // SAFETY: `control` is aligned for `cmsghdr` and holds
+                    // `CMSG_SPACE` of a `u16`, which `CMSG_FIRSTHDR` then
+                    // points into; `data`, `iov`, `address` and `control` all
+                    // outlive `sendmsg`, which only reads them.
+                    let sent = unsafe {
+                        message.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as _;
+                        let header = libc::CMSG_FIRSTHDR(&message);
+                        (*header).cmsg_level = libc::SOL_UDP;
+                        (*header).cmsg_type = libc::UDP_SEGMENT;
+                        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+                        std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<u16>(), segment);
+                        libc::sendmsg(fd, &message, 0)
+                    };
+
+                    match sent {
+                        sent if sent < 0 => Err(std::io::Error::last_os_error()),
+                        sent if sent as usize != data.len() => Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "the kernel took part of a segmented send")),
+                        _ => Ok(()),
                     }
-                    *length = message.msg_namelen;
+                })
+                .await
+        }
 
-                    // A datagram cut to fit, or a segment size cut from the
-                    // control message, cannot be split right.
-                    let truncated = message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
-                    Ok((if truncated { 0 } else { received as usize }, message.msg_controllen as usize))
-                })?
-            };
+        pub(super) fn try_receive_coalesced(socket: &UdpSocket, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr, usize)> {
+            let fd = socket.as_raw_fd();
 
-            let mut segment = len;
-            // A `msghdr` that describes only the control octets the kernel
-            // wrote, for `CMSG_FIRSTHDR` and `CMSG_NXTHDR` to walk.
-            // SAFETY: as above, a zeroed `msghdr` is a valid empty one, and
-            // the walk stays within `controlled` octets of `control`; a
-            // `UDP_GRO` message carries an `int`.
-            unsafe {
-                let mut message: libc::msghdr = std::mem::zeroed();
-                message.msg_control = control.as_mut_ptr().cast();
-                message.msg_controllen = controlled as _;
+            socket.try_io(Interest::READABLE, || {
+                let mut control = [0u64; CONTROL_WORDS];
+                let mut iov = libc::iovec { iov_base: buffer.as_mut_ptr().cast(), iov_len: buffer.len() };
 
-                let mut header = libc::CMSG_FIRSTHDR(&message);
-                while !header.is_null() {
-                    if (*header).cmsg_level == libc::SOL_UDP && (*header).cmsg_type == libc::UDP_GRO {
-                        let size = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<i32>());
-                        segment = usize::try_from(size).ok().filter(|size| *size > 0).unwrap_or(len);
+                // SAFETY: `try_init` hands over zeroed address storage and its
+                // length, which `recvmsg` fills; every other buffer `message`
+                // points into lives for the call and is as long as it says.
+                let ((len, controlled), from) = unsafe {
+                    socket2::SockAddr::try_init(|storage, length| {
+                        let mut message: libc::msghdr = std::mem::zeroed();
+                        message.msg_name = storage.cast();
+                        message.msg_namelen = *length;
+                        message.msg_iov = &mut iov;
+                        message.msg_iovlen = 1;
+                        message.msg_control = control.as_mut_ptr().cast();
+                        message.msg_controllen = std::mem::size_of_val(&control) as _;
+
+                        let received = libc::recvmsg(fd, &mut message, 0);
+                        if received < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        *length = message.msg_namelen;
+
+                        // A datagram cut to fit, or a segment size cut from the
+                        // control message, cannot be split right.
+                        let truncated = message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
+                        Ok((if truncated { 0 } else { received as usize }, message.msg_controllen as usize))
+                    })?
+                };
+
+                let mut segment = len;
+                // A `msghdr` that describes only the control octets the kernel
+                // wrote, for `CMSG_FIRSTHDR` and `CMSG_NXTHDR` to walk.
+                // SAFETY: as above, a zeroed `msghdr` is a valid empty one, and
+                // the walk stays within `controlled` octets of `control`; a
+                // `UDP_GRO` message carries an `int`.
+                unsafe {
+                    let mut message: libc::msghdr = std::mem::zeroed();
+                    message.msg_control = control.as_mut_ptr().cast();
+                    message.msg_controllen = controlled as _;
+
+                    let mut header = libc::CMSG_FIRSTHDR(&message);
+                    while !header.is_null() {
+                        if (*header).cmsg_level == libc::SOL_UDP && (*header).cmsg_type == libc::UDP_GRO {
+                            let size = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<i32>());
+                            segment = usize::try_from(size).ok().filter(|size| *size > 0).unwrap_or(len);
+                        }
+                        header = libc::CMSG_NXTHDR(&message, header);
                     }
-                    header = libc::CMSG_NXTHDR(&message, header);
                 }
-            }
 
-            let from = from.as_socket().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "a datagram came from no IP address"))?;
+                let from = from.as_socket().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "a datagram came from no IP address"))?;
 
-            Ok((len, from, segment.min(len)))
-        })
+                Ok((len, from, segment.min(len)))
+            })
+        }
     }
 }

@@ -14,7 +14,7 @@ use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::codecs::fields::HeaderField;
-use crate::helpers::scan;
+use crate::helpers::scan::Scan;
 use crate::helpers::sync::Timeout;
 use crate::helpers::text::Text;
 use crate::codecs::{hpack, qpack};
@@ -532,7 +532,7 @@ impl Fields {
         // Read as octets: a value that is not UTF-8 is not a number either,
         // and must be refused rather than passed over as a string view would.
         for member in headers.get_all_bytes("content-length").flat_map(|value| value.split(|octet| *octet == b',')) {
-            let parsed = Self::content_length_value(scan::trim_whitespace(member))?;
+            let parsed = Self::content_length_value(Scan::trim_whitespace(member))?;
 
             if length.is_some_and(|seen| seen != parsed) {
                 return Err(Error::Protocol("Content-Length values disagree".into()));
@@ -806,8 +806,9 @@ impl Fields {
     /// both versions impose: a field name or value [`Fields::check`] refuses; a
     /// [`Fields::CONNECTION_SPECIFIC`] field; a `TE` asking for anything but
     /// trailers; a pseudo-header after a regular field, undefined, repeated, or
-    /// belonging to the other kind of message; a `:method` that is not
-    /// recognised; a `:status` that is not three digits or is outside 100 to 599; a `:scheme`,
+    /// belonging to the other kind of message; a `:method` that is not a
+    /// token or is longer than
+    /// [`ExtensionMethod::CAPACITY`](crate::types::ExtensionMethod::CAPACITY); a `:status` that is not three digits or is outside 100 to 599; a `:scheme`,
     /// `:path` or `:authority` that is malformed (see [`Fields::is_scheme`],
     /// [`Fields::is_path`] and [`Authority::split`]); neither `:method`
     /// nor `:status`; a request without both a scheme and a non-empty path; a
@@ -849,7 +850,11 @@ impl Fields {
                     return Err(Error::Protocol(format!("connection-specific field {:?} cannot be framed", field.name)));
                 }
 
-                if field.name == "te" && field.value != "trailers" {
+                // RFC 9113 §8.2.2 and RFC 9114 §4.2 admit `trailers` alone;
+                // like every transfer-coding name it is case-insensitive
+                // (RFC 9110 §10.1.4), and the OWS around a value is not part
+                // of it (RFC 9110 §5.5).
+                if field.name == "te" && !field.value.as_bytes().trim_ascii().eq_ignore_ascii_case(b"trailers") {
                     return Err(Error::Protocol("TE may only request trailers".into()));
                 }
 
@@ -895,7 +900,11 @@ impl Fields {
 
             match pseudo {
                 PSEUDO_METHOD => {
-                    let method = value.parse().map_err(|_| Error::Protocol(format!("method {value:?} is not recognised")))?;
+                    // RFC 9113 §8.3.1 and RFC 9114 §4.3.1 carry the method
+                    // of RFC 9110 §9.1: any token. One this end cannot hold
+                    // (past ExtensionMethod::CAPACITY) is refused like a
+                    // malformed one: there is no message to hand a handler.
+                    let method = Method::from_bytes(value.as_bytes()).map_err(|_| Error::Protocol(format!("method {value:?} is not a token of at most {} octets", crate::types::ExtensionMethod::CAPACITY)))?;
                     message.method = Some(method);
                 }
                 PSEUDO_STATUS => {
@@ -1084,16 +1093,20 @@ impl Message {
     /// the decoded body to `max` octets and handing it over in pieces of at
     /// most `piece` (see [`Message::decompress_in_pieces`]).
     ///
-    /// Only a client decodes on its own. A server leaves a request body
+    /// Only a user agent decodes on its own. A server leaves a request body
     /// coded, so that a peer cannot make it inflate a small body into a large
     /// one by asking, and whether to decode is the application's call (see
-    /// `.docs/security/messages.md`).
+    /// `.docs/security/messages.md`). A proxy leaves a response coded too:
+    /// it hands the content on as the origin sent it, since undoing the
+    /// coding is a transformation RFC 9110 §7.7 forbids a proxy when the
+    /// response says `Cache-Control: no-transform`, and the coding is what
+    /// its own client asked for.
     ///
     /// # Errors
     ///
     /// As [`Message::decompress_in_pieces`].
     pub fn decode_received(&mut self, role: Role, max: u64, piece: u64) -> Result<(), Error> {
-        if role.is_client() && self.is_compressed() {
+        if role == Role::UserAgent && self.is_compressed() {
             self.decompress_in_pieces(max, piece)?;
         }
 

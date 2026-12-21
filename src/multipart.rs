@@ -116,6 +116,13 @@ pub struct MultipartParser {
     part_size: u64,
     total: u64,
     finished: bool,
+    /// Whether the buffer still begins at the first octet of the body, so
+    /// that a delimiter without its leading CRLF may start it (RFC 2046
+    /// §5.1.1: a delimiter occurs only at the beginning of a line).
+    at_start: bool,
+    /// How far into the buffer the search for the end of a field section
+    /// has got, so that a section arriving in pieces is scanned once.
+    scanned: usize,
 }
 
 impl MultipartParser {
@@ -137,7 +144,7 @@ impl MultipartParser {
         let mut delimiter = b"\r\n--".to_vec();
         delimiter.extend_from_slice(boundary.as_bytes());
 
-        Ok(Self { delimiter, limits, buffer: BytesMut::new(), state: State::Preamble, parts: 0, part_size: 0, total: 0, finished: false })
+        Ok(Self { delimiter, limits, buffer: BytesMut::new(), state: State::Preamble, parts: 0, part_size: 0, total: 0, finished: false, at_start: true, scanned: 0 })
     }
 
     /// Whether `boundary` is one RFC 2046 §5.1.1 allows:
@@ -221,9 +228,10 @@ impl MultipartParser {
             match self.state {
                 State::Preamble => {
                     // The first delimiter may start the body, without the
-                    // CRLF before it.
+                    // CRLF before it; only there, as anywhere else it would
+                    // not begin a line.
                     let bare = &self.delimiter[2..];
-                    if self.buffer.len() >= bare.len() && self.buffer.starts_with(bare) {
+                    if self.at_start && self.buffer.starts_with(bare) {
                         self.buffer.advance(bare.len());
                         self.state = State::Delimited;
                         continue;
@@ -237,9 +245,13 @@ impl MultipartParser {
                         None => {
                             // Keep only what could still begin a delimiter.
                             let keep = self.delimiter.len() - 1;
-                            if self.buffer.len() > keep && !(self.buffer.len() < bare.len() && bare.starts_with(&self.buffer)) {
+                            if self.at_start && bare.starts_with(&self.buffer) {
+                                return self.starved();
+                            }
+                            if self.buffer.len() > keep {
                                 let drop = self.buffer.len() - keep;
                                 self.buffer.advance(drop);
+                                self.at_start = false;
                             }
                             return self.starved();
                         }
@@ -281,10 +293,16 @@ impl MultipartParser {
                     let end = match self.buffer.starts_with(b"\r\n") {
                         // No fields at all (RFC 2046 §5.1.1 allows it).
                         true => Some(0),
-                        false => Self::find(&self.buffer, b"\r\n\r\n").map(|at| at + 2),
+                        false => {
+                            // Resume where the last search stopped, less what
+                            // could be the start of a CRLF CRLF cut in two.
+                            let from = self.scanned.saturating_sub(3);
+                            Self::find(&self.buffer[from..], b"\r\n\r\n").map(|at| from + at + 2)
+                        }
                     };
 
                     let Some(end) = end else {
+                        self.scanned = self.buffer.len();
                         if self.buffer.len() > max {
                             return Err(Error::Limit(format!("a multipart field section is longer than {max}")));
                         }
@@ -297,6 +315,7 @@ impl MultipartParser {
 
                     let headers = Self::fields(&self.buffer[..end])?;
                     self.buffer.advance(end + 2);
+                    self.scanned = 0;
                     self.part_size = 0;
                     self.state = State::Content;
                     return Ok(Some(MultipartEvent::Part(headers)));
@@ -378,7 +397,7 @@ impl MultipartParser {
             if name.is_empty() || !name.iter().all(|octet| crate::forwarded::Forwarded::is_tchar(*octet)) {
                 return Err(invalid());
             }
-            let value = crate::helpers::scan::trim_whitespace(&line[colon + 1..]);
+            let value = crate::helpers::scan::Scan::trim_whitespace(&line[colon + 1..]);
             if value.iter().any(|octet| (*octet < 0x20 && *octet != b'\t') || *octet == 0x7f) {
                 return Err(invalid());
             }

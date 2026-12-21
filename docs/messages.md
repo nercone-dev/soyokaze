@@ -24,6 +24,33 @@ let request = Request::new(Method::POST, "/items?x=1")
 | `bytes().await` / `text().await` | Read the whole body |
 | `chunk().await` | Read the next piece of the body |
 
+### Methods
+
+`Method` has a variant for each of `GET`, `HEAD`, `POST`, `PUT`, `DELETE`,
+`CONNECT`, `OPTIONS`, `TRACE` and `PATCH`, and `Method::Other` for any other
+method. RFC 9110 §9.1 makes a method any token, case-sensitive, from an open
+set, so `"PROPFIND".parse::<Method>()` gives `Method::Other` holding an
+`ExtensionMethod`, and `"get"` is a method of its own rather than `GET`. A name
+that is not a token is refused.
+
+- An `ExtensionMethod` holds its name inline, so `Method` stays `Copy` and
+  allocates nothing. The name is at most `ExtensionMethod::CAPACITY` (32)
+  octets; the longest registered method, `UPDATEREDIRECTREF`, is 17. A longer
+  one is refused with `Error::Limit`, and an HTTP/1.x server answers it `501`
+  (RFC 9112 §3); over HTTP/2 and HTTP/3 it is a malformed request.
+- An extension method is neither safe nor idempotent (`is_safe`,
+  `is_idempotent`): this end does not know what it does (RFC 9110 §9.2). It
+  may carry content, and its response is framed like any other.
+- A server hands every method that is a token to the handler; whether it is
+  implemented is the handler's to say (RFC 9110 §9.1 recommends `501` for one
+  it does not recognise). `FileResponse::serve` answers an extension method
+  `501`.
+- In Python, `Method` holds the nine members and `ExtensionMethod`, a `str`,
+  any other; `Method.parse(name)` and `Request(name, ...)` give whichever the
+  name is. In C an extension method is `SOYOKAZE_METHOD_OTHER`, with its name
+  read by `soyokaze_message_method_name` and set by
+  `soyokaze_request_new_named` or `soyokaze_message_set_method_name`.
+
 When a request is sent through `Client::send`, `target` is the absolute URL. On
 a server, `target` is what the peer sent, and `path()` and `query()` are what you
 normally want.
@@ -219,7 +246,50 @@ while (piece := await response.chunk()) is not None:
 
 A body held in memory (`Body::Data`, `Body::Text`, a file) comes whole, as one
 piece. Once a body arriving from the peer has ended, the trailer section it
-ended with is in `trailers`. The body is used up as it is read, so `bytes()`
+ended with is in `trailers`. A small body may arrive whole, with its trailer
+section already in `trailers`; one still arriving brings its own at its end.
+Code that passes a message on takes both, `body` and `trailers`.
+
+### Trailers on a streamed body
+
+A trailer section (RFC 9110 §6.5) follows the content, so a body produced
+as it is sent may only know its trailers at the end: a digest of what was
+sent, a gRPC status. `BodySender::set_trailers` gives a `BodyStream::channel`
+its trailer section, and the connection sends it after the last piece: as
+the chunked coding's trailer section over HTTP/1.1, and as a trailing
+HEADERS over HTTP/2 and HTTP/3. It follows the message's own `trailers`,
+which go out first.
+
+```rust
+let (sender, stream) = BodyStream::channel(4, None);
+tokio::spawn(async move {
+    sender.send(chunk).await?;
+    sender.set_trailers(Headers::from_iter([("grpc-status", "0")]))
+});
+response.body = Some(Body::Stream(stream));
+```
+
+```python
+stream = BodyStream(pieces(), None, BodyStream.CAPACITY)
+stream.trailers = Headers([("grpc-status", "0")])
+```
+
+A body arriving from a peer and sent on as it arrives (`BodyStream::incoming`,
+which is what a received message's streamed body is) takes its trailer
+section with it the same way, so a proxy forwards trailers without holding
+the body. Such a body is read to the end its own framing gives it, even
+once its declared length has arrived, so that what follows the last octet
+is in hand.
+
+Set the trailers before the stream ends: before the last sender is dropped,
+or, for a stream with a length, before its last piece is sent, since such a
+stream ends as soon as its length has been read. A field RFC 9110 §6.5.1
+forbids in a trailer (framing, routing, authentication, `Content-Type` and
+the like) is refused with `Error::Invalid`, and so is a second section.
+HTTP/1.1 has a place for trailers only in a chunked body, so an HTTP/1.1
+message whose own `trailers` are set is chunked even when its length is
+known; a stream's trailers after a body sent with `Content-Length`, and any
+trailers to or from HTTP/1.0, are dropped. The body is used up as it is read, so `bytes()`
 after `chunk()` finds only what is left. In C, `soyokaze_message_next_body_piece`
 does the same.
 
@@ -254,19 +324,26 @@ async fn files(request: Request) -> Response {
 `FileResponse::serve` answers like a static file server, judged from one open
 file so the answer describes a single version of it:
 
-- Only `GET` and `HEAD`; anything else is `405` with `Allow: GET, HEAD`.
+- Only `GET` and `HEAD`; another of the nine `Method` variants is `405` with `Allow: GET, HEAD`, and an extension method (`Method::Other`) is `501`, as RFC 9110 §9.1 asks for a method the server does not recognise.
   A missing path or a non-regular file is `404`, an unreadable one `403`, any
-  other failure to open it `500`.
+  other failure to open it `500`. A FIFO or a device is refused at once,
+  never waited on.
 - `Last-Modified`, a strong `ETag` (from length and modification time),
   `Accept-Ranges: bytes` and `Content-Length`; the content is streamed.
 - Preconditions in RFC 9110 §13.2.2's order: `If-Match`, `If-Unmodified-Since`
-  (`412`), `If-None-Match`, `If-Modified-Since` (`304`).
+  (`412`), `If-None-Match`, `If-Modified-Since` (`304`). A date condition sent
+  on more than one field line, or as a list, is ignored (§13.1.3, §13.1.4).
 - A single byte range in `Range` on a `GET` is `206` with `Content-Range`,
-  unless an `If-Range` no longer matches (then the whole file is sent). A range
-  starting past the end is `416` with `Content-Range: bytes */length`.
-- A `Range` that does not parse, **or that asks for several ranges, is ignored**
-  and the whole file is sent, as RFC 9110 §14.2 allows. That keeps a request for
-  many small ranges from costing more than the file.
+  unless an `If-Range` no longer matches (then the whole file is sent). An
+  `If-Range` on more than one field line never matches. A range starting past
+  the end is `416` with `Content-Range: bytes */length`; a non-zero suffix
+  (`bytes=-5`) of an empty file is satisfiable but selects nothing, so the
+  empty file is sent as `200`.
+- Several ranges are answered as `multipart/byteranges`, merged where they
+  overlap and in the order the request named them; see
+  [server.md](server.md#several-ranges). A `Range` that does not parse, or
+  that asks for more than 16 ranges, is ignored and the whole file is sent, as
+  RFC 9110 §14.2 allows.
 
 `serve` does not decide *which* file a request means. **You** must map the
 request path to a filesystem path, and you must reject path traversal (`..`,
@@ -278,11 +355,14 @@ missing file surfaces then.
 
 Codings: `zstd`, `br` (Brotli), `gzip`, `deflate`, and `Auto`.
 
-- **Received:** a client adds `Accept-Encoding: zstd, br, gzip, deflate` unless
-  the request has one, and hands the response over decoded. Decoding is held to
+- **Received:** a client (`Role::UserAgent`) adds `Accept-Encoding: zstd, br, gzip, deflate` unless
+  the request has one, and hands the response over decoded. A connection in
+  `Role::Proxy` does neither: it forwards what its own client asked for and hands
+  the response on as the origin coded it, since undoing a coding is a
+  transformation RFC 9110 §7.7 forbids a proxy under `Cache-Control: no-transform`. Decoding is held to
   `Limits::max_decompressed_body_size` (256 MiB), because a compressed body is
   small on the wire and can be enormous decoded; decoding past it is
-  `Error::Limit` and the decoded body is never held. **Only a client decodes what it
+  `Error::Limit` and the decoded body is never held. **Only a user agent decodes what it
   receives.** A server hands a request body over still coded (check
   `Content-Encoding`), and a handler that decodes it chooses its own ceiling: convert
   with `Message::from(request)`, call `message.decompress(max)`, and convert back with

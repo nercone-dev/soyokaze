@@ -17,14 +17,17 @@ use crate::codecs::compression::{Coding, Compression};
 use crate::codecs::compression::EncoderSettings as RustEncoderSettings;
 use crate::types::Headers;
 
-/// The coding a code names, or `None` when it names none.
-///
-/// The one place a code from C becomes a [`Compression`], so that every entry
-/// point refuses the same set and a coding added to the enum is reachable from
-/// C without another arm being written by hand.
-pub fn coding(code: i32) -> Option<Compression> {
-    let codings = std::iter::once(Compression::Auto).chain(Compression::CODINGS.iter().copied());
-    codings.into_iter().find(|compression| *compression as i32 == code)
+impl Compression {
+    /// The coding a `soyokaze_compression_t` names, or `None` when it names
+    /// none.
+    ///
+    /// The one place a code from C becomes a [`Compression`], so that every
+    /// entry point refuses the same set and a coding added to the enum is
+    /// reachable from C without another arm being written by hand.
+    pub fn from_code(code: i32) -> Option<Self> {
+        let codings = std::iter::once(Self::Auto).chain(Self::CODINGS.iter().copied());
+        codings.into_iter().find(|compression| *compression as i32 == code)
+    }
 }
 
 /// The coding's token, as `Content-Encoding` spells it.
@@ -35,7 +38,7 @@ pub fn coding(code: i32) -> Option<Compression> {
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_compression_name(compression: i32) -> Slice {
     crate::ffi::Guard::run(move || {
-        match coding(compression) {
+        match Compression::from_code(compression) {
             Some(compression) => Slice::text(compression.as_str()),
             None => Slice::text(""),
         }
@@ -268,7 +271,7 @@ pub unsafe extern "C" fn soyokaze_compression_encode(compression: i32, data: *co
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
-        let (Some(compression), Some(data)) = (coding(compression), unsafe { Slice::borrow(data, data_len) }) else {
+        let (Some(compression), Some(data)) = (Compression::from_code(compression), unsafe { Slice::borrow(data, data_len) }) else {
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
@@ -296,7 +299,7 @@ pub unsafe extern "C" fn soyokaze_compression_encode_with(compression: i32, data
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
-        let (Some(compression), Some(data)) = (coding(compression), unsafe { Slice::borrow(data, data_len) }) else {
+        let (Some(compression), Some(data)) = (Compression::from_code(compression), unsafe { Slice::borrow(data, data_len) }) else {
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
@@ -328,7 +331,7 @@ pub unsafe extern "C" fn soyokaze_compression_decode(compression: i32, data: *co
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
-        let (Some(compression), Some(data)) = (coding(compression), unsafe { Slice::borrow(data, data_len) }) else {
+        let (Some(compression), Some(data)) = (Compression::from_code(compression), unsafe { Slice::borrow(data, data_len) }) else {
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 

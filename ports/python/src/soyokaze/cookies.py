@@ -53,7 +53,8 @@ class CookieLimits:
     """How many cookies a jar may hold unless told otherwise."""
 
     max_cookies_per_domain: int = library.soyokaze_cookie_default_max_cookies_per_domain()
-    """How many cookies a jar may hold per domain unless told otherwise."""
+    """How many cookies a jar may hold per registrable domain (``example.com``
+    and every host under it) unless told otherwise."""
 
     def __init__(self, max_cookies: Optional[int] = None, max_cookies_per_domain: Optional[int] = None) -> None:
         if max_cookies is not None:

@@ -50,10 +50,108 @@ fn set_cookie_attributes_are_case_insensitive() {
     assert_eq!(cookie.same_site, Some(SameSite::Strict));
 }
 
+/// RFC 6265bis §5.6 step 3: a name-value pair with no `=` has an empty
+/// name, and the whole pair is the value; step 4 trims both.
 #[test]
-fn refuses_a_set_cookie_with_no_pair() {
-    assert!(SetCookie::parse("").is_err());
-    assert!(SetCookie::parse("nonsense; Path=/").is_err());
+fn a_pair_without_equals_is_a_nameless_cookie() {
+    let cookie = SetCookie::parse("nonsense; Path=/").expect("a nameless Set-Cookie did not parse");
+    assert_eq!((cookie.name.as_str(), cookie.value.as_str()), ("", "nonsense"));
+    assert_eq!(cookie.path.as_deref(), Some("/"), "the attributes are read as for any cookie");
+
+    let cookie = SetCookie::parse(" \ttoken ").expect("a nameless Set-Cookie did not parse");
+    assert_eq!((cookie.name.as_str(), cookie.value.as_str()), ("", "token"));
+
+    let cookie = SetCookie::parse("=value").expect("an empty name before = did not parse");
+    assert_eq!((cookie.name.as_str(), cookie.value.as_str()), ("", "value"));
+}
+
+/// RFC 6265bis §4.1.1: "servers MUST NOT produce nameless cookies".
+#[test]
+fn a_nameless_cookie_is_never_written() {
+    assert!(SetCookie::new("", "token").build().is_err());
+}
+
+/// RFC 6265bis §5.7 step 2: a cookie whose name and value are both empty is
+/// ignored entirely.
+#[test]
+fn a_cookie_with_an_empty_name_and_value_is_ignored() {
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    jar.learn(&target, &["", "=", " = ; Path=/"], now);
+
+    assert_eq!(jar.cookie(&target, now), None);
+    assert!(jar.entries.lock().expect("poisoned").is_empty());
+}
+
+/// RFC 6265bis §5.7 step 22: a nameless cookie whose value begins with
+/// `__Secure-` or `__Host-`, compared case-insensitively, is ignored, even
+/// from a secure origin and with every attribute the prefix asks for.
+#[test]
+fn a_nameless_cookie_may_not_look_like_a_prefixed_one() {
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    for value in ["__Secure-id=1; Secure", "__Host-id=1; Secure; Path=/"] {
+        assert!(!SetCookie::parse(&format!("={value}")).expect("did not parse").admissible(true), "={value}");
+    }
+    jar.learn(&target, &["__Secure-token; Secure", "__HOST-token; Secure; Path=/", "=__secure-x; Secure", "=__host-y; Secure; Path=/"], now);
+
+    assert_eq!(jar.cookie(&target, now), None, "a nameless cookie would be sent as a bare value that reads as a prefixed cookie");
+}
+
+/// RFC 6265bis §5.8.3 step 6: a nameless cookie is serialized as its value
+/// alone, with no `=`, among the others in the usual order.
+#[test]
+fn a_nameless_cookie_is_sent_as_its_value_alone() {
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    jar.learn(&target, &["a=1", "token", "b=2"], now);
+
+    assert_eq!(jar.cookie(&target, now).as_deref(), Some("a=1; token; b=2"));
+}
+
+/// RFC 6265bis §5.7 step 23: a nameless cookie replaces the nameless cookie
+/// of the same domain, host-only flag and path, as any other does.
+#[test]
+fn a_nameless_cookie_replaces_the_previous_one() {
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let target = url("https://example.test/");
+
+    jar.learn(&target, &["first", "second"], now);
+
+    assert_eq!(jar.cookie(&target, now).as_deref(), Some("second"));
+}
+
+/// RFC 6265bis §5.7 step 23: the cookie a new one replaces has the same
+/// name, domain, host-only flag and path. A host-only cookie and a domain
+/// cookie of the same domain are two cookies, and setting or deleting one
+/// leaves the other.
+#[test]
+fn a_host_only_cookie_and_a_domain_cookie_are_distinct() {
+    let jar = CookieJar::new();
+    let now = Instant::now();
+    let host = url("https://example.test/");
+    let sub = url("https://www.example.test/");
+
+    jar.learn(&host, &["a=host"], now);
+    jar.learn(&host, &["a=domain; Domain=example.test"], now);
+
+    assert_eq!(jar.cookie(&host, now).as_deref(), Some("a=host; a=domain"), "the domain cookie must not overwrite the host-only one");
+    assert_eq!(jar.cookie(&sub, now).as_deref(), Some("a=domain"), "the host-only cookie must stay off subdomains");
+
+    jar.learn(&host, &["a=; Max-Age=0; Domain=example.test"], now);
+    assert_eq!(jar.cookie(&host, now).as_deref(), Some("a=host"), "deleting the domain cookie must leave the host-only one");
+    assert_eq!(jar.cookie(&sub, now), None);
+
+    jar.learn(&host, &["a=domain; Domain=example.test"], now);
+    jar.learn(&host, &["a=; Max-Age=0"], now);
+    assert_eq!(jar.cookie(&host, now).as_deref(), Some("a=domain"), "deleting the host-only cookie must leave the domain one");
 }
 
 #[test]
@@ -221,13 +319,16 @@ fn the_jar_forgets_a_cookie_once_it_expires() {
     assert_eq!(jar.cookie(&target, now), None, "pruning should have dropped it for good");
 }
 
+/// RFC 6265bis §5.6 step 1: a field carrying a control character is ignored
+/// entirely, and the rest of the batch is still read. (A field with no `=`
+/// is not one of these: it is a nameless cookie, §5.6 step 3.)
 #[test]
 fn the_jar_skips_a_set_cookie_it_cannot_parse() {
     let jar = CookieJar::new();
     let now = Instant::now();
     let target = url("https://example.test/");
 
-    jar.learn(&target, &["nonsense", "a=1"], now);
+    jar.learn(&target, &["bad\u{1}=1", "a=1"], now);
     assert_eq!(jar.cookie(&target, now).as_deref(), Some("a=1"));
 }
 
@@ -273,6 +374,71 @@ fn many_hosts_cannot_fill_the_jar_either() {
 
     let held = jar.entries.lock().expect("the jar was poisoned").len();
     assert!(held <= ceiling, "the jar stored {held} cookies");
+}
+
+/// One party holds every name under its registrable domain, and with a
+/// wildcard DNS entry can make up as many hosts as it likes. Counted per
+/// host, those would each get an allowance and together push every other
+/// site's cookies out of the jar.
+#[test]
+fn subdomains_share_their_registrable_domains_allowance() {
+    let jar = CookieJar::new().with_limits(soyokaze::CookieLimits { max_cookies: 100, max_cookies_per_domain: 2 });
+    let now = Instant::now();
+
+    for host in ["a.evil.example", "b.evil.example", "c.evil.example"] {
+        jar.learn(&url(&format!("https://{host}/")), &["x=1"], now);
+    }
+
+    let held = jar.entries.lock().expect("poisoned").len();
+    assert_eq!(held, 2, "three hosts under evil.example held {held} cookies against an allowance of 2");
+    assert_eq!(jar.cookie(&url("https://a.evil.example/"), now), None, "the oldest of the group gives way");
+}
+
+#[test]
+fn a_wildcard_domain_cannot_push_other_sites_out_of_a_full_jar() {
+    let now = Instant::now();
+    let victim = url("https://victim.example/");
+
+    // With the default limits.
+    let jar = CookieJar::new();
+    jar.learn(&victim, &["session=kept"], now);
+    let per_host = jar.limits.max_cookies_per_domain as usize;
+    let hosts = jar.limits.max_cookies as usize / per_host + 10;
+    for host in 0..hosts {
+        let target = url(&format!("https://a{host}.evil.example/"));
+        let values: Vec<String> = (0..per_host).map(|index| format!("n{index}=v")).collect();
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        jar.learn(&target, &values, now);
+    }
+    assert_eq!(jar.cookie(&victim, now).as_deref(), Some("session=kept"), "another site's cookies pushed the victim's out");
+
+    // And with a per-domain allowance as large as the jar, so the jar
+    // itself fills: the excess must still come from the largest group.
+    let jar = CookieJar::new().with_limits(soyokaze::CookieLimits { max_cookies: 20, max_cookies_per_domain: 20 });
+    jar.learn(&victim, &["session=kept"], now);
+    for host in 0..40 {
+        jar.learn(&url(&format!("https://a{host}.evil.example/")), &["n=v"], now);
+    }
+    assert_eq!(jar.cookie(&victim, now).as_deref(), Some("session=kept"), "the jar's own ceiling took the victim's cookie");
+    assert!(jar.entries.lock().expect("poisoned").len() <= 20, "the jar kept more than its ceiling");
+}
+
+/// The registrable domain is the public suffix and one label more (the
+/// Public Suffix List's definition), whatever kind of rule decided the
+/// suffix.
+#[test]
+fn the_registrable_domain_follows_the_suffix_rules() {
+    use soyokaze::PublicSuffixes;
+
+    let list = soyokaze::PublicSuffixList::parse("uk\nco.uk\n*.ck\n!www.ck\n");
+    assert_eq!(list.registrable_domain("www.example.co.uk"), "example.co.uk");
+    assert_eq!(list.registrable_domain("example.co.uk"), "example.co.uk");
+    assert_eq!(list.registrable_domain("a.b.example.ck"), "b.example.ck", "*.ck makes example.ck a suffix");
+    assert_eq!(list.registrable_domain("x.www.ck"), "www.ck", "!www.ck makes ck the suffix of www.ck");
+    assert_eq!(list.registrable_domain("co.uk"), "co.uk", "a suffix has no label to spare and stands for itself");
+
+    assert_eq!(soyokaze::SingleLabel.registrable_domain("a.b.example"), "b.example");
+    assert_eq!(soyokaze::SingleLabel.registrable_domain("192.0.2.1"), "192.0.2.1", "an address is not a name under a suffix");
 }
 
 #[test]

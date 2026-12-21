@@ -23,7 +23,7 @@ use std::net::IpAddr;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::codecs::base64;
+use crate::codecs::base64::Base64;
 use crate::codecs::percent::Percent;
 use crate::errors::Error;
 
@@ -128,7 +128,7 @@ impl ProxyCredentials {
 
         let pair = format!("{}:{}", self.username, self.password);
 
-        Ok(format!("Basic {}", base64::encode(pair.as_bytes())))
+        Ok(format!("Basic {}", Base64::encode(pair.as_bytes())))
     }
 }
 

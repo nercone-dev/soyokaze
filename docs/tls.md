@@ -37,9 +37,9 @@ wider default:
 
 | Field | Default |
 |---|---|
-| `ciphers` | `TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:ECDHE-ECDSA-AES256-GCM-SHA384` |
-| `groups` | `X25519MLKEM768`, `SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `MLKEM1024`, `MLKEM768`, `secp384r1`, `secp256r1` (those this BoringSSL implements) |
-| `signature_algorithms` | `ecdsa_secp521r1_sha512:ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256` |
+| `ciphers` | `TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256` |
+| `groups` | `X25519MLKEM768`, `SecP384r1MLKEM1024`, `SecP256r1MLKEM768`, `MLKEM1024`, `MLKEM768`, `X25519`, `secp384r1`, `secp256r1` (those this BoringSSL implements) |
+| `signature_algorithms` | `ecdsa_secp521r1_sha512:ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:rsa_pkcs1_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha256` |
 | `minimum_version` | TLS 1.2 (never lower: RFC 8996) |
 | `prefer_server_ciphers` | `true` |
 | `session_tickets` | `true` |
@@ -48,17 +48,30 @@ wider default:
 
 The consequences to know about:
 
-- **The default signature algorithms are ECDSA only, and the default TLS 1.2
-  suite is ECDHE-ECDSA.** A server with an **RSA certificate will not complete a
-  handshake with the defaults.** Use an ECDSA certificate, or set
-  `signature_algorithms` (and `ciphers` for TLS 1.2) to include RSA names.
-  The same applies to a client connecting to an RSA-only server.
-- ChaCha20-Poly1305, CBC suites, RSA key transport and static or finite-field
-  Diffie-Hellman are left out of the default cipher list: forward secrecy and an
-  AEAD always, the larger key first.
-- Post-quantum hybrid groups come before the classical NIST curves they fall
-  back to. X25519 alone is left out of the default list; name `X25519` in
-  `groups` if peers need it.
+- **ECDSA and RSA certificates both work with the defaults**, on either side.
+  ECDSA is preferred; RSA is signed with RSA-PSS or PKCS#1 v1.5 over SHA-256,
+  SHA-384 or SHA-512 (PKCS#1 v1.5 only in TLS 1.2 and in certificates, as RFC
+  8446 §4.2.3 allows). SHA-1 and MD5 signatures are refused (RFC 9155). An
+  Ed25519 key needs `ed25519` named in `signature_algorithms`.
+- The TLS 1.2 suites are ECDHE with AES-GCM, signed with ECDSA or RSA: the four
+  RFC 9325 §4.2 recommends, which Mozilla's "intermediate" profile also
+  carries. ChaCha20-Poly1305, CBC suites, RSA key transport and static or
+  finite-field Diffie-Hellman are left out: forward secrecy and an AEAD
+  always, the larger key first.
+- Post-quantum groups come before the classical ones they fall back to:
+  X25519 first (RFC 9325 §4.2.1; Mozilla lists it first too), then the NIST
+  curves. A client sends a key share for `X25519MLKEM768` and one for the
+  first classical group, X25519, as browsers do.
+- The defaults used to be ECDSA-only. That made a default client fail the
+  handshake with every server holding an RSA certificate (a large share of the
+  web; `https://self-signed.badssl.com/` failed at the ClientHello), for no
+  security gain, so RSA was admitted. Set `signature_algorithms` and `ciphers`
+  to ECDSA names to go back to it.
+- A few servers reset a connection whose ClientHello carries a post-quantum
+  key share, since it no longer fits one packet (badssl.com does at the time
+  of writing; so does curl against it with `--curves X25519MLKEM768:X25519`).
+  Browsers send the same share, so this is the server's bug; set `groups` to
+  `X25519:P-256` for a client that must reach such a server.
 - An unknown cipher or group name fails building the context; it is not skipped.
 - Raise `minimum_version` to `TLSVersion::V1_3` to refuse TLS 1.2 as well.
   A QUIC context speaks TLS 1.3 whatever this says.
@@ -85,8 +98,30 @@ TLS session out to be read.
 
 ## Clients
 
-By default a client verifies against the platform trust store and offers every
+By default a client verifies against the platform's roots and offers every
 supported version. See [Client](client.md) for `roots`, `versions` and `secure`.
+
+The platform's roots are `PlatformRoots::load()` (in `soyokaze::tls`), taken
+once per process (`PlatformRoots::shared()`), the first of:
+
+1. **`SSL_CERT_FILE` and `SSL_CERT_DIR`**, when either is set: only the bundle
+   and directories (separated by `:`) they name. A location that does not exist
+   is an error, not a smaller store.
+2. **macOS:** the certificates the user, admin and system trust settings trust
+   as roots for TLS servers (the Security framework), so a root added in
+   Keychain Access is trusted and one marked "Never Trust" is not.
+3. **The usual files:** the first of `PlatformRoots::FILES` that exists
+   (`/etc/ssl/certs/ca-certificates.crt` on Debian and Ubuntu,
+   `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` on Fedora and RHEL,
+   `/etc/ssl/ca-bundle.pem` on openSUSE, `/etc/ssl/cert.pem` on Alpine, …) and
+   every certificate in `/etc/ssl/certs` and `/etc/pki/tls/certs`. On macOS
+   this is the fallback when the keychains yield nothing.
+
+Finding no root at all is an error (`Error::TLS`) when the first secure dial
+builds its configuration, rather than a client that trusts nothing. BoringSSL's
+own default (`/etc/ssl/cert.pem` under its build's `OPENSSLDIR`) is not used:
+on macOS that file lacks roots the keychains trust, and on Debian and Ubuntu it
+often does not exist.
 
 ```rust
 let config = ClientConfig {
@@ -140,7 +175,7 @@ config.ech.insert("example.com".into(), list);
 - A QUIC port offers only the single most preferred version it carries, since
   QUIC settles ALPN when the endpoint is stood up.
 - Several workers on one QUIC port need `reuseport`.
-- `Limits::max_requests_per_connection` (10 000) winds an HTTP/3 connection down
+- `Limits::max_requests_per_connection` (10 000) winds an HTTP/3 (and an HTTP/2) connection down
   with GOAWAY after that many requests, so a well-behaved peer reconnects. The QUIC
   stack keeps a trace of every stream a connection ever closed, so without this a
   connection that never ends grows without bound under continuous load.

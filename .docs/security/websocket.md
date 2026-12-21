@@ -81,6 +81,11 @@ or in `3000`–`4999`.
 - HTTP/1.1: `GET` with `Upgrade`, `Connection`, `Sec-WebSocket-Version: 13` and a
   `Sec-WebSocket-Key` that is **sixteen base64-encoded octets** (checked). The answer's
   `Sec-WebSocket-Accept` is `base64(SHA-1(key + GUID))`, verified by the client.
+- `Sec-WebSocket-Key`, `Sec-WebSocket-Version` (in a request, also over extended
+  `CONNECT`) and `Sec-WebSocket-Accept` MUST NOT appear more than once (RFC 6455
+  §11.3.1, §11.3.3, §11.3.5). A handshake that repeats one is refused even when the
+  values agree (`Handshake::single`): reading only the first would let two parties
+  in a chain read different keys out of the same request.
 - HTTP/2 and HTTP/3: extended `CONNECT` (RFC 8441, RFC 9220) with `:protocol` naming
   `websocket`; no key.
 - A handshake that does not check out is answered, and the connection goes on
@@ -109,7 +114,8 @@ The cost and the risk below are why it is opt-in.
 ### Why it is off by default
 
 - **Memory per connection.** A DEFLATE compressor with a 32 KiB window holds
-  about 256 KiB, the decompressor about 40 KiB, for as long as the connection
+  about 256 KiB, the decompressor about 40 KiB (plus up to 96 KiB of kept
+  output, see BFINAL below), for as long as the connection
   lives with context takeover. A server holding many idle sockets would grow
   by gigabytes just from peers offering it. With
   `websocket_deflate_no_context_takeover` both are dropped after each message
@@ -153,8 +159,18 @@ The cost and the risk below are why it is opt-in.
   invalid UTF-8 is a 1007.
 - **Each message ends with a sync flush** whose `00 00 ff ff` is stripped
   (§7.2.1); an empty message is sent as one `00` octet. The receiver appends
-  the four octets back (§7.2.2), and a block with BFINAL set resets the
-  decompressor (§7.2.3.3).
+  the four octets back (§7.2.2). A block with BFINAL set ends the DEFLATE
+  stream (§7.2.3.4), but not the window: with context takeover the next
+  message, or the rest of this one, may refer back into it (§7.2.2 keeps "the
+  LZ77 sliding window" of the last message, whatever block ended it).
+  `MessageInflater` keeps the last 32 KiB it produced (the farthest a
+  DEFLATE back-reference reaches, RFC 1951 §2) and primes the restarted
+  stream with them as one non-final stored block whose output is thrown
+  away. `flate2::Decompress::set_dictionary` would be the direct route, but
+  it exists only with a C zlib or zlib-rs backend, and switching backends for
+  a rare case was rejected; a stored block is plain RFC 1951 that any
+  decoder must handle the same way. Without context takeover the kept
+  octets are dropped with the message.
 
 Rejected alternatives: always on (memory and the oracle above, without the
 application having asked), and a separate compression library or a

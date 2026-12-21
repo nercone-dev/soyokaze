@@ -21,16 +21,17 @@ like progress.
 | Attack | Defense | Where |
 |---|---|---|
 | Slow handshakes (slowloris at the TLS/preface stage) | `max_pending_handshakes` bounds concurrent negotiations; `handshake_timeout` (10 s) bounds each; the connection `Permit` is held from accept so the count includes connections still negotiating | `Negotiation`, `Listener::accept`, `Gate` |
-| Too many connections, or too many from one address | `Gate`: total, per address (IPv6 grouped by `/64`, NAT64 and IPv4-mapped addresses folded to their IPv4), rate windows. A refused connection costs an accept and nothing more | `api::gate` |
+| Too many connections, or too many from one address | `Gate`: total, per address (IPv6 grouped by `/64`, NAT64 and IPv4-mapped addresses folded to their IPv4), rate windows. A refused connection costs an accept and nothing more. Each window's count is a binary search of the address's time-ordered history (`partition_point`), not a walk, since it runs under the one lock every accept takes | `api::gate` |
 | Out of descriptors | `AcceptBackoff` pauses accepting (10 ms doubling to 1 s) and recovers; it never ends the port | `api::server` |
-| Rapid reset (CVE-2023-44487) | `max_premature_resets` per connection | `H2Session::spend_reset` |
+| Rapid reset (CVE-2023-44487) | `max_premature_resets` per connection. Over HTTP/2 it is a balance, not a lifetime total: each stream that finishes normally gives one back, so a peer can have at most as many streams reset as it has had served in full, plus the budget, and `max_requests_per_connection` bounds those. A lifetime total cut off long-lived connections (a browser tab, a gRPC channel) after a thousand ordinary cancels; a pure time-based refund was rejected because a flood paced just under it would never be cut off | `H2Session::spend_reset`, `H2Session::retire` |
 | MadeYouReset (CVE-2025-8671) | Resets this end is **made** to send draw on the same `max_premature_resets` budget as ones the peer sends, so provoking resets is as expensive as sending them. HTTP/3 counts the same way: every reset the worker sends over something the peer sent (a malformed message, a content-length mismatch, a field section the session refuses) goes through `H3Worker::reject_stream`, which spends the session's budget, so the two versions cannot drift apart again. A peer `RESET_STREAM` before the response also spends it | `H2Session::reject`, `H3Session::spend_reset`, `H3Worker::reject_stream` |
 | PING / SETTINGS / empty-frame floods (CVE-2019-9512, CVE-2019-9515 family) | `max_idle_frames`: frames that advance no stream are counted. The budget is refunded by data actually moved, `h2_progress_octets` octets per frame, so a one-octet DATA frame between every thousand PINGs cannot keep the flood alive; time refunds it slowly (`IDLE_REFUNDS_PER_SECOND`, 10 a second) so a quiet, PING-kept connection never exhausts it | `H2Session::idle`, `progress` |
 | CONTINUATION flood (CVE-2024-27316 and kin) | A field block may span at most `max_headers_size / 9` CONTINUATION frames (a block may not spend more on framing than it may spend on fields); the octet ceiling alone does not bound them, since a CONTINUATION frame may be empty | `H2Session::max_continuations` |
 | Compression bombs | A coded body is decoded as it is read, a piece of at most `stream_chunk_size` at a time, so a reader that streams it never holds more than one piece. `max_decompressed_body_size` (64 MiB, the same as `max_message_body_size`) bounds what a gathering reader can be made to hold, so a coded body never costs more memory than a plain one could. It was 256 MiB; at deflate's 1032:1 ceiling that let some 256 KiB force a quarter of a gibibyte per request, for no use a plain body was not already denied. `max_encoder_table_size` bounds HPACK/QPACK memory whatever the peer allows | `IncomingBody::decode`, `Message::decompress`, `codecs` |
 | HPACK/QPACK abuse (endless integers, EOS in Huffman, blocked streams) | Prefixed integers have a bounded length; Huffman EOS and padding are validated; blocked QPACK streams are capped (`max_blocked_streams`) and time out (`qpack_block_timeout`) | `codecs::fields`, `huffman`, `qpack`; seeds in `fuzz/corpus/` |
 | Unbounded unread buffers | `max_connection_buffer_size`; flow-control credit returns only as bodies are read | `H2Session`, `IncomingBody` |
-| Unbounded streams | `max_concurrent_streams`, `max_peer_uni_streams`, `max_requests_per_connection` (HTTP/3) | `H2Limits`, `H3Limits` |
+| Unbounded streams | `max_concurrent_streams`, `max_peer_uni_streams`, `max_requests_per_connection` (HTTP/2 and HTTP/3; over HTTP/2 every stream the peer opens counts, refused or not) | `H2Limits`, `H3Limits`, `H2Session::wind_down` |
+| Field sections past `SETTINGS_MAX_HEADER_LIST_SIZE` | The setting is advisory (RFC 9113 §6.5.2), so a section that decodes past it costs its stream: it is decoded to its end with its fields dropped, keeping the HPACK tables in step, and a server answers 431 (§10.5.1). The hard ceiling is on the compressed block (`max_headers_size` octets, and `max_headers_size / 9` CONTINUATION frames), which has to be held whole; past it the connection fails. A section that decodes large from few octets costs no memory past the ceiling, and its references to the table are checked but not copied | `hpack::Decoder::decode`, `H2Session::too_large` |
 | Spoofed-source QUIC floods and reflection | Retry (address validation) on by default (`quic_retry`): costs one small packet and no state per datagram. The token is sealed with HMAC-SHA256 under a private key, binds the address *and port* and the Retry's source connection ID, expires after 10 s (`AddressTokens::LIFETIME`), and replaying it reaches the connection it already started instead of starting another | `quic/token.rs`, `quic/initial.rs` |
 | Orphaned QUIC packets | Stateless Reset tokens computed from the connection ID under a static key, so a reset can be sent for an ID the endpoint has forgotten | `quic/reset.rs` |
 | Unbounded client state | `max_cookies`, `max_cookies_per_domain`, `max_hsts_entries`, pool limits | `cookies`, `hsts`, `api::pool` |
@@ -127,15 +128,60 @@ balancer; raising them is the operator's decision, documented in docs/server.md.
 
 - Floor of TLS 1.2 that cannot be lowered (RFC 8996); TLS 1.0/1.1 are never negotiated.
 - Default suites: AEAD and forward secrecy only. No CBC, no RSA key transport, no static
-  or finite-field DH. ECDSA-only default signature algorithms. Post-quantum hybrid
-  groups preferred. See [docs/tls.md](../../docs/tls.md).
+  or finite-field DH. Signatures: ECDSA preferred, then RSA-PSS and RSA PKCS#1 v1.5,
+  each over SHA-256 or longer; never SHA-1 or MD5 (RFC 9155). Post-quantum hybrid
+  groups preferred, then X25519, then the NIST curves. See
+  [docs/tls.md](../../docs/tls.md).
+- The default signature algorithms and TLS 1.2 suites were ECDSA-only. That was
+  reverted: it made a default client fail the handshake with every server holding an
+  RSA certificate, a large share of the web, and so pushed callers to widen the lists
+  themselves, while RSA-PSS and PKCS#1 v1.5 over SHA-256+ with ECDHE and AES-GCM are
+  forward-secret AEAD and recommended by RFC 9325 §4.2 and Mozilla's "intermediate"
+  profile. Kept out: CBC, RSA key transport, SHA-1, TLS below 1.2. ChaCha20-Poly1305
+  stays out as before: a server that offers it offers AES-GCM too in practice
+  (Mozilla's profiles list both), so leaving it out costs no reach. `check_key` still refuses at
+  start-up a key no configured algorithm can sign with (an Ed25519 key under the
+  defaults, an RSA key under an ECDSA-only list).
+- X25519 joined the default groups (RFC 9325 §4.2.1 SHOULD; Mozilla lists it first).
+  Not for reachability, since every TLS 1.3 server must implement secp256r1 (RFC 8446
+  §9.1), but because BoringSSL sends a second key share for the first classical group
+  beside `X25519MLKEM768`; with X25519 first, that share is the one most servers
+  without ML-KEM prefer, as with browsers, instead of P-384 and a possible
+  HelloRetryRequest.
 - **0-RTT is off by default** and, when on, is marked on every message
   (`Security::early_data`) so replays can be handled.
 - Session ticket keys rotate (48 h default), are shared across workers, and secret
   bytes are wiped with `OPENSSL_cleanse` rather than dropped.
 - Server names are verified on every client dial; the platform trust store is the
   default and `roots` replaces it, never augments it silently.
+- The platform trust store is `PlatformRoots` (`tls.rs`), not BoringSSL's
+  `set_default_verify_paths`. That reads only its build's `OPENSSLDIR` file, which on
+  macOS lacks roots the keychains trust (example.com failed with "unable to get local
+  issuer certificate" while curl succeeded) and on Debian and Ubuntu often does not
+  exist, leaving a store that trusts nothing. Order: `SSL_CERT_FILE`/`SSL_CERT_DIR`
+  (only those; a missing named path is an error), then on macOS the user, admin and
+  system trust settings (Security framework), then the first existing bundle of
+  `PlatformRoots::FILES` plus `/etc/ssl/certs` and `/etc/pki/tls/certs`. The lists
+  are `openssl-probe`'s (used by `rustls-native-certs`), which cover Go's
+  `root_linux.go`; the environment rule and the trust-settings walk follow
+  `rustls-native-certs`. An empty store is an error. Loaded once per process.
+- Reading macOS trust settings: user over admin over system; empty settings mean
+  "always trust"; `Deny` excludes; settings only for other policies (S/MIME, code
+  signing) leave the decision to the next domain. `rustls-native-certs` treats that
+  last case as trusted; here it is not, so a root a user trusted only for mail is not
+  trusted for TLS. This needs one call `security-framework` does not wrap
+  (`SecTrustSettingsCopyTrustSettings`, to tell empty settings apart). Constraints on
+  application, host name or key usage are not applied.
+- Directories are read eagerly (every regular file, not recursive, links followed, a
+  file reached through several hash links once), as Go and `rustls-native-certs` do,
+  rather than OpenSSL's lazy hash lookup, so a directory without `c_rehash` links
+  works. Only `CERTIFICATE` PEM blocks (and DER) are read; OpenSSL's `TRUSTED
+  CERTIFICATE` form, which carries per-purpose trust (RHEL's `ca-bundle.trust.crt`),
+  is skipped rather than trusted for every purpose.
 - ECH keys on the server and config lists on the client are explicit configuration.
+  `ECHConfigList::parse` consumes the list exactly (RFC 9849 §4): octets left after
+  the last config are an error, not padding to skip, so two parsers can never
+  disagree about what a published list holds.
 - **A client never sends 0-RTT**, whatever `TLSConfig::early_data` says
   (`TLSConfig::client_builder` turns it off). Resumed sessions are taken once each
   and kept per origin, at most two, and `Client::network_changed` drops them all.

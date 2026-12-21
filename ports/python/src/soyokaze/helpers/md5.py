@@ -1,7 +1,7 @@
 """MD5 (RFC 1321).
 
 Provided because HTTP Digest authentication still names it; it is not
-collision resistant and is no hash to build anything new on. :func:`md5`
+collision resistant and is no hash to build anything new on. :meth:`MD5.digest`
 hashes an input in one call, and :class:`MD5` is the same hash driven a block
 at a time.
 """
@@ -38,6 +38,12 @@ class MD5:
             library.soyokaze_md5_free(self.handle)
             self.handle = None
 
+    @staticmethod
+    def digest(input: Union[str, bytes]) -> bytes:
+        """The MD5 digest of ``input`` in one call. Always 16 octets."""
+        data = ffi.Library.encoded(input)
+        return library.soyokaze_md5(data, len(data)).take()
+
     def update(self, input: Union[str, bytes]) -> None:
         """Feeds octets in."""
         data = ffi.Library.encoded(input)
@@ -59,8 +65,3 @@ class MD5:
         out = ffi.Buffer()
         library.soyokaze_md5_finish(handle, ctypes.byref(out))
         return out.take()
-
-def md5(input: Union[str, bytes]) -> bytes:
-    """The MD5 digest of ``input``. Always 16 octets."""
-    data = ffi.Library.encoded(input)
-    return library.soyokaze_md5(data, len(data)).take()

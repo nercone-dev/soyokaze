@@ -2,9 +2,9 @@ mod harness;
 
 use std::time::{Duration, Instant};
 
-use soyokaze::codecs::base64::{self, DecodeError};
+use soyokaze::codecs::base64::{self, Base64, DecodeError};
 use soyokaze::hsts::{HSTSPolicy, HSTSStore};
-use soyokaze::helpers::scan;
+use soyokaze::helpers::scan::{self, Scan};
 use soyokaze::helpers::sha1::{self, SHA1};
 use soyokaze::types::{Headers, Message, Version};
 use soyokaze::versions::common::Fields;
@@ -24,8 +24,8 @@ const VECTORS: &[(&[u8], &str)] = &[
 #[test]
 fn base64_matches_the_specification_vectors() {
     for (plain, encoded) in VECTORS {
-        assert_eq!(base64::encode(plain), *encoded, "encoding {plain:?}");
-        assert_eq!(base64::decode(encoded).as_deref(), Ok(*plain), "decoding {encoded:?}");
+        assert_eq!(Base64::encode(plain), *encoded, "encoding {plain:?}");
+        assert_eq!(Base64::decode(encoded).as_deref(), Ok(*plain), "decoding {encoded:?}");
     }
 }
 
@@ -34,39 +34,39 @@ fn base64_round_trips_every_length() {
     for length in 0..64usize {
         let input: Vec<u8> = (0..length).map(|index| (index * 7) as u8).collect();
 
-        let encoded = base64::encode(&input);
-        assert_eq!(encoded.len(), base64::encoded_len(&input));
-        assert_eq!(base64::decode(&encoded).as_deref(), Ok(&input[..]));
+        let encoded = Base64::encode(&input);
+        assert_eq!(encoded.len(), Base64::encoded_len(&input));
+        assert_eq!(Base64::decode(&encoded).as_deref(), Ok(&input[..]));
     }
 }
 
 #[test]
 fn base64_covers_the_whole_alphabet() {
     let all: Vec<u8> = (0..=255).collect();
-    let encoded = base64::encode(&all);
+    let encoded = Base64::encode(&all);
 
     assert!(encoded.bytes().all(|byte| base64::ALPHABET.contains(&byte) || byte == base64::PAD));
-    assert_eq!(base64::decode(&encoded).as_deref(), Ok(&all[..]));
+    assert_eq!(Base64::decode(&encoded).as_deref(), Ok(&all[..]));
 }
 
 #[test]
 fn base64_refuses_a_length_that_is_not_a_multiple_of_four() {
-    assert_eq!(base64::decode("Zg="), Err(DecodeError::InvalidLength(3)));
-    assert_eq!(base64::decode("Z"), Err(DecodeError::InvalidLength(1)));
+    assert_eq!(Base64::decode("Zg="), Err(DecodeError::InvalidLength(3)));
+    assert_eq!(Base64::decode("Z"), Err(DecodeError::InvalidLength(1)));
 }
 
 #[test]
 fn base64_refuses_a_symbol_outside_the_alphabet() {
-    assert_eq!(base64::decode("Zm9-"), Err(DecodeError::InvalidSymbol(b'-')));
-    assert_eq!(base64::decode("Zm9 "), Err(DecodeError::InvalidSymbol(b' ')));
+    assert_eq!(Base64::decode("Zm9-"), Err(DecodeError::InvalidSymbol(b'-')));
+    assert_eq!(Base64::decode("Zm9 "), Err(DecodeError::InvalidSymbol(b' ')));
 }
 
 #[test]
 fn base64_refuses_misplaced_or_dirty_padding() {
-    assert_eq!(base64::decode("=Zm9"), Err(DecodeError::InvalidPadding));
-    assert_eq!(base64::decode("Zg==Zg=="), Err(DecodeError::InvalidPadding));
-    assert_eq!(base64::decode("Z==="), Err(DecodeError::InvalidPadding));
-    assert_eq!(base64::decode("Zh=="), Err(DecodeError::InvalidPadding));
+    assert_eq!(Base64::decode("=Zm9"), Err(DecodeError::InvalidPadding));
+    assert_eq!(Base64::decode("Zg==Zg=="), Err(DecodeError::InvalidPadding));
+    assert_eq!(Base64::decode("Z==="), Err(DecodeError::InvalidPadding));
+    assert_eq!(Base64::decode("Zh=="), Err(DecodeError::InvalidPadding));
 }
 
 fn hex(digest: &[u8]) -> String {
@@ -75,19 +75,19 @@ fn hex(digest: &[u8]) -> String {
 
 #[test]
 fn sha1_matches_the_specification_vectors() {
-    assert_eq!(hex(&sha1::sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-    assert_eq!(hex(&sha1::sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert_eq!(hex(&SHA1::digest(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    assert_eq!(hex(&SHA1::digest(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
     assert_eq!(
-        hex(&sha1::sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+        hex(&SHA1::digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
         "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
     );
-    assert_eq!(hex(&sha1::sha1(&[b'a'; 1_000_000])), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+    assert_eq!(hex(&SHA1::digest(&[b'a'; 1_000_000])), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
 }
 
 #[test]
 fn sha1_is_indifferent_to_how_the_input_arrives() {
     let input: Vec<u8> = (0..1000u32).map(|index| index as u8).collect();
-    let expected = sha1::sha1(&input);
+    let expected = SHA1::digest(&input);
 
     for chunk in [1usize, 7, 63, 64, 65, 128] {
         let mut hash = SHA1::new();
@@ -102,7 +102,7 @@ fn sha1_is_indifferent_to_how_the_input_arrives() {
 fn sha1_pads_across_the_awkward_block_boundaries() {
     for length in [54usize, 55, 56, 57, 63, 64, 119, 120] {
         let input = vec![b'x'; length];
-        assert_eq!(sha1::sha1(&input).len(), sha1::DIGEST_SIZE, "length {length}");
+        assert_eq!(SHA1::digest(&input).len(), sha1::DIGEST_SIZE, "length {length}");
     }
 }
 
@@ -296,10 +296,11 @@ fn http_date_formats_the_imf_fixdate_form() {
 fn the_date_cache_returns_a_well_formed_date() {
     let cache = DateCache::new();
 
-    let first = cache.now();
+    // The machine running the tests has a clock, so a date is given.
+    let first = cache.now().expect("a working clock gives a date");
     assert!(first.ends_with(" GMT"), "{first:?} is not an IMF-fixdate");
     assert_eq!(first.len(), 29);
-    assert_eq!(cache.now(), first);
+    assert_eq!(cache.now(), Some(first));
 }
 
 #[test]
@@ -503,7 +504,7 @@ fn the_field_value_classifier_agrees_with_a_byte_at_a_time_reading() {
                 text[at] = octet;
 
                 assert_eq!(
-                    scan::classify_field_value(&text),
+                    Scan::classify_field_value(&text),
                     naive(&text),
                     "{octet:#04x} at {at} of {length} octets"
                 );
@@ -522,7 +523,7 @@ fn the_field_value_classifier_agrees_with_a_byte_at_a_time_reading() {
                     text[at + gap] = *second;
 
                     assert_eq!(
-                        scan::classify_field_value(&text),
+                        Scan::classify_field_value(&text),
                         naive(&text),
                         "{first:#04x} at {at} and {second:#04x} {gap} along"
                     );
@@ -533,7 +534,7 @@ fn the_field_value_classifier_agrees_with_a_byte_at_a_time_reading() {
 
     for _ in 0..4_000 {
         let text = rng.bytes(64);
-        assert_eq!(scan::classify_field_value(&text), naive(&text), "{text:?}");
+        assert_eq!(Scan::classify_field_value(&text), naive(&text), "{text:?}");
     }
 }
 
@@ -582,9 +583,9 @@ fn the_word_scans_agree_with_a_byte_at_a_time_reading_at_every_length_and_offset
     for filler in [b'x', 0xff] {
         sweep(filler, |text| {
             let classified = classify(text);
-            assert_eq!(scan::classify_field_value(text), classified, "classify_field_value {text:?}");
-            assert_eq!(scan::all_visible(text), visible(text), "all_visible {text:?}");
-            assert_eq!(scan::find(text, b'\t'), text.iter().position(|octet| *octet == b'\t'), "find in {text:?}");
+            assert_eq!(Scan::classify_field_value(text), classified, "classify_field_value {text:?}");
+            assert_eq!(Scan::all_visible(text), visible(text), "all_visible {text:?}");
+            assert_eq!(Scan::find(text, b'\t'), text.iter().position(|octet| *octet == b'\t'), "find in {text:?}");
         });
     }
 }
@@ -599,9 +600,9 @@ fn same_agrees_with_a_byte_at_a_time_comparison_at_every_length_and_offset() {
 
             sweep(filler, |left| {
                 let right = &right[..left.len()];
-                assert_eq!(scan::same(left, right), left == right, "{left:?} against {right:?}");
+                assert_eq!(Scan::same(left, right), left == right, "{left:?} against {right:?}");
                 if let Some((_, shorter)) = right.split_last() {
-                    assert!(!scan::same(left, shorter), "runs of different lengths are never the same");
+                    assert!(!Scan::same(left, shorter), "runs of different lengths are never the same");
                 }
             });
         }
@@ -623,7 +624,7 @@ fn copy_writes_exactly_the_source_at_every_length_and_offset() {
                     let mut backing = vec![0x5au8; to + length + slack];
                     let destination = &mut backing[to..];
 
-                    scan::copy(destination, source);
+                    Scan::copy(destination, source);
 
                     assert_eq!(&destination[..length], source, "{length} octets from {from} to {to}");
                     assert!(destination[length..].iter().all(|octet| *octet == 0x5a), "octets past {length} were written");
@@ -657,8 +658,8 @@ fn two_runs_are_the_same_exactly_when_their_octets_are() {
     for length in 0..40usize {
         let left = run(&mut rng, length);
 
-        assert!(scan::same(&left, &left), "a run of {length} octets is not the same as itself");
-        assert!(!scan::same(&left, &left[..length.saturating_sub(1)]) || length == 0, "runs of different lengths were called the same");
+        assert!(Scan::same(&left, &left), "a run of {length} octets is not the same as itself");
+        assert!(!Scan::same(&left, &left[..length.saturating_sub(1)]) || length == 0, "runs of different lengths were called the same");
 
         for at in 0..length {
             for difference in [1u8, 0x7f, 0x80, 0xff] {
@@ -666,7 +667,7 @@ fn two_runs_are_the_same_exactly_when_their_octets_are() {
                 right[at] ^= difference;
 
                 assert!(
-                    !scan::same(&left, &right),
+                    !Scan::same(&left, &right),
                     "a difference of {difference:#04x} at {at} of {length} octets was not noticed"
                 );
             }
@@ -678,7 +679,7 @@ fn two_runs_are_the_same_exactly_when_their_octets_are() {
             let left = run(&mut rng, length);
             let right = run(&mut rng, length);
 
-            assert_eq!(scan::same(&left, &right), left == right, "{left:?} against {right:?}");
+            assert_eq!(Scan::same(&left, &right), left == right, "{left:?} against {right:?}");
         }
     }
 }
@@ -693,8 +694,8 @@ fn the_octet_class_check_agrees_with_a_byte_at_a_time_reading() {
 
     let naive = |text: &[u8], mask: u8| text.iter().all(|octet| table[*octet as usize] & mask != 0);
 
-    assert!(scan::all_in_class(&[], &table, 1), "an empty run was not accepted");
-    assert!(scan::all_in_class(&[], &table, 2), "an empty run was not accepted");
+    assert!(Scan::all_in_class(&[], &table, 1), "an empty run was not accepted");
+    assert!(Scan::all_in_class(&[], &table, 2), "an empty run was not accepted");
 
     for mask in [1u8, 2] {
         for octet in 0..=255u8 {
@@ -704,7 +705,7 @@ fn the_octet_class_check_agrees_with_a_byte_at_a_time_reading() {
                     text[at] = octet;
 
                     assert_eq!(
-                        scan::all_in_class(&text, &table, mask),
+                        Scan::all_in_class(&text, &table, mask),
                         naive(&text, mask),
                         "{octet:#04x} at {at} of {length} octets, mask {mask}"
                     );
@@ -718,7 +719,7 @@ fn the_octet_class_check_agrees_with_a_byte_at_a_time_reading() {
     for _ in 0..4_000 {
         for length in [1usize, 7, 8, 9, 15, 16, 17, 31, 64] {
             let text = rng.bytes(length);
-            assert_eq!(scan::all_in_class(&text, &table, 1), naive(&text, 1), "{text:?}");
+            assert_eq!(Scan::all_in_class(&text, &table, 1), naive(&text, 1), "{text:?}");
         }
     }
 }
@@ -814,7 +815,7 @@ fn the_visible_scan_answers_the_octets_a_target_may_carry() {
                 text[at] = value;
 
                 assert_eq!(
-                    scan::all_visible(&text),
+                    Scan::all_visible(&text),
                     admitted,
                     "{value:#04x} at offset {at} of {length} is answered wrongly"
                 );
@@ -822,7 +823,7 @@ fn the_visible_scan_answers_the_octets_a_target_may_carry() {
         }
     }
 
-    assert!(scan::all_visible(b""), "an empty run is vacuously all of anything");
+    assert!(Scan::all_visible(b""), "an empty run is vacuously all of anything");
 }
 
 #[test]
@@ -834,7 +835,7 @@ fn the_visible_scan_and_the_start_line_table_agree() {
         let octet = [value];
 
         assert_eq!(
-            scan::all_visible(&octet),
+            Scan::all_visible(&octet),
             h1::Octets::is_target_bytes(&octet),
             "{value:#04x} is answered one way by the scan and another by the table"
         );

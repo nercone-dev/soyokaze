@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use crate::body::{BodyFeed, BodySignal};
 
 use crate::codecs::compression::{Compression, EncoderSettings};
-use crate::helpers::scan;
+use crate::helpers::scan::{self, Scan};
 use crate::helpers::text::Text;
 use crate::types::{Body, BodyReader, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Piece, Role, Version};
 use crate::tls::Security;
@@ -49,8 +49,9 @@ pub struct H1Limits {
     /// In bytes, the size a received response body may reach once its content
     /// coding is undone.
     ///
-    /// Only a client decodes what it receives; a server hands a request body
-    /// over still coded, and a handler that decodes it chooses its own ceiling.
+    /// Only a user agent decodes what it receives. A proxy hands a response
+    /// on as it came, and a server hands a request body over still coded: a
+    /// handler that decodes it chooses its own ceiling.
     pub max_decompressed_body_size: u64,
     /// In bytes, the request/status line ceiling.
     pub max_start_line_size: u32,
@@ -84,6 +85,8 @@ pub struct H1Limits {
     pub body_rate_grace: f64,
     /// How a body this connection codes is encoded; see [`Limits::encoder`].
     pub encoder: EncoderSettings,
+    /// Whether a client connection adds `Accept-Encoding` and decodes what comes back; see [`Limits::content_codings`].
+    pub content_codings: bool,
 }
 
 impl Default for H1Limits {
@@ -114,6 +117,7 @@ impl From<Limits> for H1Limits {
             min_body_rate: limits.min_body_rate,
             body_rate_grace: limits.body_rate_grace,
             encoder: limits.encoder(),
+            content_codings: limits.content_codings,
         }
     }
 }
@@ -146,7 +150,7 @@ impl Line {
         let mut searched = 0;
 
         loop {
-            if let Some(offset) = scan::find(&buffer.as_slice()[searched..], b'\n') {
+            if let Some(offset) = Scan::find(&buffer.as_slice()[searched..], b'\n') {
                 let end = searched + offset;
                 if end == 0 || buffer.as_slice()[end - 1] != b'\r' {
                     return Err(Error::Protocol("line is not terminated by CRLF".into()));
@@ -175,6 +179,15 @@ impl Line {
 pub struct Persistence;
 
 impl Persistence {
+    /// Whether `headers` list `option` in `Connection`, across repeated
+    /// lines and comma-separated lists, ignoring case (RFC 9110 §7.6.1).
+    pub fn lists(headers: &Headers, option: &str) -> bool {
+        headers
+            .get_all_bytes("connection")
+            .flat_map(|value| value.split(|octet| *octet == b','))
+            .any(|token| Scan::trim_whitespace(token).eq_ignore_ascii_case(option.as_bytes()))
+    }
+
     /// Whether the connection survives this message.
     ///
     /// A `close` token in `Connection` ends it whatever the version says.
@@ -187,7 +200,7 @@ impl Persistence {
         if let Some(headers) = headers {
             for value in headers.get_all_bytes("connection") {
                 for token in value.split(|octet| *octet == b',') {
-                    let token = scan::trim_whitespace(token);
+                    let token = Scan::trim_whitespace(token);
 
                     if token.eq_ignore_ascii_case(b"close") {
                         close = true;
@@ -238,7 +251,7 @@ impl Expectation {
             headers
                 .get_all_bytes("expect")
                 .flat_map(|value| value.split(|octet| *octet == b','))
-                .any(|token| scan::trim_whitespace(token).eq_ignore_ascii_case(Self::CONTINUE.as_bytes()))
+                .any(|token| Scan::trim_whitespace(token).eq_ignore_ascii_case(Self::CONTINUE.as_bytes()))
         })
     }
 
@@ -260,7 +273,7 @@ impl Expectation {
             headers
                 .get_all_bytes("expect")
                 .flat_map(|value| value.split(|octet| *octet == b','))
-                .map(scan::trim_whitespace)
+                .map(Scan::trim_whitespace)
                 .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case(Self::CONTINUE.as_bytes()))
         })
     }
@@ -282,10 +295,12 @@ impl StartLine {
     ///
     /// Returns [`Error::Version`] for a message that is not HTTP/1.x, and
     /// [`Error::Protocol`] for one that is neither a request nor a response,
-    /// whose status code is outside [`StartLine::STATUS_CODES`], or whose
+    /// whose status code is outside [`StartLine::STATUS_CODES`], whose
     /// target [`URL::is_target`] refuses — a target carrying a space
     /// or a CRLF would otherwise write a second request line, which is what
-    /// request smuggling is built out of.
+    /// request smuggling is built out of — or whose target is in none of
+    /// the forms of RFC 9112 §3.2 or in one its method may not use
+    /// ([`TargetForm::allows`]): a `CONNECT` to a path, say, or a `GET *`.
     ///
     /// [`URL::is_target`]: crate::types::URL::is_target
     pub fn write(message: &Message, out: &mut BytesMut) -> Result<(), Error> {
@@ -296,14 +311,19 @@ impl StartLine {
         let version = message.version.as_str();
 
         if let Some(method) = message.method {
-            let method = method.as_str();
             let target = message.target.as_deref().unwrap_or("/");
 
             if !crate::types::URL::is_target(target) {
                 return Err(Error::Protocol(format!("request target {target:?} is malformed")));
             }
 
-            for part in [method.as_bytes(), b" ", target.as_bytes(), b" ", version.as_bytes()] {
+            match TargetForm::of(target) {
+                Some(form) if form.allows(method) => {}
+                Some(form) => return Err(Error::Protocol(format!("{method} cannot be sent with a target in {form:?} form"))),
+                None => return Err(Error::Protocol(format!("request target {target:?} is in none of the forms RFC 9112 defines"))),
+            }
+
+            for part in [method.as_str().as_bytes(), b" ", target.as_bytes(), b" ", version.as_bytes()] {
                 out.extend_from_slice(part);
             }
 
@@ -365,12 +385,14 @@ impl StartLine {
     /// Returns [`Error::Protocol`] for a malformed line — a missing field, a
     /// status code that is not three digits or is outside
     /// [`StartLine::STATUS_CODES`], a control octet other than a tab
-    /// in the reason phrase, an unrecognised method, or a request target that
+    /// in the reason phrase, a method that is not a token or is longer than
+    /// [`ExtensionMethod::CAPACITY`](crate::types::ExtensionMethod::CAPACITY),
+    /// or a request target that
     /// is empty, is not UTF-8, or carries a space or a control octet — and
     /// [`Error::Version`] for a version that is not HTTP/1.x.
     pub fn parse_bytes(line: &[u8]) -> Result<Message, Error> {
         if line.starts_with(b"HTTP/") {
-            let Some(first) = scan::find(line, b' ') else {
+            let Some(first) = Scan::find(line, b' ') else {
                 return Err(Error::Protocol("status line has no status code".into()));
             };
 
@@ -381,7 +403,7 @@ impl StartLine {
             // a line that ends right after the status code has an empty one.
             // The status code is still exactly three digits, so this reads no
             // line two ways — see `.docs/security/http1.md`.
-            let (status_code, reason) = match scan::find(rest, b' ') {
+            let (status_code, reason) = match Scan::find(rest, b' ') {
                 Some(second) => Self::split(rest, second),
                 None => (rest, &b""[..]),
             };
@@ -403,19 +425,21 @@ impl StartLine {
             return Ok(Message::response(status_code, Self::version_bytes(version)?));
         }
 
-        let Some(first) = scan::find(line, b' ') else {
+        let Some(first) = Scan::find(line, b' ') else {
             return Err(Error::Protocol("request line has no target".into()));
         };
 
         let (method, rest) = Self::split(line, first);
-        let (target, version) = match scan::find(rest, b' ') {
+        let (target, version) = match Scan::find(rest, b' ') {
             Some(second) => Self::split(rest, second),
             None => return Err(Error::Protocol("request line has no version".into())),
         };
 
-        let Some(method) = std::str::from_utf8(method).ok().and_then(|method| method.parse::<Method>().ok()) else {
-            return Err(Error::Protocol(format!("method {:?} is not recognised", String::from_utf8_lossy(method))));
-        };
+        // RFC 9110 §9.1: any token is a method, read exactly as written.
+        let method = Method::from_bytes(method).map_err(|error| match error {
+            Error::Limit(_) => Error::Protocol(format!("method of {} octets is longer than any this end implements", method.len())),
+            _ => Error::Protocol(format!("method {:?} is not a token", String::from_utf8_lossy(method))),
+        })?;
 
         let target = match std::str::from_utf8(target) {
             Ok(text) if Octets::is_target(text) => text,
@@ -428,9 +452,15 @@ impl StartLine {
     /// The status a server should answer a request line it could not parse
     /// with.
     ///
-    /// 501 for a method that is not recognised, 505 for a well-formed version
-    /// that is not HTTP/1.x, and 400 for everything else — so the client is told which part
-    /// it got wrong rather than just that something was.
+    /// 501 for a method longer than any this end implements (RFC 9112 §3:
+    /// longer than [`ExtensionMethod::CAPACITY`]), 505 for a well-formed
+    /// version that is not HTTP/1.x, and 400 for everything else, a method
+    /// that is not a token included — so the client is told which part it got
+    /// wrong rather than just that something was. A method that is a token
+    /// is not refused here, whichever it is: whether it is implemented is the
+    /// handler's to say.
+    ///
+    /// [`ExtensionMethod::CAPACITY`]: crate::types::ExtensionMethod::CAPACITY
     #[inline]
     pub fn error_status(line: &str) -> u16 {
         Self::error_status_bytes(line.as_bytes())
@@ -438,18 +468,24 @@ impl StartLine {
 
     /// [`StartLine::error_status`] over raw octets.
     pub fn error_status_bytes(line: &[u8]) -> u16 {
-        let Some(first) = scan::find(line, b' ') else {
+        let Some(first) = Scan::find(line, b' ') else {
             return 400;
         };
 
         let (method, rest) = Self::split(line, first);
-        let (target, version) = match scan::find(rest, b' ') {
+        let (target, version) = match Scan::find(rest, b' ') {
             Some(second) => Self::split(rest, second),
             None => return 400,
         };
 
-        if !matches!(std::str::from_utf8(method), Ok(method) if method.parse::<Method>().is_ok()) {
-            return 501;
+        match Method::from_bytes(method) {
+            Ok(_) => {}
+            // RFC 9112 §3: "A server that receives a method longer than any
+            // that it implements SHOULD respond with a 501".
+            Err(Error::Limit(_)) => return 501,
+            // A method that is not a token makes an invalid request-line,
+            // which RFC 9112 §3 answers with 400.
+            Err(_) => return 400,
         }
 
         if !matches!(std::str::from_utf8(target), Ok(target) if Octets::is_target(target)) {
@@ -520,7 +556,7 @@ impl StartLine {
 
 /// What each octet is allowed to be part of.
 ///
-/// [`Octets::TABLE`] is read a lane at a time by [`scan::all_in_class`], so a
+/// [`Octets::TABLE`] is read a lane at a time by [`Scan::all_in_class`], so a
 /// whole name is classified without branching per octet.
 pub struct Octets;
 
@@ -540,9 +576,25 @@ impl Octets {
     /// A target is delimited by the spaces around it, so unlike a field value
     /// it admits neither a space nor a tab.
     pub const TARGET: u8 = 1 << 2;
+    /// [`Octets::TABLE`]: the octet may appear in the path of an origin-form
+    /// target, [`TargetForm::is_origin`].
+    ///
+    /// RFC 3986 §3.3's `pchar` and the `/` between segments, `%` included
+    /// for the `pct-encoded` triplets [`TargetForm::is_origin`] checks on
+    /// their own, and the `[`, `]`, `|` and `^` that browsers send as they
+    /// are (the WHATWG URL Standard's path percent-encode set leaves them
+    /// out), so that a request every browser sends is not refused.
+    pub const PATH: u8 = 1 << 3;
+    /// [`Octets::TABLE`]: the octet may appear in the query of an
+    /// origin-form target, [`TargetForm::is_origin`].
+    ///
+    /// RFC 3986 §3.4's `query` — [`Octets::PATH`] and `?` — and the
+    /// `` ` ``, `{`, `}` and `\` that browsers send in a query as they are
+    /// (the WHATWG URL Standard's query percent-encode set leaves them out).
+    pub const QUERY: u8 = 1 << 4;
 
-    /// The or of [`Octets::TOKEN`], [`Octets::FIELD`] and [`Octets::TARGET`] for
-    /// each octet.
+    /// The or of [`Octets::TOKEN`], [`Octets::FIELD`], [`Octets::TARGET`],
+    /// [`Octets::PATH`] and [`Octets::QUERY`] for each octet.
     pub const TABLE: &'static [u8; 256] = &{
         let mut octets = [0u8; 256];
         let mut value = 0usize;
@@ -559,7 +611,16 @@ impl Octets {
             let field = byte == b'\t' || (byte >= 0x20 && byte != 0x7f);
             let target = byte > 0x20 && byte != 0x7f;
 
-            octets[value] = (token as u8) | (field as u8) << 1 | (target as u8) << 2;
+            // RFC 3986 §2.3 unreserved, §2.2 sub-delims, and the `:`, `@`
+            // of `pchar`; then `/` and `%`; then what browsers leave as is.
+            let path = byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'.' | b'_' | b'~')
+                || matches!(byte, b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=')
+                || matches!(byte, b':' | b'@' | b'/' | b'%')
+                || matches!(byte, b'[' | b']' | b'|' | b'^');
+            let query = path || matches!(byte, b'?' | b'`' | b'{' | b'}' | b'\\');
+
+            octets[value] = (token as u8) | (field as u8) << 1 | (target as u8) << 2 | (path as u8) << 3 | (query as u8) << 4;
             value += 1;
         }
 
@@ -592,26 +653,26 @@ impl Octets {
     /// [`Octets::is_token`] over raw octets.
     #[inline]
     pub fn is_token_bytes(text: &[u8]) -> bool {
-        !text.is_empty() && scan::all_in_class(text, Self::TABLE, Self::TOKEN)
+        !text.is_empty() && Scan::all_in_class(text, Self::TABLE, Self::TOKEN)
     }
 
     /// [`Octets::is_target`] over raw octets.
     ///
     /// The class is a contiguous range, so it is answered by
-    /// [`scan::all_visible`] rather than by [`Octets::TABLE`] — the same
+    /// [`Scan::all_visible`] rather than by [`Octets::TABLE`] — the same
     /// answer the [`Octets::TARGET`] bit gives for one octet, without a lookup
     /// per octet, and the same one [`URL::is_target`] gives for decoded text.
     ///
     /// [`URL::is_target`]: crate::types::URL::is_target
     #[inline]
     pub fn is_target_bytes(text: &[u8]) -> bool {
-        !text.is_empty() && scan::all_visible(text)
+        !text.is_empty() && Scan::all_visible(text)
     }
 
     /// [`Octets::is_reason`] over raw octets.
     #[inline]
     pub fn is_reason_bytes(text: &[u8]) -> bool {
-        scan::all_in_class(text, Self::TABLE, Self::FIELD)
+        Scan::all_in_class(text, Self::TABLE, Self::FIELD)
     }
 
     /// How many octets of optional whitespace — spaces and tabs, RFC 9110
@@ -713,11 +774,42 @@ impl TargetForm {
         Some(authority)
     }
 
+    /// Whether `target` is a well-formed origin-form target, RFC 9112
+    /// §3.2.1: `absolute-path [ "?" query ]`.
+    ///
+    /// The path is RFC 3986 §3.3 segments, each `%` the start of a
+    /// `pct-encoded` triplet; the query is RFC 3986 §3.4's. Neither carries
+    /// a `#`: a fragment is never sent (RFC 9110 §4.2.5), and one in a
+    /// target is read as part of the path by some recipients and cut off by
+    /// others. Each also admits the few octets browsers send as they are
+    /// ([`Octets::PATH`], [`Octets::QUERY`]), and a query's `%` is not
+    /// checked, since a browser sends a stray one as typed and the query is
+    /// the application's to decode; a path is what a server routes on.
+    pub fn is_origin(target: &str) -> bool {
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (target, None),
+        };
+
+        let path = path.as_bytes();
+        let escaped = path
+            .iter()
+            .enumerate()
+            .filter(|(_, octet)| **octet == b'%')
+            .all(|(at, _)| path.get(at + 1..at + 3).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)));
+
+        path.first() == Some(&b'/')
+            && escaped
+            && Scan::all_in_class(path, Octets::TABLE, Octets::PATH)
+            && query.is_none_or(|query| Scan::all_in_class(query.as_bytes(), Octets::TABLE, Octets::QUERY))
+    }
+
     /// Whether a request with `method` may carry a target in this form.
     ///
     /// RFC 9112 §3.2.3 and §3.2.4: the authority form is only for `CONNECT`
     /// and the asterisk form only for `OPTIONS`; and RFC 9110 §9.3.6:
-    /// `CONNECT` takes nothing but the authority form.
+    /// `CONNECT` takes nothing but the authority form. Any other method, an
+    /// extension method included, takes the origin and absolute forms.
     pub fn allows(self, method: Method) -> bool {
         match self {
             Self::Origin | Self::Absolute => method != Method::CONNECT,
@@ -741,7 +833,8 @@ impl Routing {
     ///
     /// RFC 9112 §3.2: an HTTP/1.1 request carries exactly one `Host`, any
     /// request carries at most one, and its value is empty or an authority.
-    /// The target must be in a form its method allows, and when it is in the
+    /// The target must be in a form its method allows — an origin-form one
+    /// well formed, as [`TargetForm::is_origin`] says — and when it is in the
     /// absolute form its authority replaces whatever `Host` said (RFC 9112
     /// §3.2.2), so the rest of the server reads one host whichever it looks
     /// at.
@@ -761,6 +854,11 @@ impl Routing {
 
         if !form.allows(method) {
             return Err(Error::Protocol(format!("{method} cannot be sent with a target in {form:?} form")));
+        }
+
+        // RFC 9112 §3: an invalid request-target is answered with 400.
+        if form == TargetForm::Origin && !TargetForm::is_origin(target) {
+            return Err(Error::Protocol(format!("request target {target:?} is not an origin-form path and query")));
         }
 
         let authority = match form {
@@ -790,6 +888,58 @@ impl Routing {
         }
 
         Ok(())
+    }
+
+    /// Gives a request about to be sent the `Host` RFC 9112 §3.2 asks of
+    /// it: the sending counterpart of [`Routing::settle`].
+    ///
+    /// A target in the absolute form names its own authority, and `Host`
+    /// MUST be identical to it, so it replaces whatever `Host` the request
+    /// carried; a `CONNECT`'s authority-form target is the authority in the
+    /// same way (RFC 9110 §9.3.6). Otherwise the `Host` already on the
+    /// request — the caller's, or the one the connection's
+    /// [`RequestFinalizer`] added from the authority it dialled — stands.
+    ///
+    /// An `http` or `https` target always has an authority (RFC 9110 §4.2),
+    /// so the empty `Host` RFC 9112 §3.2 keeps for a target without one is
+    /// never the right answer here: an HTTP/1.1 request left with no `Host`
+    /// is refused rather than sent with a guess.
+    ///
+    /// [`RequestFinalizer`]: crate::finalizer::RequestFinalizer
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] for an HTTP/1.1 request that carries no
+    /// `Host` and whose target names no authority, and for one that carries
+    /// more than one `Host` (RFC 9112 §3.2 has a server refuse that with
+    /// 400).
+    pub fn address(message: &mut Message) -> Result<(), Error> {
+        let (Some(method), Some(target)) = (message.method, message.target.as_deref()) else {
+            return Ok(());
+        };
+
+        // RFC 9112 §3.2.2: with an absolute-form target, Host is the target's
+        // authority. A target that looks absolute but names no authority
+        // [`TargetForm::authority`] accepts — an empty one, or one with
+        // userinfo, which RFC 9110 §4.2.4 forbids a sender to generate — is
+        // refused here rather than sent beside a Host that differs from it.
+        let authority = match TargetForm::of(target) {
+            Some(TargetForm::Absolute) => TargetForm::authority(target),
+            Some(TargetForm::Authority) if method == Method::CONNECT => Some(target),
+            None if target.contains("://") => return Err(Error::Invalid(format!("the absolute-form target {target:?} has no authority a Host can be taken from"))),
+            _ => None,
+        };
+
+        if let Some(authority) = authority {
+            message.headers.set("host", authority);
+        }
+
+        let mut hosts = message.headers.get_all_bytes("host");
+        match (hosts.next(), hosts.next()) {
+            (Some(_), Some(_)) => Err(Error::Invalid("a request cannot carry more than one Host".into())),
+            (None, _) if message.version != Version::V1_0 => Err(Error::Invalid("an HTTP/1.1 request needs a Host, and neither its target nor the connection names an authority".into())),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -880,7 +1030,7 @@ impl Field {
             return Err(Error::Protocol(format!("field name {name:?} is not a token")));
         }
 
-        if !scan::is_field_value(value) {
+        if !Scan::is_field_value(value) {
             return Err(Error::Protocol(format!("field value of {name:?} contains a control character")));
         }
 
@@ -967,7 +1117,7 @@ impl Field {
     /// octet, or the line has no colon at all.
     #[inline]
     pub fn name_end(line: &[u8]) -> Result<usize, Error> {
-        let Some(at) = scan::find(line, b':') else {
+        let Some(at) = Scan::find(line, b':') else {
             return Err(Error::Protocol(format!("field line {:?} has no colon", String::from_utf8_lossy(line))));
         };
 
@@ -975,7 +1125,7 @@ impl Field {
             return Err(Error::Protocol("field line has an empty name".into()));
         }
 
-        if !scan::all_in_class(&line[..at], Octets::TABLE, Octets::TOKEN) {
+        if !Scan::all_in_class(&line[..at], Octets::TABLE, Octets::TOKEN) {
             return Err(Error::Protocol(format!("field name {:?} is not a token", String::from_utf8_lossy(&line[..at]))));
         }
 
@@ -997,7 +1147,7 @@ impl Field {
         let start = rest.iter().position(|byte| !matches!(byte, b' ' | b'\t')).unwrap_or(rest.len());
         let end = rest.iter().rposition(|byte| !matches!(byte, b' ' | b'\t')).map_or(start, |index| index + 1);
 
-        if scan::classify_field_value(&rest[start..end]) & scan::VALUE_CONTROL != 0 {
+        if Scan::classify_field_value(&rest[start..end]) & scan::VALUE_CONTROL != 0 {
             return Err(Error::Protocol(format!(
                 "field value of {:?} contains a control character",
                 String::from_utf8_lossy(&line[..colon])
@@ -1052,7 +1202,7 @@ impl Field {
         let mut rest = block;
 
         while !rest.is_empty() {
-            let Some(end) = scan::find(rest, b'\n') else {
+            let Some(end) = Scan::find(rest, b'\n') else {
                 return Err(Error::Protocol("line is not terminated by CRLF".into()));
             };
 
@@ -1091,7 +1241,7 @@ impl Field {
 
         let mut at = *searched;
 
-        while let Some(offset) = scan::find(&data[at..], b'\n') {
+        while let Some(offset) = Scan::find(&data[at..], b'\n') {
             let line_end = at + offset;
 
             if data.len() < line_end + 3 {
@@ -1264,7 +1414,7 @@ impl Chunk {
     /// what follows the size is not a run of chunk extensions, and otherwise
     /// as [`Chunk::size`].
     pub fn parse_size(data: &[u8]) -> Result<Option<(usize, usize)>, Error> {
-        let Some(end) = scan::find(data, b'\n') else {
+        let Some(end) = Scan::find(data, b'\n') else {
             return Ok(None);
         };
 
@@ -1417,7 +1567,7 @@ impl BodyLength {
         headers
             .get_all_bytes("transfer-encoding")
             .flat_map(|value| value.split(|octet| *octet == b','))
-            .map(scan::trim_whitespace)
+            .map(Scan::trim_whitespace)
             .filter(|coding| !coding.is_empty())
     }
 
@@ -1542,15 +1692,23 @@ impl OutboundFraming {
 
         let unmeasured = Self::unmeasured(message, answering, stream)?;
         let chunkable = Self::chunkable(message, request_version);
-        let chunking = unmeasured && chunkable;
+        // RFC 9112 §7.1.2: only the chunked coding has room for a trailer
+        // section. A message carrying one is chunked wherever that can be
+        // done, rather than framed with a length that would drop it.
+        let trailing = message.trailers.as_ref().is_some_and(|trailers| !trailers.is_empty()) && framed && !encoded && declared.is_none() && chunkable;
+        let chunking = (unmeasured && chunkable) || trailing;
 
         // A body measured here goes out with its length, and so does an
         // empty response, so the peer does not wait for a body that is not
-        // coming; a request with nothing to carry says nothing.
-        let measured = !encoded && declared.is_none() && !bodyless && !tunnel && (framed || carried);
+        // coming. An empty request says `Content-Length: 0` when its method
+        // gives content a meaning — RFC 9110 §8.6 has a user agent send it
+        // then, and §9.3.3 to §9.3.4 and RFC 5789 §2 define one for POST,
+        // PUT and PATCH — and nothing otherwise, as most requests carry none.
+        let measured = !encoded && declared.is_none() && !bodyless && !tunnel && (framed || carried) && !trailing;
+        let enclosing = matches!(message.method, Some(Method::POST | Method::PUT | Method::PATCH));
         let content_length = match length {
             Some(length) if measured && carried => Some(length),
-            Some(_) if measured && message.is_response() => Some(0),
+            Some(_) if measured && (message.is_response() || enclosing) => Some(0),
             _ => None,
         };
 
@@ -1843,12 +2001,21 @@ where
         let mut body: Option<BytesMut> = None;
         let mut first: Option<Bytes> = None;
 
+        // A declared length is reserved whole once a second piece shows the
+        // body will be joined, so it grows no more than once. It is known by
+        // then to be within the ceilings: `piece` refuses a length past them
+        // before it reads anything.
+        let declared = match length {
+            BodyLength::Fixed(size) => usize::try_from(size).unwrap_or(0),
+            _ => 0,
+        };
+
         while let Some(piece) = self.piece(&mut framing, budget, &mut received, limits).await? {
             // A body that arrives as one piece is handed over without a copy.
             match (&mut body, first.take()) {
                 (None, None) => first = Some(piece),
                 (None, Some(earlier)) => {
-                    let mut joined = BytesMut::with_capacity(earlier.len() + piece.len());
+                    let mut joined = BytesMut::with_capacity(declared.max(earlier.len() + piece.len()));
                     joined.extend_from_slice(&earlier);
                     joined.extend_from_slice(&piece);
                     body = Some(joined);
@@ -2145,6 +2312,11 @@ pub struct H1Connection<T> {
     /// A body was not read to its end, so nothing more can be read: what
     /// follows in the transport may be the rest of that body.
     broken: bool,
+    /// A `101 (Switching Protocols)` or a `2xx` to `CONNECT` went out or
+    /// came in, so the transport now carries another protocol or a tunnel
+    /// (RFC 9110 §7.8, §9.3.6): nothing more is read or written as HTTP/1.x,
+    /// and only [`H1Connection::upgrade`] can hand the transport over.
+    switched: bool,
     request_finalizer: crate::finalizer::RequestFinalizer,
     response_finalizer: crate::finalizer::ResponseFinalizer,
     security: Security,
@@ -2193,6 +2365,7 @@ where
             streamed: None,
             closing: false,
             broken: false,
+            switched: false,
             request_finalizer: crate::finalizer::RequestFinalizer::default(),
             response_finalizer: crate::finalizer::ResponseFinalizer::new(None),
             security: Security::default(),
@@ -2370,6 +2543,12 @@ where
     /// end: a client that read on would take the rest of a body for the next
     /// response, which a server could fill with a response of its choosing.
     ///
+    /// Nothing more is read either once the connection has switched
+    /// protocols — what follows is the other protocol's — or, on a server,
+    /// once it is closing: RFC 9112 §9.6 has a server that received a
+    /// `close` process no further request on the connection, even one the
+    /// client pipelined before it heard the answer.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Closed`] when the connection cannot go on.
@@ -2384,7 +2563,7 @@ where
             }
         }
 
-        if self.broken || (self.closing && self.role.is_server() && self.pending.is_empty()) {
+        if self.broken || self.switched || (self.closing && self.role.is_server()) {
             return Err(Error::Closed);
         }
 
@@ -2531,14 +2710,24 @@ where
     /// or not.
     ///
     /// A message that carries `Connection: close` marks the connection for
-    /// closing, as RFC 9112 §9.6 asks of both ends. A response to an HTTP/1.0
-    /// request on a connection that is staying up says `keep-alive`, without
-    /// which the HTTP/1.0 client would close it — RFC 9112 §9.3.
+    /// closing, as RFC 9112 §9.6 asks of both ends, and a final message sent
+    /// on a connection that is closing says `close`, beside whatever else
+    /// its `Connection` lists. A response to an HTTP/1.0 request on a
+    /// connection that is staying up says `keep-alive`, without which the
+    /// HTTP/1.0 client would close it — RFC 9112 §9.3.
+    ///
+    /// A request is given the `Host` RFC 9112 §3.2 requires, as
+    /// [`Routing::address`] says. A `101 (Switching Protocols)`, and a `2xx`
+    /// to `CONNECT`, hand the connection over to another protocol or a
+    /// tunnel: nothing more is sent or received on it as HTTP/1.x, and
+    /// [`H1Connection::upgrade`] is what takes the transport on.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Closed`] for a request on a client connection that is
-    /// closing, [`Error::Limit`] when more than [`H1Connection::pipeline_depth`]
+    /// closing and for any message once the connection has switched
+    /// protocols, [`Error::Invalid`] for a request [`Routing::address`]
+    /// refuses, [`Error::Limit`] when more than [`H1Connection::pipeline_depth`]
     /// requests are already awaiting a response or when an HTTP/1.0 request's
     /// stream of unknown length, which has to be measured before it is sent,
     /// runs past [`H1Limits::max_message_body_size`], [`Error::IO`] when a
@@ -2558,14 +2747,24 @@ where
             return Err(Error::Closed);
         }
 
+        // RFC 9110 §7.8, §9.3.6: past a switch, the octets are the other
+        // protocol's or the tunnel's.
+        if self.switched {
+            return Err(Error::Closed);
+        }
+
         if message.method.is_some() && self.pending.len() >= self.pipeline_depth() {
             let reason = format!("more than {} requests are awaiting a response", self.pipeline_depth());
             return Err(Error::Limit(reason));
         }
 
         message = self.owed(message);
-        self.request_finalizer.finalize(self.role, &mut message);
+        self.request_finalizer.finalize_with(self.role, self.limits.content_codings, &mut message);
         self.response_finalizer.finalize(self.role, self.security.secure, &mut message);
+
+        if message.is_request() {
+            Routing::address(&mut message)?;
+        }
 
         message.open_body().await?;
         message.compress_with(self.accepted(&message), &self.limits.encoder)?;
@@ -2630,7 +2829,11 @@ where
         out.clear();
         out.reserve(estimate);
 
+        // A 1xx is not the message the connection's fate rides on: the final
+        // response after it says `close` or `keep-alive`, and a 101's own
+        // `Connection` names the upgrade.
         let connection = match (closing, persisting) {
+            _ if message.is_informational() => None,
             (true, _) => Some("close"),
             (false, true) => Some("keep-alive"),
             (false, false) => None,
@@ -2724,6 +2927,8 @@ where
         let method = message.method;
         let version = message.version;
         let informational = message.is_informational();
+        let status_code = message.status_code;
+        let tunnel = message.is_response() && message.opens_tunnel(answering);
 
         // Marked closing for as long as octets are going out: a send cut off
         // part way — by an error, or by the send deadline dropping this
@@ -2763,6 +2968,12 @@ where
 
         sent?;
         self.closing = closing;
+
+        // RFC 9110 §15.2.2 and §9.3.6: the transport now carries what the
+        // upgrade or the tunnel put on it.
+        if self.role.is_server() && (status_code == Some(101) || tunnel) {
+            self.switched = true;
+        }
 
         match method {
             // An exchange that waited for `100 Continue` was queued then.
@@ -2812,8 +3023,13 @@ where
     }
 
     /// Writes the head of `message`: its start line and fields, the framing
-    /// fields `framing` adds, `Connection: connection` unless the message
-    /// already says something there itself, and the blank line.
+    /// fields `framing` adds, `Connection: connection` unless the message's
+    /// own `Connection` already lists that option, and the blank line.
+    ///
+    /// The option is added beside whatever else the message lists: a
+    /// handler that set `Connection: upgrade` on a response the connection
+    /// closes after still has `close` announced, as RFC 9112 §9.6 asks
+    /// (RFC 9110 §7.6.1 reads every `Connection` line as one list).
     ///
     /// # Errors
     ///
@@ -2830,7 +3046,7 @@ where
             Field::write("transfer-encoding", "chunked", case, out)?;
         }
         if let Some(connection) = connection
-            && !message.headers.contains("connection")
+            && !Persistence::lists(&message.headers, connection)
         {
             Field::write("connection", connection, case, out)?;
         }
@@ -2847,7 +3063,9 @@ where
     /// rather than copied. Whatever is gathered is flushed whenever the
     /// source pauses, so a body produced over time reaches the peer as it is
     /// produced. With `chunked`, each piece is framed as a chunk and the body
-    /// ends with the last chunk and `trailers`.
+    /// ends with the last chunk and a trailer section: `trailers`, followed by
+    /// the one the stream ended with ([`BodyReader::end_trailers`]). Without,
+    /// there is nowhere to put one, and neither is sent.
     ///
     /// # Errors
     ///
@@ -2896,8 +3114,8 @@ where
 
         if chunked {
             out.extend_from_slice(b"0\r\n");
-            if let Some(trailers) = trailers {
-                Field::write_all(trailers, case, out)?;
+            if let Some(trailers) = reader.end_trailers(trailers.cloned()) {
+                Field::write_all(&trailers, case, out)?;
             }
             out.extend_from_slice(b"\r\n");
         }
@@ -3051,6 +3269,13 @@ where
             message.stamp(self.id.clone(), self.client, self.security.clone());
 
             self.closing = self.closing || !Persistence::keep_alive(Some(&message.headers), message.version);
+
+            // RFC 9110 §15.2.2 and §9.3.6: what follows a 101 or a 2xx to
+            // CONNECT is the other protocol's, or the tunnel's, and is never
+            // read as the next response.
+            if message.status_code == Some(101) || message.opens_tunnel(answering) {
+                self.switched = true;
+            }
 
             // The start line and its CRLF, then the field block through the
             // blank line that ends it.
@@ -3263,7 +3488,11 @@ where
             // A coded body still arriving is decoded as it is read, held to
             // the ceiling on what it may decode to; the connection holds it
             // to the ceiling on what it may arrive as.
-            message.decode_received(self.role, limits.max_decompressed_body_size, limits.stream_chunk_size)?;
+            // Not at all when the connection negotiates no codings
+            // (Limits::content_codings): the body is handed over as sent.
+            if limits.content_codings {
+                message.decode_received(self.role, limits.max_decompressed_body_size, limits.stream_chunk_size)?;
+            }
 
             Ok(())
         }
@@ -3301,7 +3530,7 @@ where
     }
 
     fn reusable(&self) -> bool {
-        !self.closing && !self.broken
+        !self.closing && !self.broken && !self.switched
     }
 
     fn security(&self) -> Security {

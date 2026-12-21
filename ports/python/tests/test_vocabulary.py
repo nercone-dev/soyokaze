@@ -3,7 +3,7 @@
 import pytest
 
 import soyokaze
-from soyokaze import ALPN, BodyKind, Compression, HeaderCase, Headers, Method, Port, Role, TransportKind, URL, Version
+from soyokaze import ALPN, BodyKind, Compression, ExtensionMethod, HeaderCase, Headers, Message, Method, Port, Role, TransportKind, URL, Version
 from soyokaze.codecs import fields
 from soyokaze.helpers import scan, sync, text
 
@@ -71,7 +71,16 @@ def test_methods_match_rfc_9110_on_safety_and_idempotence():
         assert method.is_idempotent() == (method in idempotent)
         assert Method.parse(method.as_str()) == method
 
-    assert Method.parse("BREW") is None
+    # RFC 9110 §9.1, §16.1: any token is a method, kept exactly as written,
+    # and one this end does not know is neither safe nor idempotent (§9.2).
+    brew = Method.parse("BREW")
+    assert isinstance(brew, ExtensionMethod) and brew == "BREW" and brew.as_str() == "BREW"
+    assert not brew.is_safe() and not brew.is_idempotent()
+    lower = Method.parse("get")
+    assert isinstance(lower, ExtensionMethod) and lower != Method.GET, "a method is case-sensitive"
+    for name in ["", "G T", "GET/", "(", "M" * 33]:
+        assert Method.parse(name) is None, name
+    assert Method.parse("M" * 32) == "M" * 32
 
 def test_roles_split_into_the_side_that_asks_and_the_side_that_answers():
     assert Role.USER_AGENT.is_client() and Role.PROXY.is_client()
@@ -198,17 +207,17 @@ def test_a_timeout_of_zero_or_less_arms_no_deadline():
     assert sync.Timeout.duration(1.5) == pytest.approx(1.5)
 
 def test_scanning_finds_an_octet_and_classifies_a_field_value():
-    assert scan.find(b"abcdef", ord("d")) == 3
-    assert scan.find(b"abcdef", ord("z")) is None
-    assert scan.copy(b"abcdef") == b"abcdef"
-    assert scan.same(b"abcdef", b"abcdef")
-    assert not scan.same(b"abcdef", b"abcdeg")
-    assert not scan.same(b"abcdef", b"abcde")
+    assert scan.Scan.find(b"abcdef", ord("d")) == 3
+    assert scan.Scan.find(b"abcdef", ord("z")) is None
+    assert scan.Scan.copy(b"abcdef") == b"abcdef"
+    assert scan.Scan.same(b"abcdef", b"abcdef")
+    assert not scan.Scan.same(b"abcdef", b"abcdeg")
+    assert not scan.Scan.same(b"abcdef", b"abcde")
 
-    assert scan.is_field_value(b"plain text")
-    assert not scan.is_field_value(b"with\nnewline")
-    assert scan.classify_field_value(b"\x01") & scan.VALUE_CONTROL
-    assert scan.classify_field_value(b"\x80") & scan.VALUE_OBS_TEXT
+    assert scan.Scan.is_field_value(b"plain text")
+    assert not scan.Scan.is_field_value(b"with\nnewline")
+    assert scan.Scan.classify_field_value(b"\x01") & scan.VALUE_CONTROL
+    assert scan.Scan.classify_field_value(b"\x80") & scan.VALUE_OBS_TEXT
 
 def test_text_stays_inline_until_it_outgrows_the_inline_capacity():
     short = text.Text.from_str("a" * text.INLINE)
@@ -314,3 +323,20 @@ def test_every_coding_round_trips_and_stops_at_its_ceiling():
 
         with pytest.raises(soyokaze.ProtocolError):
             coding.decode(b"not a compressed stream at all", 1 << 20)
+
+def test_an_extension_method_has_one_form():
+    """The nine names are :class:`Method` members only, so a method equals
+    another exactly when their names do."""
+    for method in Method:
+        with pytest.raises(soyokaze.InvalidError):
+            ExtensionMethod(method.as_str())
+        assert Method.parse(method.as_str()) is method
+    assert ExtensionMethod("PROPFIND") == Method.parse("PROPFIND")
+    assert ExtensionMethod("PROPFIND") != ExtensionMethod("PROPPATCH")
+    assert ExtensionMethod("PROPFIND") != Method.GET
+    assert {ExtensionMethod("QUERY"), "QUERY"} == {"QUERY"}
+
+def test_an_extension_method_crosses_a_message_by_name():
+    message = Message.request(ExtensionMethod("QUERY"), "/search", Version.V1_1)
+    assert message.method == "QUERY"
+    assert not message.opens_tunnel()

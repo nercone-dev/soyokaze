@@ -85,6 +85,12 @@ pub struct H3Limits {
     pub max_datagram_size: u64,
     /// How many received HTTP Datagrams one stream may hold unread.
     pub max_queued_datagrams: u32,
+    /// Whether SETTINGS carry a reserved setting of no meaning (RFC 9114
+    /// §7.2.4.1).
+    pub grease: bool,
+    /// Whether a client connection adds `Accept-Encoding` and decodes the
+    /// responses it receives (`Limits::content_codings`). Added after 0.9.0.
+    pub content_codings: bool,
 }
 
 impl H3Limits {
@@ -123,6 +129,8 @@ impl H3Limits {
             keepalive_timeout: limits.keepalive_timeout,
             max_datagram_size: limits.max_datagram_size,
             max_queued_datagrams: limits.max_queued_datagrams,
+            grease: limits.grease,
+            content_codings: limits.content_codings,
         }
     }
 }

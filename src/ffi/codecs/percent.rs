@@ -102,29 +102,6 @@ pub unsafe extern "C" fn soyokaze_form_encode_part(part: *const u8, part_len: us
     })
 }
 
-/// The pairs `names` and `values` hold, side by side, as text; `None` when
-/// any entry is null or not UTF-8.
-///
-/// # Safety
-///
-/// `names` and `values` must either be null or point to `count` slices each,
-/// every one null or pointing to its stated number of readable octets.
-unsafe fn pairs<'a>(names: *const Slice, values: *const Slice, count: usize) -> Option<Vec<(&'a str, &'a str)>> {
-    // SAFETY: the caller promises both arrays are null or `count` long.
-    let (names, values) = unsafe { (Slice::array(names, count), Slice::array(values, count)) };
-    if names.len() != values.len() {
-        return None;
-    }
-
-    names
-        .iter()
-        .zip(values)
-        // SAFETY: the caller promises every slice is null or points to its
-        // stated number of readable octets.
-        .map(|(name, value)| Some((unsafe { Slice::borrow_text(name.data, name.len) }?, unsafe { Slice::borrow_text(value.data, value.len) }?)))
-        .collect()
-}
-
 /// Writes `count` name and value pairs out, in order: [`Form::build`]. Empty
 /// when an entry is null or not UTF-8, or only one of the arrays is given.
 ///
@@ -136,7 +113,7 @@ unsafe fn pairs<'a>(names: *const Slice, values: *const Slice, count: usize) -> 
 pub unsafe extern "C" fn soyokaze_form_build(names: *const Slice, values: *const Slice, count: usize) -> Buffer {
     crate::ffi::Guard::run(move || {
         // SAFETY: as this function's own contract.
-        match unsafe { pairs(names, values, count) } {
+        match unsafe { Slice::text_pairs(names, values, count) } {
             Some(pairs) => Buffer::new(Form::build(&pairs).into_bytes()),
             None => Buffer::EMPTY,
         }
@@ -154,7 +131,7 @@ pub unsafe extern "C" fn soyokaze_form_build(names: *const Slice, values: *const
 pub unsafe extern "C" fn soyokaze_form_extend(target: *const u8, target_len: usize, names: *const Slice, values: *const Slice, count: usize) -> Buffer {
     crate::ffi::Guard::run(move || {
         // SAFETY: as this function's own contract.
-        match (unsafe { Slice::borrow_text(target, target_len) }, unsafe { pairs(names, values, count) }) {
+        match (unsafe { Slice::borrow_text(target, target_len) }, unsafe { Slice::text_pairs(names, values, count) }) {
             (Some(target), Some(pairs)) => Buffer::new(Form::extend(target, &pairs).into_bytes()),
             _ => Buffer::EMPTY,
         }

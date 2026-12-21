@@ -239,14 +239,21 @@ impl Gate {
             None => &empty,
         };
 
+        // A record is appended to in time order, so the attempts older than
+        // a period are a prefix of it, found by halving rather than a walk:
+        // the lock this runs under is shared by every accept.
         for &(period, count) in &self.max_connection_rate {
-            let recent = record.iter().filter(|at| now.saturating_duration_since(**at).as_secs_f64() <= period).count();
+            let recent = record.len() - record.partition_point(|at| now.saturating_duration_since(*at).as_secs_f64() > period);
             if recent >= count as usize {
                 return false;
             }
         }
 
-        state.history.entry(ip).or_default().push_back(now);
+        // Kept in time order even if a caller's `now` steps back, which
+        // the pruning above and the search here both rely on.
+        let record = state.history.entry(ip).or_default();
+        let at = record.back().map_or(now, |last| now.max(*last));
+        record.push_back(at);
         true
     }
 

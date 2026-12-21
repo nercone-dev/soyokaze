@@ -35,7 +35,8 @@ use soyokaze::codecs::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
 use soyokaze::codecs::qpack::{Decoder as QpackDecoder, Encoder as QpackEncoder};
 use soyokaze::finalizer::RequestFinalizer;
 use soyokaze::helpers::text::Text;
-use soyokaze::codecs::{base64, huffman};
+use soyokaze::codecs::base64::Base64;
+use soyokaze::codecs::huffman::Huffman;
 use soyokaze::types::{Body, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Role, StreamID, URL, Version};
 use soyokaze::versions::connection::Connection;
 use soyokaze::versions::common;
@@ -129,12 +130,12 @@ fn field_codecs() {
     let mut group = Group::new("field codec allocations");
     let section = Section::request();
 
-    group.footprint("huffman::encode (30 B)", ROUNDS, |_| huffman::encode(b"/assets/app.7f3c9a2b.module.js"));
+    group.footprint("Huffman::encode (30 B)", ROUNDS, |_| Huffman::encode(b"/assets/app.7f3c9a2b.module.js"));
 
-    let encoded = huffman::encode(b"/assets/app.7f3c9a2b.module.js");
-    group.footprint("huffman::decode (30 B)", ROUNDS, |_| huffman::decode(&encoded));
+    let encoded = Huffman::encode(b"/assets/app.7f3c9a2b.module.js");
+    group.footprint("Huffman::decode (30 B)", ROUNDS, |_| Huffman::decode(&encoded));
 
-    group.footprint("base64::encode (60 B)", ROUNDS, |_| base64::encode(b"dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+    group.footprint("Base64::encode (60 B)", ROUNDS, |_| Base64::encode(b"dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
 
     let mut encoder = HpackEncoder::new();
     group.footprint("hpack::Encoder::encode (warm table)", ROUNDS, |_| encoder.encode(&section.fields));

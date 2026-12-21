@@ -68,6 +68,9 @@ pub struct H1Limits {
     pub brotli_window: u32,
     /// The gzip and deflate level a body this connection codes is encoded at.
     pub deflate_level: u32,
+    /// Whether a client connection adds `Accept-Encoding` and decodes the
+    /// responses it receives (`Limits::content_codings`). Added after 0.9.0.
+    pub content_codings: bool,
 }
 
 impl H1Limits {
@@ -96,6 +99,7 @@ impl H1Limits {
             brotli_quality: limits.encoder.brotli_quality,
             brotli_window: limits.encoder.brotli_window,
             deflate_level: limits.encoder.deflate_level,
+            content_codings: limits.content_codings,
         }
     }
 }
@@ -226,8 +230,9 @@ pub unsafe extern "C" fn soyokaze_h1_start_line_parse(line: *const u8, line_len:
 
 /// The status code a malformed start line is answered with.
 ///
-/// A method this end does not know earns `501`, a version it will not speak
-/// `505`, and everything else `400`.
+/// A method longer than any this end implements earns `501`, a version it
+/// will not speak `505`, and everything else `400`, a method that is not a
+/// token included.
 ///
 /// # Safety
 ///

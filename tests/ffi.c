@@ -85,6 +85,32 @@ static bool same(soyokaze_buffer_t buffer, const char *text) {
     return equal;
 }
 
+/* RFC 9110 §9.1: any token is a method, case-sensitive. The nine keep their
+ * values; any other is SOYOKAZE_METHOD_OTHER and crosses by name. */
+static void check_methods(void) {
+    assert(soyokaze_method_parse(LIT("POST")) == SOYOKAZE_POST);
+    assert(soyokaze_method_parse(LIT("PROPFIND")) == SOYOKAZE_METHOD_OTHER);
+    assert(soyokaze_method_parse(LIT("get")) == SOYOKAZE_METHOD_OTHER);
+    assert(soyokaze_method_parse(LIT("G T")) == -1);
+    assert(soyokaze_method_name(SOYOKAZE_METHOD_OTHER).data == NULL);
+    assert(!soyokaze_method_is_idempotent(SOYOKAZE_METHOD_OTHER));
+
+    soyokaze_message_t *request = soyokaze_request_new_named(LIT("PROPFIND"), LIT("/dav/"));
+    assert(request != NULL);
+    assert(soyokaze_message_method(request) == SOYOKAZE_METHOD_OTHER);
+    soyokaze_slice_t name = soyokaze_message_method_name(request);
+    assert(name.len == 8 && memcmp(name.data, "PROPFIND", 8) == 0);
+    assert(!soyokaze_message_set_method(request, SOYOKAZE_METHOD_OTHER));
+    assert(soyokaze_message_set_method_name(request, LIT("DELETE")));
+    assert(soyokaze_message_method(request) == SOYOKAZE_DELETE);
+    soyokaze_message_free(request);
+
+    char longer[SOYOKAZE_METHOD_CAPACITY + 1];
+    memset(longer, 'M', sizeof(longer));
+    assert(soyokaze_request_new_named((const uint8_t *)longer, sizeof(longer), LIT("/")) == NULL);
+    assert(soyokaze_method_parse((const uint8_t *)longer, sizeof(longer) - 1) == SOYOKAZE_METHOD_OTHER);
+}
+
 /* The request target's pieces, and the codecs a binding builds them with:
  * percent-encoding (RFC 3986 §2.1), the form format (WHATWG URL §5) and
  * Punycode (RFC 3492). */
@@ -252,7 +278,7 @@ OFFSET(soyokaze_port_t, kind, 0);
 OFFSET(soyokaze_port_t, number, 4);
 OFFSET(soyokaze_port_t, path, 8);
 OFFSET(soyokaze_port_t, path_len, 16);
-LAYOUT(soyokaze_limits_t, 360, 8);
+LAYOUT(soyokaze_limits_t, 368, 8);
 OFFSET(soyokaze_limits_t, max_message_size, 0);
 OFFSET(soyokaze_limits_t, max_message_body_size, 8);
 OFFSET(soyokaze_limits_t, max_decompressed_body_size, 16);
@@ -307,6 +333,10 @@ OFFSET(soyokaze_limits_t, max_datagram_size, 336);
 OFFSET(soyokaze_limits_t, max_capsule_size, 344);
 OFFSET(soyokaze_limits_t, websocket_deflate, 352);
 OFFSET(soyokaze_limits_t, websocket_deflate_no_context_takeover, 353);
+OFFSET(soyokaze_limits_t, h2_initial_window_size, 356);
+OFFSET(soyokaze_limits_t, h2_max_send_frame_size, 360);
+OFFSET(soyokaze_limits_t, disable_grease, 364);
+OFFSET(soyokaze_limits_t, disable_content_codings, 365);
 LAYOUT(soyokaze_rate_t, 16, 8);
 OFFSET(soyokaze_rate_t, period, 0);
 OFFSET(soyokaze_rate_t, count, 8);
@@ -343,10 +373,10 @@ OFFSET(soyokaze_security_t, quic_version, 24);
 LAYOUT(soyokaze_ech_entry_t, 32, 8);
 OFFSET(soyokaze_ech_entry_t, host, 0);
 OFFSET(soyokaze_ech_entry_t, config_list, 16);
-LAYOUT(soyokaze_client_limits_t, 368, 8);
+LAYOUT(soyokaze_client_limits_t, 376, 8);
 OFFSET(soyokaze_client_limits_t, message, 0);
-OFFSET(soyokaze_client_limits_t, connection_timeout, 360);
-LAYOUT(soyokaze_client_config_t, 312, 8);
+OFFSET(soyokaze_client_limits_t, connection_timeout, 368);
+LAYOUT(soyokaze_client_config_t, 320, 8);
 OFFSET(soyokaze_client_config_t, versions, 0);
 OFFSET(soyokaze_client_config_t, version_count, 8);
 OFFSET(soyokaze_client_config_t, limits, 16);
@@ -391,6 +421,7 @@ OFFSET(soyokaze_client_config_t, basic_over_plaintext, 280);
 OFFSET(soyokaze_client_config_t, expect_timeout, 288);
 OFFSET(soyokaze_client_config_t, redirect_policy, 296);
 OFFSET(soyokaze_client_config_t, redirect_context, 304);
+OFFSET(soyokaze_client_config_t, role, 312);
 LAYOUT(soyokaze_origin_path_t, 32, 8);
 OFFSET(soyokaze_origin_path_t, origin, 0);
 OFFSET(soyokaze_origin_path_t, path, 16);
@@ -429,15 +460,15 @@ OFFSET(soyokaze_handler_t, on_connection, 40);
 OFFSET(soyokaze_handler_t, accept_udp_proxy, 48);
 OFFSET(soyokaze_handler_t, on_udp_proxy, 56);
 OFFSET(soyokaze_handler_t, udp_proxy_template, 64);
-LAYOUT(soyokaze_server_limits_t, 408, 8);
+LAYOUT(soyokaze_server_limits_t, 416, 8);
 OFFSET(soyokaze_server_limits_t, message, 0);
-OFFSET(soyokaze_server_limits_t, backlog, 360);
-OFFSET(soyokaze_server_limits_t, max_connections, 364);
-OFFSET(soyokaze_server_limits_t, max_connections_per_ip, 368);
-OFFSET(soyokaze_server_limits_t, max_connection_rate, 376);
-OFFSET(soyokaze_server_limits_t, rate_count, 384);
-OFFSET(soyokaze_server_limits_t, max_connection_history, 392);
-OFFSET(soyokaze_server_limits_t, worker_stack_size, 400);
+OFFSET(soyokaze_server_limits_t, backlog, 368);
+OFFSET(soyokaze_server_limits_t, max_connections, 372);
+OFFSET(soyokaze_server_limits_t, max_connections_per_ip, 376);
+OFFSET(soyokaze_server_limits_t, max_connection_rate, 384);
+OFFSET(soyokaze_server_limits_t, rate_count, 392);
+OFFSET(soyokaze_server_limits_t, max_connection_history, 400);
+OFFSET(soyokaze_server_limits_t, worker_stack_size, 408);
 LAYOUT(soyokaze_server_config_t, 232, 8);
 OFFSET(soyokaze_server_config_t, versions, 0);
 OFFSET(soyokaze_server_config_t, version_count, 8);
@@ -471,7 +502,7 @@ OFFSET(soyokaze_observer_t, on_event, 8);
 LAYOUT(soyokaze_named_identity_t, 24, 8);
 OFFSET(soyokaze_named_identity_t, name, 0);
 OFFSET(soyokaze_named_identity_t, identity, 16);
-LAYOUT(soyokaze_server_event_t, 128, 8);
+LAYOUT(soyokaze_server_event_t, 144, 8);
 OFFSET(soyokaze_server_event_t, kind, 0);
 OFFSET(soyokaze_server_event_t, connection_id, 8);
 OFFSET(soyokaze_server_event_t, client, 24);
@@ -484,6 +515,7 @@ OFFSET(soyokaze_server_event_t, request_bytes, 88);
 OFFSET(soyokaze_server_event_t, response_bytes, 96);
 OFFSET(soyokaze_server_event_t, duration, 104);
 OFFSET(soyokaze_server_event_t, error, 112);
+OFFSET(soyokaze_server_event_t, method_name, 128);
 LAYOUT(soyokaze_proxy_protocol_t, 32, 8);
 OFFSET(soyokaze_proxy_protocol_t, sources, 0);
 OFFSET(soyokaze_proxy_protocol_t, timeout, 8);
@@ -499,7 +531,7 @@ LAYOUT(soyokaze_multipart_event_t, 40, 8);
 OFFSET(soyokaze_multipart_event_t, kind, 0);
 OFFSET(soyokaze_multipart_event_t, headers, 8);
 OFFSET(soyokaze_multipart_event_t, data, 16);
-LAYOUT(soyokaze_h1_limits_t, 152, 8);
+LAYOUT(soyokaze_h1_limits_t, 160, 8);
 OFFSET(soyokaze_h1_limits_t, max_message_size, 0);
 OFFSET(soyokaze_h1_limits_t, max_message_body_size, 8);
 OFFSET(soyokaze_h1_limits_t, max_decompressed_body_size, 16);
@@ -522,7 +554,8 @@ OFFSET(soyokaze_h1_limits_t, zstd_level, 136);
 OFFSET(soyokaze_h1_limits_t, brotli_quality, 140);
 OFFSET(soyokaze_h1_limits_t, brotli_window, 144);
 OFFSET(soyokaze_h1_limits_t, deflate_level, 148);
-LAYOUT(soyokaze_h2_limits_t, 200, 8);
+OFFSET(soyokaze_h1_limits_t, content_codings, 152);
+LAYOUT(soyokaze_h2_limits_t, 224, 8);
 OFFSET(soyokaze_h2_limits_t, max_message_size, 0);
 OFFSET(soyokaze_h2_limits_t, max_message_body_size, 8);
 OFFSET(soyokaze_h2_limits_t, max_decompressed_body_size, 16);
@@ -552,6 +585,10 @@ OFFSET(soyokaze_h2_limits_t, deflate_level, 172);
 OFFSET(soyokaze_h2_limits_t, keepalive_interval, 176);
 OFFSET(soyokaze_h2_limits_t, keepalive_timeout, 184);
 OFFSET(soyokaze_h2_limits_t, fair_share, 192);
+OFFSET(soyokaze_h2_limits_t, initial_window_size, 196);
+OFFSET(soyokaze_h2_limits_t, max_send_frame_size, 200);
+OFFSET(soyokaze_h2_limits_t, max_requests_per_connection, 208);
+OFFSET(soyokaze_h2_limits_t, content_codings, 216);
 LAYOUT(soyokaze_h2_frame_header_t, 24, 8);
 OFFSET(soyokaze_h2_frame_header_t, length, 0);
 OFFSET(soyokaze_h2_frame_header_t, kind, 4);
@@ -602,6 +639,8 @@ OFFSET(soyokaze_h3_limits_t, keepalive_interval, 184);
 OFFSET(soyokaze_h3_limits_t, keepalive_timeout, 192);
 OFFSET(soyokaze_h3_limits_t, max_datagram_size, 200);
 OFFSET(soyokaze_h3_limits_t, max_queued_datagrams, 208);
+OFFSET(soyokaze_h3_limits_t, grease, 212);
+OFFSET(soyokaze_h3_limits_t, content_codings, 213);
 LAYOUT(soyokaze_h3_parameter_t, 16, 8);
 OFFSET(soyokaze_h3_parameter_t, id, 0);
 OFFSET(soyokaze_h3_parameter_t, value, 8);
@@ -1564,7 +1603,9 @@ static void check_server_parsers(void) {
     uint64_t ranges[8];
     size_t found = 0;
     assert(soyokaze_byte_ranges_parse(LIT("bytes=500-599,0-99,50-149"), 10000, 4, ranges, &found) == 1);
-    assert(found == 2 && ranges[0] == 0 && ranges[1] == 149 && ranges[2] == 500 && ranges[3] == 599);
+    /* RFC 9110 §14.6: parts keep the order they were asked in; the two that
+       overlap merge and take the place of the first of them. */
+    assert(found == 2 && ranges[0] == 500 && ranges[1] == 599 && ranges[2] == 0 && ranges[3] == 149);
     assert(soyokaze_byte_ranges_parse(LIT("bytes=1000-"), 1000, 4, ranges, &found) == 2 && found == 0);
     assert(soyokaze_byte_ranges_parse(LIT("items=0-1"), 1000, 4, ranges, &found) == 0);
 }
@@ -1692,6 +1733,73 @@ static void check_serving(soyokaze_runtime_t *runtime) {
     assert(strstr(final, "192.0.2.1:56324") != NULL);
     assert(serving.interim_sent == 11);
     assert(serving.events == 4 && serving.kinds == 1342);
+}
+
+/* Counts the 103s a request is told of, and whether each carried its Link. */
+static void on_interim(void *context, const soyokaze_message_t *response) {
+    int *seen = (int *)context;
+    if (soyokaze_message_status_code(response) == 103 && soyokaze_message_header(response, LIT("link")).data != NULL) {
+        (*seen)++;
+    }
+}
+
+/* What a client acting for others needs: interim responses as they arrive
+ * (RFC 9110 §15.2), a client that neither asks for nor decodes codings
+ * (RFC 9110 §7.7), and a trailer section set on a streamed body (§6.5). */
+static void check_relaying(soyokaze_runtime_t *runtime) {
+    soyokaze_client_config_t config = soyokaze_client_config_default();
+    assert(config.role == SOYOKAZE_ROLE_USER_AGENT);
+    config.role = SOYOKAZE_ROLE_PROXY;
+    soyokaze_client_t *client = soyokaze_client_new(&config);
+    assert(client != NULL);
+    config.role = 9;
+    assert(soyokaze_client_new(&config) == NULL);
+
+    serving_t serving = {0, 0, 0, runtime};
+    soyokaze_error_t *error = NULL;
+    soyokaze_server_t *server = soyokaze_server_new(NULL);
+    assert(server != NULL);
+    soyokaze_handler_t handler = soyokaze_handler_default();
+    handler.context = &serving;
+    handler.on_request = on_hinted;
+    soyokaze_port_t port = {SOYOKAZE_PORT_TCP, 0, NULL, 0};
+    soyokaze_server_handle_t *handle = NULL;
+    assert(soyokaze_server_serve(runtime, server, &handler, &port, 1, &handle, &error) == SOYOKAZE_OK);
+
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/hinted", soyokaze_server_handle_port(handle));
+    soyokaze_message_t *request = soyokaze_request_new(SOYOKAZE_GET, LIT(url));
+    int seen = 0;
+    assert(!soyokaze_message_set_interim_callback(NULL, on_interim, &seen));
+    assert(soyokaze_message_set_interim_callback(request, on_interim, &seen));
+    soyokaze_message_t *response = NULL;
+    assert(soyokaze_client_send(runtime, client, request, &response, &error) == SOYOKAZE_OK);
+    assert(soyokaze_message_status_code(response) == 200);
+    assert(seen == 1);
+    assert(soyokaze_message_informational_count(response) == 1);
+    soyokaze_message_free(response);
+
+    assert(soyokaze_server_handle_close(runtime, handle, 5.0) == SOYOKAZE_OK);
+    soyokaze_server_free(server);
+    soyokaze_client_free(client);
+
+    /* RFC 9110 §6.5.1: a framing field may not trail; an extension may. */
+    soyokaze_message_t *streamed = soyokaze_response_new(200, NULL, 0);
+    soyokaze_body_sender_t *sender = soyokaze_message_set_body_channel(streamed, 1, -1);
+    assert(sender != NULL);
+    soyokaze_headers_t *trailers = soyokaze_headers_new();
+    assert(soyokaze_headers_append(trailers, LIT("content-length"), LIT("1")));
+    assert(soyokaze_body_sender_set_trailers(sender, trailers, &error) == SOYOKAZE_INVALID);
+    soyokaze_error_free(error);
+    error = NULL;
+    soyokaze_headers_free(trailers);
+    trailers = soyokaze_headers_new();
+    assert(soyokaze_headers_append(trailers, LIT("x-checksum"), LIT("1")));
+    assert(soyokaze_body_sender_set_trailers(sender, trailers, &error) == SOYOKAZE_OK);
+    assert(soyokaze_body_sender_set_trailers(NULL, trailers, NULL) == SOYOKAZE_INVALID);
+    soyokaze_headers_free(trailers);
+    soyokaze_body_sender_free(sender);
+    soyokaze_message_free(streamed);
 }
 
 /* A handler that runs its connection itself: answers a CONNECT with 200
@@ -2148,6 +2256,7 @@ int main(void) {
 
     check_url();
     check_targets();
+    check_methods();
     check_null_handles();
     check_layouts();
     check_server_config();
@@ -2169,6 +2278,7 @@ int main(void) {
     soyokaze_runtime_t *runtime = soyokaze_runtime_new(0);
     assert(runtime != NULL);
     check_serving(runtime);
+    check_relaying(runtime);
     check_tunnel(runtime);
     check_udp_proxy(runtime, SOYOKAZE_HTTP_1_1);
     check_udp_proxy(runtime, SOYOKAZE_HTTP_2);

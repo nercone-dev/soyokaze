@@ -1,4 +1,4 @@
-use soyokaze::codecs::huffman::{self, DecodeError, EOS};
+use soyokaze::codecs::huffman::{self, DecodeError, EOS, Huffman};
 
 const VECTORS: &[(&str, &[u8])] = &[
     ("www.example.com", &[0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]),
@@ -20,73 +20,73 @@ const VECTORS: &[(&str, &[u8])] = &[
 #[test]
 fn matches_the_specification_vectors() {
     for (text, encoded) in VECTORS {
-        assert_eq!(&huffman::encode(text.as_bytes())[..], *encoded, "encoding {text:?}");
-        assert_eq!(huffman::decode(encoded).as_deref(), Ok(text.as_bytes()), "decoding {text:?}");
+        assert_eq!(&Huffman::encode(text.as_bytes())[..], *encoded, "encoding {text:?}");
+        assert_eq!(Huffman::decode(encoded).as_deref(), Ok(text.as_bytes()), "decoding {text:?}");
     }
 }
 
 #[test]
 fn encodes_an_empty_string_to_nothing() {
-    assert!(huffman::encode(b"").is_empty());
-    assert_eq!(huffman::decode(b"").as_deref(), Ok(&b""[..]));
-    assert_eq!(huffman::encoded_len(b""), 0);
+    assert!(Huffman::encode(b"").is_empty());
+    assert_eq!(Huffman::decode(b"").as_deref(), Ok(&b""[..]));
+    assert_eq!(Huffman::encoded_len(b""), 0);
 }
 
 #[test]
 fn round_trips_every_octet() {
     let all: Vec<u8> = (0..=255).collect();
-    assert_eq!(huffman::decode(&huffman::encode(&all)).as_deref(), Ok(&all[..]));
+    assert_eq!(Huffman::decode(&Huffman::encode(&all)).as_deref(), Ok(&all[..]));
 }
 
 #[test]
 fn encoded_len_agrees_with_encode() {
     for length in 0..64 {
         let input: Vec<u8> = (0..length).map(|index: u8| index.wrapping_mul(37)).collect();
-        assert_eq!(huffman::encoded_len(&input), huffman::encode(&input).len(), "length {length}");
+        assert_eq!(Huffman::encoded_len(&input), Huffman::encode(&input).len(), "length {length}");
     }
 }
 
 #[test]
 fn shortens_text_and_lengthens_random_octets() {
     let text = b"https://www.example.com/index.html";
-    assert!(huffman::encode(text).len() < text.len());
+    assert!(Huffman::encode(text).len() < text.len());
 
     let high = [0xc0u8; 16];
-    assert!(huffman::encode(&high).len() > high.len());
+    assert!(Huffman::encode(&high).len() > high.len());
 }
 
 #[test]
 #[allow(clippy::unusual_byte_groupings)]
 fn rejects_padding_that_is_not_all_ones() {
-    assert_eq!(huffman::decode(&[0b00011_000]), Err(DecodeError::InvalidPadding));
+    assert_eq!(Huffman::decode(&[0b00011_000]), Err(DecodeError::InvalidPadding));
 }
 
 #[test]
 fn rejects_padding_longer_than_seven_bits() {
-    let mut encoded = huffman::encode(b"a").to_vec();
+    let mut encoded = Huffman::encode(b"a").to_vec();
     encoded.push(0xff);
 
-    assert_eq!(huffman::decode(&encoded), Err(DecodeError::InvalidPadding));
+    assert_eq!(Huffman::decode(&encoded), Err(DecodeError::InvalidPadding));
 }
 
 #[test]
 fn rejects_an_encoded_end_of_string_symbol() {
-    assert_eq!(huffman::decode(&[0xff, 0xff, 0xff, 0xff]), Err(DecodeError::InvalidPadding));
+    assert_eq!(Huffman::decode(&[0xff, 0xff, 0xff, 0xff]), Err(DecodeError::InvalidPadding));
 }
 
 #[test]
 fn never_panics_on_arbitrary_octets() {
     for first in 0..=255u8 {
         for second in 0..=255u8 {
-            let _ = huffman::decode(&[first, second]);
+            let _ = Huffman::decode(&[first, second]);
         }
     }
 }
 
 #[test]
 fn the_end_of_string_symbol_is_the_last_entry() {
-    assert_eq!(huffman::table().len(), EOS as usize + 1);
-    assert_eq!(huffman::table()[EOS as usize].length, 30);
+    assert_eq!(Huffman::table().len(), EOS as usize + 1);
+    assert_eq!(Huffman::table()[EOS as usize].length, 30);
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn errors_describe_themselves() {
 /// The code words, ordered as a canonical code numbers them: by length, and
 /// within one length by value.
 fn ordered() -> Vec<(usize, huffman::Symbol)> {
-    let mut ordered: Vec<(usize, huffman::Symbol)> = huffman::table().iter().copied().enumerate().collect();
+    let mut ordered: Vec<(usize, huffman::Symbol)> = Huffman::table().iter().copied().enumerate().collect();
     ordered.sort_by_key(|(_, symbol)| (symbol.length, symbol.code));
     ordered
 }
@@ -133,7 +133,7 @@ fn the_code_is_complete_and_canonical() {
 fn the_codebook_spells_out_every_code_word() {
     // Every code word, left-aligned in 30 bits and padded with one-bits,
     // reads back as the symbol it stands for and the length it was written at.
-    for (value, symbol) in huffman::table().iter().copied().enumerate() {
+    for (value, symbol) in Huffman::table().iter().copied().enumerate() {
         let bits = symbol.code << (30 - symbol.length) | ((1u32 << (30 - symbol.length)) - 1);
 
         assert_eq!(
@@ -156,7 +156,7 @@ fn every_run_of_bits_begins_with_a_code_word() {
         let bits = (state >> 34) as u32;
 
         let (value, length) = huffman::CODEBOOK.symbol(bits).expect("a complete code always answers");
-        let symbol = huffman::table()[value as usize];
+        let symbol = Huffman::table()[value as usize];
         assert_eq!(symbol.length as u32, length);
         assert_eq!(bits >> (30 - length), symbol.code, "{bits:#010x} read as symbol {value}");
     }
@@ -170,7 +170,7 @@ fn decoding_follows_the_padding_rules_over_every_short_input() {
     // ones, and the end-of-string code itself are all refused. The expected
     // answer is worked out here from the code table rather than from what the
     // decoder does.
-    let lengths: Vec<u8> = huffman::table().iter().map(|symbol| symbol.length).collect();
+    let lengths: Vec<u8> = Huffman::table().iter().map(|symbol| symbol.length).collect();
 
     for width in 0..=2usize {
         for value in 0..1u32 << (8 * width) {
@@ -189,7 +189,7 @@ fn decoding_follows_the_padding_rules_over_every_short_input() {
                     code = code << 1 | bits[at + length as usize] as u32;
                     length += 1;
                     found = lengths.iter().position(|held| *held == length).map(|_| ()).and_then(|_| {
-                        huffman::table().iter().position(|symbol| symbol.length == length && symbol.code == code)
+                        Huffman::table().iter().position(|symbol| symbol.length == length && symbol.code == code)
                     });
                 }
 
@@ -215,7 +215,7 @@ fn decoding_follows_the_padding_rules_over_every_short_input() {
             }
 
             let mut decoded = Vec::new();
-            let answered = huffman::decode_into(&input, &mut decoded).map(|_| decoded);
+            let answered = Huffman::decode_into(&input, &mut decoded).map(|_| decoded);
 
             match expected {
                 Some(expected) => assert_eq!(answered, Ok(expected), "{input:02x?} should have decoded"),

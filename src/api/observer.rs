@@ -145,16 +145,17 @@ impl Observation {
     /// Runs one connection's `work` under `observer`: tells it the
     /// connection opened, runs `work` with this as its
     /// [`Observation::current`], and tells it the connection closed.
+    ///
+    /// The close is told exactly once however `work` ends: when it
+    /// returns, and also when the future this returns is dropped before
+    /// then — a connection aborted at the end of a shutdown's grace
+    /// period — or `work` panics. See [`ObservedConnection`].
     pub async fn watch<F: std::future::Future<Output = ()>>(observer: Arc<dyn Observer>, connection_id: ConnectionID, client: Option<std::net::SocketAddr>, version: Version, work: F) {
         let observation = Self { observer, connection_id, client, version };
-        let opened = std::time::Instant::now();
+        let connection = ObservedConnection::open(observation.clone());
 
-        observation.emit(observation.event(EventKind::ConnectionOpened));
-        Self::key().scope(observation.clone(), work).await;
-
-        let mut closed = observation.event(EventKind::ConnectionClosed);
-        closed.duration = opened.elapsed().as_secs_f64();
-        observation.emit(closed);
+        Self::key().scope(observation, work).await;
+        connection.close();
     }
 
     /// An event of `kind` on this connection, with nothing else set.
@@ -178,5 +179,47 @@ impl Observation {
     /// Tells the observer of `event`.
     pub fn emit(&self, event: ServerEvent) {
         self.observer.on_event(&event);
+    }
+}
+
+/// One connection as its observer sees it: [`EventKind::ConnectionOpened`]
+/// is told when this is made, and [`EventKind::ConnectionClosed`], with how
+/// long the connection was open, when it is closed or dropped — the one
+/// happens once, so the close is told once.
+///
+/// Telling the close from `Drop` is what makes every opened connection end
+/// in a closed one: a task aborted while it awaits, or one whose handler
+/// panicked, never reaches code after its last `.await`.
+#[derive(Debug)]
+pub struct ObservedConnection {
+    observation: Observation,
+    opened: std::time::Instant,
+}
+
+impl ObservedConnection {
+    /// Tells `observation`'s observer the connection opened, and starts
+    /// timing it.
+    pub fn open(observation: Observation) -> Self {
+        observation.emit(observation.event(EventKind::ConnectionOpened));
+        Self { observation, opened: std::time::Instant::now() }
+    }
+
+    /// Tells the observer the connection closed; the same as dropping
+    /// this, said out loud.
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+impl Drop for ObservedConnection {
+    fn drop(&mut self) {
+        let mut closed = self.observation.event(EventKind::ConnectionClosed);
+        closed.duration = self.opened.elapsed().as_secs_f64();
+
+        // A drop may run while the task is already unwinding from a
+        // handler's panic, where a second panic from the observer would
+        // abort the process; it is contained here and costs the event alone.
+        let observation = &self.observation;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observation.emit(closed)));
     }
 }

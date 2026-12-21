@@ -49,9 +49,9 @@ from .helpers.octets import Octets
 from .helpers.text import Text, Token
 from .cookies import BundledSuffixes, Cookie, CookieJar, CookieLimits, SameSite, SetCookie, StoredCookie
 from .hsts import HSTSLimits, HSTSPolicy, HSTSStore
-from .types import ALPN, Body, BodyKind, BodySender, BodyStream, NativeBody, HeaderCase, Headers, Limits, Message, Method, Port, PortKind, Request, Response, Role, TransportKind, URL, Version
+from .types import ALPN, Body, BodyKind, BodySender, BodyStream, ExtensionMethod, NativeBody, HeaderCase, Headers, Limits, Message, Method, Port, PortKind, Request, Response, Role, TransportKind, URL, Version
 from .responses import ByteRanges, FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status, TextResponse
-from .runtime import Runtime, Threads, offload, resolved
+from .runtime import Runtime, Threads
 from .tls import ECHConfig, ECHConfigList, ECHKeys, Format, Identity, Security, TLSCipher, TLSConfig, TLSGroup, TLSVersion
 from .websocket import CloseCode, Connect, Frame, FrameHead, Handshake, Opcode, Upgrade, WebSocketConnection, WebSocketLimits
 
@@ -91,6 +91,7 @@ __all__ = [
     "ECHKeys",
     "Error",
     "EventKind",
+    "ExtensionMethod",
     "FileResponse",
     "Form",
     "FormField",
@@ -199,11 +200,9 @@ __all__ = [
     "helpers",
     "hsts",
     "multipart",
-    "offload",
     "priority",
     "proxy",
     "proxyprotocol",
-    "resolved",
     "responses",
     "runtime",
     "sse",

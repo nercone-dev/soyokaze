@@ -6,7 +6,7 @@ async all the same, and this module is where the two sides meet.
 
 A :class:`Runtime` is the crate's half — the tokio runtime the library drives
 its own work on, the accept loops most of all. Asyncio's event loop is the
-caller's half. :func:`offload` joins them: it makes the blocking call on one
+caller's half. :meth:`Threads.offload` joins them: it makes the blocking call on one
 of :class:`Threads`, and hands the event loop back until it returns, so
 nothing else awaiting is held up. That is sound because ctypes releases the
 GIL for the length of a foreign call, so a thread waiting on the library
@@ -20,7 +20,7 @@ second call at the same time. :meth:`Handle.offload` counts every call in
 flight on the handles it uses, lines the calls that change a handle up one
 behind another, and leaves the free to whichever call finishes last.
 
-:func:`resolved` is the same seam the other way round, for a handler the
+:meth:`Runtime.resolved` is the same seam the other way round, for a handler the
 library calls rather than a call the caller makes: the library hands a
 request to a callback on one of its own threads, and a handler written as a
 coroutine has to be run on the caller's event loop and waited for there.
@@ -43,7 +43,7 @@ import contextlib
 import inspect
 import threading
 
-from typing import Any, Callable, ClassVar, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar, cast
+from typing import Awaitable, Callable, ClassVar, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar, cast
 
 from .errors import InvalidError, RuntimeError
 from .ffi import library
@@ -82,9 +82,9 @@ class Handle:
     ``free`` is called with the pointer, on whichever thread lets go last.
     """
 
-    def __init__(self, pointer: Optional[int], free: Optional[Callable[[int], Any]] = None, name: str = "handle") -> None:
+    def __init__(self, pointer: Optional[int], free: Optional[Callable[[int], object]] = None, name: str = "handle") -> None:
         self.pointer: Optional[int] = pointer if pointer else None
-        self.free: Optional[Callable[[int], Any]] = free
+        self.free: Optional[Callable[[int], object]] = free
         self.name: str = name
         self.guard: threading.Lock = threading.Lock()
         """Guards the fields below. Held only for as long as it takes to read or change them."""
@@ -204,7 +204,7 @@ class Handle:
             pointer, self.pointer = self.pointer, None
             return pointer
 
-    def release(self) -> Any:
+    def release(self) -> object:
         """Lets go of the handle: frees it now if nothing is using it, or once the last call finishes.
 
         Returns what ``free`` returned when the free was made here, and
@@ -215,7 +215,7 @@ class Handle:
             pointer = self.detach_idle()
         return self.dispose(pointer)
 
-    def interrupt(self, call: Callable[[int], Any]) -> None:
+    def interrupt(self, call: Callable[[int], object]) -> None:
         """Makes ``call`` on the pointer even while another call holds the handle.
 
         For the one kind of call the C ABI lets run alongside another, an
@@ -236,14 +236,14 @@ class Handle:
             return pointer
         return None
 
-    def dispose(self, pointer: Optional[int]) -> Any:
+    def dispose(self, pointer: Optional[int]) -> object:
         """Frees a pointer :meth:`detach_idle` detached, if it detached one."""
         if pointer is None or self.free is None:
             return None
         return self.free(pointer)
 
     @classmethod
-    async def offload(cls, call: Callable[[], T], exclusive: Optional["Handle"] = None, shared: Sequence["Handle"] = (), owned: Sequence["Handle"] = (), interrupt: Optional[Callable[[int], Any]] = None, abandon: Optional[Callable[[T], Any]] = None, changed: Sequence["Handle"] = (), unstarted: Optional[Callable[[], Any]] = None) -> T:
+    async def offload(cls, call: Callable[[], T], exclusive: Optional["Handle"] = None, shared: Sequence["Handle"] = (), owned: Sequence["Handle"] = (), interrupt: Optional[Callable[[int], object]] = None, abandon: Optional[Callable[[T], object]] = None, changed: Sequence["Handle"] = (), unstarted: Optional[Callable[[], object]] = None) -> T:
         """Awaits ``call`` on a worker thread, holding the handles it uses.
 
         ``exclusive`` is the handle the call changes, which it has to itself;
@@ -361,7 +361,7 @@ class Handle:
             raise
 
     @classmethod
-    def discard(cls, abandon: Callable[[T], Any], result: Optional[T]) -> None:
+    def discard(cls, abandon: Callable[[T], object], result: Optional[T]) -> None:
         """Hands the result of a call nobody awaits any more to ``abandon``, on a worker thread.
 
         Called on the event loop's thread, which ``abandon`` may not block.
@@ -376,7 +376,7 @@ class Handle:
             pass
 
     @classmethod
-    def retrieved(cls, future: "asyncio.Future[Any]") -> None:
+    def retrieved(cls, future: "asyncio.Future[T]") -> None:
         """Reads a finished future's outcome, so one nobody awaits any more is not reported as lost."""
         if not future.cancelled():
             future.exception()
@@ -430,7 +430,7 @@ class Runtime:
         needs that very loop.
         """
         thread = self.native.release()
-        if thread is None:
+        if not isinstance(thread, threading.Thread):
             return
 
         try:
@@ -453,6 +453,28 @@ class Runtime:
                 if cls.shared is None:
                     cls.shared = cls()
         return cls.shared
+
+    @classmethod
+    def resolved(cls, value: object, loop: asyncio.AbstractEventLoop) -> object:
+        """What a handler produced, waiting for it on ``loop`` when it is awaitable.
+
+        The mirror of :meth:`Threads.offload`, for the calls the library makes
+        on this runtime's threads rather than the ones it takes. A handler
+        runs on one of the library's own threads, which is not where a
+        coroutine may be awaited, so a coroutine is handed to the caller's
+        event loop and this thread waits for the answer. A plain callable's
+        return value is passed straight back and never reaches the loop at
+        all.
+        """
+        if not inspect.isawaitable(value):
+            return value
+
+        awaitable: Awaitable[object] = value
+
+        async def awaited() -> object:
+            return await awaitable
+
+        return asyncio.run_coroutine_threadsafe(awaited(), loop).result()
 
 class Threads:
     """The worker threads the blocking library calls are made on.
@@ -508,33 +530,16 @@ class Threads:
         if pool is not None:
             pool.shutdown(wait=wait)
 
-async def offload(call: Callable[..., T], *arguments: Any) -> T:
-    """Awaits a blocking library call, made on a worker thread.
+    @classmethod
+    async def offload(cls, call: Callable[..., T], *arguments: object) -> T:
+        """Awaits a blocking library call, made on one of these threads.
 
-    The event loop is handed back for as long as the call waits, so the rest
-    of the program runs while a request is in flight. Whatever the call
-    raises is raised here, and whatever it returns is returned here.
+        The event loop is handed back for as long as the call waits, so the
+        rest of the program runs while a request is in flight. Whatever the
+        call raises is raised here, and whatever it returns is returned here.
 
-    This holds no handle: a call on a native handle goes through
-    :meth:`Handle.offload` instead, which keeps the handle alive and to
-    itself until the call returns.
-    """
-    return await asyncio.get_running_loop().run_in_executor(Threads.default(), call, *arguments)
-
-def resolved(value: Any, loop: asyncio.AbstractEventLoop) -> Any:
-    """What a handler produced, waiting for it on ``loop`` when it is awaitable.
-
-    The mirror of :func:`offload`, for the calls the library makes rather than
-    the ones it takes. A handler runs on one of the library's own threads,
-    which is not where a coroutine may be awaited, so a coroutine is handed
-    to the caller's event loop and this thread waits for the answer. A plain
-    callable's return value is passed straight back and never reaches the
-    loop at all.
-    """
-    if not inspect.isawaitable(value):
-        return value
-
-    async def awaited() -> Any:
-        return await value
-
-    return asyncio.run_coroutine_threadsafe(awaited(), loop).result()
+        This holds no handle: a call on a native handle goes through
+        :meth:`Handle.offload` instead, which keeps the handle alive and to
+        itself until the call returns.
+        """
+        return await asyncio.get_running_loop().run_in_executor(cls.default(), call, *arguments)

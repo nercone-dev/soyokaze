@@ -116,12 +116,12 @@ class QUICNegotiated:
     def negotiated(self, versions: Sequence[Version]) -> Version:
         """The HTTP version the handshake settled on.
 
-        Read as :meth:`ALPN.negotiated <soyokaze.types.ALPN.negotiated>`
-        reads it: an empty ``alpn`` means the peer selected nothing, which
-        falls back to the first HTTP/1.x in ``versions`` when one is offered.
-        Raises :class:`VersionError <soyokaze.errors.VersionError>` when the
-        peer selected something outside ``versions``, or selected nothing and
-        ``versions`` offers no HTTP/1.x fallback.
+        Only by ALPN, and only a version that runs over QUIC: RFC 9001 §8.1
+        requires the handshake to settle on an application protocol, so an
+        empty ``alpn`` has nothing to fall back to. Raises
+        :class:`VersionError <soyokaze.errors.VersionError>` when the
+        handshake settled on no protocol, on one outside ``versions``, or on
+        one that does not run over QUIC.
         """
         array = (ctypes.c_int32 * len(versions))(*[int(version) for version in versions])
         alpn: Optional[bytes] = self.alpn if self.alpn else None

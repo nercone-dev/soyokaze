@@ -33,7 +33,7 @@ pub const SCHEDULE: usize = 16;
 /// An in-progress SHA-256 hash.
 ///
 /// Feed it with [`SHA256::update`] as many times as needed, then consume it
-/// with [`SHA256::finish`]. For a single buffer, [`sha256`] does both in one
+/// with [`SHA256::finish`]. For a single buffer, [`SHA256::digest`] does both in one
 /// call.
 pub struct SHA256 {
     state: [u32; 8],
@@ -46,6 +46,13 @@ impl SHA256 {
     /// A hash over nothing yet.
     pub fn new() -> Self {
         Self { state: INITIAL_STATE, block: [0; BLOCK_SIZE], filled: 0, length: 0 }
+    }
+
+    /// The SHA-256 digest of one buffer.
+    pub fn digest(input: &[u8]) -> [u8; DIGEST_SIZE] {
+        let mut hash = Self::new();
+        hash.update(input);
+        hash.finish()
     }
 
     /// Feeds more octets in.
@@ -163,11 +170,4 @@ impl Default for SHA256 {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// The SHA-256 digest of one buffer.
-pub fn sha256(input: &[u8]) -> [u8; DIGEST_SIZE] {
-    let mut hash = SHA256::new();
-    hash.update(input);
-    hash.finish()
 }

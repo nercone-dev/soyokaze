@@ -126,7 +126,7 @@ pub extern "C" fn soyokaze_huffman_table_len() -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_huffman_symbol(index: usize) -> Symbol {
     crate::ffi::Guard::run(move || {
-        match crate::codecs::huffman::table().get(index) {
+        match crate::codecs::huffman::Huffman::table().get(index) {
             Some(symbol) => Symbol::build(symbol),
             None => Symbol { code: 0, length: 0 },
         }
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn soyokaze_huffman_encoded_len(data: *const u8, data_len:
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
-        crate::codecs::huffman::encoded_len(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default())
+        crate::codecs::huffman::Huffman::encoded_len(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default())
     })
 }
 
@@ -162,7 +162,7 @@ pub unsafe extern "C" fn soyokaze_huffman_encode(data: *const u8, data_len: usiz
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
         match unsafe { Slice::borrow(data, data_len) } {
-            Some(data) => Buffer::new(crate::codecs::huffman::encode(data).to_vec()),
+            Some(data) => Buffer::new(crate::codecs::huffman::Huffman::encode(data).to_vec()),
             None => Buffer::EMPTY,
         }
     })
@@ -188,7 +188,7 @@ pub unsafe extern "C" fn soyokaze_huffman_decode(data: *const u8, data_len: usiz
             return false;
         };
 
-        match crate::codecs::huffman::decode(data) {
+        match crate::codecs::huffman::Huffman::decode(data) {
             Ok(octets) => {
                 if let Some(out) = out {
                     out.write(Buffer::new(octets.to_vec()));

@@ -127,10 +127,16 @@ mod ranges {
         }
     }
 
+    /// §14.1.1: "When a selected representation has zero length, the only
+    /// satisfiable form of range-spec in a GET request is a suffix-range
+    /// with a non-zero suffix-length." A first-pos, and a zero suffix, ask
+    /// for octets an empty representation does not have.
     #[test]
-    fn nothing_of_an_empty_representation_can_be_asked_for() {
+    fn of_an_empty_representation_only_a_non_zero_suffix_is_satisfiable() {
         assert_eq!(ByteRange::parse("bytes=0-", 0), ByteRange::Unsatisfiable);
-        assert_eq!(ByteRange::parse("bytes=-5", 0), ByteRange::Unsatisfiable);
+        assert_eq!(ByteRange::parse("bytes=0-0", 0), ByteRange::Unsatisfiable);
+        assert_eq!(ByteRange::parse("bytes=-0", 0), ByteRange::Unsatisfiable);
+        assert_ne!(ByteRange::parse("bytes=-5", 0), ByteRange::Unsatisfiable, "a non-zero suffix is satisfiable");
     }
 }
 
@@ -277,6 +283,127 @@ async fn a_file_modified_in_the_future_is_not_dated_after_now() {
     let last_modified = response.headers.get("last-modified").expect("Last-Modified is sent");
     let dated = soyokaze::codecs::date::HTTPDate::parse(last_modified, after).expect("Last-Modified is an HTTP-date");
     assert!((before..=after).contains(&dated), "Last-Modified {last_modified} is not the time of origination");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A file in the temporary directory holding `content`, named for the test
+/// and the process so that tests running at once do not share one.
+fn fixture(name: &str, content: &[u8]) -> String {
+    let path = std::env::temp_dir().join(format!("soyokaze-{name}-{}", std::process::id()));
+    std::fs::write(&path, content).expect("the fixture is written");
+    path.to_string_lossy().into_owned()
+}
+
+/// RFC 9110 §14.1.1: a non-zero suffix-range is satisfiable on an empty
+/// representation, so it must not be answered 416 (§15.5.17); there are no
+/// octets for a 206 to carry and no Content-Range form for zero of them
+/// (§14.4), and a server may always answer with the whole representation
+/// (§14.2), which here is empty.
+#[tokio::test]
+async fn a_suffix_range_of_an_empty_file_is_answered_with_the_empty_file() {
+    let path = fixture("empty.txt", b"");
+
+    let response = FileResponse::serve(&Request::new(Method::GET, "/e.txt").with_header("range", "bytes=-5"), path.clone()).await;
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.headers.get("content-range"), None);
+    match response.body {
+        Some(Body::Stream(stream)) => assert_eq!(stream.collect().await.expect("the body is read").len(), 0),
+        other => panic!("the empty file is not sent: {other:?}"),
+    }
+
+    let first = FileResponse::serve(&Request::new(Method::GET, "/e.txt").with_header("range", "bytes=0-"), path.clone()).await;
+    assert_eq!(first.status_code, 416, "§14.1.1: a first-pos at or past the length is unsatisfiable");
+    assert_eq!(first.headers.get("content-range"), Some("bytes */0"));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// RFC 9110 §14.6: the parts of a multipart/byteranges response SHOULD come
+/// in the order the request named the ranges.
+#[tokio::test]
+async fn the_parts_of_a_file_follow_the_order_of_the_ranges() {
+    let content: Vec<u8> = (0..1000u32).map(|index| b'a' + (index % 26) as u8).collect();
+    let path = fixture("order.txt", &content);
+
+    let response = FileResponse::serve(&Request::new(Method::GET, "/o.txt").with_header("range", "bytes=900-901,0-1"), path.clone()).await;
+    assert_eq!(response.status_code, 206);
+    let Some(Body::Stream(stream)) = response.body else { panic!("no multipart body") };
+    let body = stream.collect().await.expect("the body is read");
+    let text = String::from_utf8_lossy(&body);
+    let late = text.find("content-range: bytes 900-901/1000").expect("the part for 900-901 is missing");
+    let early = text.find("content-range: bytes 0-1/1000").expect("the part for 0-1 is missing");
+    assert!(late < early, "the part asked for first must come first: {text}");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// RFC 9110 §13.1.3: "A recipient MUST ignore the If-Modified-Since header
+/// field if ... the field value has more than one member"; §13.1.4 the same
+/// of If-Unmodified-Since. Each of the two field lines alone would decide the
+/// answer (304, or 412); sent together they are one field of two members,
+/// which must be ignored and the file sent.
+#[tokio::test]
+async fn a_date_condition_with_more_than_one_member_is_ignored() {
+    let path = fixture("dates.txt", b"0123456789");
+    let later = "Fri, 31 Dec 9999 23:59:59 GMT";
+    let earlier = "Thu, 01 Jan 1970 00:00:00 GMT";
+
+    let alone = FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-modified-since", later), path.clone()).await;
+    assert_eq!(alone.status_code, 304, "the fixture: one line alone is a condition");
+    let twice = FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-modified-since", later).with_header("if-modified-since", later), path.clone()).await;
+    assert_eq!(twice.status_code, 200, "If-Modified-Since on two lines must be ignored");
+
+    let alone = FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-unmodified-since", earlier), path.clone()).await;
+    assert_eq!(alone.status_code, 412, "the fixture: one line alone is a condition");
+    let twice = FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-unmodified-since", earlier).with_header("if-unmodified-since", earlier), path.clone()).await;
+    assert_eq!(twice.status_code, 200, "If-Unmodified-Since on two lines must be ignored");
+
+    // §13.1.4: "including when the field value appears to be a list of dates".
+    let listed = FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-unmodified-since", format!("{earlier}, {earlier}")), path.clone()).await;
+    assert_eq!(listed.status_code, 200, "a list of dates on one line must be ignored");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// RFC 9110 §13.1.5: If-Range is one entity-tag or one HTTP-date. A field of
+/// two members names no single validator, so the condition cannot be true,
+/// and "A recipient of an If-Range header field MUST ignore the Range header
+/// field if the If-Range condition evaluates to false."
+#[tokio::test]
+async fn an_if_range_of_more_than_one_member_sends_the_whole_file() {
+    let path = fixture("ifrange.txt", b"0123456789");
+
+    let whole = FileResponse::serve(&Request::new(Method::GET, "/i.txt"), path.clone()).await;
+    let tag = whole.headers.get("etag").expect("an ETag is sent").to_owned();
+
+    let alone = FileResponse::serve(&Request::new(Method::GET, "/i.txt").with_header("range", "bytes=0-1").with_header("if-range", tag.clone()), path.clone()).await;
+    assert_eq!(alone.status_code, 206, "the fixture: a matching If-Range lets the range through");
+
+    let twice = FileResponse::serve(&Request::new(Method::GET, "/i.txt").with_header("range", "bytes=0-1").with_header("if-range", tag.clone()).with_header("if-range", tag), path.clone()).await;
+    assert_eq!(twice.status_code, 200);
+    assert_eq!(twice.headers.get("content-range"), None);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A FIFO is not a file with content to send: FileResponse::serve answers
+/// 404, and must do so at once rather than wait for a writer to open the
+/// other end, which a plain open of a FIFO does.
+#[tokio::test]
+async fn a_fifo_is_refused_without_waiting_for_a_writer() {
+    let path = std::env::temp_dir().join(format!("soyokaze-fifo-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let status = std::process::Command::new("mkfifo").arg(&path).status().expect("mkfifo did not run");
+    assert!(status.success(), "the FIFO is made");
+    let path = path.to_string_lossy().into_owned();
+
+    let served = tokio::time::timeout(std::time::Duration::from_secs(5), FileResponse::serve(&Request::new(Method::GET, "/p"), path.clone())).await;
+    assert_eq!(served.expect("serving a FIFO waited for a writer").status_code, 404);
+
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(5), soyokaze::types::BodyStream::file(&path)).await;
+    let Err(error) = opened.expect("opening a FIFO waited for a writer") else { panic!("a FIFO is not a regular file") };
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 
     let _ = std::fs::remove_file(&path);
 }

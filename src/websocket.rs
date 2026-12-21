@@ -29,9 +29,9 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 use crate::helpers::sync::Timeout;
-use crate::codecs::base64;
-use crate::helpers::scan;
-use crate::helpers::sha1;
+use crate::codecs::base64::Base64;
+use crate::helpers::scan::Scan;
+use crate::helpers::sha1::SHA1;
 use crate::types::{ConnectionID, Headers, Limits, Message, Method, Role, Version};
 use crate::versions::connection::{AnyConnection, Connection, Transport};
 use crate::versions::common::{Buffer, Error};
@@ -682,7 +682,7 @@ impl Upgrade {
     /// not a security mechanism — it only shows the peer read the request and
     /// is speaking WebSocket rather than something that stumbled onto the port.
     pub fn accept_key(key: &str) -> String {
-        base64::encode(&sha1::sha1(format!("{key}{GUID}").as_bytes()))
+        Base64::encode(&SHA1::digest(format!("{key}{GUID}").as_bytes()))
     }
 
     /// A fresh `Sec-WebSocket-Key`: sixteen random octets, base64 encoded.
@@ -693,7 +693,7 @@ impl Upgrade {
     pub fn nonce() -> Result<String, Error> {
         let mut key = [0u8; 16];
         Frame::random(&mut key)?;
-        Ok(base64::encode(&key))
+        Ok(Base64::encode(&key))
     }
 
     /// The upgrade request that opens a WebSocket.
@@ -746,15 +746,16 @@ impl Upgrade {
             return Err(Error::Protocol("the request carries no Host (RFC 6455 §4.2.1)".into()));
         }
 
-        if headers.get("sec-websocket-version") != Some(VERSION) {
-            return Err(Error::Protocol("the request does not offer WebSocket version 13".into()));
+        // RFC 6455 §11.3.1 and §11.3.5: neither field may appear more than
+        // once in a request.
+        if Handshake::single(headers, "sec-websocket-version") != Some(VERSION) {
+            return Err(Error::Protocol("the request does not offer WebSocket version 13 in exactly one Sec-WebSocket-Version".into()));
         }
 
-        let key = headers
-            .get("sec-websocket-key")
-            .ok_or_else(|| Error::Protocol("the request carries no Sec-WebSocket-Key".into()))?;
+        let key = Handshake::single(headers, "sec-websocket-key")
+            .ok_or_else(|| Error::Protocol("the request carries no Sec-WebSocket-Key, or more than one".into()))?;
 
-        if base64::decode(key).map(|key| key.len()) != Ok(16) {
+        if Base64::decode(key).map(|key| key.len()) != Ok(16) {
             return Err(Error::Protocol("Sec-WebSocket-Key is not sixteen base64 encoded octets".into()));
         }
 
@@ -796,7 +797,9 @@ impl Upgrade {
             return Err(Error::Protocol("the response does not confirm the upgrade".into()));
         }
 
-        if headers.get("sec-websocket-accept") != Some(Self::accept_key(key).as_str()) {
+        // RFC 6455 §11.3.3: Sec-WebSocket-Accept may not appear more than
+        // once in a response.
+        if Handshake::single(headers, "sec-websocket-accept") != Some(Self::accept_key(key).as_str()) {
             return Err(Error::Protocol("Sec-WebSocket-Accept does not match the nonce".into()));
         }
 
@@ -861,8 +864,9 @@ impl Connect {
             return Err(Error::Protocol("the request does not name the WebSocket protocol".into()));
         }
 
-        // RFC 8441 §5 keeps Sec-WebSocket-Version from RFC 6455.
-        if headers.get("sec-websocket-version") != Some(VERSION) {
+        // RFC 8441 §5 keeps Sec-WebSocket-Version from RFC 6455, which says
+        // it may not appear more than once in a request (§11.3.5).
+        if Handshake::single(headers, "sec-websocket-version") != Some(VERSION) {
             return Err(Error::Protocol("the request does not offer WebSocket version 13".into()));
         }
 
@@ -982,7 +986,7 @@ impl Handshake {
             return Err(Error::Protocol("the server selected more than one subprotocol".into()));
         }
 
-        let selected = scan::trim_whitespace(selected);
+        let selected = Scan::trim_whitespace(selected);
 
         offered
             .iter()
@@ -998,7 +1002,7 @@ impl Handshake {
     /// What [`Handshake::answer`] tells a malformed handshake (400) from one
     /// it cannot speak (426) by.
     pub fn version_offered(request: &Message) -> bool {
-        request.version != Version::V1_0 && request.headers.get("sec-websocket-version") == Some(VERSION)
+        request.version != Version::V1_0 && request.headers.get_all("sec-websocket-version").any(|version| version == VERSION)
     }
 
     /// The `400 Bad Request` refusing a handshake that is malformed — one
@@ -1100,6 +1104,19 @@ impl Handshake {
             Ok(socket) => Answer::Accepted(socket),
             Err(_) => Answer::Failed,
         }
+    }
+
+    /// The value of field `name` when exactly one field line carries it, and
+    /// `None` when none or several do.
+    ///
+    /// RFC 6455 §11.3 says `Sec-WebSocket-Key`, `Sec-WebSocket-Accept` and
+    /// (in a request) `Sec-WebSocket-Version` MUST NOT appear more than once;
+    /// a handshake that repeats one is malformed, not read by its first
+    /// value.
+    pub fn single<'a>(headers: &'a Headers, name: &'a str) -> Option<&'a str> {
+        let mut values = headers.get_all(name);
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
     }
 
     /// Whether a field carries a token, across repeats and comma-separated
@@ -1555,6 +1572,12 @@ impl WebSocketMessage {
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when a text payload is not UTF-8.
+    ///
+    /// The payload of a text message is checked here even when
+    /// [`WebSocketReader::receive`] already checked it, because this takes
+    /// any payload and the check is what makes the `String` without
+    /// `unsafe`. It is moved, not copied, when nothing else shares its
+    /// octets; a payload still sharing the read buffer is copied once.
     pub fn from_frame(opcode: Opcode, payload: Bytes) -> Result<Option<Self>, Error> {
         match opcode {
             Opcode::Text => match String::from_utf8(Vec::from(payload)) {
@@ -2642,9 +2665,14 @@ where
                 (Some((_, pending, _)), true) => pending.len() as u64,
                 _ => 0,
             };
+            // The limit is on the payload alone (RFC 6455 §5.2 lengths count
+            // no header octets). What is buffered here is one frame not yet
+            // whole — a complete one was taken above — so its declared length
+            // bounds it, and until that length has arrived it is a header of
+            // at most fourteen octets.
             let declared = FrameHead::declared_length(self.buffer.as_slice()).unwrap_or(0);
 
-            if self.buffer.len() as u64 > self.limits.max_message_size || pending.saturating_add(declared) > self.limits.max_message_size {
+            if pending.saturating_add(declared) > self.limits.max_message_size {
                 let error = Error::Limit(format!("frame exceeds {} octets", self.limits.max_message_size));
                 return Err(self.fail(CloseCode::MessageTooBig, error).await);
             }

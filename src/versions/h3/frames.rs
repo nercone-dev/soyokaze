@@ -633,6 +633,20 @@ impl FrameReader {
         self.buffer.extend_from_slice(data);
     }
 
+    /// Takes in octets that `fill` appends to the reader's own buffer, and
+    /// returns what `fill` returns.
+    ///
+    /// This is [`FrameReader::feed`] for a source that can write into a
+    /// buffer it is handed — a QUIC stream read with
+    /// [`QUICTransport::receive_into`] — which saves the copy out of a
+    /// scratch buffer. `fill` must only append: what it finds in the buffer
+    /// has arrived already and is not yet parsed.
+    ///
+    /// [`QUICTransport::receive_into`]: crate::versions::quic::QUICTransport::receive_into
+    pub fn feed_with<T>(&mut self, fill: impl FnOnce(&mut BytesMut) -> T) -> T {
+        fill(&mut self.buffer)
+    }
+
     /// How many octets are held and not yet handed on.
     pub fn buffered(&self) -> usize {
         self.buffer.len()
@@ -826,6 +840,21 @@ impl Settings {
     /// Settings reserved so that an HTTP/2 setting cannot be mistaken for
     /// one, from HTTP/2's identifiers.
     pub const RESERVED: &[u64] = &[0x00, 0x02, 0x03, 0x04, 0x05];
+
+    /// The `n`th setting identifier reserved for greasing, `0x1f * n + 0x21`
+    /// (RFC 9114 §7.2.4.1): one with no meaning, which an endpoint SHOULD
+    /// send so that its peer keeps ignoring identifiers it does not know.
+    ///
+    /// `n` is a `u32` so that every identifier fits a QUIC integer.
+    pub fn grease(n: u32) -> u64 {
+        0x1f * u64::from(n) + 0x21
+    }
+
+    /// Whether `id` is one of the identifiers [`Settings::grease`] names,
+    /// which MUST NOT be given any meaning on receipt (RFC 9114 §7.2.4.1).
+    pub fn is_grease(id: u64) -> bool {
+        id >= 0x21 && (id - 0x21).is_multiple_of(0x1f)
+    }
 
     /// The parameters as they go on the wire.
     pub fn parameters(&self) -> Vec<(u64, u64)> {

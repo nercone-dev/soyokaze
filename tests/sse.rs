@@ -429,3 +429,16 @@ fn arbitrary_octets_never_panic_and_splitting_never_changes_the_result() {
 fn the_media_type_is_text_event_stream() {
     assert_eq!(EventStream::MEDIA_TYPE, "text/event-stream");
 }
+
+// HTML §9.2.5: the stream is a sequence of lines however it is split; a line
+// near EventLimits::max_line arriving one octet at a time is still one line.
+#[test]
+fn a_long_line_arriving_an_octet_at_a_time_is_one_line() {
+    let mut body = b"data: ".to_vec();
+    body.extend(std::iter::repeat_n(b'x', EventLimits::MAX_LINE - 16));
+    body.extend_from_slice(b"\n\n");
+
+    let octets: Vec<&[u8]> = body.chunks(1).collect();
+    let (events, _) = feed(&octets, EventLimits::default()).expect("the stream was refused");
+    assert_eq!(events, vec![event("message", &"x".repeat(EventLimits::MAX_LINE - 16), "")]);
+}

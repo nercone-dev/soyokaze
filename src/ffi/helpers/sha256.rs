@@ -59,7 +59,7 @@ pub unsafe extern "C" fn soyokaze_sha256(data: *const u8, data_len: usize) -> Bu
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
         let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
-        Buffer::new(crate::helpers::sha256::sha256(data).to_vec())
+        Buffer::new(crate::helpers::sha256::SHA256::digest(data).to_vec())
     })
 }
 

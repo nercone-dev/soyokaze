@@ -19,7 +19,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
 use crate::helpers::octets::Octets;
-use crate::helpers::scan;
+use crate::helpers::scan::Scan;
 
 /// The longest string held without allocating: [`octets::INLINE`], since a
 /// [`Text`] keeps its octets in an [`Octets`].
@@ -262,32 +262,32 @@ impl Eq for Text {}
 impl PartialEq<str> for Text {
     #[inline]
     fn eq(&self, other: &str) -> bool {
-        scan::same(self.as_bytes(), other.as_bytes())
+        Scan::same(self.as_bytes(), other.as_bytes())
     }
 }
 
 impl PartialEq<&str> for Text {
     #[inline]
     fn eq(&self, other: &&str) -> bool {
-        scan::same(self.as_bytes(), other.as_bytes())
+        Scan::same(self.as_bytes(), other.as_bytes())
     }
 }
 
 impl PartialEq<String> for Text {
     fn eq(&self, other: &String) -> bool {
-        scan::same(self.as_bytes(), other.as_bytes())
+        Scan::same(self.as_bytes(), other.as_bytes())
     }
 }
 
 impl PartialEq<Text> for str {
     fn eq(&self, other: &Text) -> bool {
-        scan::same(self.as_bytes(), other.as_bytes())
+        Scan::same(self.as_bytes(), other.as_bytes())
     }
 }
 
 impl PartialEq<Text> for &str {
     fn eq(&self, other: &Text) -> bool {
-        scan::same(self.as_bytes(), other.as_bytes())
+        Scan::same(self.as_bytes(), other.as_bytes())
     }
 }
 

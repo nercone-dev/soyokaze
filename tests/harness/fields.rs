@@ -1,4 +1,4 @@
-use soyokaze::helpers::scan;
+use soyokaze::helpers::scan::Scan;
 use soyokaze::versions::h1;
 
 pub fn check(data: &[u8]) {
@@ -12,8 +12,8 @@ pub fn classifier(data: &[u8]) {
     let obs_text = data.iter().any(|octet| *octet >= 0x80);
     let expected = (control as u8) | (obs_text as u8) << 1;
 
-    assert_eq!(scan::classify_field_value(data), expected, "the classifier disagreed on {data:?}");
-    assert_eq!(scan::is_field_value(data), !control, "is_field_value disagreed on {data:?}");
+    assert_eq!(Scan::classify_field_value(data), expected, "the classifier disagreed on {data:?}");
+    assert_eq!(Scan::is_field_value(data), !control, "is_field_value disagreed on {data:?}");
 
     for skip in 1..data.len().min(9) {
         let tail = &data[skip..];
@@ -21,7 +21,7 @@ pub fn classifier(data: &[u8]) {
         let obs_text = tail.iter().any(|octet| *octet >= 0x80);
 
         assert_eq!(
-            scan::classify_field_value(tail),
+            Scan::classify_field_value(tail),
             (control as u8) | (obs_text as u8) << 1,
             "the classifier disagreed on {tail:?}",
         );
@@ -36,12 +36,12 @@ pub fn field_line(data: &[u8]) {
     assert!(!name.is_empty(), "an empty field name parsed out of {data:?}");
     assert!(h1::Octets::is_token(&name), "field name {name:?} is not a token");
     assert!(!name.bytes().any(|byte| byte.is_ascii_uppercase()), "field name {name:?} was not lowercased");
-    assert!(scan::is_field_value(value.as_bytes()), "field value {value:?} carries a control character");
+    assert!(Scan::is_field_value(value.as_bytes()), "field value {value:?} carries a control character");
 
     // RFC 9110 §5.5: the value is the octets between the colon and the end of
     // the line, less the whitespace around them, with obs-text kept as it is.
     let colon = data.iter().position(|octet| *octet == b':').expect("a parsed field line has a colon");
-    let expected = scan::trim_whitespace(&data[colon + 1..]);
+    let expected = Scan::trim_whitespace(&data[colon + 1..]);
     assert_eq!(value.as_bytes(), expected, "the parsed value is not the octets of the line");
 
     let line = h1::Field::encode(&name, &value, soyokaze::HeaderCase::Lower)

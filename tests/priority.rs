@@ -103,6 +103,21 @@ fn byte_sequences_take_padding_or_none() {
     assert!(Item::parse(b":aGk=").is_err(), "an unterminated sequence");
 }
 
+/// RFC 9651 §4.2.7: "If base64 decoding fails, parsing fails." A last group
+/// of a single symbol carries six bits, less than an octet, and decodes to
+/// nothing that RFC 4648 §4 allows; padding may be left out, but padding of
+/// the wrong length does not decode either.
+#[test]
+fn a_byte_sequence_that_base64_cannot_decode_fails() {
+    for text in [&b":a:"[..], b":aGkhY:", b":aGkhY===:", b":a===:", b":aGk==:", b":aGkh=:", b":====:", b":aGkh====:"] {
+        assert!(Item::parse(text).is_err(), "{:?}", String::from_utf8_lossy(text));
+    }
+
+    for (text, octets) in [(&b"::"[..], &b""[..]), (b":aGkh:", b"hi!"), (b":aA==:", b"h"), (b":aA:", b"h"), (b":aGk=:", b"hi")] {
+        assert_eq!(Item::parse(text).ok().map(|parsed| parsed.bare), Some(BareItem::ByteSequence(octets.to_vec())), "{:?}", String::from_utf8_lossy(text));
+    }
+}
+
 // ------------------------------------------------------------- priorities
 
 /// RFC 9218 §4.1, §4.2: urgency 3 and not incremental unless said.

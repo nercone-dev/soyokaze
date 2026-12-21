@@ -143,8 +143,10 @@ class ByteRanges:
     may be answered: the crate's ``ByteRanges``, from ``ByteRange::parse_set``.
 
     ``kind`` is :attr:`SATISFIABLE`, with ``ranges`` the ``(first, last)``
-    octet offsets to send, both inclusive, sorted, and merged where they
-    overlap or nearly touch; :attr:`UNSATISFIABLE`, for a set none of whose
+    octet offsets to send, both inclusive, merged where they overlap or
+    nearly touch, and in the order the field names them (RFC 9110 §14.6; a
+    merged range stands where the earliest it absorbed stood);
+    :attr:`UNSATISFIABLE`, for a set none of whose
     ranges asks for octets that exist (answered ``416``); or :attr:`IGNORED`,
     for one to ignore and answer whole (RFC 9110 §14.2).
     :meth:`FileResponse.serve` answers several ranges with
@@ -200,7 +202,8 @@ class FileResponse(Labelled):
         """Answers ``request`` with the file at ``path``, the way a static file server does.
 
         The crate's ``FileResponse::serve``: ``GET`` and ``HEAD`` alone are
-        served (``405`` otherwise); a missing file is ``404`` and an
+        served (``405`` for another :class:`Method`, ``501`` for an
+        :class:`ExtensionMethod`); a missing file is ``404`` and an
         unreadable one ``403``; the response carries ``Last-Modified``, a
         strong ``ETag``, ``Accept-Ranges`` and ``Content-Length``; the
         preconditions of RFC 9110 §13 give ``304`` and ``412``; and a single

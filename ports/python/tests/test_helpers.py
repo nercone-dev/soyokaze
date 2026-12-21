@@ -9,25 +9,25 @@ from soyokaze.codecs.fields import HeaderField
 from soyokaze.helpers import sha1
 
 def test_base64_round_trips_and_matches_rfc_4648():
-    assert base64.encode(b"") == ""
-    assert base64.encode(b"f") == "Zg=="
-    assert base64.encode(b"fo") == "Zm8="
-    assert base64.encode(b"foo") == "Zm9v"
-    assert base64.decode("Zm9vYmFy") == b"foobar"
+    assert base64.Base64.encode(b"") == ""
+    assert base64.Base64.encode(b"f") == "Zg=="
+    assert base64.Base64.encode(b"fo") == "Zm8="
+    assert base64.Base64.encode(b"foo") == "Zm9v"
+    assert base64.Base64.decode("Zm9vYmFy") == b"foobar"
 
     with pytest.raises(soyokaze.InvalidError):
-        base64.decode("not base64!")
+        base64.Base64.decode("not base64!")
 
 def test_sha1_matches_rfc_3174():
-    assert sha1.sha1(b"abc").hex() == "a9993e364706816aba3e25717850c26c9cd0d89d"
-    assert sha1.sha1(b"").hex() == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert sha1.SHA1.digest(b"abc").hex() == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha1.SHA1.digest(b"").hex() == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
 
 def test_huffman_matches_rfc_7541_appendix_c():
-    assert huffman.encode(b"www.example.com").hex() == "f1e3c2e5f23a6ba0ab90f4ff"
-    assert huffman.decode(bytes.fromhex("f1e3c2e5f23a6ba0ab90f4ff")) == b"www.example.com"
+    assert huffman.Huffman.encode(b"www.example.com").hex() == "f1e3c2e5f23a6ba0ab90f4ff"
+    assert huffman.Huffman.decode(bytes.fromhex("f1e3c2e5f23a6ba0ab90f4ff")) == b"www.example.com"
 
     with pytest.raises(soyokaze.ProtocolError):
-        huffman.decode(bytes.fromhex("ff" * 5))
+        huffman.Huffman.decode(bytes.fromhex("ff" * 5))
 
 def test_hpack_round_trips_a_section_through_its_dynamic_tables():
     encoder = hpack.Encoder()
@@ -116,3 +116,71 @@ def test_hsts_store_remembers_and_withdraws():
     store.learn("kept.test", "max-age=60", secure=True)
     store.prune()
     assert store.is_known_host("kept.test"), "an unexpired entry survives a prune"
+
+# RFC 6455 §5.7: "Hello" under the masking key 37 fa 21 3d.
+def test_a_mask_applies_as_rfc_6455_section_5_7_shows():
+    from soyokaze.websocket import Frame
+
+    masked = Frame.apply_mask(bytes.fromhex("37fa213d"), b"Hello")
+    assert masked.hex() == "7f9f4d5158"
+    assert Frame.apply_mask(bytes.fromhex("37fa213d"), masked) == b"Hello"
+
+def test_a_mask_covers_every_octet_of_text_that_is_not_ascii():
+    from soyokaze.websocket import Frame
+
+    text = "h\u00e9llo \u3042"
+    masked = Frame.apply_mask(b"\x01\x02\x03\x04", text)
+    assert len(masked) == len(text.encode())
+    assert Frame.apply_mask(b"\x01\x02\x03\x04", masked) == text.encode()
+
+@pytest.mark.parametrize("mask", [b"", b"\x01", b"\x01\x02\x03", b"\x01\x02\x03\x04\x05"])
+def test_a_masking_key_that_is_not_four_octets_is_refused(mask: bytes):
+    # RFC 6455 §5.2: the masking key is exactly 32 bits.
+    from soyokaze.websocket import Frame, Opcode
+
+    with pytest.raises(soyokaze.InvalidError):
+        Frame.apply_mask(mask, b"payload")
+
+    frame = Frame(Opcode.TEXT, b"payload")
+    frame.mask = mask
+    with pytest.raises(soyokaze.InvalidError):
+        frame.encode()
+
+def test_a_frame_with_a_four_octet_key_is_masked_on_the_wire():
+    # RFC 6455 §5.7: a single-frame masked text message containing "Hello".
+    from soyokaze.websocket import Frame, Opcode
+
+    frame = Frame(Opcode.TEXT, b"Hello")
+    frame.mask = bytes.fromhex("37fa213d")
+    assert frame.encode().hex() == "818537fa213d7f9f4d5158"
+
+def test_re_casing_in_place_keeps_every_octet_of_a_name_that_is_not_ascii():
+    from soyokaze.types import HeaderCase
+
+    assert HeaderCase.TITLE.apply_in_place("content-type") == b"Content-Type"
+    name = "x-\u00e9t\u00e9"
+    assert len(HeaderCase.LOWER.apply_in_place(name)) == len(name.encode())
+
+@pytest.mark.parametrize("length", [0, 255, 257])
+def test_a_classification_table_must_be_256_octets(length: int):
+    from soyokaze.helpers.scan import Scan
+
+    with pytest.raises(soyokaze.InvalidError):
+        Scan.all_in_class(b"abc", bytes(length), 1)
+
+def test_a_classification_table_of_256_octets_classifies():
+    from soyokaze.helpers.scan import Scan
+
+    table = bytes(1 if octet in b"abc" else 0 for octet in range(256))
+    assert Scan.all_in_class(b"abcabc", table, 1)
+    assert not Scan.all_in_class(b"abcd", table, 1)
+    assert Scan.all_in_class(b"", table, 1)
+
+def test_a_taken_buffer_is_left_empty_and_cannot_be_freed_twice():
+    from soyokaze.ffi import library
+
+    buffer = library.soyokaze_base64_encode(b"foo", 3)
+    assert buffer.take() == b"Zm9v"
+    assert not buffer.data and buffer.len == 0 and buffer.capacity == 0
+    assert buffer.take() == b""
+    assert buffer.taken() is None

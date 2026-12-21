@@ -296,9 +296,140 @@ pub static TABLE: [Symbol; 257] = [
     Symbol::new(0x3fffffff, 30), // 256 EOS
 ];
 
-/// The code table.
-pub fn table() -> &'static [Symbol; 257] {
-    &TABLE
+/// The Huffman code of RFC 7541 Appendix B, which HPACK and QPACK share.
+pub struct Huffman;
+
+impl Huffman {
+    /// The code table.
+    pub fn table() -> &'static [Symbol; 257] {
+        &TABLE
+    }
+
+    /// Encodes octets, padding to a whole octet with one-bits.
+    pub fn encode(input: &[u8]) -> Bytes {
+        let encoded = Self::encoded_len(input);
+
+        let mut out = Vec::with_capacity(encoded);
+        Self::encode_sized(input, encoded, &mut out);
+
+        Bytes::from(out)
+    }
+
+    /// [`Self::encode`], appending to a buffer the caller owns.
+    pub fn encode_into(input: &[u8], out: &mut Vec<u8>) {
+        Self::encode_sized(input, Self::encoded_len(input), out)
+    }
+
+    /// [`Self::encode_into`] for a caller that has already computed [`Self::encoded_len`].
+    ///
+    /// The length is only used to reserve; a wrong one costs a reallocation but
+    /// does not change the output.
+    pub fn encode_sized(input: &[u8], encoded: usize, out: &mut Vec<u8>) {
+        let table = Self::table();
+        out.reserve(encoded);
+
+        let mut pending: u64 = 0;
+        let mut bits: u32 = 0;
+
+        for byte in input {
+            let symbol = table[*byte as usize];
+            pending = pending << symbol.length | symbol.code as u64;
+            bits += symbol.length as u32;
+
+            if bits >= 32 {
+                bits -= 32;
+                out.extend_from_slice(&((pending >> bits) as u32).to_be_bytes());
+            }
+        }
+
+        while bits >= 8 {
+            bits -= 8;
+            out.push((pending >> bits) as u8);
+        }
+
+        if bits > 0 {
+            let padding = 8 - bits;
+            out.push(((pending << padding) | ((1 << padding) - 1)) as u8);
+        }
+    }
+
+    /// Decodes a Huffman string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::UnknownSymbol`] when the bits do not spell a code
+    /// word, and [`DecodeError::InvalidPadding`] when the encoding does not end on
+    /// the all-ones padding or spells out the end-of-string code.
+    pub fn decode(input: &[u8]) -> Result<Bytes, DecodeError> {
+        let mut out = Vec::new();
+        Self::decode_into(input, &mut out)?;
+        Ok(Bytes::from(out))
+    }
+
+    /// [`Self::decode`], appending to a buffer the caller owns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode`]. The buffer may hold a partial result when this fails.
+    pub fn decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), DecodeError> {
+        const MAX_BITS: u32 = Codebook::MAX_BITS as u32;
+
+        // No code word is shorter than five bits.
+        out.reserve(input.len() * 8 / 5);
+
+        // The bits not yet decoded, right-aligned: never more than
+        // `MAX_BITS + 7` of them, as one is decoded whenever `MAX_BITS` are held.
+        let mut pending: u64 = 0;
+        let mut held: u32 = 0;
+
+        for octet in input {
+            pending = pending << 8 | u64::from(*octet);
+            held += 8;
+
+            while held >= MAX_BITS {
+                let leading = (pending >> (held - MAX_BITS)) as u32 & ((1 << MAX_BITS) - 1);
+                let (symbol, length) = CODEBOOK.symbol(leading).ok_or(DecodeError::UnknownSymbol)?;
+                if symbol == EOS {
+                    return Err(DecodeError::InvalidPadding);
+                }
+
+                out.push(symbol as u8);
+                held -= length;
+            }
+        }
+
+        // Fewer than `MAX_BITS` bits are left. RFC 7541 §5.2: they may end in
+        // padding, which is fewer than eight bits, all ones (the start of the
+        // end-of-string code). No code word is seven or fewer one-bits, so
+        // bits that are valid padding hold no more code words.
+        loop {
+            let rest = pending & ((1 << held) - 1);
+            if held < 8 && rest == (1 << held) - 1 {
+                return Ok(());
+            }
+
+            // Pad with one-bits to read the code word, and take it only when
+            // the input held the whole of it.
+            let padded = (rest << (MAX_BITS - held)) as u32 | ((1 << (MAX_BITS - held)) - 1);
+            let (symbol, length) = CODEBOOK.symbol(padded).ok_or(DecodeError::UnknownSymbol)?;
+            if length > held || symbol == EOS {
+                return Err(DecodeError::InvalidPadding);
+            }
+
+            out.push(symbol as u8);
+            held -= length;
+        }
+    }
+
+    /// How many octets [`Self::encode`] will produce for this input, padding included.
+    ///
+    /// The codecs call this before encoding to decide whether Huffman coding is
+    /// worth it at all: when it is no shorter than the input, the string is sent
+    /// as it stands.
+    pub fn encoded_len(input: &[u8]) -> usize {
+        let bits: usize = input.iter().map(|byte| usize::from(TABLE[usize::from(*byte)].length)).sum();
+        bits.div_ceil(8)
+    }
 }
 
 /// The code in the form the decoder reads it in.
@@ -427,128 +558,3 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Encodes octets, padding to a whole octet with one-bits.
-pub fn encode(input: &[u8]) -> Bytes {
-    let encoded = encoded_len(input);
-
-    let mut out = Vec::with_capacity(encoded);
-    encode_sized(input, encoded, &mut out);
-
-    Bytes::from(out)
-}
-
-/// [`encode`], appending to a buffer the caller owns.
-pub fn encode_into(input: &[u8], out: &mut Vec<u8>) {
-    encode_sized(input, encoded_len(input), out)
-}
-
-/// [`encode_into`] for a caller that has already computed [`encoded_len`].
-///
-/// The length is only used to reserve; a wrong one costs a reallocation but
-/// does not change the output.
-pub fn encode_sized(input: &[u8], encoded: usize, out: &mut Vec<u8>) {
-    let table = table();
-    out.reserve(encoded);
-
-    let mut pending: u64 = 0;
-    let mut bits: u32 = 0;
-
-    for byte in input {
-        let symbol = table[*byte as usize];
-        pending = pending << symbol.length | symbol.code as u64;
-        bits += symbol.length as u32;
-
-        if bits >= 32 {
-            bits -= 32;
-            out.extend_from_slice(&((pending >> bits) as u32).to_be_bytes());
-        }
-    }
-
-    while bits >= 8 {
-        bits -= 8;
-        out.push((pending >> bits) as u8);
-    }
-
-    if bits > 0 {
-        let padding = 8 - bits;
-        out.push(((pending << padding) | ((1 << padding) - 1)) as u8);
-    }
-}
-
-/// Decodes a Huffman string.
-///
-/// # Errors
-///
-/// Returns [`DecodeError::UnknownSymbol`] when the bits do not spell a code
-/// word, and [`DecodeError::InvalidPadding`] when the encoding does not end on
-/// the all-ones padding or spells out the end-of-string code.
-pub fn decode(input: &[u8]) -> Result<Bytes, DecodeError> {
-    let mut out = Vec::new();
-    decode_into(input, &mut out)?;
-    Ok(Bytes::from(out))
-}
-
-/// [`decode`], appending to a buffer the caller owns.
-///
-/// # Errors
-///
-/// As [`decode`]. The buffer may hold a partial result when this fails.
-pub fn decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), DecodeError> {
-    const MAX_BITS: u32 = Codebook::MAX_BITS as u32;
-
-    // No code word is shorter than five bits.
-    out.reserve(input.len() * 8 / 5);
-
-    // The bits not yet decoded, right-aligned: never more than
-    // `MAX_BITS + 7` of them, as one is decoded whenever `MAX_BITS` are held.
-    let mut pending: u64 = 0;
-    let mut held: u32 = 0;
-
-    for octet in input {
-        pending = pending << 8 | u64::from(*octet);
-        held += 8;
-
-        while held >= MAX_BITS {
-            let leading = (pending >> (held - MAX_BITS)) as u32 & ((1 << MAX_BITS) - 1);
-            let (symbol, length) = CODEBOOK.symbol(leading).ok_or(DecodeError::UnknownSymbol)?;
-            if symbol == EOS {
-                return Err(DecodeError::InvalidPadding);
-            }
-
-            out.push(symbol as u8);
-            held -= length;
-        }
-    }
-
-    // Fewer than `MAX_BITS` bits are left. RFC 7541 §5.2: they may end in
-    // padding, which is fewer than eight bits, all ones (the start of the
-    // end-of-string code). No code word is seven or fewer one-bits, so
-    // bits that are valid padding hold no more code words.
-    loop {
-        let rest = pending & ((1 << held) - 1);
-        if held < 8 && rest == (1 << held) - 1 {
-            return Ok(());
-        }
-
-        // Pad with one-bits to read the code word, and take it only when
-        // the input held the whole of it.
-        let padded = (rest << (MAX_BITS - held)) as u32 | ((1 << (MAX_BITS - held)) - 1);
-        let (symbol, length) = CODEBOOK.symbol(padded).ok_or(DecodeError::UnknownSymbol)?;
-        if length > held || symbol == EOS {
-            return Err(DecodeError::InvalidPadding);
-        }
-
-        out.push(symbol as u8);
-        held -= length;
-    }
-}
-
-/// How many octets [`encode`] will produce for this input, padding included.
-///
-/// The codecs call this before encoding to decide whether Huffman coding is
-/// worth it at all: when it is no shorter than the input, the string is sent
-/// as it stands.
-pub fn encoded_len(input: &[u8]) -> usize {
-    let bits: usize = input.iter().map(|byte| usize::from(TABLE[usize::from(*byte)].length)).sum();
-    bits.div_ceil(8)
-}

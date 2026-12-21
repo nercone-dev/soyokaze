@@ -18,6 +18,8 @@ from typing import List, Optional, Tuple
 
 import pytest
 
+import soyokaze
+
 from soyokaze import (
     ByteRanges,
     Client,
@@ -390,10 +392,11 @@ async def test_a_server_refuses_a_header_from_a_peer_it_does_not_trust():
 
 # ---------------------------------------------------------------- byte ranges
 
-def test_several_ranges_are_sorted_and_merged():
+def test_several_ranges_are_merged_and_kept_in_order():
     # RFC 9110 §14.1.1 and §14.2: ranges may arrive out of order and overlap;
-    # a server may coalesce them.
-    assert ByteRanges.parse_set("bytes=500-599,0-99,50-149", 10_000, 8) == ByteRanges(ByteRanges.SATISFIABLE, [(0, 149), (500, 599)])
+    # a server may coalesce them. §14.6: the parts SHOULD keep the order the
+    # request named them in; a merged range stands where its earliest stood.
+    assert ByteRanges.parse_set("bytes=500-599,0-99,50-149", 10_000, 8) == ByteRanges(ByteRanges.SATISFIABLE, [(500, 599), (0, 149)])
     assert ByteRanges.parse_set("bytes=-100", 1000, 8) == ByteRanges(ByteRanges.SATISFIABLE, [(900, 999)])
 
 def test_a_set_that_asks_for_nothing_is_unsatisfiable_and_others_are_ignored():
@@ -466,6 +469,24 @@ async def test_the_observer_is_told_of_each_connection_and_exchange():
     assert finished.error is None and finished.duration >= 0
     assert len({event.connection_id for event in events}) == 1
     assert events[0].client is not None and events[0].client.startswith("127.0.0.1:")
+
+async def test_the_observer_is_told_an_extension_methods_name():
+    events: List[ServerEvent] = []
+    lock = threading.Lock()
+
+    def observe(event: ServerEvent) -> None:
+        with lock:
+            events.append(event)
+
+    server, handle = await serve(lambda request: PlainTextResponse(request.method.as_str()), ServerConfig(observer=observe))
+    async with handle:
+        received = await exchange(handle.port, b"PROPFIND /dav/ HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", b"PROPFIND")
+    assert received.startswith(b"HTTP/1.1 200")
+
+    with lock:
+        finished = [event for event in events if event.kind == EventKind.REQUEST_FINISHED]
+    assert len(finished) == 1 and finished[0].method == "PROPFIND"
+    assert isinstance(finished[0].method, soyokaze.ExtensionMethod)
 
 # ------------------------------------------------------------------------ TLS
 

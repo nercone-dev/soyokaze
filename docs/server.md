@@ -105,6 +105,17 @@ and stops when the server closes.
 - A status code outside 100 to 599 cannot be sent (RFC 9110 §15), and a
   client reads one as a `5xx`, so a response carrying one goes out as
   `500 Internal Server Error`, with its fields and body as they are.
+- A `205 Reset Content` goes out with no content whatever the handler gave
+  it (RFC 9110 §15.3.6 forbids content in one): HTTP/1.1 says
+  `Content-Length: 0`, HTTP/2 and HTTP/3 end the stream with the fields.
+- `Date` is added to a response that has none only while the clock reads a
+  plausible time (after 1970, before the year 10000). RFC 9110 §6.6.1 has a
+  server without a reasonable clock send no `Date` rather than a wrong one,
+  which caches would take for the truth.
+- Over HTTP/1.x, a request that said `Connection: close` is the last one the
+  connection reads, even if the client pipelined more after it (RFC 9112
+  §9.6), and the response to it says `close` beside whatever `Connection`
+  options the handler set.
 
 ### Overriding `on_connection`
 
@@ -190,6 +201,14 @@ not get a 1xx (RFC 9110 §15.2), or a request a server did not receive.
 after the final response has gone fails with `Error::Closed`. A body or
 trailers on the interim response are dropped.
 
+`request.interim` is where `send_interim` sends; `Interim::post` sends
+without waiting, and whatever is still queued when the handler returns goes
+out before the final response. A handler that proxies the request through a
+`Client` with `interim` left on it has the next hop's interim responses
+posted there as they arrive, so they reach the client while the next hop is
+still working (see [Client](client.md)). Pseudo-header fields a response
+received over HTTP/2 or HTTP/3 still carries are taken off.
+
 `100 Continue` is handled for you. A request with `Expect: 100-continue` is
 not invited to send its body until the handler first reads it, so a handler
 that answers `401` or `413` without reading never makes the client upload the
@@ -230,9 +249,16 @@ come; no part is ever held whole. `MultipartParser::boundary(content_type,
 
 `FileResponse::serve` answers a `Range` field with several ranges as
 `206 Partial Content` of `multipart/byteranges` (RFC 9110 §14.6), one part per
-range, each with its own `Content-Type` and `Content-Range`. Ranges are sorted,
-and those that overlap or come within 80 octets of each other are merged, so
-asking for the same octets many times costs no more than asking once. More than
+range, each with its own `Content-Type` and `Content-Range`. Ranges that
+overlap or come within 80 octets of each other are merged, so asking for the
+same octets many times costs no more than asking once, and the parts are sent
+in the order the request named the ranges, as §14.6 asks (a merged range takes
+the place of the earliest range it absorbed). A non-zero suffix range of an
+empty file (`bytes=-5` on zero octets) is satisfiable under §14.1.1 but selects
+nothing a `Content-Range` can describe, so the empty file is sent whole as
+`200`. `Range`, `If-Range`, `If-Modified-Since` and `If-Unmodified-Since` each
+carry one value: one sent on more than one field line is ignored (§13.1.3,
+§13.1.4), and an `If-Range` so sent never matches, so the whole file is sent. More than
 16 ranges (`FileResponse::MAX_RANGES`; `serve_ranges` takes another number) is
 ignored and the whole file is sent, as §14.2 allows. To read a `Range` field
 yourself, `ByteRange::parse_set(value, size, max)` returns the ranges to send,
@@ -540,7 +566,10 @@ The observer is called on the connection's own task, in order, so it must
 return quickly: count, or hand the event to a channel, rather than write a
 file. A server without an observer reads no clock and counts nothing for it.
 Request events come from the default connection loop; a handler that
-overrides `on_connection` is still told of its connections.
+overrides `on_connection` is still told of its connections. Every
+`ConnectionOpened` is followed by exactly one `ConnectionClosed`, also for a
+connection aborted when a shutdown's grace period runs out, so a gauge of open
+connections kept from the events returns to zero.
 
 ## Keepalive
 

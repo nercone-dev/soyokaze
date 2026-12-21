@@ -167,6 +167,11 @@ impl Client {
         RequestBuilder { client: self, inner: crate::RequestBuilder::new(&self.client, request) }
     }
 
+    /// A request of any method; see [`crate::Client::fetch`].
+    pub fn fetch(&self, method: crate::types::Method, url: &str) -> RequestBuilder<'_> {
+        RequestBuilder { client: self, inner: self.client.fetch(method, url) }
+    }
+
     /// A `GET`; see [`crate::Client::get`].
     pub fn get(&self, url: &str) -> RequestBuilder<'_> {
         RequestBuilder { client: self, inner: self.client.get(url) }

@@ -31,7 +31,7 @@ async def serve(handler: Any, port: Optional[Port] = None) -> Tuple[Server, Serv
 
 def test_the_config_structs_have_the_layout_the_header_declares():
     """include/soyokaze.h is the contract; ctypes has to agree with it field for field."""
-    assert ctypes.sizeof(ffi.ClientConfig) == 312
+    assert ctypes.sizeof(ffi.ClientConfig) == 320
     assert ffi.ClientConfig.identity.offset == 128
     assert ffi.ClientConfig.proxy.offset == 152
     assert ffi.ClientConfig.resolver.offset == 192
@@ -40,6 +40,7 @@ def test_the_config_structs_have_the_layout_the_header_declares():
     assert ffi.ClientConfig.credentials.offset == 264
     assert ffi.ClientConfig.expect_timeout.offset == 288
     assert ffi.ClientConfig.redirect_context.offset == 304
+    assert ffi.ClientConfig.role.offset == 312
     assert ctypes.sizeof(ffi.ServerConfig) == 232
     assert ffi.ServerConfig.omit_server_header.offset == 224
     assert ffi.ServerConfig.client_auth_roots.offset == 160
@@ -53,7 +54,7 @@ def test_the_config_structs_have_the_layout_the_header_declares():
     assert ffi.HandlerCallbacks.accept_udp_proxy.offset == 48
     assert ffi.HandlerCallbacks.on_udp_proxy.offset == 56
     assert ffi.HandlerCallbacks.udp_proxy_template.offset == 64
-    assert ctypes.sizeof(ffi.Limits) == 360
+    assert ctypes.sizeof(ffi.Limits) == 368
     assert ffi.Limits.keepalive_interval.offset == 312
     assert ffi.Limits.keepalive_timeout.offset == 320
     assert ffi.Limits.h2_fair_share.offset == 328
@@ -62,14 +63,27 @@ def test_the_config_structs_have_the_layout_the_header_declares():
     assert ffi.Limits.max_capsule_size.offset == 344
     assert ffi.Limits.websocket_deflate.offset == 352
     assert ffi.Limits.websocket_deflate_no_context_takeover.offset == 353
-    assert ctypes.sizeof(ffi.ServerLimits) == 408
-    assert ffi.ServerLimits.backlog.offset == 360
-    assert ffi.ServerLimits.worker_stack_size.offset == 400
-    assert ctypes.sizeof(ffi.H2Limits) == 200
+    assert ffi.Limits.h2_initial_window_size.offset == 356
+    assert ffi.Limits.h2_max_send_frame_size.offset == 360
+    assert ffi.Limits.disable_grease.offset == 364
+    assert ffi.Limits.disable_content_codings.offset == 365
+    assert ctypes.sizeof(ffi.Limits) == 368, "disable_content_codings took padding"
+    assert ctypes.sizeof(ffi.ServerLimits) == 416
+    assert ffi.ServerLimits.backlog.offset == 368
+    assert ffi.ServerLimits.worker_stack_size.offset == 408
+    assert ctypes.sizeof(ffi.H2Limits) == 224
+    assert ffi.H2Limits.content_codings.offset == 216
+    assert ctypes.sizeof(ffi.H1Limits) == 160
+    assert ffi.H1Limits.content_codings.offset == 152
     assert ffi.H2Limits.fair_share.offset == 192
+    assert ffi.H2Limits.initial_window_size.offset == 196
+    assert ffi.H2Limits.max_send_frame_size.offset == 200
+    assert ffi.H2Limits.max_requests_per_connection.offset == 208
     assert ctypes.sizeof(ffi.H3Limits) == 216
     assert ffi.H3Limits.max_datagram_size.offset == 200
     assert ffi.H3Limits.max_queued_datagrams.offset == 208
+    assert ffi.H3Limits.grease.offset == 212
+    assert ffi.H3Limits.content_codings.offset == 213
     assert ctypes.sizeof(ffi.H2Settings) == 40
     assert ffi.H2Settings.no_rfc7540_priorities.offset == 33
     assert ctypes.sizeof(ffi.H3Settings) == 32
@@ -77,7 +91,8 @@ def test_the_config_structs_have_the_layout_the_header_declares():
     assert ctypes.sizeof(ffi.Priority) == 2
     assert ctypes.sizeof(ffi.Observer) == 16
     assert ctypes.sizeof(ffi.NamedIdentity) == 24
-    assert ctypes.sizeof(ffi.ServerEvent) == 128
+    assert ctypes.sizeof(ffi.ServerEvent) == 144
+    assert ffi.ServerEvent.method_name.offset == 128
     assert ctypes.sizeof(ffi.ProxyProtocol) == 32
     assert ctypes.sizeof(ffi.MultipartLimits) == 24
     assert ctypes.sizeof(ffi.MultipartEvent) == 40

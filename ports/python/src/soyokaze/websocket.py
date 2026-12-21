@@ -14,7 +14,7 @@ import ctypes
 import enum
 
 from types import TracebackType
-from typing import Callable, List, Optional, Sequence, Tuple, Type, TypeVar, Union, cast
+from typing import Callable, ClassVar, List, Optional, Sequence, Tuple, Type, TypeVar, Union, cast
 
 from . import ffi
 from .errors import ClosedError, Error, InvalidError, ProtocolError, Status, TLSError
@@ -158,11 +158,31 @@ class Frame:
             raise TLSError("no source of randomness is reachable")
         return key
 
+    MASK_SIZE: ClassVar[int] = 4
+    """How many octets a masking key is (RFC 6455 §5.3)."""
+
+    @classmethod
+    def checked_mask(cls, mask: Union[str, bytes]) -> bytes:
+        """``mask`` as octets, raising :class:`InvalidError` unless it is :data:`MASK_SIZE` long.
+
+        The library reads exactly four octets from wherever a mask points, so
+        a shorter one would be read past its end.
+        """
+        encoded = ffi.Library.encoded(mask)
+        if len(encoded) != cls.MASK_SIZE:
+            raise InvalidError(f"a masking key is {cls.MASK_SIZE} octets, not {len(encoded)}")
+        return encoded
+
     @classmethod
     def apply_mask(cls, mask: bytes, payload: Union[str, bytes]) -> bytes:
-        """Applies a masking key, which also removes one."""
-        buffer = (ctypes.c_uint8 * len(payload)).from_buffer_copy(ffi.Library.encoded(payload))
-        library.soyokaze_websocket_apply_mask(ffi.Library.encoded(mask), buffer, len(buffer))
+        """Applies a masking key, which also removes one.
+
+        Raises :class:`InvalidError` unless ``mask`` is :data:`MASK_SIZE` octets.
+        """
+        key = cls.checked_mask(mask)
+        encoded = ffi.Library.encoded(payload)
+        buffer = (ctypes.c_uint8 * len(encoded)).from_buffer_copy(encoded)
+        library.soyokaze_websocket_apply_mask(key, buffer, len(buffer))
         return bytes(buffer)
 
     @classmethod
@@ -188,9 +208,13 @@ class Frame:
         return frame
 
     def encode(self) -> bytes:
-        """The frame as it sits on the wire."""
+        """The frame as it sits on the wire.
+
+        Raises :class:`InvalidError` when :attr:`mask` is set but is not
+        :data:`MASK_SIZE` octets.
+        """
         payload = ffi.Library.encoded(self.payload)
-        mask = None if self.mask is None else ffi.Library.encoded(self.mask)
+        mask = None if self.mask is None else Frame.checked_mask(self.mask)
         return library.soyokaze_websocket_frame_encode(self.fin, int(self.opcode), mask, payload, len(payload)).take()
 
     def __repr__(self) -> str:

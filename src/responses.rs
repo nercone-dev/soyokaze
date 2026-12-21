@@ -207,6 +207,10 @@ impl JSONResponse {
 }
 
 /// A `200 OK` serving a file, typed by its extension.
+///
+/// The path is used as given: nothing here confines it to a directory, so a
+/// caller that derives it from a request must reject traversal (`..`,
+/// absolute paths, links out of the tree) before handing it over.
 pub struct FileResponse;
 
 impl FileResponse {
@@ -225,10 +229,16 @@ impl FileResponse {
     /// The file is opened here, and everything below is judged from that one
     /// open file, so the answer describes a single version of it:
     ///
-    /// - `GET` and `HEAD` alone are served; anything else is `405` with
-    ///   `Allow: GET, HEAD`. A path that does not exist or is not a regular
-    ///   file is `404`, one that may not be read is `403`, and any other
-    ///   failure to open it is `500`.
+    /// - `GET` and `HEAD` alone are served; another of the methods
+    ///   [`Method`] has a variant for is `405` with `Allow: GET, HEAD`, and an
+    ///   extension method ([`Method::Other`]) is `501` (RFC 9110 §9.1). A path that does not exist or is not a regular
+    ///   file is `404` (a FIFO or a device is refused without being waited
+    ///   on; see [`BodyStream::open_file`]), one that may not be read is
+    ///   `403`, and any other failure to open it is `500`.
+    /// - `path` is opened as given, links followed. Nothing here keeps it
+    ///   inside a directory: a caller that builds it from a request target
+    ///   must itself reject `..` segments, absolute paths, and links that
+    ///   lead out of the tree it means to serve.
     /// - The response carries `Last-Modified`, a strong `ETag` made of the
     ///   file's length and modification time, `Accept-Ranges: bytes`, and
     ///   `Content-Length`; the content is read a piece at a time as it is
@@ -245,10 +255,17 @@ impl FileResponse {
     ///   or `416` carries no content, and so, like a `304`, no
     ///   `Content-Type`. A `Range` that does not parse is ignored and the
     ///   whole file is sent, as §14.2 allows.
-    /// - Several ranges are sorted, and those that overlap or nearly touch
-    ///   are merged ([`ByteRange::parse_set`]); what is left is answered as
-    ///   `multipart/byteranges` (§14.6), or as a single range when only one
-    ///   is. More than [`FileResponse::MAX_RANGES`] ranges is ignored and
+    /// - Several ranges are merged where they overlap or nearly touch
+    ///   ([`ByteRange::parse_set`]); what is left is answered as
+    ///   `multipart/byteranges` (§14.6), with the parts in the order the
+    ///   request named them, or as a single range when only one is. A
+    ///   non-zero suffix range of an empty file is satisfiable (§14.1.1) but
+    ///   selects nothing a `206` could describe, so the empty file is sent
+    ///   whole, as `200`.
+    /// - `If-Modified-Since`, `If-Unmodified-Since`, `If-Range` and `Range`
+    ///   each hold one value; one sent on more than one field line is
+    ///   ignored (§13.1.3, §13.1.4), and an `If-Range` so sent never matches
+    ///   (§13.1.5), so the whole file is sent. More than [`FileResponse::MAX_RANGES`] ranges is ignored and
     ///   the whole file sent instead, so a request for many small or
     ///   overlapping ranges never costs more than the file itself.
     pub async fn serve(request: &Request, path: impl Into<String>) -> Response {
@@ -268,12 +285,20 @@ impl FileResponse {
     pub async fn serve_ranges(request: &Request, path: impl Into<String>, max_ranges: usize) -> Response {
         let path = path.into();
 
-        if !matches!(request.method, Method::GET | Method::HEAD) {
-            return Response::new(405).with_header("allow", "GET, HEAD");
+        match request.method {
+            Method::GET | Method::HEAD => {}
+            // RFC 9110 §9.1: a method the server does not recognise SHOULD
+            // be answered 501; one it knows but the resource does not allow,
+            // 405 with Allow (§15.5.6).
+            Method::Other(_) => return Response::new(501),
+            _ => return Response::new(405).with_header("allow", "GET, HEAD"),
         }
 
-        let file = match tokio::fs::File::open(&path).await {
+        // Opened so that a FIFO or a device is refused at once, rather than
+        // waited on (BodyStream::open_file).
+        let file = match BodyStream::open_file(&path).await {
             Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => return Response::new(404),
             Err(error) => return Response::new(Self::failure(&error)),
         };
 
@@ -302,7 +327,20 @@ impl FileResponse {
         }
 
         let fields = &request.headers;
-        let date = |name: &str| fields.get(name).and_then(|value| HTTPDate::parse(value.trim(), now));
+        // RFC 9110 §13.1.3, §13.1.4 and §13.1.5: a date or an If-Range
+        // validator is one value, and a field that carries more than one
+        // member is ignored. An HTTP-date holds a comma of its own, so a
+        // field line cannot be split into members; one line is taken as the
+        // value (a list on it does not parse as a date), and a field sent on
+        // several lines is taken as absent.
+        let single = |name: &'static str| {
+            let mut lines = fields.get_all_bytes(name);
+            match (lines.next(), lines.next()) {
+                (Some(line), None) => Some(line),
+                _ => None,
+            }
+        };
+        let date = |name: &'static str| single(name).and_then(|line| std::str::from_utf8(line).ok()).and_then(|value| HTTPDate::parse(value.trim(), now));
 
         // RFC 9110 §13.2.2, steps 1 to 4.
         let failed = match fields.contains("if-match") {
@@ -332,16 +370,21 @@ impl FileResponse {
         }
 
         // RFC 9110 §13.2.2 step 5 and §13.1.5: a Range is honoured on a GET
-        // alone, and only while If-Range still names this version.
+        // alone, and only while If-Range still names this version. An
+        // If-Range sent on several lines is not one validator, so its
+        // condition is false and the Range is ignored, as is one that is not
+        // UTF-8, which cannot name this version.
         let ranged = request.method == Method::GET
             && fields.contains("range")
-            // A validator that is not UTF-8 is still a validator, and one that
-            // cannot name this version.
-            && fields
-                .first("if-range")
-                .is_none_or(|validator| validator.to_str().is_some_and(|validator| EntityTag::still(validator.trim(), tag.as_deref(), last_modified, now)));
+            && (!fields.contains("if-range")
+                || single("if-range")
+                    .and_then(|line| std::str::from_utf8(line).ok())
+                    .is_some_and(|validator| EntityTag::still(validator.trim(), tag.as_deref(), last_modified, now)));
 
-        let ranges = match fields.get("range").filter(|_| ranged).map(|value| ByteRange::parse_set(value, size, max_ranges.max(1))) {
+        // A Range is one ranges-specifier (§14.2), so one sent on several
+        // lines is malformed and ignored rather than read from its first.
+        let range = single("range").filter(|_| ranged).and_then(|line| std::str::from_utf8(line).ok());
+        let ranges = match range.map(|value| ByteRange::parse_set(value, size, max_ranges.max(1))) {
             Some(ByteRanges::Unsatisfiable) => {
                 headers.remove("content-type");
                 headers.append_lowercase("content-range", format!("bytes */{size}"));
@@ -545,7 +588,9 @@ pub enum ByteRange {
     /// A well-formed request for octets none of which exist.
     Unsatisfiable,
     /// Something to ignore and send the whole representation instead: a
-    /// unit other than `bytes`, a malformed set, or more than one range.
+    /// unit other than `bytes`, a malformed set, more than one range, or a
+    /// non-zero suffix of an empty representation, which is satisfiable
+    /// (RFC 9110 §14.1.1) but selects no octets for a `206` to carry.
     Ignored,
 }
 
@@ -582,7 +627,11 @@ impl ByteRange {
             ("", suffix) => match number(suffix) {
                 None => Self::Ignored,
                 Some(0) => Self::Unsatisfiable,
-                Some(_) if size == 0 => Self::Unsatisfiable,
+                // §14.1.1: a non-zero suffix is satisfiable even on an empty
+                // representation, but it asks for no octets, and
+                // Content-Range has no form for zero of them (§14.4); the
+                // whole representation, empty, is the answer.
+                Some(_) if size == 0 => Self::Ignored,
                 Some(suffix) => Self::Satisfiable(size - suffix.min(size), size - 1),
             },
             (first, "") => match number(first) {
@@ -606,7 +655,9 @@ impl ByteRange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ByteRanges {
     /// The ranges to send, as first and last octet offsets, both inclusive:
-    /// sorted, and with none overlapping or nearly touching another.
+    /// none overlapping or nearly touching another, in the order the
+    /// request named them (RFC 9110 §14.6), a merged range taking the place
+    /// of the earliest range it absorbed.
     Satisfiable(Vec<(u64, u64)>),
     /// A well-formed set none of whose ranges asks for octets that exist.
     Unsatisfiable,
@@ -626,12 +677,15 @@ impl ByteRange {
     ///
     /// Each range is read as [`ByteRange::parse`] reads one; those that ask
     /// for nothing that exists are dropped, and the set is unsatisfiable
-    /// only when all of them are (RFC 9110 §14.1.1). The rest are sorted and
-    /// merged where they overlap or lie within
-    /// [`ByteRange::COALESCE_GAP`] of each other, which is what keeps a
-    /// request for the same octets many times over from costing more than
-    /// the representation. A set of more than `max` ranges as sent, or one
-    /// with any range that does not parse, is [`ByteRanges::Ignored`]
+    /// only when all of them are (RFC 9110 §14.1.1). The rest are merged
+    /// where they overlap or lie within [`ByteRange::COALESCE_GAP`] of each
+    /// other, which is what keeps a request for the same octets many times
+    /// over from costing more than the representation, and are returned in
+    /// the order the request named them, as §14.6 asks of the parts: a
+    /// merged range stands where the earliest of the ranges it absorbed
+    /// stood. A set of more than `max` ranges as sent, one with any range
+    /// that does not parse, or one with a non-zero suffix of an empty
+    /// representation (see [`ByteRange::parse`]) is [`ByteRanges::Ignored`]
     /// (§14.2).
     pub fn parse_set(value: &str, size: u64, max: usize) -> ByteRanges {
         let Some((unit, set)) = value.trim().split_once('=') else {
@@ -666,16 +720,25 @@ impl ByteRange {
             return ByteRanges::Unsatisfiable;
         }
 
-        ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        for (first, last) in ranges {
+        // Merging needs the ranges by offset; each keeps the position it was
+        // named at, and a merged range the smallest of those it absorbed, so
+        // the request's order can be put back afterwards.
+        let mut ordered: Vec<(u64, u64, usize)> = ranges.into_iter().enumerate().map(|(position, (first, last))| (first, last, position)).collect();
+        ordered.sort_unstable();
+
+        let mut merged: Vec<(u64, u64, usize)> = Vec::with_capacity(ordered.len());
+        for (first, last, position) in ordered {
             match merged.last_mut() {
-                Some(previous) if first <= previous.1.saturating_add(Self::COALESCE_GAP + 1) => previous.1 = previous.1.max(last),
-                _ => merged.push((first, last)),
+                Some(previous) if first <= previous.1.saturating_add(Self::COALESCE_GAP + 1) => {
+                    previous.1 = previous.1.max(last);
+                    previous.2 = previous.2.min(position);
+                }
+                _ => merged.push((first, last, position)),
             }
         }
 
-        ByteRanges::Satisfiable(merged)
+        merged.sort_unstable_by_key(|&(_, _, position)| position);
+        ByteRanges::Satisfiable(merged.into_iter().map(|(first, last, _)| (first, last)).collect())
     }
 }
 

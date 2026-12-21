@@ -153,23 +153,12 @@ pub unsafe extern "C" fn soyokaze_gate_count_for(gate: Option<&GateHandle>, ip: 
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `ip` is null or points to `ip_len` readable
         // octets.
-        let (Some(gate), Some(ip)) = (gate, unsafe { address(ip, ip_len) }) else {
+        let (Some(gate), Some(ip)) = (gate, unsafe { Slice::borrow_text(ip, ip_len) }.and_then(|ip| ip.parse::<IpAddr>().ok())) else {
             return 0;
         };
 
         gate.0.count_for(ip)
     })
-}
-
-/// Reads an address out of its text form.
-///
-/// # Safety
-///
-/// `ip` must either be null or point to `ip_len` readable octets.
-unsafe fn address(ip: *const u8, ip_len: usize) -> Option<IpAddr> {
-    // SAFETY: the caller promises `ip` is null or points to `ip_len` readable
-    // octets, which outlive this call.
-    unsafe { Slice::borrow_text(ip, ip_len) }?.parse().ok()
 }
 
 /// Admits one more connection, or refuses it.
@@ -191,7 +180,7 @@ pub unsafe extern "C" fn soyokaze_gate_admit(gate: Option<&GateHandle>, ip: *con
 
         // SAFETY: the caller promises `ip` is null or points to `ip_len` readable
         // octets.
-        match gate.0.admit(unsafe { address(ip, ip_len) }, std::time::Instant::now()) {
+        match gate.0.admit(unsafe { Slice::borrow_text(ip, ip_len) }.and_then(|ip| ip.parse::<IpAddr>().ok()), std::time::Instant::now()) {
             Some(permit) => Box::into_raw(Box::new(PermitHandle(permit))),
             None => std::ptr::null_mut(),
         }

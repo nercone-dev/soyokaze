@@ -1,7 +1,7 @@
 """SHA-1.
 
 Provided because the WebSocket handshake needs it; it is not a
-general-purpose hash to build anything new on. :func:`sha1` hashes an input in
+general-purpose hash to build anything new on. :meth:`SHA1.digest` hashes an input in
 one call, and :class:`SHA1` is the same hash driven a block at a time.
 """
 
@@ -37,6 +37,12 @@ class SHA1:
             library.soyokaze_sha1_free(self.handle)
             self.handle = None
 
+    @staticmethod
+    def digest(input: Union[str, bytes]) -> bytes:
+        """The SHA-1 digest of ``input`` in one call. Always 20 octets."""
+        data = ffi.Library.encoded(input)
+        return library.soyokaze_sha1(data, len(data)).take()
+
     def update(self, input: Union[str, bytes]) -> None:
         """Feeds octets in."""
         data = ffi.Library.encoded(input)
@@ -58,8 +64,3 @@ class SHA1:
         out = ffi.Buffer()
         library.soyokaze_sha1_finish(handle, ctypes.byref(out))
         return out.take()
-
-def sha1(input: Union[str, bytes]) -> bytes:
-    """The SHA-1 digest of ``input``. Always 20 octets."""
-    data = ffi.Library.encoded(input)
-    return library.soyokaze_sha1(data, len(data)).take()

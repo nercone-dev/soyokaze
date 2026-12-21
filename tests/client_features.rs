@@ -729,7 +729,7 @@ mod websocket_options {
                     log.lock().expect("poisoned").push(head);
 
                     // RFC 6455 §4.2.2 item 5.4: base64(SHA-1(key + GUID)).
-                    let accept = soyokaze::codecs::base64::encode(&soyokaze::helpers::sha1::sha1(format!("{key}{GUID}").as_bytes()));
+                    let accept = soyokaze::codecs::base64::Base64::encode(&soyokaze::helpers::sha1::SHA1::digest(format!("{key}{GUID}").as_bytes()));
                     let protocol = select.map(|name| format!("Sec-WebSocket-Protocol: {name}\r\n")).unwrap_or_default();
                     let answer = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{protocol}Set-Cookie: ws=learned; Path=/\r\n\r\n");
                     if stream.write_all(answer.as_bytes()).await.is_err() {
@@ -1060,6 +1060,8 @@ mod alt_svc {
             tcp: u16,
             quic: u16,
             versions: Arc<Mutex<Vec<Version>>>,
+            /// The `Alt-Used` of each request, in the order they arrived.
+            alt_used: Arc<Mutex<Vec<Option<String>>>>,
             root: Vec<u8>,
         }
 
@@ -1069,10 +1071,12 @@ mod alt_svc {
             let issued = super::super::mutual_tls::issue("localhost");
             let quic = Arc::new(AtomicU16::new(0));
             let versions = Arc::new(Mutex::new(Vec::new()));
-            let (port, log) = (quic.clone(), versions.clone());
+            let alt_used = Arc::new(Mutex::new(Vec::new()));
+            let (port, log, used) = (quic.clone(), versions.clone(), alt_used.clone());
 
             let handler = Answer::new(move |request| {
                 log.lock().expect("poisoned").push(request.version);
+                used.lock().expect("poisoned").push(request.headers.get("alt-used").map(str::to_owned));
                 let mut response = Response::new(200).with_body(format!("{}", request.version));
                 if let Some(value) = advertise(port.load(Ordering::SeqCst), request) {
                     response = response.with_header("alt-svc", value);
@@ -1087,7 +1091,7 @@ mod alt_svc {
             let (tcp, udp) = (addresses[0].port(), addresses[1].port());
             quic.store(udp, Ordering::SeqCst);
 
-            Both { handle, tcp, quic: udp, versions, root: issued.der }
+            Both { handle, tcp, quic: udp, versions, alt_used, root: issued.der }
         }
 
         fn client(root: &[u8]) -> Client {
@@ -1120,6 +1124,28 @@ mod alt_svc {
 
             let versions = server.versions.lock().expect("poisoned").clone();
             assert_eq!(versions.last(), Some(&Version::V3_0));
+            server.handle.close(Some(1.0)).await;
+        }
+
+        /// RFC 7838 §5: a client SHOULD send `Alt-Used` (`uri-host [ ":"
+        /// port ]`) in every request over an alternative service, and only
+        /// there: the request to the origin itself carries none.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn requests_over_the_alternative_name_it_in_alt_used() {
+            let server = both(|quic, _| Some(format!("h3=\":{quic}\"; ma=60"))).await;
+            let client = client(&server.root);
+            let url = format!("https://localhost:{}/", server.tcp);
+
+            fetch(&client, Request::new(Method::GET, url.clone())).await;
+            for _ in 0..2 {
+                let mut response = within(client.send(Request::new(Method::GET, url.clone()))).await.expect("the request failed");
+                assert_eq!(response.version, Version::V3_0);
+                within(response.text()).await.expect("no body");
+            }
+
+            let used = server.alt_used.lock().expect("poisoned").clone();
+            let named = format!("localhost:{}", server.quic);
+            assert_eq!(used, vec![None, Some(named.clone()), Some(named)], "Alt-Used must name the alternative on each request over it, and be absent on the origin");
             server.handle.close(Some(1.0)).await;
         }
 
@@ -1314,6 +1340,27 @@ mod retries {
         assert_eq!(seen[1].body, b"twice", "the retry carries the whole body again");
     }
 
+    /// RFC 9110 §9.2.2: a client SHOULD NOT retry a request whose method it
+    /// does not know to be idempotent, and an extension method is one it
+    /// cannot know about (whatever its own specification says).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_extension_method_is_not_retried_unless_allowed() {
+        let method: Method = "PROPFIND".parse().expect("PROPFIND is a token");
+
+        let origin = flaky(1, || status(503, "")).await;
+        let (code, _) = fetch(&retrying(quick()), Request::new(method, origin.url("/"))).await;
+        assert_eq!(code, 503, "an extension method is not known to be idempotent");
+        assert_eq!(origin.seen().len(), 1);
+
+        let origin = flaky(1, || status(503, "")).await;
+        let (code, _) = fetch(&retrying(RetryPolicy { idempotent_only: false, ..quick() }), Request::new(method, origin.url("/")).with_body("again")).await;
+        assert_eq!(code, 200);
+        let seen = origin.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].method, "PROPFIND", "the retry keeps the method as written");
+        assert_eq!(seen[1].body, b"again");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn idempotent_methods_with_a_body_are_retried() {
         let origin = flaky(1, || status(503, "")).await;
@@ -1398,7 +1445,7 @@ mod authentication {
 
     use super::*;
     use soyokaze::auth::Credentials;
-    use soyokaze::helpers::{md5::md5, sha256::sha256};
+    use soyokaze::helpers::{md5::MD5, sha256::SHA256};
 
     /// RFC 7617 §2's example: Aladdin / open sesame.
     const ALADDIN: &str = "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
@@ -1443,6 +1490,27 @@ mod authentication {
 
         assert_eq!(fetch(&client, Request::new(Method::GET, origin.url("/"))).await.0, 401);
         assert_eq!(origin.seen().len(), 2, "wrong credentials must not loop");
+    }
+
+    /// RFC 6455 §4.1: the opening handshake is an HTTP request, and
+    /// RFC 9110 §11.6.1 lets it carry credentials; a `wss` URL belongs to
+    /// the protection space of the `https` origin of the same host and
+    /// port, so the credentials listed for that origin answer it.
+    #[test]
+    fn a_websocket_url_is_answered_with_its_http_origins_credentials() {
+        let client = Client::new(ClientConfig { credentials: credentials("https://chat.test/", "Aladdin", "open sesame"), ..ClientConfig::default() });
+        let url = URL::parse("wss://chat.test/room").expect("no URL");
+        let challenge: soyokaze::Message = Response::new(401).with_header("www-authenticate", "Basic realm=\"x\"").into();
+
+        assert!(client.challenged(&url, &challenge).expect("the challenge failed"), "the wss URL did not find the https origin's credentials");
+        let mut headers = soyokaze::Headers::new();
+        client.authorize(&url, Method::GET, &mut headers).expect("authorize failed");
+        assert_eq!(headers.get("authorization"), Some(ALADDIN));
+
+        // A ws key is the http origin, as a wss key is the https one.
+        let client = Client::new(ClientConfig { credentials: credentials("ws://chat.test:8080/", "Aladdin", "open sesame"), basic_over_plaintext: true, ..ClientConfig::default() });
+        let url = URL::parse("http://chat.test:8080/").expect("no URL");
+        assert!(client.challenged(&url, &challenge).expect("the challenge failed"), "a ws key must stand for its http origin");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1528,11 +1596,11 @@ mod authentication {
     }
 
     fn sha256_hex(input: &[u8]) -> String {
-        hex(&sha256(input))
+        hex(&SHA256::digest(input))
     }
 
     fn md5_hex(input: &[u8]) -> String {
-        hex(&md5(input))
+        hex(&MD5::digest(input))
     }
 
     /// RFC 7616 §3.9.1's challenge, offering SHA-256 and MD5.
@@ -2183,6 +2251,40 @@ mod unix_sockets {
         handle.close(Some(1.0)).await;
         let _ = std::fs::remove_file(&path);
     }
+
+    /// RFC 6455 §3 and §4.1: a `ws` URL's handshake is an HTTP request to
+    /// the `http` origin of the same host and port, so a socket listed for
+    /// that origin carries it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_websocket_url_reaches_the_socket_of_its_http_origin() {
+        const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        let path = std::env::temp_dir().join(format!("soyokaze-client-features-{}-{}.sock", std::process::id(), line!()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("the socket did not bind");
+
+        let task = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = Vec::new();
+            let Some(head) = read_head(&mut stream, &mut buffer).await else {
+                return;
+            };
+            let key = head.header("sec-websocket-key").unwrap_or("").to_owned();
+            let accept = soyokaze::codecs::base64::Base64::encode(&soyokaze::helpers::sha1::SHA1::digest(format!("{key}{GUID}").as_bytes()));
+            let answer = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+            let _ = stream.write_all(answer.as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = Client::new(ClientConfig { unix_sockets: HashMap::from([("http://chat.internal/".to_owned(), path.clone())]), ..ClientConfig::default() });
+        let socket = within(client.websocket("ws://chat.internal/room")).await.expect("the ws URL did not go over the socket listed for its http origin");
+
+        drop(socket);
+        task.abort();
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 // ------------------------------------------------------------ 13. redirects
@@ -2271,6 +2373,25 @@ mod redirects {
         assert!(landed.header("cookie").is_none(), "Cookie crossed origins");
         assert_eq!(landed.header("x-kept"), Some("yes"), "other fields are kept");
         assert_eq!(landed.header("host"), Some(format!("127.0.0.1:{}", target.port).as_str()), "Host names the new origin");
+    }
+
+    /// RFC 9110 §10.1.1: "A client MUST NOT generate a 100-continue
+    /// expectation in a request that does not include content." A redirect
+    /// that turns a POST into a GET drops the content, so it drops the
+    /// expectation with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirect_that_drops_the_content_drops_100_continue() {
+        let target = Origin::start(Arc::new(|_, _| (ok("got"), false))).await;
+        let end = target.url("/end");
+        let start = Origin::start(Arc::new(move |_, _| (status(303, &format!("location: {end}\r\n")), true))).await;
+        let client = plain(ClientConfig { max_redirects: 1, ..ClientConfig::default() });
+
+        let request = Request::new(Method::POST, start.url("/form")).with_header("expect", "100-continue").with_body("data");
+        assert_eq!(fetch(&client, request).await, (200, "got".to_owned()));
+        assert_eq!(start.seen()[0].header("expect"), Some("100-continue"), "the original request keeps its expectation");
+        let landed = target.seen()[0].clone();
+        assert_eq!(landed.method, "GET");
+        assert!(landed.header("expect").is_none(), "Expect: 100-continue went out on a request without content");
     }
 
     /// RFC 9110 §15.4.4: a 303 is followed with GET (or HEAD), and the
@@ -2391,5 +2512,120 @@ mod public_suffixes {
         assert_eq!(cookie(&format!("http://someone-else.github.io:{port}/")), "", "github.io is a public suffix (private section)");
         let mine = cookie(&format!("http://user.github.io:{port}/"));
         assert!(!mine.contains("pages=1") && mine.contains("mine=1"), "{mine:?}");
+    }
+}
+
+// ------------------------------------- extension methods and content codings
+
+#[cfg(feature = "tls")]
+mod methods_and_codings {
+    //! RFC 9110 §9.1: any token is a method, and the client sends one as
+    //! written over every version. RFC 9110 §12.5.3 and §8.4: a user agent
+    //! asks for the codings it can undo and undoes them, unless its
+    //! connections are told to leave content codings alone
+    //! (`Limits::content_codings`), in which case a response arrives exactly
+    //! as it was sent.
+
+    use super::*;
+    use super::mutual_tls::{Issued, issue};
+    use soyokaze::codecs::compression::Compression;
+    use soyokaze::{Identity, ServerHandle};
+
+    /// Answers with what arrived, in fields, and a gzip-coded body: the
+    /// method, the `Accept-Encoding` asked for ("none" when absent) and the
+    /// request body's length.
+    struct Reflect;
+
+    impl Handler for Reflect {
+        async fn on_request(&self, mut request: Request) -> Response {
+            let method = request.method.to_string();
+            let accept = request.headers.get("accept-encoding").unwrap_or("none").to_owned();
+            let length = request.bytes().await.map(|body| body.len()).unwrap_or(usize::MAX);
+            let coded = Compression::Gzip.encode(b"hello").expect("the fixture did not encode");
+
+            Response::new(200)
+                .with_header("x-method", method)
+                .with_header("x-accept-encoding", accept)
+                .with_header("x-body-length", length.to_string())
+                .with_header("content-encoding", "gzip")
+                .with_body(coded)
+        }
+    }
+
+    async fn server(port: Port, versions: Vec<Version>, certificate: &Issued) -> ServerHandle {
+        let server = Server::new(ServerConfig {
+            versions,
+            identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key.clone())),
+            ..ServerConfig::default()
+        });
+        server.serve(Reflect, &[port]).await.expect("the port did not open")
+    }
+
+    fn client(versions: Vec<Version>, certificate: &Issued, content_codings: bool) -> Client {
+        let (resolver, _) = Pinned::new(&["localhost"]);
+        let mut limits = soyokaze::ClientLimits { connection_timeout: 5.0, ..soyokaze::ClientLimits::default() };
+        limits.message.content_codings = content_codings;
+        Client::new(ClientConfig {
+            versions,
+            roots: Some(vec![certificate.der.clone()]),
+            resolver,
+            limits,
+            request_timeout: 5.0,
+            ..ClientConfig::default()
+        })
+    }
+
+    async fn check(port: Port, versions: Vec<Version>) {
+        let certificate = issue("localhost");
+        let handle = server(port, versions.clone(), &certificate).await;
+        let url = format!("https://localhost:{}/dav/", handle.address().expect("no address").port());
+        let coded = Compression::Gzip.encode(b"hello").expect("the fixture did not encode");
+
+        // An extension method, with content, crosses as written.
+        let negotiating = client(versions.clone(), &certificate, true);
+        let propfind: Method = "PROPFIND".parse().expect("PROPFIND is a token");
+        let mut response = within(negotiating.fetch(propfind, &url).body("<propfind/>").into_future()).await.expect("PROPFIND was not answered");
+        assert_eq!(response.version, versions[0]);
+        assert_eq!(response.headers.get("x-method"), Some("PROPFIND"), "the method arrives exactly as sent");
+        assert_eq!(response.headers.get("x-body-length"), Some("11"), "an extension method carries its content");
+
+        // On by default: the codings this end decodes are asked for, and the
+        // response is handed over decoded.
+        assert_eq!(response.headers.get("x-accept-encoding"), Some(Compression::ACCEPTED));
+        assert_eq!(response.headers.get("content-encoding"), None, "a decoded response names no coding");
+        assert_eq!(&within(response.bytes()).await.expect("the body did not arrive")[..], b"hello");
+
+        // Off: no Accept-Encoding is added and the response is handed over
+        // as it was sent, Content-Encoding and coded body together.
+        let raw = client(versions.clone(), &certificate, false);
+        let mut response = within(raw.get(&url).into_future()).await.expect("the GET was not answered");
+        assert_eq!(response.headers.get("x-accept-encoding"), Some("none"), "no Accept-Encoding goes out when the switch is off");
+        assert_eq!(response.headers.get("content-encoding"), Some("gzip"));
+        assert_eq!(within(response.bytes()).await.expect("the body did not arrive"), coded, "the body arrives coded");
+
+        // Off, with the caller's own Accept-Encoding: it is sent as given,
+        // and the response is still not decoded.
+        let mut response = within(raw.get(&url).header("accept-encoding", "gzip").into_future()).await.expect("the GET was not answered");
+        assert_eq!(response.headers.get("x-accept-encoding"), Some("gzip"), "the caller's Accept-Encoding is left alone");
+        assert_eq!(response.headers.get("content-encoding"), Some("gzip"));
+        assert_eq!(within(response.bytes()).await.expect("the body did not arrive"), coded, "the body arrives coded");
+
+        handle.close(Some(1.0)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_http1() {
+        check(Port::TCP(0), vec![Version::V1_1]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_http2() {
+        check(Port::TCP(0), vec![Version::V2_0]).await;
+    }
+
+    #[cfg(feature = "http3")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_http3() {
+        check(Port::QUIC(0), vec![Version::V3_0]).await;
     }
 }

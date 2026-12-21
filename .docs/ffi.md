@@ -108,6 +108,46 @@ the Python tests) pin the new offsets. New functions:
 `soyokaze_websocket_deflate`, `soyokaze_trusted_proxies_set_fields`,
 `soyokaze_client_callbacks_in_flight`.
 
+Later, `soyokaze_limits_t` gained `h2_initial_window_size` and
+`h2_max_send_frame_size` (both `uint32_t`, 0 taking the default) at its end,
+which moved the fields of `soyokaze_client_limits_t` and
+`soyokaze_server_limits_t` after their embedded `soyokaze_limits_t` by 8
+more octets (`soyokaze_limits_t` is 368 octets); `soyokaze_h2_limits_t`, which
+only carries values out, gained `initial_window_size`, `max_send_frame_size`
+and `max_requests_per_connection` at its end.
+
+Then `soyokaze_limits_t` gained `disable_content_codings` (`bool`, the Rust
+`Limits::content_codings` inverted), placed in the padding after
+`disable_grease`, so the struct stays 368 octets and nothing after it moves.
+The out-only views gained `content_codings` at their end
+(`soyokaze_h1_limits_t` to 160 octets, `soyokaze_h2_limits_t` to 224,
+`soyokaze_h3_limits_t` in its padding at 213), and `soyokaze_server_event_t`
+gained `method_name` (to 144 octets; the library writes it, so a caller built
+against the older header reads the older prefix unchanged). New functions:
+`soyokaze_request_finalizer_finalize_with`, `soyokaze_request_new_named`,
+`soyokaze_message_method_name`, `soyokaze_message_set_method_name`.
+
+**Extension methods.** `soyokaze_method_t` keeps its nine values and gains
+`SOYOKAZE_METHOD_OTHER = 9` for any other method, whose name crosses
+separately: a code cannot carry a name, and a fixed-size name in every call
+that takes a method would change each of their signatures. So every call that
+took a `soyokaze_method_t` still does: `soyokaze_method_parse` answers
+`SOYOKAZE_METHOD_OTHER` for any other token of at most
+`SOYOKAZE_METHOD_CAPACITY` octets (it was `-1`), `soyokaze_message_method`
+answers it for a message holding one, and `soyokaze_method_is_safe` and
+`_is_idempotent` answer false for it, which is right for every extension method.
+Where a code is read as a kind of method (`soyokaze_message_opens_tunnel`,
+`soyokaze_h1_body_length`), `SOYOKAZE_METHOD_OTHER` reads as an absent method,
+which frames a response the same way. Where a code would be stored
+(`soyokaze_request_new`, `soyokaze_message_request`,
+`soyokaze_message_set_method`) it is refused, since it names no method; the
+`_named` and `_method_name` calls take the name instead.
+`soyokaze_message_set_method` used to clear the method for any value outside
+the nine; it now refuses a value that names none, as the conventions above ask,
+and still clears for a negative one. The redirect callback is told
+`SOYOKAZE_METHOD_OTHER` without the name, since its signature is fixed; the name
+is the request's own, as only a 303 changes an extension method (to `GET`).
+
 **Callbacks that outlive the call that queued them.** A callback queued on a
 blocking thread cannot be cancelled. The server's are counted per server
 (`soyokaze_server_handle_callbacks`); a client's resolver is counted
@@ -141,8 +181,10 @@ round-trips. A timeout argument whose Rust form is `Option<f64>`
 (`soyokaze_server_handle_close`, `soyokaze_cluster_close`,
 `soyokaze_request_options_t`) reads `0` as `None` (the configured value) and a
 negative value as `Some(0.0)` (`Double::optional`). Booleans are named for the
-non-default state (`disable_pool`, `disable_quic_retry`) so that zero is the
-default. Counts mean what Rust means unless a field says "0 takes N". Structs that
+non-default state (`disable_pool`, `disable_quic_retry`, `disable_grease`,
+`disable_content_codings`) so that
+zero is the default; Python keeps the Rust name and sense (`Limits.grease`, `Limits.content_codings`) and
+inverts it at the boundary. Counts mean what Rust means unless a field says "0 takes N". Structs that
 only carry values out (`soyokaze_websocket_limits_t`, `soyokaze_h*_limits_t`)
 hold the Rust values as they are, since nothing reads a default into them.
 
@@ -364,10 +406,13 @@ package a path outside itself.
 ### Making blocking calls async (`runtime.py`)
 
 - A **`Runtime`** is the crate's half: the tokio runtime the library drives its own
-  work on. Asyncio's loop is the caller's half. **`offload`** joins them: the blocking
-  call runs on a worker thread (**`Threads`**), and the loop is handed back until it
-  returns. This is sound because `ctypes` releases the GIL for the length of a foreign
-  call.
+  work on. Asyncio's loop is the caller's half. **`Threads.offload`** joins them: the
+  blocking call runs on a worker thread (**`Threads`**), and the loop is handed back
+  until it returns. This is sound because `ctypes` releases the GIL for the length of
+  a foreign call. **`Runtime.resolved`** is the mirror, for a handler the library
+  calls on its own thread: a coroutine is handed to the caller's loop and waited for.
+  Both are methods rather than module functions, as every function in the package is
+  (see [conventions.md](conventions.md)).
 - **`Handle`** keeps the three promises the ABI asks of a caller:
   1. A handle is **never freed while a call on it is in flight**: `release` frees at
      once if idle, otherwise leaves the free to the last call to finish.
@@ -411,6 +456,9 @@ Where Python intentionally differs from Rust (and why):
 | `client.get(url, headers=, params=, timeout=, total_timeout=)`; `send(request, timeout=, total_timeout=)` | `client.get(url).header(..).params(..).timeout(..)`, `RequestBuilder`; `send_with(request, RequestOptions)` | Keyword arguments are Python's builder. A builder object would need its own awaitable class for no gain |
 | `status_code=` on every ready-made response | `.with_status_code(..)` | As `headers=`: Python adjusts a constructor with keywords. `with_status_code` works too |
 | `Method`, `Version`, `Compression`, `SameSite` equal and hash as their text, not their number | Distinct types | A handler compares `request.method == "POST"`; Python requires equal objects to hash alike, so a member cannot equal both its text and its number. The number is still `int(member)` |
+| `Method` (nine members) and `ExtensionMethod` (a `str`) together | `Method` with `Other(ExtensionMethod)` | An enumeration member cannot hold a name of its own. `Method.parse`, `Request(name, ...)` and `Message.method` give whichever a name is; both equal and hash as the name |
+| `Redirect.method` is `None` for an extension method | `Redirect::method` is the `Method` | The C redirect callback is told `SOYOKAZE_METHOD_OTHER`, not the name; the name is the request's own |
+| `RequestFinalizer.finalize(role, message, content_codings=True)` | `finalize` and `finalize_with(role, content_codings, message)` | A keyword with a default is Python's overload; it calls `soyokaze_request_finalizer_finalize_with` |
 | Constructors raise `TypeError` for a wrong argument type | Refused at compile time | The nearest equivalent of the compiler's check, raised where the mistake is made rather than when the message is sent |
 | `AnyConnection` is `Connection` | `AnyConnection` (enum) and `Connection` (trait) | Python's `Connection` already is a connection of any version; both names are exported |
 | `Headers` has no `first(name)`; `get_bytes(name)` answers it | `first` returns `&Octets` | A borrowed `Octets` cannot be handed out of a copied Python section; `get_bytes` gives the same octets as `bytes` |
@@ -427,6 +475,8 @@ Where Python intentionally differs from Rust (and why):
 | `UDPForwarder(policy, idle_timeout=None)` waits forever with `None` | `idle_timeout: f64`, 0 waits forever | `None` is the package's "no bound" for an optional timeout (as for `close`), and the C call takes a negative number for it |
 | `WebSocketConnection.deflate` is a `bool` | `deflate()` returns `Option<&Deflate>` with the agreed parameters | The parameters only matter to the compressor inside the crate; whether compression was agreed is what a caller acts on, and one `bool` crosses the ABI (`soyokaze_websocket_deflate`) |
 | `TrustedProxies(fields=ForwardingFields.X_FORWARDED)` | `TrustedProxies { fields, .. }` | Set through `soyokaze_trusted_proxies_set_fields` on the opaque handle, as `max_hops` is, so the handle's layout stays private |
+| `Request.interim` is a function called with each interim `Response`; there is no `Interim` class | `Request::interim: Option<Interim>`, made with `Interim::hook(f)` or `Interim::channel()` | The C ABI takes a callback (`soyokaze_message_set_interim_callback`); a Python request is turned into a native message only when sent (`Message.from_request`), so a server's own `Interim` never reaches it. The callback is a number looked up by one static trampoline (`InterimHooks`), so a late call from a library thread after the request is gone finds nothing rather than a freed ctypes function |
+| `BodyStream.trailers`, an attribute | `BodySender::set_trailers` | Python's `BodyStream` owns its sender and feeds it itself; the attribute is handed to it as the source ends (or at once, when given up front). `BodySender.set_trailers` exists as well |
 | No `soyokaze.blocking` | `soyokaze::blocking` | The package is `asyncio` throughout, and C calls already block; a second, synchronous Python API would double the surface for what `asyncio.run` gives |
 
 Names the crate exports at its root and the package does not are listed, with

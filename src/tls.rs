@@ -326,6 +326,409 @@ impl Format {
     }
 }
 
+/// The certificates the platform trusts to vouch for a server: the roots a
+/// client verifies against when it is given none of its own.
+///
+/// BoringSSL's own default (`SSL_CTX_set_default_verify_paths`) reads the one
+/// file and directory its build was configured with (under `OPENSSLDIR`,
+/// usually `/etc/ssl/cert.pem` and `/etc/ssl/certs`). That is not where every
+/// platform keeps its roots: macOS keeps them in its keychains, and its
+/// `/etc/ssl/cert.pem` lacks roots the keychains trust; Debian and Ubuntu keep
+/// them in `/etc/ssl/certs/ca-certificates.crt` and often have no
+/// `/etc/ssl/cert.pem` at all. So [`PlatformRoots::load`] finds them itself,
+/// the first of these that applies:
+///
+/// 1. `SSL_CERT_FILE` and `SSL_CERT_DIR`, when either is set, as OpenSSL and
+///    BoringSSL users expect ([`PlatformRoots::from_environment`]). Only the
+///    locations they name are read, as `rustls-native-certs` does, so a
+///    caller who names a store is never handed a wider one.
+/// 2. On macOS, the certificates the user, admin and system trust settings
+///    trust as roots for TLS servers ([`PlatformRoots::keychain`]).
+/// 3. The first of [`PlatformRoots::FILES`] that exists and every directory of
+///    [`PlatformRoots::DIRECTORIES`] that exists ([`PlatformRoots::probe`]):
+///    the locations Linux distributions keep their bundles in. On macOS this
+///    is the fallback when the keychains yield nothing.
+///
+/// A store that comes out empty is an error, never a client that trusts
+/// nothing (and so fails every handshake with a message about the server's
+/// certificate rather than about the missing store).
+///
+/// Reading the keychains or a bundle takes milliseconds, so a client takes
+/// [`PlatformRoots::shared`], loaded once per process.
+#[cfg(feature = "tls")]
+#[derive(Debug, Clone)]
+pub struct PlatformRoots {
+    /// The trusted certificates, each once, in the order they were found.
+    pub certificates: Vec<X509>,
+}
+
+#[cfg(feature = "tls")]
+impl PlatformRoots {
+    /// The variable naming a bundle file to trust instead of the platform's,
+    /// as OpenSSL and BoringSSL read it.
+    pub const FILE_VARIABLE: &'static str = "SSL_CERT_FILE";
+
+    /// The variable naming directories of certificates to trust instead of
+    /// the platform's, separated as `PATH` is (`:`), as OpenSSL reads it.
+    pub const DIRECTORY_VARIABLE: &'static str = "SSL_CERT_DIR";
+
+    /// The bundle files [`PlatformRoots::probe`] looks for, most likely
+    /// first; the first that exists is read.
+    ///
+    /// The Linux list of `openssl-probe` (which `rustls-native-certs` and the
+    /// `native-tls` crates use), which also covers Go's
+    /// (`crypto/x509/root_linux.go`): Debian, Ubuntu, Gentoo and Arch;
+    /// Fedora and RHEL 7 and later; RHEL 6; openSUSE; OpenELEC; Alpine, the
+    /// BSDs and macOS; Entware; and an older Debian name.
+    pub const FILES: [&'static str; 8] = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/pki/tls/cacert.pem",
+        "/etc/ssl/cert.pem",
+        "/opt/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/certs/cacert.pem",
+    ];
+
+    /// The directories [`PlatformRoots::probe`] reads every certificate of,
+    /// as Go and `openssl-probe` do: OpenSSL's usual `CApath`, and Fedora's
+    /// and RHEL's.
+    pub const DIRECTORIES: [&'static str; 2] = ["/etc/ssl/certs", "/etc/pki/tls/certs"];
+
+    /// The platform's roots, loaded on the first call and shared by every
+    /// call after it.
+    ///
+    /// A failed load is not kept, so a later call tries again. A change to
+    /// `SSL_CERT_FILE`, `SSL_CERT_DIR` or the platform's store after the
+    /// first successful load is not seen until the process restarts.
+    ///
+    /// # Errors
+    ///
+    /// As [`PlatformRoots::load`].
+    pub fn shared() -> Result<&'static Self, Error> {
+        static ROOTS: std::sync::OnceLock<PlatformRoots> = std::sync::OnceLock::new();
+
+        if let Some(roots) = ROOTS.get() {
+            return Ok(roots);
+        }
+
+        let roots = Self::load()?;
+        Ok(ROOTS.get_or_init(|| roots))
+    }
+
+    /// Loads the platform's roots afresh, in the order the type describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when a location named by `SSL_CERT_FILE` or
+    /// `SSL_CERT_DIR` cannot be read, or when no trusted certificate is found
+    /// anywhere.
+    pub fn load() -> Result<Self, Error> {
+        match Self::from_environment()? {
+            Some(roots) => Ok(roots),
+            None => Self::from_platform(),
+        }
+    }
+
+    /// The roots `SSL_CERT_FILE` and `SSL_CERT_DIR` name, or `None` when
+    /// neither is set (or both are empty).
+    ///
+    /// # Errors
+    ///
+    /// As [`PlatformRoots::from_locations`].
+    pub fn from_environment() -> Result<Option<Self>, Error> {
+        let file = std::env::var_os(Self::FILE_VARIABLE).filter(|value| !value.is_empty());
+        let directories = std::env::var_os(Self::DIRECTORY_VARIABLE).filter(|value| !value.is_empty());
+
+        if file.is_none() && directories.is_none() {
+            return Ok(None);
+        }
+
+        let directories: Vec<std::path::PathBuf> = directories
+            .map(|value| std::env::split_paths(&value).filter(|path| !path.as_os_str().is_empty()).collect())
+            .unwrap_or_default();
+
+        Self::from_locations(file.as_deref().map(std::path::Path::new), &directories).map(Some)
+    }
+
+    /// The roots of the platform itself, ignoring the environment: the
+    /// keychains on macOS, then [`PlatformRoots::probe`] of
+    /// [`PlatformRoots::FILES`] and [`PlatformRoots::DIRECTORIES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when none of them yields a trusted certificate,
+    /// saying what each source found wrong.
+    pub fn from_platform() -> Result<Self, Error> {
+        #[cfg(target_os = "macos")]
+        {
+            match Self::keychain() {
+                Ok(roots) => Ok(roots),
+                Err(keychain) => Self::probe(&Self::FILES, &Self::DIRECTORIES).map_err(|files| Error::TLS(format!("{keychain}; and {files}"))),
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::probe(&Self::FILES, &Self::DIRECTORIES)
+        }
+    }
+
+    /// The roots in exactly the locations given: every certificate of `file`
+    /// and of each directory.
+    ///
+    /// This is how `SSL_CERT_FILE` and `SSL_CERT_DIR` are read, so a location
+    /// named here must exist: a misspelt path is an error rather than a store
+    /// that silently lacks it.
+    ///
+    /// # Errors
+    ///
+    /// As [`PlatformRoots::read_file`] and [`PlatformRoots::read_directory`],
+    /// and [`Error::TLS`] when they hold no certificate between them.
+    pub fn from_locations<D: AsRef<std::path::Path>>(file: Option<&std::path::Path>, directories: &[D]) -> Result<Self, Error> {
+        let mut certificates = Vec::new();
+
+        if let Some(file) = file {
+            certificates.extend(Self::read_file(file).map_err(|err| Error::TLS(format!("{}: {err}", Self::FILE_VARIABLE)))?);
+        }
+        for directory in directories {
+            certificates.extend(Self::read_directory(directory.as_ref()).map_err(|err| Error::TLS(format!("{}: {err}", Self::DIRECTORY_VARIABLE)))?);
+        }
+
+        Self::from_certificates(certificates).map_err(|err| Error::TLS(format!("{err} in the locations {} and {} name", Self::FILE_VARIABLE, Self::DIRECTORY_VARIABLE)))
+    }
+
+    /// The roots in the first of `files` that exists, and in every one of
+    /// `directories` that exists. Locations that do not exist are passed over.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when the file found cannot be read or parsed
+    /// (as [`PlatformRoots::read_file`]), or when nothing that exists holds a
+    /// certificate.
+    pub fn probe<F: AsRef<std::path::Path>, D: AsRef<std::path::Path>>(files: &[F], directories: &[D]) -> Result<Self, Error> {
+        let mut certificates = Vec::new();
+
+        if let Some(file) = files.iter().map(AsRef::as_ref).find(|file| file.is_file()) {
+            certificates.extend(Self::read_file(file)?);
+        }
+        for directory in directories.iter().map(AsRef::as_ref).filter(|directory| directory.is_dir()) {
+            certificates.extend(Self::read_directory(directory)?);
+        }
+
+        Self::from_certificates(certificates).map_err(|err| {
+            let looked: Vec<String> = files.iter().map(|file| file.as_ref().display().to_string()).chain(directories.iter().map(|directory| directory.as_ref().display().to_string())).collect();
+            Error::TLS(format!("{err} in {}", looked.join(", ")))
+        })
+    }
+
+    /// Every certificate in one file, DER or a PEM bundle (as
+    /// [`Format::certificates`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] naming the file when it cannot be read or holds
+    /// no certificate.
+    pub fn read_file(file: &std::path::Path) -> Result<Vec<X509>, Error> {
+        let raw = std::fs::read(file).map_err(|err| Error::TLS(format!("{} cannot be read: {err}", file.display())))?;
+        Format::certificates(&raw).map_err(|err| Error::TLS(format!("{}: {err}", file.display())))
+    }
+
+    /// Every certificate in the regular files of one directory, links
+    /// followed, the way OpenSSL's `c_rehash` lays one out or any other.
+    ///
+    /// Not recursive. A file that cannot be read or holds no certificate is
+    /// passed over, since such directories commonly hold other files beside
+    /// the certificates. On Unix a file reached through several links (the
+    /// hash links `c_rehash` makes) is read once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] naming the directory when it cannot be listed.
+    pub fn read_directory(directory: &std::path::Path) -> Result<Vec<X509>, Error> {
+        let entries = std::fs::read_dir(directory).map_err(|err| Error::TLS(format!("{} cannot be listed: {err}", directory.display())))?;
+
+        let mut certificates = Vec::new();
+        #[cfg(unix)]
+        let mut seen = std::collections::HashSet::new();
+
+        let mut paths: Vec<std::path::PathBuf> = entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect();
+        // Directory order is the file system's; sorting makes the result
+        // the same on every machine holding the same files.
+        paths.sort();
+
+        for path in paths {
+            let Ok(metadata) = std::fs::metadata(&path) else { continue };
+            if !metadata.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if !seen.insert((metadata.dev(), metadata.ino())) {
+                    continue;
+                }
+            }
+            if let Ok(found) = Self::read_file(&path) {
+                certificates.extend(found);
+            }
+        }
+
+        Ok(certificates)
+    }
+
+    /// The roots given, each kept once (by its DER) in the order first seen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when `certificates` is empty, since a store that
+    /// trusts nothing can only fail.
+    pub fn from_certificates(certificates: Vec<X509>) -> Result<Self, Error> {
+        let mut seen = std::collections::HashSet::new();
+        let mut unique = Vec::with_capacity(certificates.len());
+
+        for certificate in certificates {
+            if seen.insert(certificate.to_der().map_err(Error::tls)?) {
+                unique.push(certificate);
+            }
+        }
+
+        if unique.is_empty() {
+            return Err(Error::TLS("no trusted root certificate was found".into()));
+        }
+
+        Ok(Self { certificates: unique })
+    }
+
+    /// The Security framework statuses that mean a trust settings domain
+    /// holds nothing: `errSecNoTrustSettings` and `errSecItemNotFound`.
+    #[cfg(target_os = "macos")]
+    pub const NO_TRUST_SETTINGS: [i32; 2] = [-25263, -25300];
+
+    /// The certificates macOS trusts as roots for TLS servers, from the user,
+    /// admin and system trust settings.
+    ///
+    /// The domains are read as the Security framework evaluates them: the
+    /// user's settings for a certificate win over the admin's, which win over
+    /// the system's. Within a domain a certificate is a root when its trust
+    /// settings are empty (Apple: "always trust this certificate") or their
+    /// first entry that applies to the `sslServer` policy says
+    /// `TrustRoot` or `TrustAsRoot`; `Deny` excludes it whatever a wider
+    /// domain says, and settings only for other policies leave it to the
+    /// next domain. This is `rustls-native-certs`' reading, except that a
+    /// certificate trusted only for other uses (S/MIME, code signing) is not
+    /// taken as trusted for TLS. Constraints on application, host name or
+    /// key usage are not applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when no certificate is trusted, with what the
+    /// Security framework reported for each domain it could not read.
+    #[cfg(target_os = "macos")]
+    pub fn keychain() -> Result<Self, Error> {
+        use core_foundation::array::CFArray;
+        use core_foundation::base::{CFType, TCFType};
+        use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
+
+        // The decision for each certificate, by its DER: the first domain
+        // that decides is the one that counts.
+        let mut decided: std::collections::HashMap<Vec<u8>, bool> = std::collections::HashMap::new();
+        let mut trusted = Vec::new();
+        let mut failures = Vec::new();
+
+        for domain in [Domain::User, Domain::Admin, Domain::System] {
+            let settings = TrustSettings::new(domain);
+            let certificates = match settings.iter() {
+                Ok(certificates) => certificates,
+                // A domain with no trust settings at all says nothing.
+                Err(err) if Self::NO_TRUST_SETTINGS.contains(&err.code()) => continue,
+                // A user or admin domain that cannot be read might hold a
+                // Deny a wider domain would overrule, so its failure fails
+                // the keychain read, and `from_platform` falls back to the
+                // files rather than trusting what it could not check.
+                Err(err) if !matches!(domain, Domain::System) => {
+                    return Err(Error::TLS(format!("the macOS {domain:?} trust settings cannot be read: {err}")));
+                }
+                Err(err) => {
+                    failures.push(format!("{domain:?} trust settings: {err}"));
+                    continue;
+                }
+            };
+
+            for certificate in certificates {
+                let der = certificate.to_der();
+                if decided.contains_key(&der) {
+                    continue;
+                }
+
+                let mut array: core_foundation::array::CFArrayRef = std::ptr::null();
+                // `security-framework` cannot tell empty trust settings
+                // (always trust) from settings that name only other
+                // policies; both read as `None` below.
+                //
+                // SAFETY: the certificate is a live `SecCertificateRef` held
+                // by `certificate` for the call, and `array` is a valid place
+                // for the framework to write one owned `CFArrayRef` to.
+                let status = unsafe { security_framework_sys::trust_settings::SecTrustSettingsCopyTrustSettings(certificate.as_concrete_TypeRef(), domain.into(), &mut array) };
+                if status != 0 || array.is_null() {
+                    // Not knowing what this domain says of the certificate
+                    // must not let a wider domain trust it: it fails closed.
+                    failures.push(format!("{domain:?} trust settings of {:?}: status {status}", certificate.subject_summary()));
+                    decided.insert(der, false);
+                    continue;
+                }
+                // SAFETY: on success the framework returned a non-null array
+                // under the create rule, whose one reference this takes over
+                // and releases on drop.
+                let empty = unsafe { CFArray::<CFType>::wrap_under_create_rule(array) }.is_empty();
+
+                let decision = if empty {
+                    Some(true)
+                } else {
+                    match settings.tls_trust_settings_for_certificate(&certificate) {
+                        Ok(Some(TrustSettingsForCertificate::TrustRoot | TrustSettingsForCertificate::TrustAsRoot)) => Some(true),
+                        Ok(Some(TrustSettingsForCertificate::Deny)) => Some(false),
+                        Ok(Some(_) | None) => None,
+                        Err(err) => {
+                            failures.push(format!("{domain:?} trust settings of {:?}: {err}", certificate.subject_summary()));
+                            Some(false)
+                        }
+                    }
+                };
+
+                let Some(decision) = decision else { continue };
+                if decision && let Ok(parsed) = X509::from_der(&der) {
+                    trusted.push(parsed);
+                }
+                decided.insert(der, decision);
+            }
+        }
+
+        Self::from_certificates(trusted).map_err(|err| {
+            if failures.is_empty() {
+                Error::TLS(format!("{err} in the macOS trust settings"))
+            } else {
+                Error::TLS(format!("{err} in the macOS trust settings ({})", failures.join("; ")))
+            }
+        })
+    }
+
+    /// A store holding these certificates, ready for
+    /// `SslContextBuilder::set_verify_cert_store` or a QUIC context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when BoringSSL refuses the store.
+    pub fn store(&self) -> Result<X509Store, Error> {
+        let mut store = X509StoreBuilder::new().map_err(Error::tls)?;
+        for certificate in &self.certificates {
+            store.add_cert(certificate.clone()).map_err(Error::tls)?;
+        }
+        Ok(store.build())
+    }
+}
+
 /// The TLS details a context is built with, beyond its identity and roots.
 ///
 /// Every field has a default that is safe on its own, so
@@ -334,9 +737,9 @@ impl Format {
 /// [`TLSConfig::GROUPS`] and [`TLSConfig::SIGNATURE_ALGORITHMS`], the
 /// server's suite order, session tickets on, early data off and certificates
 /// uncompressed. Each list admits only forward-secret, authenticated
-/// encryption and ECDSA signatures, so the defaults serve and reach only peers
-/// that hold an ECDSA certificate; widen [`TLSConfig::ciphers`] and
-/// [`TLSConfig::signature_algorithms`] to deal with RSA ones.
+/// encryption and signatures over SHA-256 or longer, ECDSA preferred and RSA
+/// accepted, so the defaults serve and reach peers holding either kind of
+/// certificate.
 ///
 /// The string fields take the OpenSSL list syntax, entries separated by `:`
 /// and most preferred first — the same strings an Nginx `ssl_ciphers`,
@@ -440,24 +843,48 @@ impl TLSConfig {
 
     /// The cipher suites [`TLSConfig::ciphers`] stands for when it is `None`.
     ///
-    /// AES-256-GCM before AES-128-GCM for TLS 1.3, and for TLS 1.2 only
-    /// ECDHE with ECDSA and AES-256-GCM: forward secrecy and an AEAD always,
-    /// the larger key first. ChaCha20-Poly1305, CBC suites, RSA key transport
-    /// and static or finite-field Diffie-Hellman are left out.
-    pub const CIPHERS: &'static str = "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:ECDHE-ECDSA-AES256-GCM-SHA384";
+    /// AES-256-GCM before AES-128-GCM for TLS 1.3, and for TLS 1.2 ECDHE
+    /// with AES-GCM, signed with ECDSA or RSA: forward secrecy and an AEAD
+    /// always, the larger key first and ECDSA before RSA. The TLS 1.2 suites
+    /// are the four RFC 9325 §4.2 recommends, which Mozilla's "intermediate"
+    /// profile also carries. ChaCha20-Poly1305, CBC suites, RSA key
+    /// transport and static or finite-field Diffie-Hellman are left out.
+    ///
+    /// The TLS 1.2 suites were ECDHE-ECDSA alone until RSA was admitted for
+    /// the reason [`TLSConfig::SIGNATURE_ALGORITHMS`] gives; AES-128-GCM
+    /// joined them so a server that offers nothing else is still reached.
+    pub const CIPHERS: &'static str = "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256";
 
     /// The key exchange groups [`TLSConfig::groups`] stands for when it is
     /// `None`, most preferred first, by the names IANA registers them under.
     ///
     /// Post-quantum groups (hybrids first, then pure ML-KEM) come before the
-    /// classical NIST curves they fall back to. X25519 alone is left out.
+    /// classical curves they fall back to: X25519, then the NIST curves.
+    /// RFC 9325 §4.2.1 says to support X25519 and P-256, and Mozilla's
+    /// "intermediate" profile lists X25519 first among the classical groups.
+    /// Its place also decides the second key share a client sends beside
+    /// `X25519MLKEM768` (BoringSSL adds the first classical group on the
+    /// list), so a server without ML-KEM finds the share it most often
+    /// prefers instead of asking for another with a HelloRetryRequest.
     /// Not every BoringSSL implements every group here, so the list a context
     /// actually gets is [`TLSConfig::default_groups`].
-    pub const GROUPS: [&'static str; 7] = ["X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768", "MLKEM1024", "MLKEM768", "secp384r1", "secp256r1"];
+    pub const GROUPS: [&'static str; 8] = ["X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768", "MLKEM1024", "MLKEM768", "X25519", "secp384r1", "secp256r1"];
 
     /// The signature algorithms [`TLSConfig::signature_algorithms`] stands
-    /// for when it is `None`: ECDSA alone, the larger curve first.
-    pub const SIGNATURE_ALGORITHMS: &'static str = "ecdsa_secp521r1_sha512:ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256";
+    /// for when it is `None`: ECDSA, the larger curve first, then RSA-PSS and
+    /// RSA PKCS#1 v1.5, the longer hash first. Nothing over SHA-1 (RFC 9155,
+    /// RFC 9325 §4.5) or MD5.
+    ///
+    /// RFC 8446 §4.2.3 lets `rsa_pkcs1_*` sign certificates and TLS 1.2
+    /// handshakes but never a TLS 1.3 one, and BoringSSL holds to that, so
+    /// listing them costs TLS 1.3 nothing. Mozilla's "intermediate" profile
+    /// takes `sha256WithRSAEncryption` certificates the same way.
+    ///
+    /// The list was ECDSA alone. That made a default client fail the
+    /// handshake with every server holding an RSA certificate, a large
+    /// share of the web, for no gain in security: RSA-PSS and PKCS#1 v1.5
+    /// over SHA-256 or longer are what RFC 9325 and Mozilla recommend.
+    pub const SIGNATURE_ALGORITHMS: &'static str = "ecdsa_secp521r1_sha512:ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:rsa_pkcs1_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha256";
 
     /// Whether `key` can sign with at least one of the configured
     /// [`TLSConfig::signature_algorithms`].
@@ -796,53 +1223,43 @@ impl TLSConfig {
 
     /// Points a context at the roots it should verify against.
     ///
-    /// An empty `roots` leaves the platform's trust store in place; otherwise
-    /// only the certificates given are trusted. Each is DER or PEM, so one PEM
-    /// bundle of roots is as good as one blob apiece.
+    /// An empty `roots` trusts the platform's roots
+    /// ([`PlatformRoots::shared`]); otherwise only the certificates given are
+    /// trusted. Each is DER or PEM, so one PEM bundle of roots is as good as
+    /// one blob apiece.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TLS`] when a certificate will not parse or BoringSSL
-    /// rejects the store.
+    /// Returns [`Error::TLS`] when a certificate will not parse, the
+    /// platform's roots cannot be loaded, or BoringSSL rejects the store.
 #[cfg(feature = "tls")]
     pub fn install_roots(roots: &[Vec<u8>], builder: &mut SslContextBuilder) -> Result<(), Error> {
-        if roots.is_empty() {
-            builder.set_default_verify_paths().map_err(Error::tls)?;
-            return Ok(());
-        }
-
-        let mut store = X509StoreBuilder::new().map_err(Error::tls)?;
-
-        for root in Format::certificate_list(roots)? {
-            store.add_cert(root).map_err(Error::tls)?;
-        }
-
-        builder.set_verify_cert_store(store.build()).map_err(Error::tls)?;
+        builder.set_verify_cert_store(Self::trust_store(roots)?).map_err(Error::tls)?;
         Ok(())
     }
 
     /// Builds the store of certificates a client trusts.
     ///
-    /// An empty `roots` loads the platform's trust store; otherwise only the
-    /// certificates given are in it, each DER or PEM. A store is immutable
-    /// once built and may be shared by any number of contexts, which is what
-    /// lets a client load it once rather than once per dial — see
-    /// [`TLSConfig::quic_client`].
+    /// An empty `roots` holds the platform's roots
+    /// ([`PlatformRoots::shared`], loaded once per process); otherwise only
+    /// the certificates given are in it, each DER or PEM. A store is
+    /// immutable once built and may be shared by any number of contexts,
+    /// which is what lets a client load it once rather than once per dial —
+    /// see [`TLSConfig::quic_client`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when a certificate will not parse or the
-    /// platform store cannot be loaded.
+    /// platform's roots cannot be loaded (see [`PlatformRoots::load`]).
 #[cfg(feature = "tls")]
     pub fn trust_store(roots: &[Vec<u8>]) -> Result<X509Store, Error> {
-        let mut store = X509StoreBuilder::new().map_err(Error::tls)?;
-
         if roots.is_empty() {
-            store.set_default_paths().map_err(Error::tls)?;
-        } else {
-            for root in Format::certificate_list(roots)? {
-                store.add_cert(root).map_err(Error::tls)?;
-            }
+            return PlatformRoots::shared()?.store();
+        }
+
+        let mut store = X509StoreBuilder::new().map_err(Error::tls)?;
+        for root in Format::certificate_list(roots)? {
+            store.add_cert(root).map_err(Error::tls)?;
         }
 
         Ok(store.build())
@@ -1980,7 +2397,7 @@ impl Credential {
         // one from a context that verified less is resumed here.
         let mut context = client_auth.map_or(&b"soyokaze/no-client-auth"[..], ClientAuth::session_context).to_vec();
         context.extend_from_slice(&ders[0]);
-        let digest = crate::helpers::sha256::sha256(&context);
+        let digest = crate::helpers::sha256::SHA256::digest(&context);
 
         // SAFETY: `credential` is live, and `digest` is 32 octets, the most
         // a session ID context may be, read for the length of the call.
@@ -2104,8 +2521,10 @@ impl ECHConfigList {
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when the list is too short, its declared length
-    /// disagrees with its contents, a config runs past the end, or nothing in
-    /// it is of a supported version.
+    /// disagrees with its contents, a config runs past the end, octets too
+    /// few to be a config are left after the last one (RFC 9849 §4: the list
+    /// is `ECHConfig ECHConfigList<4..2^16-1>`, configs and nothing else), or
+    /// nothing in it is of a supported version.
     pub fn parse(raw: &[u8]) -> Result<Self, Error> {
         if raw.len() < 2 {
             return Err(Error::TLS("ECHConfigList is too short".into()));
@@ -2134,6 +2553,10 @@ impl ECHConfigList {
             }
 
             offset += size;
+        }
+
+        if offset != body.len() {
+            return Err(Error::TLS("ECHConfigList ends partway into an ECHConfig".into()));
         }
 
         if configs.is_empty() {

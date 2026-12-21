@@ -1,6 +1,6 @@
 """SHA-256 (FIPS 180-4 §6.2).
 
-:func:`sha256` hashes an input in one call, and :class:`SHA256` is the same
+:meth:`SHA256.digest` hashes an input in one call, and :class:`SHA256` is the same
 hash driven a block at a time.
 """
 
@@ -36,6 +36,12 @@ class SHA256:
             library.soyokaze_sha256_free(self.handle)
             self.handle = None
 
+    @staticmethod
+    def digest(input: Union[str, bytes]) -> bytes:
+        """The SHA-256 digest of ``input`` in one call. Always 32 octets."""
+        data = ffi.Library.encoded(input)
+        return library.soyokaze_sha256(data, len(data)).take()
+
     def update(self, input: Union[str, bytes]) -> None:
         """Feeds octets in."""
         data = ffi.Library.encoded(input)
@@ -57,8 +63,3 @@ class SHA256:
         out = ffi.Buffer()
         library.soyokaze_sha256_finish(handle, ctypes.byref(out))
         return out.take()
-
-def sha256(input: Union[str, bytes]) -> bytes:
-    """The SHA-256 digest of ``input``. Always 32 octets."""
-    data = ffi.Library.encoded(input)
-    return library.soyokaze_sha256(data, len(data)).take()

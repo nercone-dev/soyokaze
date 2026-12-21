@@ -31,8 +31,10 @@ use soyokaze::codecs::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
 use soyokaze::codecs::qpack::{self, Decoder as QpackDecoder, DecoderInstruction, Encoder as QpackEncoder, EncoderInstruction};
 use soyokaze::helpers::sync::{Lock, Timeout};
 use soyokaze::helpers::text::{Text, INLINE};
-use soyokaze::codecs::{base64, huffman};
-use soyokaze::helpers::{scan, sha1};
+use soyokaze::codecs::base64::Base64;
+use soyokaze::codecs::huffman::Huffman;
+use soyokaze::helpers::scan::Scan;
+use soyokaze::helpers::sha1::SHA1;
 
 use support::{Fixtures, Group, Payload, Section};
 
@@ -48,36 +50,36 @@ fn ascii(octets: usize) -> Vec<u8> {
 }
 
 fn huffman_coding() {
-    let mut group = Group::new("huffman::encode");
+    let mut group = Group::new("Huffman::encode");
     for (name, input) in Fixtures::STRINGS {
-        group.throughput(name, input.len(), || huffman::encode(black_box(input)));
+        group.throughput(name, input.len(), || Huffman::encode(black_box(input)));
     }
-    group.growth("over the length encoded", Fixtures::LENGTHS, ascii, |input| huffman::encode(black_box(input)));
+    group.growth("over the length encoded", Fixtures::LENGTHS, ascii, |input| Huffman::encode(black_box(input)));
 
-    let mut group = Group::new("huffman::encoded_len");
+    let mut group = Group::new("Huffman::encoded_len");
     for (name, input) in Fixtures::STRINGS {
-        group.throughput(name, input.len(), || huffman::encoded_len(black_box(input)));
+        group.throughput(name, input.len(), || Huffman::encoded_len(black_box(input)));
     }
 
-    let mut group = Group::new("huffman::decode");
+    let mut group = Group::new("Huffman::decode");
     for (name, input) in Fixtures::STRINGS {
-        let encoded = huffman::encode(input);
-        group.throughput(name, input.len(), || huffman::decode(black_box(&encoded)));
+        let encoded = Huffman::encode(input);
+        group.throughput(name, input.len(), || Huffman::decode(black_box(&encoded)));
     }
-    group.growth("over the length decoded", Fixtures::LENGTHS, |octets| huffman::encode(&ascii(octets)), |input| huffman::decode(black_box(input)));
+    group.growth("over the length decoded", Fixtures::LENGTHS, |octets| Huffman::encode(&ascii(octets)), |input| Huffman::decode(black_box(input)));
 
     let mut group = Group::new("huffman round trip");
     for (name, input) in Fixtures::STRINGS {
-        group.throughput(name, input.len(), || huffman::decode(&huffman::encode(black_box(input))));
+        group.throughput(name, input.len(), || Huffman::decode(&Huffman::encode(black_box(input))));
     }
 
     // What an attacker picks the input for. A refusal that walks the whole
     // input before answering costs what the input is long, so these are read
     // against the accepting cases above rather than on their own.
-    let mut group = Group::new("huffman::decode (refused)");
-    group.time("all one-bits (64 B)", || huffman::decode(black_box(&[0xffu8; 64])));
-    group.time("padding longer than seven bits", || huffman::decode(black_box(&[0x3f, 0xff, 0xff, 0xff])));
-    group.growth("all one-bits, over the length", Fixtures::LENGTHS, |octets| vec![0xffu8; octets], |input| huffman::decode(black_box(input)));
+    let mut group = Group::new("Huffman::decode (refused)");
+    group.time("all one-bits (64 B)", || Huffman::decode(black_box(&[0xffu8; 64])));
+    group.time("padding longer than seven bits", || Huffman::decode(black_box(&[0x3f, 0xff, 0xff, 0xff])));
+    group.growth("all one-bits, over the length", Fixtures::LENGTHS, |octets| vec![0xffu8; octets], |input| Huffman::decode(black_box(input)));
 }
 
 /// The content codings, over the three shapes a body comes in.
@@ -349,23 +351,23 @@ fn digests() {
     let mut group = Group::new("base64");
     for (name, octets) in Fixtures::SIZES {
         let input = vec![0x5au8; *octets];
-        group.throughput(&format!("encode ({name})"), *octets, || base64::encode(black_box(&input)));
+        group.throughput(&format!("encode ({name})"), *octets, || Base64::encode(black_box(&input)));
 
-        let encoded = base64::encode(&input);
-        group.throughput(&format!("decode ({name})"), *octets, || base64::decode(black_box(&encoded)));
+        let encoded = Base64::encode(&input);
+        group.throughput(&format!("decode ({name})"), *octets, || Base64::decode(black_box(&encoded)));
     }
 
-    group.growth("encode, over the length", Fixtures::LENGTHS, |octets| vec![0x5au8; octets], |input| base64::encode(black_box(input)));
-    group.growth("decode, over the length", Fixtures::LENGTHS, |octets| base64::encode(&vec![0x5au8; octets]), |input| base64::decode(black_box(input)));
-    group.time("decode (an octet that is not base64)", || base64::decode(black_box("dGhlIHNhbX!sZSBub25jZQ==")));
+    group.growth("encode, over the length", Fixtures::LENGTHS, |octets| vec![0x5au8; octets], |input| Base64::encode(black_box(input)));
+    group.growth("decode, over the length", Fixtures::LENGTHS, |octets| Base64::encode(&vec![0x5au8; octets]), |input| Base64::decode(black_box(input)));
+    group.time("decode (an octet that is not base64)", || Base64::decode(black_box("dGhlIHNhbX!sZSBub25jZQ==")));
 
     let mut group = Group::new("sha1");
     for (name, octets) in Fixtures::SIZES {
         let input = vec![0x5au8; *octets];
-        group.throughput(name, *octets, || sha1::sha1(black_box(&input)));
+        group.throughput(name, *octets, || SHA1::digest(black_box(&input)));
     }
-    group.throughput("60 B (a websocket key)", 60, || sha1::sha1(black_box(b"dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
-    group.growth("over the length", Fixtures::LENGTHS, |octets| vec![0x5au8; octets], |input| sha1::sha1(black_box(input)));
+    group.throughput("60 B (a websocket key)", 60, || SHA1::digest(black_box(b"dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+    group.growth("over the length", Fixtures::LENGTHS, |octets| vec![0x5au8; octets], |input| SHA1::digest(black_box(input)));
 }
 
 fn text() {
@@ -399,19 +401,19 @@ fn scanning() {
     let mut group = Group::new("helpers::scan");
     for (name, octets) in [("16 B", 16usize), ("64 B", 64), ("1 KiB", 1024)] {
         let value = vec![b'x'; octets];
-        group.throughput(&format!("classify_field_value ({name})"), octets, || scan::classify_field_value(black_box(&value)));
-        group.throughput(&format!("is_field_value ({name})"), octets, || scan::is_field_value(black_box(&value)));
-        group.throughput(&format!("all_visible ({name})"), octets, || scan::all_visible(black_box(&value)));
+        group.throughput(&format!("classify_field_value ({name})"), octets, || Scan::classify_field_value(black_box(&value)));
+        group.throughput(&format!("is_field_value ({name})"), octets, || Scan::is_field_value(black_box(&value)));
+        group.throughput(&format!("all_visible ({name})"), octets, || Scan::all_visible(black_box(&value)));
 
         let haystack = vec![b'x'; octets];
-        group.throughput(&format!("find, absent ({name})"), octets, || scan::find(black_box(&haystack), b':'));
+        group.throughput(&format!("find, absent ({name})"), octets, || Scan::find(black_box(&haystack), b':'));
 
         let mut present = haystack.clone();
         present[octets / 2] = b':';
-        group.throughput(&format!("find, halfway ({name})"), octets / 2, || scan::find(black_box(&present), b':'));
+        group.throughput(&format!("find, halfway ({name})"), octets / 2, || Scan::find(black_box(&present), b':'));
 
         let mut destination = vec![0u8; octets];
-        group.throughput(&format!("copy ({name})"), octets, || scan::copy(black_box(&mut destination), &haystack));
+        group.throughput(&format!("copy ({name})"), octets, || Scan::copy(black_box(&mut destination), &haystack));
     }
 
     let mut lowercase = [0u8; 256];
@@ -420,19 +422,19 @@ fn scanning() {
     }
 
     let name = vec![b'a'; 32];
-    group.throughput("all_in_class (32 B)", name.len(), || scan::all_in_class(black_box(&name), &lowercase, 1));
+    group.throughput("all_in_class (32 B)", name.len(), || Scan::all_in_class(black_box(&name), &lowercase, 1));
 
     // Every one of these walks its input, so all four should read as linear.
     // One that does not is either doing less work than it looks or more.
     let mut group = Group::new("helpers::scan growth");
-    group.growth("find, absent", Fixtures::LENGTHS, |octets| vec![b'x'; octets], |haystack| scan::find(black_box(haystack), b':'));
+    group.growth("find, absent", Fixtures::LENGTHS, |octets| vec![b'x'; octets], |haystack| Scan::find(black_box(haystack), b':'));
     group.growth("find, at the very end", Fixtures::LENGTHS, |octets| {
         let mut haystack = vec![b'x'; octets];
         *haystack.last_mut().expect("an empty haystack") = b':';
         haystack
-    }, |haystack| scan::find(black_box(haystack), b':'));
-    group.growth("classify_field_value", Fixtures::LENGTHS, |octets| vec![b'x'; octets], |value| scan::classify_field_value(black_box(value)));
-    group.growth("copy", Fixtures::LENGTHS, |octets| (vec![0u8; octets], vec![b'x'; octets]), |(destination, source)| scan::copy(black_box(destination), source));
+    }, |haystack| Scan::find(black_box(haystack), b':'));
+    group.growth("classify_field_value", Fixtures::LENGTHS, |octets| vec![b'x'; octets], |value| Scan::classify_field_value(black_box(value)));
+    group.growth("copy", Fixtures::LENGTHS, |octets| (vec![0u8; octets], vec![b'x'; octets]), |(destination, source)| Scan::copy(black_box(destination), source));
 }
 
 /// The locking and deadline helpers every connection reaches for.

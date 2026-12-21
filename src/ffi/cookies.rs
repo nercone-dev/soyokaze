@@ -623,7 +623,8 @@ pub extern "C" fn soyokaze_cookie_default_max_cookies() -> u32 {
     })
 }
 
-/// How many cookies one jar may hold per domain unless told otherwise.
+/// How many cookies one jar may hold per registrable domain unless told
+/// otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookie_default_max_cookies_per_domain() -> u16 {
     crate::ffi::Guard::run(move || {

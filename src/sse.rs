@@ -88,6 +88,9 @@ pub struct EventStream {
     /// Octets pushed; those before `read` have been parsed.
     input: Vec<u8>,
     read: usize,
+    /// How many octets from `read` on are known to hold no line ending, so
+    /// that a line arriving in pieces is scanned once.
+    scanned: usize,
     /// Whether the first line has been read, after which a BOM is no longer
     /// skipped.
     started: bool,
@@ -117,6 +120,7 @@ impl EventStream {
             limits,
             input: Vec::new(),
             read: 0,
+            scanned: 0,
             started: false,
             after_cr: false,
             ended: false,
@@ -256,7 +260,8 @@ impl EventStream {
             }
 
             let rest = &input[self.read..];
-            let Some(end) = rest.iter().position(|&octet| octet == b'\r' || octet == b'\n') else {
+            let Some(end) = rest[self.scanned..].iter().position(|&octet| octet == b'\r' || octet == b'\n').map(|at| self.scanned + at) else {
+                self.scanned = rest.len();
                 if !self.ended && rest.len() > self.limits.max_line {
                     return Err(Error::Limit(format!("an event stream line is longer than {} octets", self.limits.max_line)));
                 }
@@ -269,6 +274,7 @@ impl EventStream {
 
             self.after_cr = rest[end] == b'\r';
             self.read += end + 1;
+            self.scanned = 0;
 
             if let Some(event) = self.line(&rest[..end])? {
                 return Ok(Some(event));
@@ -347,6 +353,7 @@ impl EventStream {
         self.ended = true;
         self.input = Vec::new();
         self.read = 0;
+        self.scanned = 0;
         self.data = String::new();
         self.event = String::new();
     }

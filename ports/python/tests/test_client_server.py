@@ -547,3 +547,68 @@ async def test_an_open_websocket_is_closed_with_1001_when_the_server_closes(caps
 
     await asyncio.wait_for(closing, 10)
     assert "CancelledError" not in capsys.readouterr().err
+
+
+# ------------------------------------------------ extension methods and codings
+
+async def test_an_extension_method_reaches_the_handler_with_its_body():
+    """RFC 9110 §9.1: any token is a method; the client sends it as written
+    and the handler is handed it, content and all."""
+    seen: Dict[str, Any] = {}
+
+    async def reflect(request: Request) -> Response:
+        seen["method"] = request.method
+        seen["body"] = await request.bytes()
+        return PlainTextResponse("ok")
+
+    server, handle, origin = await serve(reflect)
+    async with handle:
+        response = await Client().fetch("PROPFIND", f"{origin}/dav/", body=b"<propfind/>")
+        assert response.status_code == 200
+
+    assert isinstance(seen["method"], soyokaze.ExtensionMethod) and seen["method"] == "PROPFIND"
+    assert seen["body"] == b"<propfind/>"
+
+async def test_a_message_holds_an_extension_method():
+    message = Message.request("PROPFIND", "/", Version.V1_1)
+    assert message.method == "PROPFIND" and isinstance(message.method, soyokaze.ExtensionMethod)
+    message.method = Method.GET
+    assert message.method is Method.GET
+    message.method = soyokaze.ExtensionMethod("REPORT")
+    assert message.method == "REPORT"
+    with pytest.raises(soyokaze.InvalidError):
+        message.method = "NOT A TOKEN"
+    assert message.method == "REPORT", "a refused name changes nothing"
+
+async def test_a_client_that_negotiates_no_codings_neither_asks_nor_decodes():
+    """``Limits.content_codings`` off: no Accept-Encoding is added, one the
+    caller wrote is left alone, and the response arrives as it was coded."""
+    seen: List[Optional[str]] = []
+
+    async def coded(request: Request) -> Response:
+        seen.append(request.headers.get("accept-encoding"))
+        return PlainTextResponse("a" * 8192).with_compression(Compression.GZIP)
+
+    server, handle, origin = await serve(coded)
+    async with handle:
+        client = Client(ClientConfig(limits=soyokaze.ClientLimits(Limits(content_codings=False))))
+        response = await client.get(f"{origin}/")
+        assert seen[-1] is None, "no Accept-Encoding goes out"
+        assert response.headers.get("content-encoding") == "gzip"
+        body = await response.bytes()
+        assert body != b"a" * 8192 and Compression.GZIP.decode(body, 1 << 20) == b"a" * 8192, "the body arrives coded"
+
+        response = await client.get(f"{origin}/", headers={"accept-encoding": "gzip"})
+        assert seen[-1] == "gzip", "the caller's Accept-Encoding is left alone"
+        assert response.headers.get("content-encoding") == "gzip"
+        body = await response.bytes()
+        assert body != b"a" * 8192 and Compression.GZIP.decode(body, 1 << 20) == b"a" * 8192, "the body arrives coded"
+
+def test_content_codings_cross_with_the_crates_sense():
+    """``disable_content_codings`` in C is ``content_codings`` inverted, as
+    ``disable_grease`` is ``grease``."""
+    assert Limits().content_codings is True
+    off = Limits(content_codings=False)
+    assert off.build().disable_content_codings is True
+    assert Limits.taken(off.build()).content_codings is False
+    assert Limits().build().disable_content_codings is False

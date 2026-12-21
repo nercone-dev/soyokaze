@@ -703,7 +703,7 @@ impl<'a> Coding<'a> {
     pub fn split(text: &str, octet: u8) -> Option<(&str, &str)> {
         debug_assert!(octet.is_ascii(), "a delimiter outside ASCII can fall inside a character");
 
-        let at = crate::helpers::scan::find(text.as_bytes(), octet)?;
+        let at = crate::helpers::scan::Scan::find(text.as_bytes(), octet)?;
         Some((&text[..at], &text[at + 1..]))
     }
 
@@ -1438,7 +1438,7 @@ impl GzipMembers {
                 Ok(taken)
             }
             GzipPhase::Name | GzipPhase::Comment => {
-                let (taken, ended) = match crate::helpers::scan::find(rest, 0) {
+                let (taken, ended) = match crate::helpers::scan::Scan::find(rest, 0) {
                     Some(at) => (at + 1, true),
                     None => (rest.len(), false),
                 };

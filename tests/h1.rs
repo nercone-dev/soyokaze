@@ -98,7 +98,9 @@ fn refuses_a_malformed_start_line() {
         "",
         "GET",
         "GET /",
-        "BREW / HTTP/1.1",
+        // RFC 9110 §9.1: a method is a token, and `(` and `@` are delimiters.
+        "BR(EW / HTTP/1.1",
+        "M@ / HTTP/1.1",
         "GET / HTTP/2",
         "GET  HTTP/1.1",
         "HTTP/1.1 20 OK",
@@ -235,7 +237,9 @@ fn refuses_a_request_target_that_is_not_text() {
         assert_eq!(h1::StartLine::error_status_bytes(line), 400, "{line:?} is the client's fault");
     }
 
-    assert_eq!(h1::StartLine::error_status_bytes(b"\xff / HTTP/1.1"), 501, "a method that is not text is not recognised");
+    // RFC 9112 §3: a method that is not a token makes an invalid
+    // request-line, which SHOULD be answered with 400.
+    assert_eq!(h1::StartLine::error_status_bytes(b"\xff / HTTP/1.1"), 400, "a method that is not a token is the client's fault");
     // RFC 9112 §3: a request-line that does not match the grammar is invalid
     // and SHOULD be answered with 400; 505 (RFC 9110 §15.6.6) is for a major
     // version that is well formed but not supported.
@@ -605,14 +609,52 @@ async fn a_truncated_message_reports_a_closed_connection() {
     assert!(matches!(client.receive().await, Err(Error::Closed)));
 }
 
+/// RFC 9110 §9.1: "method = token", case-sensitive, from an open set
+/// (§16.1). Every token parses, exactly as written, the nine standard names
+/// as their own variants and anything else as an extension method.
+#[test]
+fn any_token_is_a_method_on_the_request_line() {
+    for (line, name) in [
+        ("PROPFIND /dav/ HTTP/1.1", "PROPFIND"),
+        ("QUERY /search HTTP/1.1", "QUERY"),
+        ("get / HTTP/1.1", "get"),
+        ("Get / HTTP/1.1", "Get"),
+        ("BASELINE-CONTROL / HTTP/1.1", "BASELINE-CONTROL"),
+        ("!#$%&'*+-.^_`|~09az / HTTP/1.1", "!#$%&'*+-.^_`|~09az"),
+    ] {
+        let message = h1::StartLine::parse(line).unwrap_or_else(|error| panic!("{line:?} did not parse: {error}"));
+        let method = message.method.expect("a request line carries a method");
+        assert!(matches!(method, Method::Other(_)), "{name:?} is none of the nine");
+        assert_eq!(method.as_str(), name, "a method is read exactly as written");
+    }
+
+    let message = h1::StartLine::parse("GET / HTTP/1.1").expect("GET did not parse");
+    assert_eq!(message.method, Some(Method::GET), "a standard name is its own variant");
+}
+
+/// RFC 9112 §3: "A server that receives a method longer than any that it
+/// implements SHOULD respond with a 501 (Not Implemented) status code." A
+/// method within the documented capacity is not refused here at all.
+#[test]
+fn a_method_longer_than_any_held_is_answered_501() {
+    let capacity = soyokaze::ExtensionMethod::CAPACITY;
+    let longest = format!("{} / HTTP/1.1", "M".repeat(capacity));
+    let longer = format!("{} / HTTP/1.1", "M".repeat(capacity + 1));
+
+    assert!(h1::StartLine::parse(&longest).is_ok(), "a method of the capacity parses");
+    assert!(h1::StartLine::parse(&longer).is_err(), "a longer method is not held");
+    assert_eq!(h1::StartLine::error_status(&longer), 501);
+}
+
 #[tokio::test]
-async fn an_unrecognised_method_gets_a_501_before_the_connection_closes() {
+async fn a_method_longer_than_any_held_gets_a_501_before_the_connection_closes() {
     let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
     let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
 
-    client_pipe.write_all(b"BREW / HTTP/1.1\r\n\r\n").await.expect("the fixture did not write");
+    let method = "M".repeat(soyokaze::ExtensionMethod::CAPACITY + 1);
+    client_pipe.write_all(format!("{method} / HTTP/1.1\r\nhost: example.test\r\n\r\n").as_bytes()).await.expect("the fixture did not write");
 
-    assert!(server.receive().await.is_err(), "a request with an unknown method must not parse");
+    assert!(server.receive().await.is_err(), "a method past the capacity must not parse");
     server.close().await;
     drop(server);
 
@@ -622,6 +664,59 @@ async fn an_unrecognised_method_gets_a_501_before_the_connection_closes() {
 
     assert!(response.starts_with("HTTP/1.1 501 "), "expected a 501 response, got {response:?}");
     assert!(response.to_ascii_lowercase().contains("connection: close"), "expected Connection: close, got {response:?}");
+}
+
+/// An extension method crosses an HTTP/1.1 connection both ways, with a body
+/// (RFC 9110 §9.1 sets no rule against content on a method it does not
+/// define), and the response to it is framed as any other response is: only
+/// `HEAD` and `CONNECT` change how a response is read (RFC 9112 §6.3).
+#[tokio::test]
+async fn an_extension_method_round_trips_with_a_body() {
+    let (client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits());
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    let method: Method = "PROPFIND".parse().expect("PROPFIND is a token");
+    let mut request = Message::request(method, "/dav/", Version::V1_1);
+    request.headers.append("depth", "1");
+    request.body = Some(Body::Data(Bytes::from_static(b"<propfind/>")));
+    client.send(request).await.expect("the request did not send");
+
+    let mut received = server.receive().await.expect("the request did not arrive");
+    assert_eq!(received.method, Some(method));
+    assert_eq!(received.method.map(|method| method.to_string()).as_deref(), Some("PROPFIND"));
+    received.collect_body(u64::MAX).await.expect("the body did not arrive");
+    assert_eq!(received.body, Some(Body::Data(Bytes::from_static(b"<propfind/>"))));
+
+    let mut response = Message::response(207, Version::V1_1);
+    response.body = Some(Body::Data(Bytes::from_static(b"<multistatus/>")));
+    server.send(response).await.expect("the response did not send");
+
+    let mut answer = client.receive().await.expect("the response did not arrive");
+    assert_eq!(answer.status_code, Some(207));
+    answer.collect_body(u64::MAX).await.expect("the response body did not arrive");
+    assert_eq!(answer.body, Some(Body::Data(Bytes::from_static(b"<multistatus/>"))));
+}
+
+/// RFC 9112 §3.2.3 and §3.2.4: the authority form is for `CONNECT` alone and
+/// the asterisk form for `OPTIONS` alone, so an extension method takes the
+/// origin and absolute forms and neither of those.
+#[test]
+fn an_extension_method_takes_the_origin_and_absolute_forms_only() {
+    let method: Method = "PROPFIND".parse().expect("PROPFIND is a token");
+
+    assert!(h1::TargetForm::Origin.allows(method));
+    assert!(h1::TargetForm::Absolute.allows(method));
+    assert!(!h1::TargetForm::Authority.allows(method));
+    assert!(!h1::TargetForm::Asterisk.allows(method));
+
+    let mut out = BytesMut::new();
+    assert!(h1::StartLine::write(&Message::request(method, "*", Version::V1_1), &mut out).is_err(), "an asterisk is for OPTIONS");
+    assert!(h1::StartLine::write(&Message::request(method, "example.test:443", Version::V1_1), &mut out).is_err(), "an authority is for CONNECT");
+
+    let mut out = BytesMut::new();
+    h1::StartLine::write(&Message::request(method, "/dav/", Version::V1_1), &mut out).expect("an origin-form target writes");
+    assert_eq!(&out[..], b"PROPFIND /dav/ HTTP/1.1");
 }
 
 #[tokio::test]
@@ -2715,4 +2810,487 @@ async fn a_host_that_is_not_utf_8_is_refused() {
 
     client_pipe.write_all(b"GET / HTTP/1.1\r\nHost: ex\xffample.test\r\n\r\n").await.expect("the request did not write");
     assert!(server.receive().await.is_err(), "a Host that is not an authority was accepted");
+}
+
+/// Reads from `pipe` until a whole head — through the blank line — has
+/// arrived, and returns everything read so far as text.
+async fn raw_head(pipe: &mut tokio::io::DuplexStream) -> String {
+    let mut seen = Vec::new();
+    let mut piece = [0u8; 4096];
+
+    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), pipe.read(&mut piece))
+            .await
+            .expect("the head did not arrive in time")
+            .expect("the pipe failed");
+        assert!(read > 0, "the pipe closed before a whole head arrived: {:?}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&piece[..read]);
+    }
+
+    String::from_utf8(seen).expect("the head is not text")
+}
+
+/// The values of every field line called `name` in a raw head, lowercased.
+fn raw_fields(head: &str, name: &str) -> Vec<String> {
+    head.split("\r\n")
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(field, _)| field.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_ascii_lowercase())
+        .collect()
+}
+
+/// The options a raw head's `Connection` lines list, as one list (RFC 9110
+/// §7.6.1, §5.3).
+fn raw_options(head: &str) -> Vec<String> {
+    raw_fields(head, "connection").iter().flat_map(|value| value.split(',').map(|option| option.trim().to_owned())).filter(|option| !option.is_empty()).collect()
+}
+
+/// RFC 9110 §7.8 and §15.2.2: after a 101 the connection speaks the protocol
+/// the server switched to, so nothing after it is read as an HTTP/1.1
+/// response, the connection carries no further request, and the octets
+/// that followed the 101 go to whoever takes the transport over.
+#[tokio::test]
+async fn a_received_101_hands_the_connection_over() {
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits());
+
+    let mut request = Message::request(Method::GET, "/chat", Version::V1_1);
+    request.headers.append("connection", "upgrade");
+    request.headers.append("upgrade", "example/1");
+    client.send(request).await.expect("the request did not send");
+
+    server_pipe
+        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: example/1\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+        .await
+        .expect("the fixture did not write");
+
+    let switched = client.receive().await.expect("the 101 did not arrive");
+    assert_eq!(switched.status_code, Some(101));
+    assert!(!client.reusable(), "a connection that switched protocols must not carry another HTTP/1.1 exchange");
+
+    assert!(client.send(Message::request(Method::GET, "/", Version::V1_1)).await.is_err(), "no request may follow a 101 on the connection");
+
+    let (_, buffer) = client.upgrade().expect("the transport is not handed over after a 101");
+    assert!(buffer.as_slice().starts_with(b"HTTP/1.1 200 OK"), "what followed the 101 belongs to the new protocol, and must not be consumed as a response");
+}
+
+/// RFC 9110 §9.3.6: a 2xx to CONNECT turns the connection into a tunnel, so
+/// what follows is tunnelled octets, never a response.
+#[tokio::test]
+async fn a_received_2xx_to_connect_hands_the_connection_over() {
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits());
+
+    client.send(Message::request(Method::CONNECT, "origin.example:443", Version::V1_1)).await.expect("the CONNECT did not send");
+    server_pipe.write_all(b"HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.expect("the fixture did not write");
+
+    let opened = client.receive().await.expect("the 200 did not arrive");
+    assert_eq!(opened.status_code, Some(200));
+    assert!(!client.reusable(), "a tunnel must never go back to a pool");
+
+    let (_, buffer) = client.upgrade().expect("the tunnel is not handed over");
+    assert!(buffer.as_slice().starts_with(b"HTTP/1.1 200 OK"), "tunnelled octets must not be read as a response");
+}
+
+/// RFC 9110 §7.8: a server that sent a 101 switches with it; octets the
+/// client pipelined after the upgrade request belong to the new protocol.
+#[tokio::test]
+async fn a_sent_101_hands_the_connection_over() {
+    let (server_pipe, mut client_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    client_pipe
+        .write_all(b"GET /chat HTTP/1.1\r\nhost: a.example\r\nconnection: upgrade\r\nupgrade: example/1\r\n\r\nGET /next HTTP/1.1\r\nhost: a.example\r\n\r\n")
+        .await
+        .expect("the fixture did not write");
+
+    server.receive().await.expect("the upgrade request did not arrive");
+
+    let mut switching = Message::response(101, Version::V1_1);
+    switching.headers.append("connection", "upgrade");
+    switching.headers.append("upgrade", "example/1");
+    server.send(switching).await.expect("the 101 did not send");
+
+    let head = raw_head(&mut client_pipe).await;
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head:?}");
+    assert!(!raw_options(&head).contains(&"close".to_owned()), "a 101 does not close the connection it switches: {head:?}");
+
+    assert!(!server.reusable(), "a connection that switched protocols must not carry another HTTP/1.1 exchange");
+    assert!(server.receive().await.is_err(), "octets after the switch must not be read as a request");
+
+    let (_, buffer) = server.upgrade().expect("the transport is not handed over after a 101");
+    assert!(buffer.as_slice().starts_with(b"GET /next"), "what followed the upgrade request belongs to the new protocol");
+}
+
+/// RFC 9110 §9.3.6: a server that answered CONNECT with a 2xx is a tunnel
+/// from then on.
+#[tokio::test]
+async fn a_sent_2xx_to_connect_hands_the_connection_over() {
+    let (server_pipe, mut client_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    client_pipe
+        .write_all(b"CONNECT origin.example:443 HTTP/1.1\r\nhost: origin.example:443\r\n\r\nGET / HTTP/1.1\r\nhost: a.example\r\n\r\n")
+        .await
+        .expect("the fixture did not write");
+
+    server.receive().await.expect("the CONNECT did not arrive");
+    server.send(Message::response(200, Version::V1_1)).await.expect("the 200 did not send");
+
+    assert!(!server.reusable());
+    assert!(server.receive().await.is_err(), "tunnelled octets must not be read as a request");
+
+    let (_, buffer) = server.upgrade().expect("the tunnel is not handed over");
+    assert!(buffer.as_slice().starts_with(b"GET / HTTP/1.1"));
+}
+
+/// RFC 9112 §3.2: a client MUST send `Host` in every HTTP/1.1 request, and
+/// one that cannot name the target's authority has nothing to put there.
+#[tokio::test]
+async fn an_http_1_1_request_is_not_sent_without_a_host() {
+    let (client_pipe, _server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = H1Connection::new(client_pipe, Role::UserAgent, id(), limits());
+
+    match client.send(Message::request(Method::GET, "/", Version::V1_1)).await {
+        Err(Error::Invalid(_)) => {}
+        other => panic!("an HTTP/1.1 request with no authority to name must be refused, got {other:?}"),
+    }
+}
+
+/// RFC 9112 §3.2: the `Host` of a request whose target names an authority
+/// is identical to that authority; RFC 9112 §3.2.2 makes the absolute
+/// form's authority the one that counts.
+#[tokio::test]
+async fn a_request_names_the_authority_of_its_target_in_host() {
+    for (method, target, caller_host, expected) in [
+        (Method::GET, "http://origin.example:8080/a?b", None, "origin.example:8080"),
+        (Method::GET, "http://origin.example/a", Some("other.example"), "origin.example"),
+        (Method::CONNECT, "origin.example:443", None, "origin.example:443"),
+    ] {
+        let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+        let mut client = H1Connection::new(client_pipe, Role::UserAgent, id(), limits());
+
+        let mut request = Message::request(method, target, Version::V1_1);
+        if let Some(host) = caller_host {
+            request.headers.append("host", host);
+        }
+        client.send(request).await.unwrap_or_else(|error| panic!("{method} {target} did not send: {error}"));
+
+        let head = raw_head(&mut server_pipe).await;
+        assert_eq!(raw_fields(&head, "host"), vec![expected.to_owned()], "{method} {target}: {head:?}");
+    }
+}
+
+/// RFC 9112 §3.2 asks `Host` of HTTP/1.1 only: an HTTP/1.0 request may go
+/// without one.
+#[tokio::test]
+async fn an_http_1_0_request_may_be_sent_without_a_host() {
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = H1Connection::new(client_pipe, Role::UserAgent, id(), limits()).with_version(Version::V1_0);
+
+    client.send(Message::request(Method::GET, "/", Version::V1_0)).await.expect("an HTTP/1.0 request needs no Host");
+    let head = raw_head(&mut server_pipe).await;
+    assert!(head.starts_with("GET / HTTP/1.0\r\n"), "{head:?}");
+}
+
+/// RFC 9112 §3.2: a client MUST NOT send more than one `Host`.
+#[tokio::test]
+async fn a_request_with_two_hosts_is_not_sent() {
+    let (client_pipe, _server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits());
+
+    let mut request = Message::request(Method::GET, "/", Version::V1_1);
+    request.headers.append("host", "a.example");
+    request.headers.append("host", "b.example");
+    assert!(client.send(request).await.is_err(), "a request carrying two Hosts must not be sent");
+}
+
+/// RFC 9112 §9.6: a server that is going to close after its response
+/// SHOULD send `close` in it — also when the response already lists other
+/// connection options.
+#[tokio::test]
+async fn a_closing_response_announces_close_beside_the_options_it_lists() {
+    let (server_pipe, mut client_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    client_pipe.write_all(b"GET / HTTP/1.1\r\nhost: a.example\r\nconnection: close\r\n\r\n").await.expect("the fixture did not write");
+    server.receive().await.expect("the request did not arrive");
+
+    let mut response = Message::response(200, Version::V1_1);
+    response.headers.append("connection", "x-trace");
+    response.headers.append("x-trace", "1");
+    server.send(response).await.expect("the response did not send");
+
+    let head = raw_head(&mut client_pipe).await;
+    let options = raw_options(&head);
+    assert!(options.contains(&"close".to_owned()), "a response the server closes after must say close: {head:?}");
+    assert!(options.contains(&"x-trace".to_owned()), "the handler's own option must stay listed: {head:?}");
+}
+
+/// RFC 9112 §9.6: a server that received `close` MUST NOT process any
+/// further request on the connection, a pipelined one included.
+#[tokio::test]
+async fn a_request_after_close_is_not_processed() {
+    let (server_pipe, mut client_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    client_pipe
+        .write_all(b"GET /first HTTP/1.1\r\nhost: a.example\r\nconnection: close\r\n\r\nGET /second HTTP/1.1\r\nhost: a.example\r\n\r\n")
+        .await
+        .expect("the fixture did not write");
+
+    let first = server.receive().await.expect("the first request did not arrive");
+    assert_eq!(first.target.as_deref(), Some("/first"));
+
+    assert!(server.receive().await.is_err(), "a request pipelined after close must not be read before the answer");
+
+    server.send(Message::response(204, Version::V1_1)).await.expect("the answer did not send");
+    assert!(server.receive().await.is_err(), "a request pipelined after close must not be read after the answer either");
+}
+
+/// RFC 9110 §8.6: a user agent SHOULD send `Content-Length` in a request
+/// whose method gives content a meaning, though it carries none, and
+/// SHOULD NOT send it when the method anticipates no content.
+#[tokio::test]
+async fn an_empty_request_says_content_length_only_where_its_method_anticipates_content() {
+    for (method, expected) in [
+        (Method::POST, Some("0")),
+        (Method::PUT, Some("0")),
+        (Method::PATCH, Some("0")),
+        (Method::GET, None),
+        (Method::DELETE, None),
+        (Method::OPTIONS, None),
+    ] {
+        let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+        let mut client = dialled(client_pipe, limits());
+
+        client.send(Message::request(method, "/", Version::V1_1)).await.unwrap_or_else(|error| panic!("{method} did not send: {error}"));
+
+        let head = raw_head(&mut server_pipe).await;
+        let lengths = raw_fields(&head, "content-length");
+        assert_eq!(lengths.first().map(String::as_str), expected, "{method}: {head:?}");
+        assert!(raw_fields(&head, "transfer-encoding").is_empty(), "{method}: {head:?}");
+    }
+}
+
+/// RFC 9112 §3.2.3 and §3.2.4, RFC 9110 §9.3.6: the authority form is for
+/// CONNECT alone, the asterisk form for OPTIONS alone, and CONNECT takes
+/// nothing but the authority form.
+#[test]
+fn a_request_line_is_not_written_with_a_target_its_method_cannot_use() {
+    for (method, target) in [
+        (Method::CONNECT, "/"),
+        (Method::CONNECT, "http://origin.example/"),
+        (Method::GET, "origin.example:443"),
+        (Method::GET, "*"),
+        (Method::POST, "*"),
+        (Method::GET, "not-a-target"),
+    ] {
+        let message = Message::request(method, target, Version::V1_1);
+        assert!(h1::StartLine::encode(&message).is_err(), "{method} {target} must not be written");
+    }
+
+    for (method, target) in [(Method::CONNECT, "origin.example:443"), (Method::OPTIONS, "*"), (Method::GET, "/a?b"), (Method::GET, "http://origin.example/a")] {
+        let message = Message::request(method, target, Version::V1_1);
+        assert!(h1::StartLine::encode(&message).is_ok(), "{method} {target} must be written");
+    }
+}
+
+/// RFC 9112 §3.2.1 with RFC 3986 §3.3 and §3.4: an origin-form target is an
+/// absolute path of `pchar` segments and an optional query, each `%` the
+/// start of two hex digits, and no fragment.
+#[test]
+fn an_origin_form_target_holds_to_the_uri_grammar() {
+    for target in ["/", "/a/b", "/a%20b", "/a;p=1/b", "/~user/x.y_z-1", "/a:b@c", "/!$&'()*+,;=", "/a?", "/a?b=c&d=e", "/a?b/c?d", "/a?%zz"] {
+        assert!(h1::TargetForm::is_origin(target), "{target:?} is origin-form");
+    }
+
+    for target in ["", "a", "/a#b", "/a?b#c", "/a\"b", "/a<b", "/a>b", "/a%2", "/a%zz", "/a%", "/a b", "/a\\b", "/a{b", "/a`b"] {
+        assert!(!h1::TargetForm::is_origin(target), "{target:?} is not origin-form");
+    }
+}
+
+/// RFC 9112 §3: a server SHOULD answer an invalid request-target with 400.
+#[tokio::test]
+async fn a_malformed_origin_form_target_is_answered_with_400() {
+    for target in ["/a#b", "/a\"b", "/a<b>", "/a%zz", "/a\\..\\b"] {
+        let (server_pipe, mut client_pipe) = tokio::io::duplex(64 * 1024);
+        let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+        client_pipe.write_all(format!("GET {target} HTTP/1.1\r\nhost: a.example\r\n\r\n").as_bytes()).await.expect("the fixture did not write");
+
+        assert!(server.receive().await.is_err(), "{target:?} must be refused");
+        let head = raw_head(&mut client_pipe).await;
+        assert!(head.starts_with("HTTP/1.1 400 "), "{target:?}: {head:?}");
+    }
+}
+
+/// The octets browsers leave unencoded in a path and a query are taken, so
+/// that the requests they send are not refused.
+#[tokio::test]
+async fn a_target_as_browsers_send_it_is_received() {
+    let target = "/list[1]|x^y?filter[name]=a|b&q={c}";
+    let (server_pipe, mut client_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    client_pipe.write_all(format!("GET {target} HTTP/1.1\r\nhost: a.example\r\n\r\n").as_bytes()).await.expect("the fixture did not write");
+
+    let request = server.receive().await.expect("the request was refused");
+    assert_eq!(request.target.as_deref(), Some(target));
+}
+
+/// RFC 9110 §15.3.6: a server MUST NOT generate content in a 205; over
+/// HTTP/1.1 it says so with `Content-Length: 0`.
+#[tokio::test]
+async fn a_205_goes_out_without_content() {
+    let (server_pipe, mut client_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    client_pipe.write_all(b"POST /form HTTP/1.1\r\nhost: a.example\r\ncontent-length: 0\r\n\r\n").await.expect("the fixture did not write");
+    server.receive().await.expect("the request did not arrive");
+
+    let mut response = Message::response(205, Version::V1_1);
+    response.body = Some(Body::Text("ignored".to_owned()));
+    server.send(response).await.expect("the 205 did not send");
+    server.close().await;
+
+    let mut wire = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), client_pipe.read_to_end(&mut wire))
+        .await
+        .expect("the response did not end in time")
+        .expect("the pipe failed");
+    let wire = String::from_utf8(wire).expect("the response is not text");
+
+    let (head, content) = wire.split_once("\r\n\r\n").expect("no whole head arrived");
+    assert!(head.starts_with("HTTP/1.1 205 "), "{head:?}");
+    assert_eq!(raw_fields(head, "content-length"), vec!["0".to_owned()], "{head:?}");
+    assert_eq!(content, "", "a 205 carries no content");
+}
+
+/// RFC 9110 §15.3.6, through the shared finalizer every version runs: a
+/// 205 loses whatever content and framing a handler gave it.
+#[test]
+fn a_finalized_205_carries_no_content() {
+    let mut response = Message::response(205, Version::V2_0);
+    response.body = Some(Body::Text("ignored".to_owned()));
+    response.headers.append("content-length", "7");
+
+    soyokaze::finalizer::ResponseFinalizer::new(None).finalize(Role::Origin, false, &mut response);
+
+    assert!(response.body.is_none());
+    assert!(!response.headers.contains("content-length"));
+}
+
+/// RFC 9110 §7.7: a proxy MUST NOT transform content marked
+/// `no-transform`, and §12.5.3 makes `Accept-Encoding` the user agent's to
+/// send. A connection forwarding as a proxy adds no `Accept-Encoding` and
+/// hands a coded response on as it came.
+#[tokio::test]
+async fn a_proxy_neither_asks_for_nor_undoes_a_content_coding() {
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut proxy = H1Connection::new(client_pipe, Role::Proxy, id(), limits())
+        .with_request_finalizer(soyokaze::finalizer::RequestFinalizer::new(Some("origin.example")));
+
+    proxy.send(Message::request(Method::GET, "/", Version::V1_1)).await.expect("the request did not send");
+    let head = raw_head(&mut server_pipe).await;
+    assert!(raw_fields(&head, "accept-encoding").is_empty(), "a proxy must not ask for a coding its client did not: {head:?}");
+    assert_eq!(raw_fields(&head, "host"), vec!["origin.example".to_owned()], "{head:?}");
+
+    let coded = Compression::Gzip.encode(b"hello").expect("the fixture did not encode");
+    let mut response = format!("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncache-control: no-transform\r\ncontent-length: {}\r\n\r\n", coded.len()).into_bytes();
+    response.extend_from_slice(&coded);
+    server_pipe.write_all(&response).await.expect("the fixture did not write");
+
+    let received = proxy.receive().await.expect("the response did not arrive");
+    assert_eq!(received.headers.get("content-encoding"), Some("gzip"));
+    assert_eq!(received.body, Some(Body::Data(coded)), "a proxy must hand the content on as the origin coded it");
+}
+
+/// A user agent, by contrast, asks for the codings it can undo and undoes
+/// them (RFC 9110 §12.5.3, §8.4).
+#[tokio::test]
+async fn a_user_agent_asks_for_and_undoes_a_content_coding() {
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits());
+
+    client.send(Message::request(Method::GET, "/", Version::V1_1)).await.expect("the request did not send");
+    let head = raw_head(&mut server_pipe).await;
+    assert!(!raw_fields(&head, "accept-encoding").is_empty(), "{head:?}");
+
+    let coded = Compression::Gzip.encode(b"hello").expect("the fixture did not encode");
+    let mut response = format!("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\r\n", coded.len()).into_bytes();
+    response.extend_from_slice(&coded);
+    server_pipe.write_all(&response).await.expect("the fixture did not write");
+
+    let mut received = client.receive().await.expect("the response did not arrive");
+    let body = received.body.take().expect("no body").into_bytes().await.expect("the body did not decode");
+    assert_eq!(&body[..], b"hello");
+}
+
+/// A user agent whose connection negotiates no codings
+/// (`Limits::content_codings` off) asks for none, leaves an
+/// `Accept-Encoding` the caller wrote as it is, and hands every response over
+/// as it was sent.
+#[tokio::test]
+async fn a_user_agent_that_negotiates_no_codings_neither_asks_nor_decodes() {
+    let off = Limits { content_codings: false, ..limits() };
+    let coded = Compression::Gzip.encode(b"hello").expect("the fixture did not encode");
+    let mut wire = format!("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\r\n", coded.len()).into_bytes();
+    wire.extend_from_slice(&coded);
+
+    for chosen in [None, Some("gzip")] {
+        let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+        let mut client = dialled(client_pipe, off);
+
+        let mut request = Message::request(Method::GET, "/", Version::V1_1);
+        if let Some(chosen) = chosen {
+            request.headers.append("accept-encoding", chosen);
+        }
+        client.send(request).await.expect("the request did not send");
+
+        let head = raw_head(&mut server_pipe).await;
+        let expected: Vec<String> = chosen.into_iter().map(str::to_owned).collect();
+        assert_eq!(raw_fields(&head, "accept-encoding"), expected, "{head:?}");
+
+        server_pipe.write_all(&wire).await.expect("the fixture did not write");
+
+        let received = client.receive().await.expect("the response did not arrive");
+        assert_eq!(received.headers.get("content-encoding"), Some("gzip"));
+        assert_eq!(received.body, Some(Body::Data(coded.clone())), "the content is handed over as it was coded");
+    }
+}
+
+#[test]
+fn a_request_finalizer_adds_accept_encoding_only_when_codings_are_negotiated() {
+    let finalizer = soyokaze::finalizer::RequestFinalizer::new(Some("example.test"));
+
+    let mut on = Message::request(Method::GET, "/", Version::V1_1);
+    finalizer.finalize_with(Role::UserAgent, true, &mut on);
+    assert_eq!(on.headers.get("accept-encoding"), Some(Compression::ACCEPTED));
+
+    let mut off = Message::request(Method::GET, "/", Version::V1_1);
+    finalizer.finalize_with(Role::UserAgent, false, &mut off);
+    assert!(!off.headers.contains("accept-encoding"));
+    assert_eq!(off.headers.get("host"), Some("example.test"), "Host is owed either way");
+}
+
+/// RFC 9112 §3.2.2: an absolute-form request's Host is the target's
+/// authority, whatever Host the caller set; a target with no authority to
+/// take (empty, or with userinfo, which RFC 9110 §4.2.4 forbids a sender to
+/// generate) is not sent.
+#[tokio::test]
+async fn an_absolute_target_sets_host_and_one_without_an_authority_is_refused() {
+    use soyokaze::versions::h1::Routing;
+    let mut message = soyokaze::Message::request(soyokaze::Method::GET, "http://example.com:8080/x", soyokaze::Version::V1_1);
+    message.headers.append("host", "stale.example");
+    Routing::address(&mut message).unwrap();
+    assert_eq!(message.headers.get_all("host").collect::<Vec<_>>(), ["example.com:8080"]);
+
+    let mut userinfo = soyokaze::Message::request(soyokaze::Method::GET, "http://user:pass@example.com/x", soyokaze::Version::V1_1);
+    userinfo.headers.append("host", "stale.example");
+    assert!(matches!(Routing::address(&mut userinfo), Err(soyokaze::Error::Invalid(_))));
+
+    let mut empty = soyokaze::Message::request(soyokaze::Method::GET, "http:///x", soyokaze::Version::V1_1);
+    empty.headers.append("host", "stale.example");
+    assert!(matches!(Routing::address(&mut empty), Err(soyokaze::Error::Invalid(_))));
 }

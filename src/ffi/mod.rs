@@ -316,6 +316,29 @@ impl Slice {
         // `count` readable elements that outlive the slice.
         unsafe { std::slice::from_raw_parts(data, count) }
     }
+
+    /// The pairs `names` and `values` hold, side by side, as text; `None` when
+    /// any entry is null or not UTF-8.
+    ///
+    /// # Safety
+    ///
+    /// `names` and `values` must either be null or point to `count` slices each,
+    /// every one null or pointing to its stated number of readable octets.
+    pub unsafe fn text_pairs<'a>(names: *const Self, values: *const Self, count: usize) -> Option<Vec<(&'a str, &'a str)>> {
+        // SAFETY: the caller promises both arrays are null or `count` long.
+        let (names, values) = unsafe { (Self::array(names, count), Self::array(values, count)) };
+        if names.len() != values.len() {
+            return None;
+        }
+
+        names
+            .iter()
+            .zip(values)
+            // SAFETY: the caller promises every slice is null or points to its
+            // stated number of readable octets.
+            .map(|(name, value)| Some((unsafe { Self::borrow_text(name.data, name.len) }?, unsafe { Self::borrow_text(value.data, value.len) }?)))
+            .collect()
+    }
 }
 
 /// Octets owned by the caller.

@@ -24,9 +24,9 @@ let config = ServerConfig { limits: ServerLimits { message: limits, ..ServerLimi
 |---|---|---|
 | `max_message_size` | 64 MiB | Total size of one received message |
 | `max_message_body_size` | 64 MiB | Body of one received message, as it arrived |
-| `max_decompressed_body_size` | 64 MiB | A received **response** body once its content coding is undone (only a client decodes what it receives; a server hands request bodies over still coded). Separate because a compressed body is small on the wire and enormous decoded. See below |
+| `max_decompressed_body_size` | 64 MiB | A received **response** body once its content coding is undone (only a user agent decodes what it receives; a proxy hands responses on, and a server hands request bodies over, still coded). Separate because a compressed body is small on the wire and enormous decoded. See below |
 | `max_start_line_size` | 8 KiB | Request or status line |
-| `max_headers_size` | 64 KiB | The whole header (or trailer) block |
+| `max_headers_size` | 64 KiB | The whole header (or trailer) block. Over HTTP/2 and HTTP/3 it is advertised as the field section ceiling, and a section that decodes past it costs only its stream: a server answers `431`, a client fails that one request. Over HTTP/2 a block whose *compressed* octets pass it fails the connection, since it has to be held whole to be decoded |
 | `max_header_count` | 100 | Header fields in one block |
 | `max_chunk_header_size` | 128 B | Chunk-size line of chunked transfer coding |
 
@@ -98,10 +98,13 @@ the last octet of the body; see [Client](client.md#timeouts).
 | `max_pending_handshakes` | 256 | Connections a listener may negotiate at once (slow-handshake floods) |
 | `max_concurrent_streams` | 100 | Streams a peer may have open at once (HTTP/2, HTTP/3) |
 | `max_connection_buffer_size` | 64 MiB | Unread message data one connection may hold across all streams |
-| `max_premature_resets` | 1000 | Streams that may end early: reset by the peer before a response was sent (rapid reset), or reset by this end over something the peer sent on them (MadeYouReset). Counted the same way on HTTP/2 and HTTP/3 |
+| `max_premature_resets` | 1000 | Streams that may end early: reset by the peer before a response was sent (rapid reset), or reset by this end over something the peer sent on them (MadeYouReset). Counted the same way on HTTP/2 and HTTP/3. Over HTTP/2 it is a balance: each stream that finishes normally gives one back, so a long-lived connection that cancels now and then never runs out |
 | `max_idle_frames` | 1000 | HTTP/2 frames a peer may send without advancing a stream (PING and SETTINGS floods) |
 | `h2_progress_octets` | 1024 | HTTP/2 payload that buys back one frame of `max_idle_frames` |
 | `h2_linger_timeout` | 1 s | HTTP/2: how long closing after a connection error keeps reading and discarding, so a reset cannot overtake the GOAWAY. 0 does not linger |
+| `h2_initial_window_size` | 1 MiB | HTTP/2: the flow-control window each stream gives the peer (`SETTINGS_INITIAL_WINDOW_SIZE`), so how much of one body can be in flight before its reader takes any. Go's HTTP/2 server gives each stream 1 MiB too; 64 KiB caps an upload 100 ms away at about 650 KB/s. Held to 1..2^31-1. A value below 65,535 applies once the peer acknowledges it (RFC 9113 §6.9.3). In C, 0 takes the default |
+| `h2_max_send_frame_size` | 16 384 | HTTP/2: the largest frame this end sends, below whatever the peer's `SETTINGS_MAX_FRAME_SIZE` allows. A frame goes out whole before any other stream's, so a larger one delays every other stream and sits whole in the output buffer; 16 384 is what every peer accepts (RFC 9113 §4.2). 0 is read as 1. In C, 0 takes the default |
+| `max_requests_per_connection` | 10 000 | Streams a peer may open over a connection's life before a server winds it down with GOAWAY (HTTP/2 and HTTP/3); 0 serves forever. Streams already taken are served; later ones are refused so the peer retries them elsewhere |
 | `max_encoder_table_size` | 64 KiB | Largest HPACK/QPACK encoder table this end keeps, whatever the peer allows |
 
 Per-address and total connection limits are `ServerLimits`; see [Server](server.md).
@@ -110,7 +113,6 @@ Per-address and total connection limits are `ServerLimits`; see [Server](server.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `max_requests_per_connection` | 10 000 | Requests before the connection is wound down with GOAWAY; 0 serves forever |
 | `max_peer_uni_streams` | 32 | Unidirectional streams a peer may open at once |
 | `max_outstanding_sections` | 512 | Unacknowledged QPACK field sections tracked before the encoder stops referencing the dynamic table |
 | `max_blocked_streams` | 16 | Streams that may wait QPACK-blocked (`SETTINGS_QPACK_BLOCKED_STREAMS`) |
@@ -120,6 +122,32 @@ Per-address and total connection limits are `ServerLimits`; see [Server](server.
 | `quic_ack_hold` | 1 ms | How long a QUIC connection that just handed a request to its handler may hold its acknowledgement so it leaves with the response (capped at 5 ms; 0 sends at once) |
 | `tunnel_backlog` | 32 | Reads or writes a tunnel holds before applying back pressure |
 | `command_backlog` | 256 | Commands/events queued between a connection handle and its worker |
+| `grease` | on | Send a reserved setting of no meaning, `0x1f * N + 0x21` with a random `N` and value, in HTTP/3 SETTINGS, as RFC 9114 §7.2.4.1 recommends, so a peer that gives unknown settings meaning is found out. Off only for a peer that fails on one. In C and Python's ABI struct it is `disable_grease`, so that zero keeps the default |
+
+The bodies of complete messages the connection has handed to its handle and the
+caller has not yet received count against `max_connection_buffer_size` until they
+are received.
+
+### QUIC transport (`QUICConfig`)
+
+These are fields of `QUICConfig`, which a `QUICListener` or `QUICDialer` is built
+from. A `Server` or `Client` fills it from its own limits and keeps these at their
+defaults.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `max_data` | 10 000 000 | Connection-level flow control credit granted at the start (`initial_max_data`, RFC 9000 §18.2). At most 2^30 - 1 |
+| `max_stream_data` | 1 000 000 | Per-stream credit granted at the start, every kind of stream. At most 2^30 - 1 |
+| `max_connection_window` | 24 MiB | How far connection-level credit may grow as the peer's sending rate shows it is needed |
+| `max_stream_window` | 16 MiB | How far per-stream credit may grow |
+| `max_udp_payload` | 1350 | Largest UDP payload sent or accepted. Held between 1200 (RFC 9000 §14) and 16 383 |
+| `active_connection_id_limit` | 2 | Connection IDs kept active towards the peer. Held between 2 (RFC 9000 §18.2) and 63 |
+| `retired_for` | 30 s | How long a listener remembers a retired connection ID, so a packet still on its way is dropped rather than answered with a Stateless Reset |
+| `max_retired` | 65 536 | The most retired IDs a listener remembers; the oldest goes first |
+| `read_error_pause` | 10 ms | How long a listener pauses after a socket read fails for no known reason |
+
+The upper bounds keep the transport parameters within the 128 octets `quiche`
+encodes them into; see `.docs/architecture.md`.
 
 ## Priorities
 
@@ -162,6 +190,7 @@ no setting can fail a message.
 | `brotli_quality` | 5 | 0 to 11 | brotli quality |
 | `brotli_window` | 22 (4 MiB) | 10 to 24 | Base-2 log of the largest brotli window. A body whose size is known is given only the window it needs (but at least 17 at qualities 5 to 9; see below) |
 | `deflate_level` | 6 | 0 to 9 | gzip and deflate level, and the WebSocket `permessage-deflate` level; 0 stores without compressing |
+| `content_codings` | on | | Whether a client connection negotiates content codings on its own. On, a user agent's request gets `Accept-Encoding` naming every coding the crate decodes unless it carries one, and a coded response is handed over decoded. Off, neither: a request goes out with the fields it was given (an `Accept-Encoding` the caller wrote included), and every response arrives as it was sent, `Content-Encoding` and coded body together, whatever the request asked for. For a client that stores, forwards or checks a digest of the coded representation, or decodes for itself. It changes nothing on a server (which never decodes a request on its own) or a proxy. In C and Python's ABI struct it is `disable_content_codings`, so that zero keeps the default |
 
 `Limits::encoder()` returns the four as an `EncoderSettings`, which
 `Compression::encode_with` and `Message::compress_with` also take directly.
@@ -226,6 +255,7 @@ keep their defaults, as does every field not in the table.
 | `max_pending_handshakes` | 256 | 64 |
 | `max_concurrent_streams` | 100 | 32 |
 | `max_connection_buffer_size` | 64 MiB | 1 MiB |
+| `h2_initial_window_size` | 1 MiB | 65 535 |
 | `max_encoder_table_size` | 64 KiB | 4 KiB |
 | `max_outstanding_sections` | 512 | 64 |
 | `tunnel_backlog` | 32 | 8 |
@@ -262,7 +292,7 @@ through sizes; CRIME, BREACH). See [WebSocket](websocket.md#compression-permessa
 | `websocket_deflate` | `false`: `permessage-deflate` is neither offered nor accepted |
 | `websocket_deflate_no_context_takeover` | `false` |
 | `max_cookies` | 3000 |
-| `max_cookies_per_domain` | 50 |
+| `max_cookies_per_domain` | 50, per registrable domain (RFC 6265 §6.1's minimum per domain) |
 | `max_hsts_entries` | 4096 |
 
 ### What a client keeps

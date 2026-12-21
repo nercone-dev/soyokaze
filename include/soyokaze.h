@@ -128,8 +128,18 @@ typedef enum {
     SOYOKAZE_CONNECT = 5,
     SOYOKAZE_OPTIONS = 6,
     SOYOKAZE_TRACE = 7,
-    SOYOKAZE_PATCH = 8
+    SOYOKAZE_PATCH = 8,
+    /* Added after 0.9.0: any other method (RFC 9110 §9.1: a token, case
+     * sensitive), of at most SOYOKAZE_METHOD_CAPACITY octets. The code alone
+     * names none: soyokaze_message_method_name reads a message's name,
+     * soyokaze_request_new_named and soyokaze_message_set_method_name set
+     * one. Neither safe nor idempotent. */
+    SOYOKAZE_METHOD_OTHER = 9
 } soyokaze_method_t;
+
+/* The longest method name held (ExtensionMethod::CAPACITY). A longer one is
+ * refused; an HTTP/1.x server answers it 501 (RFC 9112 §3). */
+#define SOYOKAZE_METHOD_CAPACITY 32
 
 /* What a port or a version runs over. Nothing keys on a particular version
  * number: a port carries exactly the versions whose transport matches its own,
@@ -285,6 +295,10 @@ typedef struct {
     /* Added after 0.9.0. */
     bool websocket_deflate;        /* WebSocket connections offer and accept permessage-deflate (RFC 7692); off when false */
     bool websocket_deflate_no_context_takeover; /* a compressed WebSocket gives up its window between messages */
+    uint32_t h2_initial_window_size; /* flow control window each HTTP/2 stream gives the peer (SETTINGS_INITIAL_WINDOW_SIZE); 0 takes 1 MiB */
+    uint32_t h2_max_send_frame_size; /* largest HTTP/2 frame this end sends, below the peer's SETTINGS_MAX_FRAME_SIZE; 0 takes 16384 */
+    bool disable_grease;           /* true sends no values of no meaning where a protocol reserves them, such as HTTP/3's reserved settings (RFC 9114 §7.2.4.1); false sends them */
+    bool disable_content_codings;  /* true: a client connection adds no Accept-Encoding and decodes no response, handing the body and Content-Encoding over as received; false negotiates and decodes. In what was padding: the struct stays 368 octets */
 } soyokaze_limits_t;
 
 soyokaze_limits_t soyokaze_limits_default(void);
@@ -409,9 +423,14 @@ soyokaze_status_t soyokaze_alpn_negotiated(const uint8_t *alpn, size_t alpn_len,
                                            soyokaze_version_t *out,
                                            soyokaze_error_t **error);
 
+/* Absent for SOYOKAZE_METHOD_OTHER, which names no one method. */
 soyokaze_slice_t soyokaze_method_name(soyokaze_method_t method);
-/* -1 when the name spells no method. */
+/* The name exactly as written ("get" is not GET): one of the nine,
+ * SOYOKAZE_METHOD_OTHER for any other token of at most
+ * SOYOKAZE_METHOD_CAPACITY octets, or -1 when the name spells no method. */
 int32_t soyokaze_method_parse(const uint8_t *name, size_t name_len);
+/* Both false for SOYOKAZE_METHOD_OTHER (RFC 9110 §9.2: this end does not know
+ * what an extension method does, so it is never retried on its own). */
 bool soyokaze_method_is_safe(soyokaze_method_t method);
 bool soyokaze_method_is_idempotent(soyokaze_method_t method);
 
@@ -502,6 +521,12 @@ soyokaze_message_t *soyokaze_message_new(soyokaze_version_t version);
  * lower-level Message::request, whose `version` a client replaces with the
  * one it negotiated anyway. */
 soyokaze_message_t *soyokaze_request_new(soyokaze_method_t method, const uint8_t *target, size_t target_len);
+/* soyokaze_request_new with the method by name: any token of at most
+ * SOYOKAZE_METHOD_CAPACITY octets, exactly as written (the nine take their own
+ * values). NULL when the name is no such token or the target not UTF-8.
+ * Added after 0.9.0. */
+soyokaze_message_t *soyokaze_request_new_named(const uint8_t *method, size_t method_len,
+                                               const uint8_t *target, size_t target_len);
 soyokaze_message_t *soyokaze_message_request(soyokaze_method_t method,
                                              const uint8_t *target,
                                              size_t target_len,
@@ -511,7 +536,10 @@ soyokaze_message_t *soyokaze_message_response(uint16_t status_code,
 void soyokaze_message_free(soyokaze_message_t *message);
 
 soyokaze_version_t soyokaze_message_version(const soyokaze_message_t *message);
-int32_t soyokaze_message_method(const soyokaze_message_t *message);      /* -1 on a response */
+int32_t soyokaze_message_method(const soyokaze_message_t *message);      /* -1 on a response; SOYOKAZE_METHOD_OTHER for an extension method */
+/* The method as written, any method; borrowed from the message, absent on a
+ * response. Added after 0.9.0. */
+soyokaze_slice_t soyokaze_message_method_name(const soyokaze_message_t *message);
 int32_t soyokaze_message_status_code(const soyokaze_message_t *message); /* -1 on a request */
 soyokaze_slice_t soyokaze_message_target(const soyokaze_message_t *message);
 /* The target's path without its query (not percent-decoded), and its query
@@ -538,8 +566,14 @@ bool soyokaze_message_secure(const soyokaze_message_t *message);
 bool soyokaze_message_set_secure(soyokaze_message_t *message, bool secure);
 
 bool soyokaze_message_set_version(soyokaze_message_t *message, soyokaze_version_t version);
-/* A negative `method` or `status_code`, or a NULL `target`, clears it. */
+/* A negative `method` or `status_code`, or a NULL `target`, clears it.
+ * soyokaze_message_set_method is false, changing nothing, for
+ * SOYOKAZE_METHOD_OTHER (which names no method) or a value naming none. */
 bool soyokaze_message_set_method(soyokaze_message_t *message, int32_t method);
+/* Sets the method by name, as soyokaze_request_new_named reads it; a NULL
+ * `name` clears it. False, changing nothing, for a name that is no such
+ * token. Added after 0.9.0. */
+bool soyokaze_message_set_method_name(soyokaze_message_t *message, const uint8_t *name, size_t name_len);
 bool soyokaze_message_set_target(soyokaze_message_t *message, const uint8_t *target, size_t target_len);
 bool soyokaze_message_set_status_code(soyokaze_message_t *message, int32_t status_code);
 /* `method` is the request method a response is read against; -1 when none. */
@@ -659,6 +693,19 @@ soyokaze_slice_t soyokaze_message_peer_certificate(const soyokaze_message_t *mes
  * Each is borrowed from the message and valid while it is: never free it. */
 size_t soyokaze_message_informational_count(const soyokaze_message_t *message);
 const soyokaze_message_t *soyokaze_message_informational_at(const soyokaze_message_t *message, size_t index); /* NULL past the end */
+/* Added after 0.9.0. Hands the interim (1xx) responses to `message`, a request
+ * about to be sent, to `callback` as they arrive, ahead of the final response
+ * soyokaze_client_send or soyokaze_client_request returns (the first 16, the
+ * ones soyokaze_message_informational_at lists too). `response` is borrowed
+ * for the call. Called from the runtime, on the task reading the connection,
+ * from any thread: it must not block. It can still be called after the send
+ * returns or gives up (a timeout, say), until the connection has let go of
+ * the request's stream: keep `context` valid until the connection that sent
+ * the request is closed, or the client that opened it is freed. A request a server received already
+ * passes them back to that server's client when sent on, as a proxy must
+ * (RFC 9110 §15.2); a NULL callback stops that. False for a NULL message. */
+typedef void (*soyokaze_interim_callback_t)(void *context, const soyokaze_message_t *response);
+bool soyokaze_message_set_interim_callback(soyokaze_message_t *message, soyokaze_interim_callback_t callback, void *context);
 
 bool soyokaze_message_set_body_data(soyokaze_message_t *message, const uint8_t *data, size_t data_len);
 bool soyokaze_message_set_body_text(soyokaze_message_t *message, const uint8_t *text, size_t text_len);
@@ -683,6 +730,14 @@ soyokaze_body_sender_t *soyokaze_message_set_body_channel(soyokaze_message_t *me
 soyokaze_status_t soyokaze_body_sender_send(const soyokaze_body_sender_t *sender, const uint8_t *data, size_t data_len,
                                             soyokaze_error_t **error);
 void soyokaze_body_sender_abort(soyokaze_body_sender_t *sender, const uint8_t *reason, size_t reason_len);
+/* Added after 0.9.0. Sets the trailer section the body ends with, a copy of
+ * `trailers` (borrowed): sent after the last piece, as chunked trailers over
+ * HTTP/1.1 and a trailing HEADERS over HTTP/2 and HTTP/3, after the
+ * message's own trailers. Set it before freeing the last sender, or, for a
+ * body with a length, before sending its last piece. SOYOKAZE_STATUS_INVALID
+ * for a field a trailer may not carry or a section set already; never blocks. */
+soyokaze_status_t soyokaze_body_sender_set_trailers(const soyokaze_body_sender_t *sender, const soyokaze_headers_t *trailers,
+                                                    soyokaze_error_t **error);
 void soyokaze_body_sender_free(soyokaze_body_sender_t *sender);
 /* Moves the body of `from` onto `to` without reading it; false when either is
  * null or both are the same message. */
@@ -730,8 +785,10 @@ soyokaze_message_t *soyokaze_response_upgrade_required(const soyokaze_message_t 
 /* Added after 0.8.1. Reads a Range value against a representation of `size`
  * octets, for at most `max` ranges (ByteRange::parse_set): 1 when satisfiable,
  * with each range as first and last offset, inclusive, in `ranges` (room for
- * 2 * max numbers) and their number in *count; ranges are sorted, and ones
- * that overlap or nearly touch merged. 2 when nothing it asks for exists
+ * 2 * max numbers) and their number in *count; ranges that overlap or
+ * nearly touch are merged, and the rest kept in the order the value names
+ * them (a merged range where the earliest it absorbed was). 2 when nothing
+ * it asks for exists
  * (416); 0 when it is to be ignored, as more than `max` ranges are.
  * soyokaze_file_response_serve answers several ranges with
  * multipart/byteranges itself. */
@@ -1105,6 +1162,9 @@ uint64_t soyokaze_alt_service_max_age(const soyokaze_alt_service_t *service);
 bool soyokaze_alt_service_persist(const soyokaze_alt_service_t *service);
 /* The same protocol, host and port. */
 bool soyokaze_alt_service_same(const soyokaze_alt_service_t *service, const soyokaze_alt_service_t *other);
+/* The Alt-Used value (RFC 7838 §5) naming it; freed with soyokaze_buffer_free. */
+soyokaze_buffer_t soyokaze_alt_service_alt_used(const soyokaze_alt_service_t *service,
+                                                const uint8_t *origin_host, size_t origin_host_len);
 
 /* SOYOKAZE_PROTOCOL for `clear` beside alternatives, or no usable one. */
 soyokaze_status_t soyokaze_altsvc_parse(const uint8_t *value, size_t value_len,
@@ -1324,11 +1384,11 @@ soyokaze_status_t soyokaze_multipart_parser_next_event(soyokaze_multipart_parser
  * slice takes soyokaze's safe default list, never BoringSSL's wider one. In
  * `ciphers`, entries with an RFC 8446 name (TLS_AES_256_GCM_SHA384, ...)
  * restrict and order TLS 1.3 and the rest TLS 1.2. The defaults admit ECDSA
- * certificates only; see docs/tls.md. */
+ * and RSA certificates (ECDSA preferred, no SHA-1); see docs/tls.md. */
 typedef struct {
     soyokaze_slice_t ciphers;              /* TLS 1.2 and 1.3 in one list */
     soyokaze_slice_t groups;               /* key exchange groups */
-    soyokaze_slice_t signature_algorithms; /* ecdsa_secp384r1_sha384 names */
+    soyokaze_slice_t signature_algorithms; /* ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256 names */
     bool prefer_server_ciphers;            /* true in soyokaze_tls_config_default();
                                             * a zeroed struct turns it off */
     bool session_tickets;
@@ -1500,7 +1560,9 @@ typedef int64_t (*soyokaze_resolve_t)(void *context, const uint8_t *host, size_t
                                       uint8_t *out, size_t out_capacity);
 
 /* Decides whether a redirect is followed. `from` and `to` are borrowed for the
- * call; `method` is the redirected request's soyokaze_method_t; `hop` says
+ * call; `method` is the redirected request's soyokaze_method_t
+ * (SOYOKAZE_METHOD_OTHER for an extension method, which is the request's own
+ * method kept: only a 303 changes one, to GET); `hop` says
  * which redirect of the request this is, counting from 1. Called from the client's runtime, from any thread at once; it must
  * not block. */
 typedef bool (*soyokaze_redirect_policy_t)(void *context, const soyokaze_url_t *from, const soyokaze_url_t *to,
@@ -1557,6 +1619,10 @@ typedef struct {
     double expect_timeout;                /* seconds Expect: 100-continue waits; 0 takes 1, negative sends at once */
     soyokaze_redirect_policy_t redirect_policy; /* asked before each redirect; NULL follows every one */
     void *redirect_context;               /* passed to redirect_policy as is */
+    /* Added after 0.9.0. */
+    int32_t role;                         /* soyokaze_role_t the connections act as; 0 (a user agent) adds Accept-Encoding
+                                           * and decodes, SOYOKAZE_ROLE_PROXY does neither; a role that sends no
+                                           * requests fails each connection with SOYOKAZE_ERROR_INVALID */
 } soyokaze_client_config_t;
 
 /* What a NULL config stands for; adjust it and pass it back. */
@@ -2103,6 +2169,8 @@ typedef struct {
     int64_t response_bytes;      /* response body octets sent (4), or -1 */
     double duration;             /* seconds the connection (2) or exchange (4) lasted */
     soyokaze_slice_t error;      /* why the exchange failed (4); absent when it did not */
+    /* Added after 0.9.0. */
+    soyokaze_slice_t method_name; /* the method as written, whichever it is (an extension method's too); absent for a connection event */
 } soyokaze_server_event_t;
 
 /* Called on the connection's own thread: return quickly, never block. */
@@ -2303,7 +2371,8 @@ void soyokaze_civil_from_days(int64_t days, int64_t *year, uint32_t *month, uint
 
 /* A cache renders at most once a second and hands the same date back in
  * between, which is what a busy server wants. A NULL cache uses the shared
- * one. */
+ * one. soyokaze_date_cache_now returns an empty buffer when the clock gives
+ * no reasonable approximation of the current time (RFC 9110 §6.6.1). */
 soyokaze_date_cache_t *soyokaze_date_cache_new(void);
 void soyokaze_date_cache_free(soyokaze_date_cache_t *cache);
 soyokaze_buffer_t soyokaze_date_cache_now(const soyokaze_date_cache_t *cache);
@@ -2319,8 +2388,19 @@ bool soyokaze_response_finalizer_finalize(const soyokaze_response_finalizer_t *f
 soyokaze_request_finalizer_t *soyokaze_request_finalizer_new(const uint8_t *authority, size_t authority_len);
 void soyokaze_request_finalizer_free(soyokaze_request_finalizer_t *finalizer);
 soyokaze_slice_t soyokaze_request_finalizer_authority(const soyokaze_request_finalizer_t *finalizer);
+/* A null value takes Alt-Used away; false when value is not UTF-8. */
+bool soyokaze_request_finalizer_with_alt_used(soyokaze_request_finalizer_t *finalizer,
+                                              const uint8_t *value, size_t value_len);
+/* Absent when the finalizer adds no Alt-Used. */
+soyokaze_slice_t soyokaze_request_finalizer_alt_used(const soyokaze_request_finalizer_t *finalizer);
 bool soyokaze_request_finalizer_finalize(const soyokaze_request_finalizer_t *finalizer,
                                          soyokaze_role_t role, soyokaze_message_t *message);
+/* As soyokaze_request_finalizer_finalize, adding Accept-Encoding only when
+ * `content_codings` is true too (a connection whose limits set
+ * disable_content_codings passes false). Added after 0.9.0. */
+bool soyokaze_request_finalizer_finalize_with(const soyokaze_request_finalizer_t *finalizer,
+                                              soyokaze_role_t role, bool content_codings,
+                                              soyokaze_message_t *message);
 bool soyokaze_message_finalize_response(soyokaze_message_t *message,
                                         const soyokaze_date_cache_t *cache,
                                         const soyokaze_hsts_policy_t *hsts);
@@ -2423,6 +2503,7 @@ typedef struct {
     uint32_t brotli_quality;
     uint32_t brotli_window;
     uint32_t deflate_level;
+    bool content_codings;    /* a client connection adds Accept-Encoding and decodes responses (added after 0.9.0) */
 } soyokaze_h1_limits_t;
 
 /* How the length of a message body is determined. */
@@ -2518,6 +2599,10 @@ typedef struct {
     double keepalive_interval; /* seconds without hearing from the peer before a PING (0 sends none) */
     double keepalive_timeout;  /* seconds a keepalive PING waits for an answer (0 waits forever) */
     uint32_t fair_share; /* every this many frames the server sends, the longest waiting stream goes first (0: never) */
+    uint32_t initial_window_size; /* flow control window each stream gives the peer */
+    uint32_t max_send_frame_size; /* largest frame this end sends */
+    uint64_t max_requests_per_connection; /* streams the peer may open before GOAWAY winds the connection down (0: never) */
+    bool content_codings; /* a client connection adds Accept-Encoding and decodes responses (added after 0.9.0) */
 } soyokaze_h2_limits_t;
 
 typedef enum {
@@ -2693,6 +2778,8 @@ typedef struct {
     double keepalive_timeout;  /* seconds a keepalive PING waits for an answer (0 waits forever) */
     uint64_t max_datagram_size;    /* the longest HTTP Datagram payload sent or taken */
     uint32_t max_queued_datagrams; /* QUIC datagrams held per stream before more are dropped */
+    bool grease;                   /* SETTINGS carry a reserved setting of no meaning (RFC 9114 §7.2.4.1) */
+    bool content_codings;          /* a client connection adds Accept-Encoding and decodes responses (added after 0.9.0) */
 } soyokaze_h3_limits_t;
 
 typedef enum {

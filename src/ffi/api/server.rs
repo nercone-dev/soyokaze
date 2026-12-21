@@ -581,6 +581,10 @@ pub struct ServerEvent {
     pub duration: f64,
     /// Why the exchange failed; absent when it did not.
     pub error: Slice,
+    /// The request's method as written, whichever it is (the name of a
+    /// `SOYOKAZE_METHOD_OTHER` included); absent for a connection event.
+    /// Appended after 0.9.0.
+    pub method_name: Slice,
 }
 
 /// Takes one [`ServerEvent`], borrowed for the call. Called on the
@@ -617,6 +621,7 @@ impl crate::api::observer::Observer for CallbackObserver {
     fn on_event(&self, event: &crate::api::observer::ServerEvent) {
         let client = event.client.map(|client| client.to_string());
         let error = event.error.as_deref();
+        let method = event.method;
 
         let flat = ServerEvent {
             kind: event.kind as i32,
@@ -624,13 +629,14 @@ impl crate::api::observer::Observer for CallbackObserver {
             client: Slice::maybe(client.as_deref()),
             version: event.version,
             stream_id: event.stream_id.map_or(-1, |stream_id| i64::try_from(stream_id.0).unwrap_or(i64::MAX)),
-            method: event.method.map_or(-1, |method| method as i32),
+            method: event.method.map_or(-1, |method| method.code()),
             target: Slice::maybe(event.target.as_ref().map(|target| target.as_bytes())),
             status_code: event.status_code.map_or(0, i32::from),
             request_bytes: event.request_bytes,
             response_bytes: event.response_bytes.map_or(-1, |octets| i64::try_from(octets).unwrap_or(i64::MAX)),
             duration: event.duration,
             error: Slice::maybe(error),
+            method_name: Slice::maybe(method.as_ref().map(|method| method.as_str())),
         };
 
         (self.on_event)(self.context, &flat);

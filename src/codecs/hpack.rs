@@ -136,6 +136,13 @@ impl DynamicTable {
         Self { table: Table::new(capacity) }
     }
 
+    /// An empty table holding at most `capacity` octets, indexed so that
+    /// [`DynamicTable::find`] does not walk every entry; see
+    /// [`Table::indexed`]. What an [`Encoder`] keeps.
+    pub fn indexed(capacity: usize) -> Self {
+        Self { table: Table::indexed(capacity) }
+    }
+
     /// Inserts a field at the front, evicting from the back to make room.
     ///
     /// A field larger than the whole table empties it and is then dropped,
@@ -188,8 +195,9 @@ impl DynamicTable {
 
 /// Why a field block would not decode.
 ///
-/// Every one of these is fatal to the connection: the tables have diverged, so
-/// nothing that follows can be read either.
+/// Every one of these but [`Error::DecodedSizeExceeded`] is fatal to the
+/// connection: the tables have diverged, so nothing that follows can be read
+/// either.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     /// An index addresses no entry in either table.
@@ -221,6 +229,10 @@ pub enum Error {
     /// endpoint treat that as fatal to the connection.
     InvalidName,
     /// The decoded fields exceed what the decoder was told to accept.
+    ///
+    /// The one error that leaves the table in step: the block was decoded to
+    /// its end all the same (see [`Decoder::decode`]), so only the block's
+    /// own message is lost.
     DecodedSizeExceeded,
 }
 
@@ -279,7 +291,7 @@ impl Encoder {
     /// An encoder with an empty table of [`DynamicTable::DEFAULT_CAPACITY`].
     pub fn new() -> Self {
         Self {
-            dynamic_table: DynamicTable::new(DynamicTable::DEFAULT_CAPACITY),
+            dynamic_table: DynamicTable::indexed(DynamicTable::DEFAULT_CAPACITY),
             max_capacity: DynamicTable::DEFAULT_CAPACITY,
             capacity_limit: Self::DEFAULT_CAPACITY_LIMIT,
             pending_size_update: None,
@@ -465,10 +477,19 @@ impl Decoder {
 
     /// Decodes one field block, updating the table as it goes.
     ///
+    /// A block that decodes to more than [`Decoder::set_max_decoded_size`]
+    /// allows is still decoded to its end, keeping every insertion it makes,
+    /// and only its fields are dropped: the table is then where the peer's
+    /// encoder believes it is, so the block costs its stream and nothing
+    /// more (RFC 9113 §10.5.1). The fields past the ceiling are not kept, so
+    /// such a block costs no more memory than one within it.
+    ///
     /// # Errors
     ///
-    /// Any [`Error`]; all of them are fatal to the connection, because the
-    /// table is left in a state the peer does not share.
+    /// Returns [`Error::DecodedSizeExceeded`] for a block too large, with the
+    /// table in step with the peer's. Every other [`Error`] is fatal to the
+    /// connection, because the table is left in a state the peer does not
+    /// share.
     pub fn decode(&mut self, block: &[u8]) -> Result<Vec<HeaderField>, Error> {
         let mut scratch = std::mem::take(&mut self.scratch);
         let decoded = self.decode_into(block, &mut scratch);
@@ -484,6 +505,7 @@ impl Decoder {
     pub fn decode_into(&mut self, block: &[u8], scratch: &mut Vec<u8>) -> Result<Vec<HeaderField>, Error> {
         let mut headers = Vec::new();
         let mut decoded_size = 0usize;
+        let mut exceeded = false;
         let mut rest = block;
 
         while let Some(first) = rest.first() {
@@ -496,7 +518,16 @@ impl Decoder {
             let (consumed, field) = match first {
                 _ if first & 0x80 != 0 => {
                     let (consumed, index) = Integer::decode(rest, 7)?;
-                    (consumed, Some(self.resolve(index)?.clone()))
+                    let field = self.resolve(index)?;
+
+                    // Past the ceiling, a reference changes nothing in the
+                    // table, so it is only checked, not copied.
+                    if exceeded {
+                        rest = &rest[consumed..];
+                        continue;
+                    }
+
+                    (consumed, Some(field.clone()))
                 }
 
                 _ if first & 0x40 != 0 => {
@@ -506,7 +537,10 @@ impl Decoder {
                 }
 
                 _ if first & 0x20 != 0 => {
-                    if !headers.is_empty() {
+                    // Every field adds to the size, so a size of zero is
+                    // a block with no field yet, whether or not the fields
+                    // are being kept.
+                    if decoded_size != 0 {
                         return Err(Error::MisplacedCapacityUpdate);
                     }
 
@@ -532,9 +566,17 @@ impl Decoder {
             };
 
             if let Some(field) = field {
-                decoded_size += field.size();
+                decoded_size = decoded_size.saturating_add(field.size());
                 if decoded_size > self.max_decoded_size {
-                    return Err(Error::DecodedSizeExceeded);
+                    // Read on to the end of the block, so that every
+                    // insertion it makes is made here too.
+                    exceeded = true;
+                    headers = Vec::new();
+                }
+
+                if exceeded {
+                    rest = &rest[consumed..];
+                    continue;
                 }
 
                 if headers.is_empty() {
@@ -545,6 +587,10 @@ impl Decoder {
             }
 
             rest = &rest[consumed..];
+        }
+
+        if exceeded {
+            return Err(Error::DecodedSizeExceeded);
         }
 
         self.section = headers.len();

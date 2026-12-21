@@ -135,7 +135,16 @@ the target must be in a form its method allows (RFC 9112 §3.2); and in absolute
 the target's authority **replaces** whatever `Host` said (§3.2.2). Two readers that
 settled on different hosts for one request are how a request reaches something it
 was never routed to, so the rest of the server reads one host whichever it looks at.
-An HTTP/1.1 request with no `Host` is refused.
+An HTTP/1.1 request with no `Host` is refused, and so is an origin-form target
+outside RFC 3986's grammar as `TargetForm::is_origin` reads it (see
+[http1.md](http1.md#why-the-origin-form-check-tolerates-what-browsers-send)).
+
+`Routing::address` is the sending counterpart: an HTTP/1.1 request goes out with
+exactly one `Host`, the target's own authority when it is in absolute or authority
+form, and is refused (`Error::Invalid`) when there is none to name. RFC 9112 §3.2
+keeps an empty `Host` for a target URI without an authority; an `http` or `https`
+URI always has one, so an empty `Host` would only ever be a guess, and refusing
+was chosen over sending it.
 
 ## Targets and URLs
 
@@ -156,7 +165,15 @@ string a caller sees is the address that gets dialled.
 - `SetCookie::admissible(secure_origin)` applies the `Secure` attribute and the
   prefixes (RFC 6265bis §4.1.3): a non-secure origin may not set a `Secure` cookie, a
   `__Secure-` cookie must be `Secure` and come from a secure origin, and a `__Host-`
-  one must also be host-only and scoped to `/`.
+  one must also be host-only and scoped to `/`. It also refuses a cookie whose name
+  and value are both empty (§5.7 step 2) and a nameless cookie whose value begins
+  with either prefix (§5.7 step 22): the jar sends a nameless cookie as its bare
+  value (§5.8.3), which a server would read as a prefixed cookie that met none of
+  the prefix's requirements.
+- A new cookie replaces, or a lapsed one deletes, only the stored cookie with the
+  same name, domain, **host-only flag** and path (§5.7 step 23). Ignoring the flag
+  let a `Domain=` cookie (reaching every subdomain) overwrite or delete a host-only
+  one of the same name, and the other way round.
 - A response from a non-secure origin cannot set a cookie that would shadow,
   overwrite or delete a `Secure` one of the same name whose domain and path overlap
   (`shadows_secure`, RFC 6265bis §5.7 step 16): otherwise anyone on the path of one
@@ -166,7 +183,17 @@ string a caller sees is the address that gets dialled.
   (`SingleLabel`) only refuses single-label domains.** A deployment that sets cookies
   across registrable domains must supply a `PublicSuffixList`, or a cookie may be
   scoped to a suffix like `co.uk`.
-- Jar size is bounded (`max_cookies`, `max_cookies_per_domain`).
+- Jar size is bounded (`max_cookies`, `max_cookies_per_domain`). The per-domain
+  ceiling counts by **registrable domain** (`PublicSuffixes::registrable_domain`),
+  and past `max_cookies` the oldest cookie of the registrable domain holding the
+  most is evicted (`CookieJar::evict`). Counting by the exact `Domain` and evicting
+  the oldest cookie overall was the first design: one party with wildcard DNS
+  (`a1.evil.example` … `a60.evil.example`, 50 cookies each) filled the jar and
+  pushed out every other site's cookies, session cookies included. Grouping by the
+  last two labels, as `HSTSStore` does without a list, was not used because a jar
+  always has a `PublicSuffixes` to ask. No new ceiling was added: 50 per
+  registrable domain is still RFC 6265 §6.1's minimum "per domain", and browsers
+  count their per-domain limit by registrable domain too.
 
 ## HSTS
 

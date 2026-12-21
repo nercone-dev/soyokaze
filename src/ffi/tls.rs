@@ -29,7 +29,7 @@ pub struct TLSConfig {
     /// The key exchange groups to offer, most preferred first.
     pub groups: Slice,
     /// The signature algorithms to accept and sign with, as
-    /// `ecdsa_secp384r1_sha384` names.
+    /// `ecdsa_secp384r1_sha384` or `rsa_pss_rsae_sha256` names.
     pub signature_algorithms: Slice,
     /// Whether the server's suite order wins over the client's. True in
     /// [`soyokaze_tls_config_default`]; a zero-initialised struct has it off,

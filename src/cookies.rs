@@ -7,7 +7,7 @@
 //! [`BundledSuffixes`] built into the crate by default (the `psl` feature),
 //! [`SingleLabel`] without it, or a [`PublicSuffixList`] the caller supplies.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -195,10 +195,18 @@ impl SetCookie {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] when the field carries no `name=value`
-    /// pair, carries a control character other than tab, or has a name and
-    /// value longer than [`SetCookie::MAX_PAIR_SIZE`] together — all of which
-    /// RFC 6265bis §5.6 says to ignore the cookie for.
+    /// A name-value pair with no `=` is a nameless cookie: the name is
+    /// empty and the whole pair is the value (RFC 6265bis §5.6 step 3).
+    /// Whether a nameless cookie may be stored is for the storage model to
+    /// say ([`SetCookie::admissible`]); the field itself is read as the
+    /// draft reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the field carries a control character
+    /// other than tab, or has a name and value longer than
+    /// [`SetCookie::MAX_PAIR_SIZE`] together — both of which RFC 6265bis §5.6
+    /// says to ignore the cookie for.
     pub fn parse(value: &str) -> Result<Self, Error> {
         if value.bytes().any(Self::is_forbidden_octet) {
             return Err(Error::Protocol("Set-Cookie carries a control character".into()));
@@ -207,9 +215,7 @@ impl SetCookie {
         let mut parts = value.split(';');
 
         let pair = parts.next().unwrap_or_default();
-        let (name, value) = pair
-            .split_once('=')
-            .ok_or_else(|| Error::Protocol("Set-Cookie has no name=value pair".into()))?;
+        let (name, value) = pair.split_once('=').unwrap_or(("", pair));
 
         let (name, value) = (name.trim(), value.trim());
         if name.len() + value.len() > Self::MAX_PAIR_SIZE {
@@ -362,16 +368,37 @@ impl SetCookie {
     /// Whether the name carries a cookie prefix, matched case-insensitively
     /// as RFC 6265bis §5.7 steps 20 and 21 do.
     pub fn prefixed(&self, prefix: &str) -> bool {
-        self.name.len() >= prefix.len() && self.name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        Self::begins_with(&self.name, prefix)
+    }
+
+    /// Whether `text` begins with `prefix`, compared case-insensitively as
+    /// RFC 6265bis §5.7 compares cookie prefixes.
+    pub fn begins_with(text: &str, prefix: &str) -> bool {
+        text.len() >= prefix.len() && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
     }
 
     /// Whether a response from a secure origin or not may set this cookie, by
-    /// the `Secure` attribute and the prefixes of RFC 6265bis §4.1.3.
+    /// the checks of RFC 6265bis §5.7 that need nothing but the cookie and
+    /// the origin's security: its name and value, the `Secure` attribute
+    /// and the prefixes of §4.1.3.
     ///
-    /// A non-secure origin may not set a `Secure` cookie (§5.7 step 10). A
-    /// `__Secure-` cookie must be `Secure` and come from a secure origin; a
-    /// `__Host-` one must also be host-only and scoped to `/`.
+    /// A cookie whose name and value are both empty is refused (§5.7 step
+    /// 2). A non-secure origin may not set a `Secure` cookie (§5.7 step 10).
+    /// A `__Secure-` cookie must be `Secure` and come from a secure origin; a
+    /// `__Host-` one must also be host-only and scoped to `/` (steps 20 and
+    /// 21). A nameless cookie whose value begins with either prefix is
+    /// refused (step 22): a user agent sends it as the bare value, which a
+    /// server would read as a prefixed cookie that met none of the prefix's
+    /// requirements.
     pub fn admissible(&self, secure_origin: bool) -> bool {
+        if self.name.is_empty() && self.value.is_empty() {
+            return false;
+        }
+
+        if self.name.is_empty() && (Self::begins_with(&self.value, "__Secure-") || Self::begins_with(&self.value, "__Host-")) {
+            return false;
+        }
+
         if self.secure && !secure_origin {
             return false;
         }
@@ -466,6 +493,33 @@ impl SetCookie {
 pub trait PublicSuffixes: Send + Sync {
     /// Whether `domain` is a public suffix.
     fn is_public_suffix(&self, domain: &str) -> bool;
+
+    /// The registrable domain `domain` belongs to: its public suffix and the
+    /// one label before it (`example.co.uk` for `www.example.co.uk`).
+    ///
+    /// `domain` itself when it is a public suffix or an IP address, neither
+    /// of which has a label to spare; an IP address is no name under a
+    /// suffix at all. The public suffix is the longest proper suffix of
+    /// `domain` this type calls one, so every rule shape — plain, wildcard
+    /// and exception — is answered by [`PublicSuffixes::is_public_suffix`]
+    /// alone.
+    fn registrable_domain<'a>(&self, domain: &'a str) -> &'a str {
+        if domain.parse::<std::net::IpAddr>().is_ok() || self.is_public_suffix(domain) {
+            return domain;
+        }
+
+        // Walked leftmost first, so the first public suffix found is the
+        // longest; the registrable domain starts one label to its left.
+        let mut start = 0;
+        for (dot, _) in domain.match_indices('.') {
+            if self.is_public_suffix(&domain[dot + 1..]) {
+                return &domain[start..];
+            }
+            start = dot + 1;
+        }
+
+        domain
+    }
 }
 
 /// The bound that can be drawn with no list: a single label (`com`, `local`)
@@ -893,9 +947,18 @@ impl StoredCookie {
 /// once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CookieLimits {
-    /// The number of cookies one jar may hold across all origins.
+    /// The number of cookies one jar may hold across all origins: 3000 by
+    /// default, the least RFC 6265 §6.1 asks a user agent to keep in all.
     pub max_cookies: u32,
-    /// The number of cookies one jar may hold for a single domain.
+    /// The number of cookies one jar may hold for a single registrable
+    /// domain ([`PublicSuffixes::registrable_domain`]): `example.com`,
+    /// `www.example.com` and `a.b.example.com` share one allowance.
+    ///
+    /// Counted by registrable domain rather than by the exact `Domain` a
+    /// cookie was stored under, since one party holds every name under its
+    /// registrable domain: counted per name, a wildcard DNS entry would give
+    /// it as many allowances as it cares to make up. 50 by default, the
+    /// least RFC 6265 §6.1 asks a user agent to keep per domain.
     pub max_cookies_per_domain: u16,
 }
 
@@ -915,8 +978,8 @@ impl From<Limits> for CookieLimits {
 ///
 /// The jar is shared and internally locked, so a [`Client`] can hand the same
 /// jar to every request it makes. Its size is bounded by
-/// [`CookieLimits::max_cookies`] and [`CookieLimits::max_cookies_per_domain`],
-/// and the oldest entry is evicted when either ceiling is reached.
+/// [`CookieLimits::max_cookies`] and [`CookieLimits::max_cookies_per_domain`];
+/// see [`CookieJar::evict`] for which cookie gives way when one is reached.
 ///
 /// Which `Domain` attributes it refuses as public suffixes is
 /// [`CookieJar::suffixes`]; [`BundledSuffixes`] (or [`SingleLabel`] without
@@ -953,30 +1016,75 @@ impl std::fmt::Debug for CookieJar {
 impl CookieJar {
     /// Makes room for one more cookie in `domain`.
     ///
-    /// Drops the oldest cookies for the domain until it is under
-    /// [`CookieLimits::max_cookies_per_domain`], and then the oldest cookies
-    /// overall until the jar is under [`CookieLimits::max_cookies`]. A ceiling
-    /// of zero empties the domain or the jar and keeps nothing, rather than
-    /// looking for one more entry to drop than there are; whether anything may
-    /// be stored after that is [`CookieJar::holds`].
-    pub fn evict(entries: &mut Vec<StoredCookie>, domain: &str, limits: &CookieLimits) {
-        let held = entries.iter().filter(|stored| stored.domain == domain).count();
+    /// Drops the oldest cookies of `domain`'s registrable domain
+    /// ([`PublicSuffixes::registrable_domain`] by `suffixes`) until it is
+    /// under [`CookieLimits::max_cookies_per_domain`], and then, while the
+    /// jar is not under [`CookieLimits::max_cookies`], the oldest cookie of
+    /// whichever registrable domain holds the most (the one holding the
+    /// oldest cookie among those that tie). A ceiling of zero empties the
+    /// domain or the jar and keeps nothing, rather than looking for one more
+    /// entry to drop than there are; whether anything may be stored after
+    /// that is [`CookieJar::holds`].
+    ///
+    /// Taking the global excess from the largest group, not from the oldest
+    /// cookies overall, is what keeps one party from pushing every other
+    /// site's cookies out: a host under a wildcard DNS entry can make up as
+    /// many names as it likes, but they all count against it.
+    pub fn evict(entries: &mut Vec<StoredCookie>, domain: &str, limits: &CookieLimits, suffixes: &dyn PublicSuffixes) {
+        let group = suffixes.registrable_domain(domain);
+        // Only a domain under the group's name can belong to it, so the
+        // suffix list is asked about those alone.
+        let member = |stored: &StoredCookie| StoredCookie::domain_matches(&stored.domain, group) && suffixes.registrable_domain(&stored.domain) == group;
+
+        let held = entries.iter().filter(|stored| member(stored)).count();
         let room = (limits.max_cookies_per_domain as usize).saturating_sub(1);
         if held > room {
             let mut excess = held - room;
             entries.retain(|stored| {
-                let oldest = excess > 0 && stored.domain == domain;
+                let oldest = excess > 0 && member(stored);
                 excess -= usize::from(oldest);
                 !oldest
             });
         }
 
-        // Drop the oldest entries in one pass rather than one shift per entry.
         let room = (limits.max_cookies as usize).saturating_sub(1);
-        if entries.len() > room {
-            let excess = entries.len() - room;
-            entries.drain(..excess);
+        if entries.len() <= room {
+            return;
         }
+        if room == 0 {
+            entries.clear();
+            return;
+        }
+
+        // Cookies of one domain far outnumber domains, so each domain's
+        // group is looked up once.
+        let mut known: HashMap<&str, &str> = HashMap::new();
+        let groups: Vec<&str> = entries.iter().map(|stored| *known.entry(stored.domain.as_str()).or_insert_with(|| suffixes.registrable_domain(&stored.domain))).collect();
+        let mut sizes: HashMap<&str, usize> = HashMap::new();
+        for group in &groups {
+            *sizes.entry(group).or_insert(0) += 1;
+        }
+
+        let mut doomed = vec![false; entries.len()];
+        for _ in room..entries.len() {
+            let largest = sizes.values().copied().max().unwrap_or(0);
+            // The first index of a largest group is that group's oldest
+            // cookie, and the oldest among the groups that tie.
+            let Some(index) = (0..groups.len()).find(|&index| !doomed[index] && sizes[groups[index]] == largest) else {
+                break;
+            };
+            doomed[index] = true;
+            if let Some(size) = sizes.get_mut(groups[index]) {
+                *size -= 1;
+            }
+        }
+
+        let mut index = 0;
+        entries.retain(|_| {
+            let keep = !doomed[index];
+            index += 1;
+            keep
+        });
     }
 
     /// Whether the jar may hold anything at all.
@@ -1046,8 +1154,8 @@ impl CookieJar {
 
     /// Takes in the `Set-Cookie` values a response for `url` carried.
     ///
-    /// A cookie replaces any it shares a name, domain and path with, and takes
-    /// over its creation time (RFC 6265 §5.3 step 11.3), which the jar keeps
+    /// A cookie replaces any it shares a name, domain, host-only flag and
+    /// path with, and takes over its creation time (RFC 6265bis §5.7 step 23), which the jar keeps
     /// as the order of its entries: the new one goes where the old one was,
     /// and is sent in the same place among cookies of equal path length. One
     /// whose `Max-Age` or `Expires` has already passed deletes rather than
@@ -1090,7 +1198,10 @@ impl CookieJar {
             let expired = lifetime.is_some_and(|seconds| seconds <= 0);
             let expires = lifetime.and_then(|seconds| now.checked_add(Duration::from_secs(seconds.max(0) as u64)));
 
-            let old = entries.iter().position(|stored| stored.name == cookie.name && stored.domain == domain && stored.path == path);
+            // RFC 6265bis §5.7 step 23: the cookie replaced is the one with
+            // the same name, domain, host-only flag and path; a host-only
+            // cookie and a domain cookie of the same domain are two cookies.
+            let old = entries.iter().position(|stored| stored.name == cookie.name && stored.domain == domain && stored.host_only == host_only && stored.path == path);
 
             if expired || !Self::holds(&self.limits) {
                 if let Some(old) = old {
@@ -1116,7 +1227,7 @@ impl CookieJar {
             }
 
             entries.retain(|stored| !stored.expires.is_some_and(|expiry| expiry <= now));
-            Self::evict(&mut entries, &stored.domain, &self.limits);
+            Self::evict(&mut entries, &stored.domain, &self.limits, suffixes.as_ref());
             entries.push(stored);
         }
     }
@@ -1136,12 +1247,16 @@ impl CookieJar {
 
         let size = matched.iter().map(|cookie| cookie.name.len() + cookie.value.len() + 3).sum();
         let mut out = String::with_capacity(size);
+        // RFC 6265bis §5.8.3 step 6: a nameless cookie is written as its
+        // value alone, with no `=`.
         for cookie in matched {
             if !out.is_empty() {
                 out.push_str("; ");
             }
-            out.push_str(&cookie.name);
-            out.push('=');
+            if !cookie.name.is_empty() {
+                out.push_str(&cookie.name);
+                out.push('=');
+            }
             out.push_str(&cookie.value);
         }
 

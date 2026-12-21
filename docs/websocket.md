@@ -79,7 +79,9 @@ takes either, or a `&str`/`String`/bytes that converts. In Python they are `str`
 and `bytes`.
 
 Fragmented messages are reassembled for you, bounded by `max_message_size` and
-`websocket_max_fragments`. Pings are answered and a close is echoed while
+`websocket_max_fragments`. `max_message_size` counts payload octets only, never
+frame headers, so a message of exactly that size is received however its
+octets arrive. Pings are answered and a close is echoed while
 reading, so you do not handle control frames.
 
 ## Full duplex
@@ -198,7 +200,9 @@ let limits = Limits { websocket_deflate: true, ..Limits::default() };
 Why it is off by default:
 
 - **Memory.** A connection that agreed keeps a compressor and a decompressor
-  for its lifetime (about 300 KiB with context takeover, about 45 KiB at rest
+  for its lifetime (about 300 KiB with context takeover, plus up to 96 KiB of
+  decompressed output kept for a peer that ends a message with a final
+  DEFLATE block; about 45 KiB at rest
   without). Ten thousand sockets that each agreed hold gigabytes.
 - **Secrets.** Compressing a secret in the same message (or, with context
   takeover, the same connection) as text an attacker controls lets the

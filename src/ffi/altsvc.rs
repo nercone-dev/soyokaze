@@ -204,6 +204,27 @@ pub extern "C" fn soyokaze_alt_service_same(service: Option<&AltService>, other:
     })
 }
 
+/// The `Alt-Used` value naming the alternative, for a request made over it
+/// to an origin whose host is `origin_host` ([`AltService::alt_used`]); an
+/// empty buffer when either is null or `origin_host` is not UTF-8. The
+/// caller frees it with `soyokaze_buffer_free`.
+///
+/// # Safety
+///
+/// `origin_host` must either be null or point to `origin_host_len` readable
+/// octets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_alt_service_alt_used(service: Option<&AltService>, origin_host: *const u8, origin_host_len: usize) -> crate::ffi::Buffer {
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `origin_host` is null or points to
+        // `origin_host_len` readable octets that outlive this call.
+        match (service, unsafe { Slice::borrow_text(origin_host, origin_host_len) }) {
+            (Some(service), Some(origin_host)) => crate::ffi::Buffer::new(service.alt_used(origin_host).into_bytes()),
+            _ => crate::ffi::Buffer::EMPTY,
+        }
+    })
+}
+
 /// Reads an `Alt-Svc` field value ([`AltSvc::parse`]), handing back an
 /// [`AltSvc`] the caller frees with [`soyokaze_altsvc_free`].
 ///

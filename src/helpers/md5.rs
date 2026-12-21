@@ -37,7 +37,7 @@ pub const ROUND_STEPS: usize = 16;
 /// An in-progress MD5 hash.
 ///
 /// Feed it with [`MD5::update`] as many times as needed, then consume it with
-/// [`MD5::finish`]. For a single buffer, [`md5`] does both in one call.
+/// [`MD5::finish`]. For a single buffer, [`MD5::digest`] does both in one call.
 pub struct MD5 {
     state: [u32; 4],
     block: [u8; BLOCK_SIZE],
@@ -49,6 +49,13 @@ impl MD5 {
     /// A hash over nothing yet.
     pub fn new() -> Self {
         Self { state: INITIAL_STATE, block: [0; BLOCK_SIZE], filled: 0, length: 0 }
+    }
+
+    /// The MD5 digest of one buffer.
+    pub fn digest(input: &[u8]) -> [u8; DIGEST_SIZE] {
+        let mut hash = Self::new();
+        hash.update(input);
+        hash.finish()
     }
 
     /// Feeds more octets in.
@@ -147,11 +154,4 @@ impl Default for MD5 {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// The MD5 digest of one buffer.
-pub fn md5(input: &[u8]) -> [u8; DIGEST_SIZE] {
-    let mut hash = MD5::new();
-    hash.update(input);
-    hash.finish()
 }

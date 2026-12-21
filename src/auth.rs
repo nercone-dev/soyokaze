@@ -19,7 +19,7 @@
 
 use std::fmt;
 
-use crate::codecs::base64;
+use crate::codecs::base64::Base64;
 use crate::codecs::percent::Percent;
 use crate::errors::Error;
 use crate::helpers::md5::MD5;
@@ -400,7 +400,7 @@ impl Credentials {
         pass.extend_from_slice(self.username.as_bytes());
         pass.push(b':');
         pass.extend_from_slice(self.password.as_bytes());
-        Ok(format!("Basic {}", base64::encode(&pass)))
+        Ok(format!("Basic {}", Base64::encode(&pass)))
     }
 }
 

@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use boring::ssl::SslContextBuilder;
 
-use crate::types::{ALPN, Limits, Role, Version};
+use crate::types::{ALPN, Limits, Role, TransportKind, Version};
 use crate::versions::common::Error;
 use crate::tls::{ECHKeys, Identity, Security, TLSConfig, TicketKeys};
 use boring::x509::store::X509Store;
@@ -206,6 +206,31 @@ pub enum StreamRead {
     Reset(u64),
 }
 
+impl StreamRead {
+    /// What a read of `stream_id` that `quiche` answered with `outcome`
+    /// produced, on a connection that is a server when `server` is set.
+    ///
+    /// `quiche` answers `InvalidStreamState` for a stream it no longer
+    /// holds, which after a read to the end or a local shutdown is a stream
+    /// with nothing more to read rather than a failure; see
+    /// [`QUICTransport::receive`]. Only a unidirectional stream this end
+    /// opened, which has no receiving side at all, is the caller's mistake.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IO`] for any other failure, and for a read of a
+    /// unidirectional stream this end opened.
+    pub fn from_quiche(stream_id: u64, server: bool, outcome: Result<(usize, bool), quiche::Error>) -> Result<Self, Error> {
+        match outcome {
+            Ok((len, fin)) => Ok(Self::Data { len, fin }),
+            Err(quiche::Error::Done) => Ok(Self::Done),
+            Err(quiche::Error::StreamReset(code)) => Ok(Self::Reset(code)),
+            Err(quiche::Error::InvalidStreamState(_)) if !(QUICStreamID::is_uni(stream_id) && QUICStreamID::client_initiated(stream_id) != server) => Ok(Self::Done),
+            Err(err) => Err(Error::quic(err)),
+        }
+    }
+}
+
 /// What one write to a stream produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamWrite {
@@ -238,11 +263,42 @@ pub trait QUICTransport {
 
     /// Reads octets from a stream into `out`.
     ///
+    /// A stream that is gone — read to its end, or abandoned by this end
+    /// with [`QUICTransport::shutdown_read`] or
+    /// [`QUICTransport::shutdown_write`] — has nothing more to read, which is
+    /// a [`StreamRead::Done`]: once this end has stopped reading a stream,
+    /// QUIC discards whatever else arrives on it (RFC 9000 §3.5).
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::IO`] when the connection has failed; a stream the
-    /// peer reset is a [`StreamRead::Reset`], not an error.
+    /// Returns [`Error::IO`] when the connection has failed, or when
+    /// `stream_id` is a unidirectional stream this end opened, which has no
+    /// receiving side; a stream the peer reset is a [`StreamRead::Reset`],
+    /// not an error.
     fn receive(&mut self, stream_id: u64, out: &mut [u8]) -> Result<StreamRead, Error>;
+
+    /// Reads at most `max` octets from a stream onto the end of `out`, as
+    /// [`QUICTransport::receive`] does, for a caller that keeps what it reads
+    /// and would otherwise copy it out of a scratch buffer.
+    ///
+    /// By default this reads through [`QUICTransport::receive`] into room
+    /// made at the end of `out`, which costs the zeroing of that room; a
+    /// transport that can write into `out` directly says so by overriding it.
+    ///
+    /// # Errors
+    ///
+    /// As [`QUICTransport::receive`].
+    fn receive_into(&mut self, stream_id: u64, out: &mut bytes::BytesMut, max: usize) -> Result<StreamRead, Error> {
+        let start = out.len();
+        out.resize(start + max, 0);
+        let outcome = self.receive(stream_id, &mut out[start..]);
+        let len = match outcome {
+            Ok(StreamRead::Data { len, .. }) => len,
+            _ => 0,
+        };
+        out.truncate(start + len);
+        outcome
+    }
 
     /// Abandons reading a stream, telling the peer to stop sending on it.
     ///
@@ -344,19 +400,26 @@ impl QUICTransport for QUICConnection {
     fn send(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<StreamWrite, Error> {
         match self.stream_send(stream_id, data, fin) {
             Ok(sent) => Ok(StreamWrite::Sent(sent)),
-            Err(quiche::Error::Done) => Ok(StreamWrite::Blocked),
+            // A stream this end opens past the peer's MAX_STREAMS waits for
+            // the peer to grant more (RFC 9000 §4.6), as a stream out of
+            // flow control credit does: neither is a failure of the
+            // connection.
+            Err(quiche::Error::Done | quiche::Error::StreamLimit) => Ok(StreamWrite::Blocked),
             Err(quiche::Error::StreamStopped(code)) => Ok(StreamWrite::Stopped(code)),
             Err(err) => Err(Error::quic(err)),
         }
     }
 
     fn receive(&mut self, stream_id: u64, out: &mut [u8]) -> Result<StreamRead, Error> {
-        match self.stream_recv(stream_id, out) {
-            Ok((len, fin)) => Ok(StreamRead::Data { len, fin }),
-            Err(quiche::Error::Done) => Ok(StreamRead::Done),
-            Err(quiche::Error::StreamReset(code)) => Ok(StreamRead::Reset(code)),
-            Err(err) => Err(Error::quic(err)),
-        }
+        let outcome = self.stream_recv(stream_id, out);
+        StreamRead::from_quiche(stream_id, self.is_server(), outcome)
+    }
+
+    fn receive_into(&mut self, stream_id: u64, out: &mut bytes::BytesMut, max: usize) -> Result<StreamRead, Error> {
+        use bytes::BufMut;
+
+        let outcome = self.stream_recv_buf(stream_id, out.limit(max));
+        StreamRead::from_quiche(stream_id, self.is_server(), outcome)
     }
 
     fn shutdown_read(&mut self, stream_id: u64, code: u64) -> Result<(), Error> {
@@ -459,13 +522,27 @@ impl QUICNegotiated {
 
     /// The HTTP version the handshake settled on.
     ///
+    /// Only by ALPN, and only a version that runs over QUIC. Unlike TLS over
+    /// TCP, where a peer that selects nothing falls back to HTTP/1.x
+    /// ([`ALPN::negotiated`]), QUIC has no protocol to fall back to: RFC 9001
+    /// §8.1 requires the handshake to settle on an application protocol, so
+    /// a handshake that settled on none, or on a version that does not run
+    /// over QUIC, is refused rather than taken for one.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Version`] when the peer selected something outside
-    /// `versions`, or selected nothing and `versions` offers no HTTP/1.x
-    /// fallback.
+    /// Returns [`Error::Version`] when the handshake settled on no protocol,
+    /// on one outside `versions`, or on one whose transport is not QUIC.
     pub fn negotiated(&self, versions: &[Version]) -> Result<Version, Error> {
-        ALPN::negotiated((!self.alpn.is_empty()).then_some(&self.alpn), versions)
+        if self.alpn.is_empty() {
+            return Err(Error::Version("the QUIC handshake settled on no application protocol (RFC 9001 §8.1)".into()));
+        }
+
+        let version = ALPN::negotiated(Some(&self.alpn), versions)?;
+        if version.transport() != TransportKind::QUIC {
+            return Err(Error::Version(format!("the peer selected {version}, which does not run over QUIC")));
+        }
+        Ok(version)
     }
 
     /// The [`Security`] this connection stands for.
@@ -560,6 +637,48 @@ pub struct QUICConfig {
     ///
     /// [`Limits::quic_ack_hold`]: crate::types::Limits::quic_ack_hold
     pub ack_hold: f64,
+    /// In octets, the connection-level flow control credit granted at the
+    /// start (`initial_max_data`, RFC 9000 §18.2). [`QUICConfig::MAX_DATA`]
+    /// by default; held to [`QUICConfig::MAX_PARAMETER`].
+    pub max_data: u64,
+    /// In octets, the per-stream flow control credit granted at the start,
+    /// for every kind of stream (`initial_max_stream_data_*`, RFC 9000
+    /// §18.2). [`QUICConfig::MAX_STREAM_DATA`] by default; held to
+    /// [`QUICConfig::MAX_PARAMETER`].
+    pub max_stream_data: u64,
+    /// In octets, how far connection-level flow control credit may grow as
+    /// the peer's sending rate shows it is needed.
+    /// [`QUICConfig::MAX_CONNECTION_WINDOW`] by default.
+    pub max_connection_window: u64,
+    /// In octets, how far per-stream flow control credit may grow.
+    /// [`QUICConfig::MAX_STREAM_WINDOW`] by default.
+    pub max_stream_window: u64,
+    /// In octets, the largest UDP payload sent or accepted
+    /// (`max_udp_payload_size`, RFC 9000 §18.2).
+    /// [`QUICConfig::MAX_UDP_PAYLOAD`] by default; held between the 1200
+    /// octets every QUIC path carries (RFC 9000 §14) and
+    /// [`QUICConfig::MAX_UDP_PAYLOAD_CEILING`].
+    pub max_udp_payload: usize,
+    /// How many connection IDs this end keeps active towards the peer
+    /// (`active_connection_id_limit`, RFC 9000 §18.2).
+    /// [`QUICConfig::ACTIVE_CONNECTION_ID_LIMIT`] by default; held between 2,
+    /// the least RFC 9000 §18.2 allows, and
+    /// [`QUICConfig::MAX_ACTIVE_CONNECTION_IDS`].
+    pub active_connection_id_limit: u64,
+    /// In seconds, how long a listener remembers a connection ID its
+    /// connection retired, so that a packet the peer sent to it before it
+    /// heard of the retirement is dropped rather than answered with a
+    /// Stateless Reset. [`QUICRoutes::RETIRED_FOR`] by default; zero
+    /// remembers none.
+    pub retired_for: f64,
+    /// The most retired connection IDs a listener remembers at once; past it
+    /// the oldest is forgotten first. [`QUICRoutes::MAX_RETIRED`] by default;
+    /// zero remembers none.
+    pub max_retired: usize,
+    /// In seconds, how long a listener pauses after a read from its socket
+    /// fails for no known reason, so a socket that fails every read does not
+    /// spin a core. [`QUICListener::PAUSE`] by default; zero does not pause.
+    pub read_error_pause: f64,
 }
 
 impl Default for QUICConfig {
@@ -569,8 +688,9 @@ impl Default for QUICConfig {
             idle_timeout: Limits::default().read_timeout,
             handshake_timeout: Limits::default().handshake_timeout,
             max_streams_bidi: None,
-            // On by default: HTTP/3 advertises SETTINGS_H3_DATAGRAM, which
-            // RFC 9297 §2.1.1 makes an error without this.
+            // On by default: HTTP/3 advertises SETTINGS_H3_DATAGRAM, and
+            // HTTP/3 Datagrams travel only in QUIC DATAGRAM frames (RFC 9297
+            // §2.1).
             enable_dgram: true,
             dgram_queue: Self::DGRAM_QUEUE,
             backlog: Self::BACKLOG,
@@ -578,15 +698,31 @@ impl Default for QUICConfig {
             address_validation: true,
             stateless_resets: None,
             ack_hold: Limits::default().quic_ack_hold,
+            max_data: Self::MAX_DATA,
+            max_stream_data: Self::MAX_STREAM_DATA,
+            max_connection_window: Self::MAX_CONNECTION_WINDOW,
+            max_stream_window: Self::MAX_STREAM_WINDOW,
+            max_udp_payload: Self::MAX_UDP_PAYLOAD,
+            active_connection_id_limit: Self::ACTIVE_CONNECTION_ID_LIMIT,
+            retired_for: QUICRoutes::RETIRED_FOR.as_secs_f64(),
+            max_retired: QUICRoutes::MAX_RETIRED,
+            read_error_pause: QUICListener::PAUSE.as_secs_f64(),
         }
     }
 }
 
 impl QUICConfig {
-    /// In octets, the connection-level flow control credit granted at the start.
+    /// The default for [`QUICConfig::max_data`].
     pub const MAX_DATA: u64 = 10_000_000;
-    /// In octets, the per-stream flow control credit granted at the start.
+    /// The default for [`QUICConfig::max_stream_data`].
     pub const MAX_STREAM_DATA: u64 = 1_000_000;
+    /// The largest [`QUICConfig::max_data`] and
+    /// [`QUICConfig::max_stream_data`] honoured: what a four-octet integer
+    /// carries (RFC 9000 §16), the size the defaults already take. `quiche`
+    /// encodes this end's transport parameters into 128 octets (see
+    /// [`QUICConfig::MAX_STREAMS_INITIAL`]), so a larger number would spend
+    /// octets the budget does not have.
+    pub const MAX_PARAMETER: u64 = (1 << 30) - 1;
     /// How many streams of each kind the peer may open, unless
     /// [`QUICConfig::max_streams_bidi`] says otherwise for bidirectional ones.
     pub const MAX_STREAMS: u64 = 100;
@@ -599,18 +735,31 @@ impl QUICConfig {
     /// two-octet integer carries, the parameters fit for every client; a larger
     /// number would spend octets the budget does not have.
     pub const MAX_STREAMS_INITIAL: u64 = 16383;
-    /// In octets, the largest UDP payload sent or accepted.
+    /// The default for [`QUICConfig::max_udp_payload`].
     ///
     /// Below every common path MTU once IP and UDP headers are added, so no
     /// path MTU discovery is needed for packets to arrive whole.
     pub const MAX_UDP_PAYLOAD: usize = 1350;
-    /// In octets, how far connection-level flow control credit may grow as
-    /// the peer's sending rate shows it is needed.
+    /// The least [`QUICConfig::max_udp_payload`] honoured: every QUIC path
+    /// carries 1200 octets (RFC 9000 §14), and a smaller
+    /// `max_udp_payload_size` is invalid (§18.2).
+    pub const MIN_UDP_PAYLOAD: usize = 1200;
+    /// The largest [`QUICConfig::max_udp_payload`] honoured: what a
+    /// two-octet integer carries, the size the default takes, for the reason
+    /// [`QUICConfig::MAX_PARAMETER`] gives. Above any Ethernet jumbo frame.
+    pub const MAX_UDP_PAYLOAD_CEILING: usize = (1 << 14) - 1;
+    /// The default for [`QUICConfig::max_connection_window`].
     pub const MAX_CONNECTION_WINDOW: u64 = 24 * 1024 * 1024;
-    /// In octets, how far per-stream flow control credit may grow.
+    /// The default for [`QUICConfig::max_stream_window`].
     pub const MAX_STREAM_WINDOW: u64 = 16 * 1024 * 1024;
-    /// How many connection IDs this end keeps active towards the peer.
+    /// The default for [`QUICConfig::active_connection_id_limit`]: the least
+    /// RFC 9000 §18.2 allows. Nothing here follows a peer to a new address
+    /// ([`QUICConfig::quiche`]), so spare IDs would go unused.
     pub const ACTIVE_CONNECTION_ID_LIMIT: u64 = 2;
+    /// The largest [`QUICConfig::active_connection_id_limit`] honoured: what
+    /// a one-octet integer carries, for the reason
+    /// [`QUICConfig::MAX_PARAMETER`] gives.
+    pub const MAX_ACTIVE_CONNECTION_IDS: u64 = 63;
     /// The default for [`QUICConfig::dgram_queue`]: as many as
     /// [`Limits::max_queued_datagrams`] holds for one stream, since the queue
     /// is emptied on every pass that reads the connection.
@@ -648,17 +797,18 @@ impl QUICConfig {
             config.set_max_idle_timeout(u64::try_from(idle.as_millis()).unwrap_or(u64::MAX));
         }
 
-        config.set_max_recv_udp_payload_size(Self::MAX_UDP_PAYLOAD);
-        config.set_max_send_udp_payload_size(Self::MAX_UDP_PAYLOAD);
-        config.set_initial_max_data(Self::MAX_DATA);
-        config.set_initial_max_stream_data_bidi_local(Self::MAX_STREAM_DATA);
-        config.set_initial_max_stream_data_bidi_remote(Self::MAX_STREAM_DATA);
-        config.set_initial_max_stream_data_uni(Self::MAX_STREAM_DATA);
+        let stream_data = self.max_stream_data.min(Self::MAX_PARAMETER);
+        config.set_max_recv_udp_payload_size(self.udp_payload());
+        config.set_max_send_udp_payload_size(self.udp_payload());
+        config.set_initial_max_data(self.max_data.min(Self::MAX_PARAMETER));
+        config.set_initial_max_stream_data_bidi_local(stream_data);
+        config.set_initial_max_stream_data_bidi_remote(stream_data);
+        config.set_initial_max_stream_data_uni(stream_data);
         config.set_initial_max_streams_bidi(self.max_streams_bidi.unwrap_or(Self::MAX_STREAMS).min(Self::MAX_STREAMS_INITIAL));
         config.set_initial_max_streams_uni(Self::MAX_STREAMS);
-        config.set_max_connection_window(Self::MAX_CONNECTION_WINDOW);
-        config.set_max_stream_window(Self::MAX_STREAM_WINDOW);
-        config.set_active_connection_id_limit(Self::ACTIVE_CONNECTION_ID_LIMIT);
+        config.set_max_connection_window(self.max_connection_window);
+        config.set_max_stream_window(self.max_stream_window);
+        config.set_active_connection_id_limit(self.active_connection_id_limit.clamp(Self::ACTIVE_CONNECTION_ID_LIMIT, Self::MAX_ACTIVE_CONNECTION_IDS));
         // Nothing here follows a peer to a new address on purpose, so none
         // is invited to move.
         config.set_disable_active_migration(true);
@@ -668,6 +818,13 @@ impl QUICConfig {
         config.enable_dgram(self.enable_dgram, self.dgram_queue.max(1), self.dgram_queue.max(1));
 
         Ok(config)
+    }
+
+    /// [`QUICConfig::max_udp_payload`], held between
+    /// [`QUICConfig::MIN_UDP_PAYLOAD`] and
+    /// [`QUICConfig::MAX_UDP_PAYLOAD_CEILING`]: what is sent and accepted.
+    pub fn udp_payload(&self) -> usize {
+        self.max_udp_payload.clamp(Self::MIN_UDP_PAYLOAD, Self::MAX_UDP_PAYLOAD_CEILING)
     }
 
     /// How long a pass may hold what it would send for the application's

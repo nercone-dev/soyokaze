@@ -105,7 +105,8 @@ pub unsafe extern "C" fn soyokaze_date_cache_free(cache: *mut DateCache) {
 /// The IMF-fixdate for now, owned by the caller.
 ///
 /// Rendered once a second and handed back unchanged in between, which is what
-/// a cache is for.
+/// a cache is for. An empty buffer when the clock gives no reasonable
+/// approximation of the current time, as [`DateCache::now`] says.
 ///
 /// # Safety
 ///
@@ -114,7 +115,7 @@ pub unsafe extern "C" fn soyokaze_date_cache_free(cache: *mut DateCache) {
 pub extern "C" fn soyokaze_date_cache_now(cache: Option<&DateCache>) -> Buffer {
     crate::ffi::Guard::run(move || {
         let cache = cache.unwrap_or(&DateCache);
-        Buffer::new(cache.now().into_bytes())
+        cache.now().map_or(Buffer::EMPTY, |date| Buffer::new(date.into_bytes()))
     })
 }
 
@@ -222,6 +223,51 @@ pub extern "C" fn soyokaze_request_finalizer_authority(finalizer: Option<&Reques
     })
 }
 
+/// Sets the `Alt-Used` value the finalizer adds to every request
+/// ([`RequestFinalizer::with_alt_used`]); a null `value` takes it away.
+/// `false` when `finalizer` is null or `value` is not UTF-8, which leaves
+/// the finalizer as it was.
+///
+/// # Safety
+///
+/// `finalizer` must either be null or be a handle that has not been freed
+/// and that nothing else is using; `value` must either be null or point to
+/// `value_len` readable octets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_request_finalizer_with_alt_used(finalizer: Option<&mut RequestFinalizer>, value: *const u8, value_len: usize) -> bool {
+    crate::ffi::Guard::run(move || {
+        let Some(finalizer) = finalizer else {
+            return false;
+        };
+
+        if value.is_null() {
+            finalizer.alt_used = None;
+            return true;
+        }
+
+        // SAFETY: the caller promises `value` points to `value_len` readable
+        // octets that outlive this call.
+        let Some(value) = (unsafe { Slice::borrow_text(value, value_len) }) else {
+            return false;
+        };
+        finalizer.alt_used = Some(value.into());
+        true
+    })
+}
+
+/// The `Alt-Used` value the finalizer adds, borrowed from it; absent when it
+/// adds none.
+///
+/// # Safety
+///
+/// `finalizer` must either be null or be a handle that has not been freed.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_request_finalizer_alt_used(finalizer: Option<&RequestFinalizer>) -> Slice {
+    crate::ffi::Guard::run(move || {
+        Slice::maybe(finalizer.and_then(|finalizer| finalizer.alt_used.as_deref()))
+    })
+}
+
 /// Puts the finishing fields on a request about to go out.
 ///
 /// Does nothing unless `role` sends requests and the message is a request.
@@ -241,6 +287,24 @@ pub extern "C" fn soyokaze_request_finalizer_finalize(finalizer: Option<&Request
         };
 
         finalizer.finalize(role, message);
+        true
+    })
+}
+
+/// [`soyokaze_request_finalizer_finalize`], adding `Accept-Encoding` only
+/// when `content_codings` is true as well: [`RequestFinalizer::finalize_with`].
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_request_finalizer_finalize_with(finalizer: Option<&RequestFinalizer>, role: i32, content_codings: bool, message: Option<&mut Message>) -> bool {
+    crate::ffi::Guard::run(move || {
+        let Some(role) = Role::from_code(role) else {
+            return false;
+        };
+
+        let (Some(finalizer), Some(message)) = (finalizer, message) else {
+            return false;
+        };
+
+        finalizer.finalize_with(role, content_codings, message);
         true
     })
 }

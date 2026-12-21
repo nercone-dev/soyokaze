@@ -47,29 +47,38 @@ class DecodeError(enum.IntEnum):
         """A fixed description of the error."""
         return library.soyokaze_huffman_error_message(int(self)).text() or ""
 
-def table() -> List[Symbol]:
-    """The code word for each octet, and for :data:`EOS` at the end."""
-    return [symbol(index) for index in range(library.soyokaze_huffman_table_len())]
+class Huffman:
+    """The Huffman code HPACK and QPACK share (RFC 7541 Appendix B)."""
 
-def symbol(index: int) -> Symbol:
-    """The code word for ``index``, which runs up to and including :data:`EOS`."""
-    built = library.soyokaze_huffman_symbol(index)
-    return Symbol(built.code, built.length)
+    @staticmethod
+    def table() -> List[Symbol]:
+        """The code word for each octet, and for :data:`EOS` at the end."""
+        return [Huffman.symbol(index) for index in range(library.soyokaze_huffman_table_len())]
 
-def encoded_len(input: Union[str, bytes]) -> int:
-    """How many octets :func:`encode` will produce, padding included."""
-    data = ffi.Library.encoded(input)
-    return int(library.soyokaze_huffman_encoded_len(data, len(data)))
+    @staticmethod
+    def symbol(index: int) -> Symbol:
+        """The code word for ``index``, which runs up to and including :data:`EOS`."""
+        built = library.soyokaze_huffman_symbol(index)
+        return Symbol(built.code, built.length)
 
-def encode(input: Union[str, bytes]) -> bytes:
-    """Huffman-encodes octets."""
-    data = ffi.Library.encoded(input)
-    return library.soyokaze_huffman_encode(data, len(data)).take()
+    @staticmethod
+    def encoded_len(input: Union[str, bytes]) -> int:
+        """How many octets :meth:`encode` will produce, padding included."""
+        data = ffi.Library.encoded(input)
+        return int(library.soyokaze_huffman_encoded_len(data, len(data)))
 
-def decode(input: Union[str, bytes]) -> bytes:
-    """Huffman-decodes octets, raising :class:`ProtocolError` on a bad sequence."""
-    data = ffi.Library.encoded(input)
-    out, error = ffi.Buffer(), ctypes.c_int32()
-    if not library.soyokaze_huffman_decode(data, len(data), ctypes.byref(out), ctypes.byref(error)):
-        raise ProtocolError(DecodeError(error.value).message())
-    return out.take()
+    @staticmethod
+    def encode(input: Union[str, bytes]) -> bytes:
+        """Huffman-encodes octets."""
+        data = ffi.Library.encoded(input)
+        return library.soyokaze_huffman_encode(data, len(data)).take()
+
+    @staticmethod
+    def decode(input: Union[str, bytes]) -> bytes:
+        """Huffman-decodes octets, raising :class:`ProtocolError` on a bad sequence."""
+        data = ffi.Library.encoded(input)
+        out, error = ffi.Buffer(), ctypes.c_int32()
+        if not library.soyokaze_huffman_decode(data, len(data), ctypes.byref(out), ctypes.byref(error)):
+            raise ProtocolError(DecodeError(error.value).message())
+        return out.take()
+

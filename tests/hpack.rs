@@ -519,3 +519,90 @@ fn a_literal_name_that_is_not_utf_8_is_refused() {
 
     assert_eq!(Decoder::new().decode(&block), Err(Error::InvalidName));
 }
+
+/// RFC 9113 §6.5.2 makes SETTINGS_MAX_HEADER_LIST_SIZE advisory and §10.5.1
+/// lets a receiver refuse a larger section with a stream error, which is only
+/// possible if the section was still processed: RFC 9113 §4.3 says a
+/// receiver "MUST" decode every field block to keep the compression state in
+/// step. So a block past the ceiling still makes every insertion it carries
+/// (RFC 7541 §3.2, §6.2.1), and a later block that refers to them decodes.
+#[test]
+fn a_block_past_the_ceiling_still_updates_the_table() {
+    let mut decoder = Decoder::new();
+    decoder.set_max_decoded_size(128);
+
+    let mut block = Vec::new();
+    for index in 0..8 {
+        block.extend(literal_with_indexing(&format!("x-name-{index}"), "value"));
+    }
+    assert_eq!(decoder.decode(&block), Err(Error::DecodedSizeExceeded));
+    assert_eq!(decoder.dynamic_table().len(), 8, "insertions after the ceiling were skipped");
+
+    // Index 62 is the newest insertion (RFC 7541 §2.3.3): the last one made.
+    assert_eq!(decoder.decode(&[0x80 | 62]), Ok(vec![field("x-name-7", "value")]));
+    assert_eq!(decoder.decode(&[0x80 | 69]), Ok(vec![field("x-name-0", "value")]));
+}
+
+/// RFC 7541 §4.2: a dynamic table size update "MUST occur at the beginning
+/// of the first header block"; one after a field is a decoding error, even
+/// in a block already past the size ceiling whose fields are not kept.
+#[test]
+fn a_capacity_update_after_a_field_is_refused_past_the_ceiling_too() {
+    let mut decoder = Decoder::new();
+    decoder.set_max_decoded_size(32);
+
+    let mut block = literal_with_indexing("x-name", "value");
+    block.push(0x20);
+    assert_eq!(decoder.decode(&block), Err(Error::MisplacedCapacityUpdate));
+}
+
+/// Whatever the encoder chooses to reference, the decoder must rebuild the
+/// fields exactly (RFC 7541 §2): a long run of blocks that repeat, vary and
+/// evict entries round-trips field for field, with the tables of both ends
+/// the same size after every block.
+#[test]
+fn blocks_round_trip_through_a_churning_table() {
+    // A table of 512 octets holds about a dozen of these fields, so most
+    // blocks evict.
+    let mut encoder = Encoder::new();
+    encoder.set_max_capacity(512);
+    let mut decoder = Decoder::new();
+    decoder.set_max_capacity(512);
+
+    for round in 0..400u32 {
+        let fields: Vec<HeaderField> = (0..6u32)
+            .map(|index| {
+                let name = format!("x-{}", (round + index) % 9);
+                let value = format!("{}", (round * 7 + index * 3) % 13);
+                field(&name, &value)
+            })
+            .chain([field(":method", "GET"), field("x-session", &format!("id={}", round % 5))])
+            .collect();
+
+        let block = encoder.encode(&fields);
+        assert_eq!(decoder.decode(&block).as_ref(), Ok(&fields), "round {round}");
+        assert_eq!(encoder.dynamic_table().size(), decoder.dynamic_table().size(), "round {round}");
+        assert_eq!(encoder.dynamic_table().len(), decoder.dynamic_table().len(), "round {round}");
+    }
+}
+
+/// A field already in the dynamic table whole is sent as one indexed
+/// representation (RFC 7541 §6.1), even with many other entries of the same
+/// name beside it.
+#[test]
+fn a_field_held_among_many_of_its_name_is_sent_as_an_index() {
+    let mut encoder = Encoder::new();
+    encoder.set_capacity_limit(64 * 1024);
+    encoder.set_max_capacity(64 * 1024);
+    let mut decoder = Decoder::new();
+    decoder.set_max_capacity(64 * 1024);
+    decoder.decode(&encoder.encode(&[])).expect("the size update did not decode");
+
+    let many: Vec<HeaderField> = (0..500).map(|index| field("x-same", &format!("{index}"))).collect();
+    decoder.decode(&encoder.encode(&many)).expect("the block did not decode");
+
+    let wanted = field("x-same", "123");
+    let block = encoder.encode(std::slice::from_ref(&wanted));
+    assert_eq!(block.first().map(|first| first & 0x80), Some(0x80), "{block:?} is not an indexed representation");
+    assert_eq!(decoder.decode(&block), Ok(vec![wanted]));
+}

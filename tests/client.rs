@@ -794,6 +794,7 @@ mod pooling_and_redirects {
         }))
         .await;
         let following = client(ClientConfig { max_redirects: 1, ..ClientConfig::default() });
+        let propfind: Method = "PROPFIND".parse().expect("PROPFIND is a token");
 
         let cases = [
             (Method::POST, "301", "GET"),
@@ -805,6 +806,13 @@ mod pooling_and_redirects {
             (Method::POST, "308", "POST"),
             (Method::PUT, "301", "PUT"),
             (Method::DELETE, "302", "DELETE"),
+            // An extension method is rewritten only by a 303 (§15.4.4); the
+            // POST-only allowance of §15.4.2–3 does not reach it.
+            (propfind, "301", "PROPFIND"),
+            (propfind, "302", "PROPFIND"),
+            (propfind, "303", "GET"),
+            (propfind, "307", "PROPFIND"),
+            (propfind, "308", "PROPFIND"),
         ];
 
         for (method, status, expected) in cases {

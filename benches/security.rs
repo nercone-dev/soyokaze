@@ -21,7 +21,7 @@ mod support;
 
 use std::hint::black_box;
 
-use soyokaze::codecs::base64;
+use soyokaze::codecs::base64::Base64;
 use soyokaze::tls::{ECHConfigList, ECHKeys, Format, Identity, TLSConfig};
 
 use support::load::Certificate;
@@ -33,7 +33,7 @@ const NAME: &str = "localhost";
 /// A DER blob written out as PEM, which is how a certificate is usually
 /// shipped and so the form a server usually reads.
 fn armour(der: &[u8], label: &str) -> Vec<u8> {
-    let encoded = base64::encode(der);
+    let encoded = Base64::encode(der);
     let mut pem = format!("-----BEGIN {label}-----\n");
 
     for line in encoded.as_bytes().chunks(64) {

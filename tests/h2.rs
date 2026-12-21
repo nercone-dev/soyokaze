@@ -282,6 +282,87 @@ fn a_request_becomes_pseudo_headers_and_back() {
     assert_eq!(back.headers.get("host"), Some("example.test"));
 }
 
+/// RFC 9113 §8.3.1: `:method` carries the method of RFC 9110 §9.1, which
+/// is any token, exactly as written.
+#[test]
+fn an_extension_method_becomes_pseudo_headers_and_back() {
+    let method: Method = "PROPFIND".parse().expect("PROPFIND is a token");
+    let mut request = Message::request(method, "/dav/", Version::V2_0);
+    request.headers.append("host", "example.test");
+
+    let fields = common::Fields::of(&request).expect("an extension method did not become fields");
+    assert_eq!(fields[0], HeaderField::new(":method", "PROPFIND"));
+    assert!(fields.contains(&HeaderField::new(":path", "/dav/")), "an extension method names a path as any request does");
+
+    let back = common::Fields::message(&fields, Version::V2_0).expect("fields did not become a message");
+    assert_eq!(back.method, Some(method));
+
+    let lower = [HeaderField::new(":method", "get"), HeaderField::new(":scheme", "https"), HeaderField::new(":authority", "example.test"), HeaderField::new(":path", "/")];
+    let back = common::Fields::message(&lower, Version::V2_0).expect("a lowercase method is a token");
+    assert_ne!(back.method, Some(Method::GET), "a method is case-sensitive");
+    assert_eq!(back.method.map(|method| method.to_string()).as_deref(), Some("get"));
+
+    let longer = "M".repeat(soyokaze::ExtensionMethod::CAPACITY + 1);
+    for name in ["G T", "GET/", "", longer.as_str()] {
+        let fields = [HeaderField::new(":method", name), HeaderField::new(":scheme", "https"), HeaderField::new(":authority", "example.test"), HeaderField::new(":path", "/")];
+        assert!(common::Fields::message(&fields, Version::V2_0).is_err(), "{name:?} is refused");
+    }
+}
+
+#[tokio::test]
+async fn an_extension_method_crosses_a_connection_with_a_body() {
+    let (mut client, mut server) = pair().await;
+
+    let method: Method = "REPORT".parse().expect("REPORT is a token");
+    let mut request = Message::request(method, "/calendars/", Version::V2_0);
+    request.headers = Headers::new();
+    request.body = Some(Body::Text("<report/>".to_owned()));
+    request.security.secure = true;
+    client.send(request).await.expect("the request did not send");
+
+    let mut received = server.receive().await.expect("the request did not arrive");
+    received.collect_body(u64::MAX).await.expect("the request body did not arrive");
+    assert_eq!(received.method, Some(method));
+    assert_eq!(received.body, Some(Body::Data(bytes::Bytes::from_static(b"<report/>"))));
+
+    let mut response = Message { version: Version::V2_0, ..Message::from(soyokaze::PlainTextResponse::new("done")) };
+    response.stream_id = received.stream_id;
+    server.send(response).await.expect("the response did not send");
+
+    let mut answer = client.receive().await.expect("the response did not arrive");
+    answer.collect_body(u64::MAX).await.expect("the response body did not arrive");
+    assert_eq!(answer.body, Some(Body::Data(bytes::Bytes::from_static(b"done"))), "a response to an extension method carries its body");
+}
+
+/// With `Limits::content_codings` off, a client connection asks for no
+/// coding and hands a coded response over as it came.
+#[tokio::test]
+async fn a_client_that_negotiates_no_codings_neither_asks_nor_decodes() {
+    let (client_pipe, server_pipe) = tokio::io::duplex(256 * 1024);
+    let off = Limits { content_codings: false, ..limits() };
+    let mut client = H2Connection::new(client_pipe, Role::UserAgent, id(), off).with_request_finalizer(soyokaze::finalizer::RequestFinalizer::new(Some("example.test")));
+    let mut server = H2Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    let mut request = Message::request(Method::GET, "/", Version::V2_0);
+    request.security.secure = true;
+    client.send(request).await.expect("the request did not send");
+
+    let received = server.receive().await.expect("the request did not arrive");
+    assert!(!received.headers.contains("accept-encoding"), "no Accept-Encoding is added");
+
+    let coded = Compression::Gzip.encode(b"hello").expect("the fixture did not encode");
+    let mut response = Message::response(200, Version::V2_0);
+    response.headers.append("content-encoding", "gzip");
+    response.body = Some(Body::Data(coded.clone()));
+    response.stream_id = received.stream_id;
+    server.send(response).await.expect("the response did not send");
+
+    let mut answer = client.receive().await.expect("the response did not arrive");
+    answer.collect_body(u64::MAX).await.expect("the response body did not arrive");
+    assert_eq!(answer.headers.get("content-encoding"), Some("gzip"));
+    assert_eq!(answer.body, Some(Body::Data(coded)), "the body is handed over coded");
+}
+
 #[test]
 fn a_connect_request_carries_only_an_authority() {
     let request = Message::request(Method::CONNECT, "example.test:443", Version::V2_0);
@@ -1800,6 +1881,20 @@ async fn settle(connection: &H2Connection) -> (Vec<Message>, Option<Error>) {
     }
 }
 
+/// The `:status` of the first field section on `stream_id` in `frames`, and
+/// whether it ended the stream. Decoded with a table of its own, so only
+/// for the first section the connection sent.
+fn status_on(frames: &[Frame], stream_id: u64) -> Option<(String, bool)> {
+    frames.iter().find_map(|frame| match frame {
+        Frame::Headers { stream_id: id, end_stream, block, .. } if *id == StreamID(stream_id) => {
+            let fields = soyokaze::codecs::hpack::Decoder::new().decode(block).expect("the section did not decode");
+            let status = fields.iter().find(|field| &*field.name == ":status")?;
+            Some((String::from_utf8_lossy(status.value.as_bytes()).into_owned(), *end_stream))
+        }
+        _ => None,
+    })
+}
+
 fn reset_with(frames: &[Frame], stream_id: u64, code: u32) -> bool {
     frames.iter().any(|frame| matches!(frame, Frame::RstStream { stream_id: id, error_code } if *id == StreamID(stream_id) && *error_code == code))
 }
@@ -1871,10 +1966,11 @@ async fn a_body_that_does_not_add_up_to_its_content_length_is_refused() {
 }
 
 /// A section with more fields than this end takes has already been decoded,
-/// so the HPACK tables are in step and only its own stream is refused; a
-/// second request on the same connection is still delivered.
+/// so the HPACK tables are in step and only its own stream is refused — on a
+/// server with 431 (RFC 6585 §5, RFC 9113 §10.5.1); a second request on the
+/// same connection is still delivered.
 #[tokio::test]
-async fn a_section_past_the_field_count_resets_only_its_own_stream() {
+async fn a_section_past_the_field_count_refuses_only_its_own_stream() {
     let narrow = Limits { max_header_count: 8, ..limits() };
     let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
 
@@ -1886,7 +1982,7 @@ async fn a_section_past_the_field_count_resets_only_its_own_stream() {
 
     let (delivered, error) = settle(&server).await;
     assert!(error.is_none(), "too many fields on one stream failed the connection with {error:?}");
-    assert!(reset_with(&raw.frames().await, 1, h2::Code::CANCEL), "the stream with too many fields was not reset");
+    assert_eq!(status_on(&raw.frames().await, 1), Some(("431".to_string(), true)), "the stream with too many fields was not answered 431");
     assert_eq!(delivered.iter().map(|message| message.stream_id).collect::<Vec<_>>(), [Some(StreamID(3))]);
 }
 
@@ -2259,7 +2355,8 @@ async fn the_header_list_ceiling_enforced_is_the_one_advertised() {
 /// says nothing about what these frames were charged.
 #[tokio::test]
 async fn padding_counts_against_flow_control() {
-    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+    let narrow = Limits { h2_initial_window_size: h2::Settings::DEFAULT_INITIAL_WINDOW_SIZE, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
 
     let head = raw.headers(1, &POST, false);
     raw.send(&[head]).await;
@@ -2937,7 +3034,8 @@ async fn requests_answered_out_of_order_both_complete() {
 #[tokio::test]
 async fn a_body_larger_than_its_window_is_read_progressively_and_credited_as_read() {
     const WINDOW: usize = h2::Settings::DEFAULT_INITIAL_WINDOW_SIZE as usize;
-    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+    let narrow = Limits { h2_initial_window_size: WINDOW as u32, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
 
     // The whole of the stream's window, in frames no larger than
     // SETTINGS_MAX_FRAME_SIZE allows.
@@ -3871,4 +3969,344 @@ async fn a_response_cut_short_by_a_no_error_reset_is_not_sent() {
     let (sent, ()) = tokio::join!(server.send(response), peer);
     assert!(sent.is_err(), "a response the client cut short was reported as sent");
     feeder.await.expect("the body feeder failed");
+}
+
+// ------------------------------------------------------ field sections past SETTINGS_MAX_HEADER_LIST_SIZE
+
+/// A request whose fields are few octets on the wire but many decoded: one
+/// large field, then indexed references to it.
+fn swollen(fields: &[(&'static str, &'static str)], copies: usize) -> Vec<(&'static str, &'static str)> {
+    const LARGE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut fields = fields.to_vec();
+    fields.extend(std::iter::repeat_n(("x-large", LARGE), copies));
+    fields
+}
+
+/// RFC 9113 §6.5.2: SETTINGS_MAX_HEADER_LIST_SIZE is advisory, and §10.5.1
+/// has a server that receives a larger field section answer it with 431
+/// rather than fail the connection. The section is still decoded whole, so
+/// the HPACK tables stay in step (RFC 9113 §4.3): a later request that
+/// refers to what the refused section inserted decodes as the peer meant.
+/// The refused request had ended its side, so the 431 closes the stream and
+/// no RST_STREAM may follow on it (§5.1).
+#[tokio::test]
+async fn a_section_decoding_past_the_list_size_is_answered_431_and_the_tables_stay_in_step() {
+    let narrow = Limits { max_headers_size: 1024, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
+
+    let refused = raw.headers(1, &swollen(&GET, 16), true);
+    let Frame::Headers { block, .. } = &refused else { unreachable!() };
+    assert!(block.len() < 1024, "the swollen section is {} octets on the wire, past the ceiling itself", block.len());
+    let later = raw.headers(3, &swollen(&GET, 1), true);
+    raw.send(&[refused, later]).await;
+
+    let (delivered, error) = settle(&server).await;
+    assert!(error.is_none(), "a section past the list size failed the connection with {error:?}");
+    assert_eq!(delivered.iter().map(|message| message.stream_id).collect::<Vec<_>>(), [Some(StreamID(3))]);
+    let large = swollen(&[], 1)[0].1;
+    assert_eq!(delivered[0].headers.get("x-large"), Some(large), "the later section was read against a table out of step");
+
+    let frames = raw.frames().await;
+    assert_eq!(status_on(&frames, 1), Some(("431".to_string(), true)));
+    assert!(!frames.iter().any(|frame| matches!(frame, Frame::RstStream { stream_id: StreamID(1), .. })), "a closed stream was reset: {frames:?}");
+    assert!(goaway_of(&frames).is_none(), "{frames:?}");
+}
+
+/// As above, for a request whose body is still to come: after the 431 the
+/// server asks for no more of it with RST_STREAM(NO_ERROR) (RFC 9113 §8.1),
+/// and the DATA already in flight is ignored rather than taken for an error
+/// on a closed stream (§5.1).
+#[tokio::test]
+async fn a_section_past_the_list_size_with_a_body_to_come_is_answered_and_then_stopped() {
+    let narrow = Limits { max_headers_size: 1024, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
+
+    let refused = raw.headers(1, &swollen(&POST, 16), false);
+    raw.send(&[refused, data(1, b"body", true)]).await;
+
+    let (delivered, error) = settle(&server).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(delivered.is_empty());
+
+    let frames = raw.frames().await;
+    assert_eq!(status_on(&frames, 1), Some(("431".to_string(), true)));
+    assert!(reset_with(&frames, 1, h2::Code::NO_ERROR), "{frames:?}");
+    assert!(goaway_of(&frames).is_none(), "{frames:?}");
+}
+
+/// A client cannot answer a response, so a response section past the list
+/// size costs its stream (RFC 9113 §10.5.1) and nothing more.
+#[tokio::test]
+async fn a_response_section_past_the_list_size_fails_only_its_stream() {
+    let narrow = Limits { max_headers_size: 1024, ..limits() };
+    let (mut raw, client) = facing(Role::UserAgent, narrow, Vec::new()).await;
+
+    let pending = { let client = client.clone(); tokio::spawn(async move { client.request(Message::request(Method::GET, "http://example.test/", Version::V2_0)).await }) };
+    raw.until(|frame| matches!(frame, Frame::Headers { .. })).await;
+    let response = raw.headers(1, &swollen(&[(":status", "200")], 16), true);
+    raw.send(&[response]).await;
+
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(2), pending).await.expect("the request was left waiting").expect("the task panicked");
+    assert!(answer.is_err(), "an oversized response was delivered: {answer:?}");
+    assert!(goaway_of(&raw.frames().await).is_none());
+    assert!(client.reusable(), "the connection did not survive one oversized response");
+}
+
+// ------------------------------------------------------ the connection preface
+
+/// A server facing a peer that has sent the preface octets and then
+/// `frames`, but not yet its SETTINGS.
+async fn before_settings(frames: &[u8]) -> (tokio::io::DuplexStream, H2Connection) {
+    let (near, mut far) = tokio::io::duplex(1024 * 1024);
+    far.write_all(h2::PREFACE).await.expect("the peer could not write");
+    far.write_all(frames).await.expect("the peer could not write");
+    (far, H2Connection::new(near, Role::Origin, id(), limits()))
+}
+
+/// RFC 9113 §3.4: the preface "MUST be followed by a SETTINGS frame", and a
+/// frame of any other type — even one of unknown type, which §4.1 otherwise
+/// has a receiver ignore — is a connection error of type PROTOCOL_ERROR.
+#[tokio::test]
+async fn a_frame_of_unknown_type_before_settings_is_a_protocol_error() {
+    let mut frame = BytesMut::new();
+    frame.extend_from_slice(&[0, 0, 4, 0xfa, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
+    let (far, server) = before_settings(&frame).await;
+
+    let (_, error) = settle(&server).await;
+    assert!(matches!(error, Some(Error::Protocol(_))), "{error:?}");
+
+    let mut raw = Raw { pipe: far, encoder: soyokaze::codecs::hpack::Encoder::new(), inbox: common::Buffer::new() };
+    assert_eq!(goaway_of(&raw.frames().await).map(|(_, code)| code), Some(h2::Code::PROTOCOL_ERROR));
+}
+
+/// The same holds for a frame that would otherwise be a stream error: a
+/// WINDOW_UPDATE of zero on a stream (RFC 9113 §6.9) before SETTINGS fails
+/// the connection with PROTOCOL_ERROR (§3.4).
+#[tokio::test]
+async fn a_broken_stream_frame_before_settings_is_a_protocol_error() {
+    let frame = [0, 0, 4, 0x8, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    let (far, server) = before_settings(&frame).await;
+
+    let (_, error) = settle(&server).await;
+    assert!(matches!(error, Some(Error::Protocol(_))), "{error:?}");
+
+    let mut raw = Raw { pipe: far, encoder: soyokaze::codecs::hpack::Encoder::new(), inbox: common::Buffer::new() };
+    assert_eq!(goaway_of(&raw.frames().await).map(|(_, code)| code), Some(h2::Code::PROTOCOL_ERROR));
+}
+
+// ------------------------------------------------------ stream concurrency
+
+/// RFC 9113 §5.1.2: only streams that are open or half-closed count toward
+/// SETTINGS_MAX_CONCURRENT_STREAMS. A stream that has closed on both sides,
+/// whose request body its reader has not yet taken, is not one of them, so a
+/// new stream is not refused because of it.
+#[tokio::test]
+async fn a_closed_stream_with_an_unread_body_does_not_count_as_open() {
+    let narrow = Limits { max_concurrent_streams: 1, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
+
+    let frames = [raw.headers(1, &POST, false)];
+    raw.send(&frames).await;
+    let request = tokio::time::timeout(std::time::Duration::from_secs(2), server.receive_message()).await.expect("the request did not arrive").expect("the request failed");
+
+    // The body ends, unread, and the response ends this end's side.
+    raw.send(&[data(1, b"unread", true), Frame::Ping { ack: false, payload: [0; 8] }]).await;
+    raw.until(|frame| matches!(frame, Frame::Ping { ack: true, .. })).await;
+    let mut response = Message::response(204, Version::V2_0);
+    response.stream_id = request.stream_id;
+    server.send_message(response).await.expect("the response did not send");
+    raw.until(|frame| matches!(frame, Frame::Headers { stream_id: StreamID(1), .. })).await;
+
+    let frames = [raw.headers(3, &GET, true)];
+    raw.send(&frames).await;
+    let (delivered, error) = settle(&server).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(!reset_with(&raw.frames().await, 3, h2::Code::REFUSED_STREAM), "a stream was refused on account of a closed one");
+    assert_eq!(delivered.iter().map(|message| message.stream_id).collect::<Vec<_>>(), [Some(StreamID(3))]);
+    drop(request);
+}
+
+// ------------------------------------------------------ connection lifetime
+
+/// Once a server has taken `max_requests_per_connection` streams it winds the
+/// connection down with GOAWAY(NO_ERROR) naming the last of them, so every
+/// one it took is still served (RFC 9113 §6.8); a stream opened after is
+/// refused with REFUSED_STREAM, which §8.7 says may be retried.
+#[tokio::test]
+async fn a_server_winds_down_after_max_requests_per_connection() {
+    let narrow = Limits { max_requests_per_connection: 2, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
+
+    let requests = [raw.headers(1, &GET, true), raw.headers(3, &GET, true), raw.headers(5, &GET, true)];
+    raw.send(&requests).await;
+
+    let (delivered, error) = settle(&server).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(delivered.iter().map(|message| message.stream_id).collect::<Vec<_>>(), [Some(StreamID(1)), Some(StreamID(3))]);
+
+    let frames = raw.frames().await;
+    assert_eq!(goaway_of(&frames), Some((StreamID(3), h2::Code::NO_ERROR)));
+    assert!(reset_with(&frames, 5, h2::Code::REFUSED_STREAM), "{frames:?}");
+
+    for request in delivered {
+        let mut response = Message::response(204, Version::V2_0);
+        response.stream_id = request.stream_id;
+        server.send_message(response).await.expect("a stream taken before GOAWAY could not be answered");
+    }
+}
+
+/// The reset budget guards against streams cut short faster than they are
+/// served (CVE-2023-44487). A connection that serves requests in full and
+/// cancels one now and then must not run it out over its life: each stream
+/// that finishes normally gives one back.
+#[tokio::test]
+async fn streams_served_in_full_give_back_the_reset_budget() {
+    let narrow = Limits { max_premature_resets: 2, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
+
+    let mut fields = POST.to_vec();
+    fields.push(("content-length", "1"));
+
+    for round in 0..6u64 {
+        let cut = round * 4 + 1;
+        let served = cut + 2;
+        let frames = [raw.headers(cut, &fields, false), data(cut, b"too long", false), raw.headers(served, &GET, true)];
+        raw.send(&frames).await;
+
+        let request = tokio::time::timeout(std::time::Duration::from_secs(2), server.receive_message()).await.expect("the request did not arrive").expect("the connection failed");
+        assert_eq!(request.stream_id, Some(StreamID(served)));
+        let mut response = Message::response(204, Version::V2_0);
+        response.stream_id = request.stream_id;
+        server.send_message(response).await.expect("the response did not send");
+
+        let frames = raw.until(|frame| matches!(frame, Frame::Headers { stream_id, .. } if *stream_id == StreamID(served))).await;
+        assert!(goaway_of(&frames).is_none(), "round {round}: {frames:?}");
+    }
+}
+
+// ------------------------------------------------------ flow control windows
+
+/// RFC 9113 §6.5.2: SETTINGS_INITIAL_WINDOW_SIZE carries the window this
+/// end gives each stream, and it is what the configuration asked for.
+#[tokio::test]
+async fn the_initial_window_advertised_is_the_one_configured() {
+    for size in [65_535u32, 1 << 20, 4 << 20] {
+        let (mut raw, _server) = facing(Role::Origin, Limits { h2_initial_window_size: size, ..limits() }, Vec::new()).await;
+        let frames = raw.frames().await;
+        let advertised = frames.iter().find_map(|frame| match frame {
+            Frame::Settings { ack: false, params } => params.iter().find(|(id, _)| *id == h2::Settings::INITIAL_WINDOW_SIZE).map(|(_, value)| *value),
+            _ => None,
+        });
+        assert_eq!(advertised, Some(size));
+    }
+}
+
+/// RFC 9113 §6.9.2 and §6.9.3: a peer applies a smaller initial window only
+/// once it processes the SETTINGS, and "the receiver MUST be prepared to
+/// receive data that exceeds this window size" until then. Before it
+/// acknowledges, a stream may carry RFC 9113's 65,535 octets.
+#[tokio::test]
+async fn a_smaller_window_is_not_held_to_before_the_peer_acknowledges_it() {
+    let narrow = Limits { h2_initial_window_size: 16_384, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
+
+    let mut frames = vec![raw.headers(1, &POST, false)];
+    let mut remaining = h2::Settings::DEFAULT_INITIAL_WINDOW_SIZE as usize;
+    while remaining > 0 {
+        let size = remaining.min(h2::Settings::DEFAULT_MAX_FRAME_SIZE as usize);
+        remaining -= size;
+        frames.push(data_of(1, vec![b'a'; size], remaining == 0));
+    }
+    raw.send(&frames).await;
+
+    let (delivered, error) = settle(&server).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(!reset_with(&raw.frames().await, 1, h2::Code::FLOW_CONTROL_ERROR));
+    assert_eq!(delivered[0].body.as_ref().and_then(Body::len), Some(h2::Settings::DEFAULT_INITIAL_WINDOW_SIZE as usize));
+}
+
+/// Once the peer has acknowledged the smaller window, DATA past it is a
+/// flow-control error on the stream (RFC 9113 §6.9.1).
+#[tokio::test]
+async fn a_smaller_window_is_held_to_once_acknowledged() {
+    let narrow = Limits { h2_initial_window_size: 16_384, ..limits() };
+    let (mut raw, server) = facing(Role::Origin, narrow, Vec::new()).await;
+    raw.send(&[Frame::Settings { ack: true, params: Vec::new() }]).await;
+
+    let frames = [raw.headers(1, &POST, false), data_of(1, vec![b'a'; 16_384], false), data_of(1, vec![b'a'; 1], true)];
+    raw.send(&frames).await;
+
+    let (_, error) = settle(&server).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(reset_with(&raw.frames().await, 1, h2::Code::FLOW_CONTROL_ERROR));
+}
+
+/// A peer may allow frames of up to 16 MiB (RFC 9113 §6.5.2), but this end
+/// sends DATA no larger than `h2_max_send_frame_size`, so one large body
+/// does not hold every other stream back for a whole frame.
+#[tokio::test]
+async fn data_frames_are_held_to_the_configured_send_size() {
+    let opening = vec![(h2::Settings::MAX_FRAME_SIZE, h2::Settings::MAXIMUM_FRAME_SIZE), (h2::Settings::INITIAL_WINDOW_SIZE, h2::Settings::MAXIMUM_WINDOW_SIZE)];
+    let (mut raw, server) = facing(Role::Origin, limits(), opening).await;
+    let frames = [Frame::WindowUpdate { stream_id: StreamID(0), increment: 1 << 30 }, raw.headers(1, &GET, true)];
+    raw.send(&frames).await;
+
+    let request = tokio::time::timeout(std::time::Duration::from_secs(2), server.receive_message()).await.expect("the request did not arrive").expect("the request failed");
+    let mut response = Message::response(200, Version::V2_0);
+    response.stream_id = request.stream_id;
+    response.body = Some(Body::Data(Bytes::from(vec![b'x'; 200_000])));
+    server.send_message(response).await.expect("the response did not send");
+
+    let frames = raw.until(|frame| matches!(frame, Frame::Data { end_stream: true, .. })).await;
+    let sizes: Vec<usize> = frames.iter().filter_map(|frame| match frame {
+        Frame::Data { data, .. } => Some(data.len()),
+        _ => None,
+    }).collect();
+    assert_eq!(sizes.iter().sum::<usize>(), 200_000);
+    assert!(sizes.iter().all(|size| *size <= 16_384), "{sizes:?}");
+}
+
+// ------------------------------------------------------ TE
+
+/// RFC 9113 §8.2.2: TE may be present in an HTTP/2 request with the value
+/// "trailers"; transfer-coding names, that keyword among them, are
+/// case-insensitive (RFC 9110 §10.1.4, RFC 5234 §2.3). Any other value
+/// makes the request malformed.
+#[tokio::test]
+async fn te_trailers_is_accepted_in_any_case_and_nothing_else_is() {
+    for (value, accepted) in [("trailers", true), ("Trailers", true), ("TRAILERS", true), ("gzip", false), ("trailers, gzip", false)] {
+        let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+        let mut fields = GET.to_vec();
+        fields.push(("te", value));
+        let frames = [raw.headers(1, &fields, true)];
+        raw.send(&frames).await;
+
+        let (delivered, error) = settle(&server).await;
+        assert!(error.is_none(), "{value}: {error:?}");
+        assert_eq!(delivered.len() == 1, accepted, "TE: {value}");
+        if !accepted {
+            assert!(reset_with(&raw.frames().await, 1, h2::Code::PROTOCOL_ERROR), "TE: {value} was not refused as malformed");
+        }
+    }
+}
+
+// ------------------------------------------------------ sending after the end
+
+/// RFC 9113 §5.1: once this end has sent END_STREAM it may send no more
+/// DATA on the stream; a body sent after the end is refused to the caller,
+/// never framed.
+#[tokio::test]
+async fn nothing_is_sent_on_a_stream_after_this_end_ended_it() {
+    let mut session = h2::H2Session::new(Role::UserAgent, limits(), common::Buffer::new(), soyokaze::body::BodySignal::new());
+    let fields = vec![HeaderField::new(":method", "GET"), HeaderField::new(":scheme", "http"), HeaderField::new(":authority", "example.test"), HeaderField::new(":path", "/")];
+    let (sent, answer) = tokio::sync::oneshot::channel();
+    session.head(h2::Head { stream_id: None, method: Some(Method::GET), fields, data: None, trailers: None, streamed: false, open: false, responder: None, interim: None, reserved: false, reply: sent });
+    let stream_id = answer.await.expect("no answer").expect("the request was refused");
+
+    let before = session.output().len();
+    let (more, refused) = tokio::sync::oneshot::channel();
+    session.data(stream_id, Bytes::from_static(b"late"), true, more);
+    assert!(matches!(refused.await.expect("no answer"), Err(Error::Invalid(_))));
+    session.send_queued();
+    assert_eq!(session.output().len(), before, "octets went out after END_STREAM");
 }

@@ -34,7 +34,7 @@ pub extern "C" fn soyokaze_scan_high() -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_scan_holds_zero(word: u64) -> u64 {
     crate::ffi::Guard::run(move || {
-        crate::helpers::scan::holds_zero(word)
+        crate::helpers::scan::Scan::holds_zero(word)
     })
 }
 
@@ -49,7 +49,7 @@ pub extern "C" fn soyokaze_scan_holds_less(word: u64, bound: u64) -> u64 {
             return 0;
         }
 
-        crate::helpers::scan::holds_less(word, bound)
+        crate::helpers::scan::Scan::holds_less(word, bound)
     })
 }
 
@@ -57,7 +57,7 @@ pub extern "C" fn soyokaze_scan_holds_less(word: u64, bound: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_scan_marks_zero(word: u64) -> u64 {
     crate::ffi::Guard::run(move || {
-        crate::helpers::scan::marks_zero(word)
+        crate::helpers::scan::Scan::marks_zero(word)
     })
 }
 
@@ -84,7 +84,7 @@ pub unsafe extern "C" fn soyokaze_scan_word_at(data: *const u8, data_len: usize,
             return 0;
         }
 
-        crate::helpers::scan::word_at(data, offset)
+        crate::helpers::scan::Scan::word_at(data, offset)
     })
 }
 
@@ -100,7 +100,7 @@ pub unsafe extern "C" fn soyokaze_scan_find(data: *const u8, data_len: usize, ne
         // readable octets, which outlive this call.
         let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
 
-        match crate::helpers::scan::find(data, needle) {
+        match crate::helpers::scan::Scan::find(data, needle) {
             Some(offset) => offset as isize,
             None => -1,
         }
@@ -131,7 +131,7 @@ pub unsafe extern "C" fn soyokaze_scan_copy(destination: *mut u8, destination_le
         // `source_len` readable octets, apart from `destination`.
         let source = unsafe { std::slice::from_raw_parts(source, source_len) };
 
-        crate::helpers::scan::copy(destination, source);
+        crate::helpers::scan::Scan::copy(destination, source);
         true
     })
 }
@@ -154,7 +154,7 @@ pub unsafe extern "C" fn soyokaze_scan_same(left: *const u8, left_len: usize, ri
         // readable octets, which outlive this call.
         let right = unsafe { Slice::borrow(right, right_len) }.unwrap_or_default();
 
-        crate::helpers::scan::same(left, right)
+        crate::helpers::scan::Scan::same(left, right)
     })
 }
 
@@ -185,7 +185,7 @@ pub unsafe extern "C" fn soyokaze_scan_classify_field_value(data: *const u8, dat
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
-        crate::helpers::scan::classify_field_value(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default())
+        crate::helpers::scan::Scan::classify_field_value(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default())
     })
 }
 
@@ -199,7 +199,7 @@ pub unsafe extern "C" fn soyokaze_scan_is_field_value(data: *const u8, data_len:
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
-        crate::helpers::scan::is_field_value(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default())
+        crate::helpers::scan::Scan::is_field_value(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default())
     })
 }
 
@@ -224,6 +224,6 @@ pub unsafe extern "C" fn soyokaze_scan_all_in_class(data: *const u8, data_len: u
         // aligned for it.
         let table = unsafe { &*(table as *const [u8; 256]) };
 
-        crate::helpers::scan::all_in_class(data, table, mask)
+        crate::helpers::scan::Scan::all_in_class(data, table, mask)
     })
 }

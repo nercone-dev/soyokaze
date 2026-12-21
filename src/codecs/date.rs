@@ -180,9 +180,14 @@ impl HTTPDate {
     /// recent past year with those digits, as the section requires; `now` is
     /// the current time that is judged against.
     ///
-    /// `None` for anything else, a date that does not exist, a leap second,
-    /// and a date before the epoch. The weekday is checked for its spelling
-    /// only, since a sender that got it wrong still named the same instant.
+    /// A leap second, `23:59:60`, is within the grammar (§5.6.7 gives
+    /// `time-of-day` the range `00:00:00` to `23:59:60`) and is read as
+    /// `23:59:59`, since seconds since the epoch do not count leap seconds;
+    /// [`HTTPDate::write`] never writes one.
+    ///
+    /// `None` for anything else, a date that does not exist, and a date
+    /// before the epoch. The weekday is checked for its spelling only, since
+    /// a sender that got it wrong still named the same instant.
     pub fn parse(text: &str, now: u64) -> Option<u64> {
         let civil = Self::fixdate(text).or_else(|| Self::rfc850(text, now)).or_else(|| Self::asctime(text))?;
         u64::try_from(civil.to_unix()?).ok()
@@ -319,13 +324,23 @@ impl HTTPDate {
         Self::MONTHS.iter().position(|name| *name == text).map(|index| index as u8 + 1)
     }
 
-    /// `hour ":" minute ":" second`, two digits each, in range.
+    /// `hour ":" minute ":" second`, two digits each, in the range
+    /// `00:00:00` to `23:59:60` that RFC 9110 §5.6.7 gives `time-of-day`.
+    ///
+    /// The leap second `23:59:60` is returned as `23:59:59`: a [`Civil`]
+    /// has no second 60, and the instant it names is the last second of
+    /// the day as seconds since the epoch count it.
     pub fn time(text: &str) -> Option<(u8, u8, u8)> {
         let mut parts = text.split(':');
         let hour = Self::digits(parts.next()?, 2)?;
         let minute = Self::digits(parts.next()?, 2)?;
         let second = Self::digits(parts.next()?, 2)?;
         parts.next().is_none().then_some(())?;
+
+        let second = match (hour, minute, second) {
+            (23, 59, 60) => 59,
+            _ => second,
+        };
 
         (hour < 24 && minute < 60 && second < 60).then_some((hour as u8, minute as u8, second as u8))
     }

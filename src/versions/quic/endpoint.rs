@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use super::{AddressTokens, InitialHeader, InitialKeys, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICError, QUICHandshake, QUICServerTLS, StatelessResets, UDPBatching, UDPRun};
+use super::{AddressTokens, InitialHeader, InitialKeys, LongHeader, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICError, QUICHandshake, QUICServerTLS, StatelessResets, UDPBatching, UDPRun};
 use crate::versions::common::Error;
 use crate::helpers::sync::{AbortOnDrop, Lock};
 
@@ -47,11 +47,28 @@ pub struct QUICDatagram {
 /// Shared between the listener, which reads it for every datagram, and the
 /// connections, which add the IDs they issue and remove the ones they retire.
 /// Clones share one table.
-#[derive(Clone, Default)]
+///
+/// The table is behind a plain mutex rather than a read-write lock: one
+/// listener task is its only reader, and writers come only as connections
+/// issue and retire IDs, so a reader-writer lock would add its own cost and
+/// relieve no contention. A datagram is delivered while the lock is held
+/// ([`QUICRoutes::deliver`]) — `try_send` never waits — so no sender is
+/// cloned per datagram.
+#[derive(Clone)]
 pub struct QUICRoutes {
     table: Arc<Mutex<HashMap<Vec<u8>, mpsc::Sender<QUICDatagram>>>>,
     emptied: Arc<Notify>,
     retired: Arc<Mutex<Retired>>,
+    retired_for: Duration,
+    max_retired: usize,
+}
+
+impl Default for QUICRoutes {
+    /// An empty table remembering retired IDs for
+    /// [`QUICRoutes::RETIRED_FOR`], at most [`QUICRoutes::MAX_RETIRED`].
+    fn default() -> Self {
+        Self::new(Self::RETIRED_FOR, Self::MAX_RETIRED)
+    }
 }
 
 /// Connection IDs a connection retired, and when, oldest first.
@@ -83,6 +100,32 @@ impl QUICRoutes {
         boring::rand::rand_bytes(&mut id).map_err(Error::tls)?;
         Ok(id)
     }
+
+    /// An empty table that remembers a retired ID for `retired_for`, and at
+    /// most `max_retired` of them ([`QUICRoutes::retire`]).
+    pub fn new(retired_for: Duration, max_retired: usize) -> Self {
+        Self { table: Arc::default(), emptied: Arc::default(), retired: Arc::default(), retired_for, max_retired }
+    }
+
+    /// Hands the datagram `make` builds to the connection `id` is routed to,
+    /// returning whether `id` is routed anywhere.
+    ///
+    /// `make` is called only for a routed ID, so a datagram for nothing is
+    /// never copied. One that finds its connection's queue full is dropped,
+    /// as a datagram may be: QUIC recovers it the way it recovers a lost one.
+    pub fn deliver(&self, id: &[u8], make: impl FnOnce() -> QUICDatagram) -> bool {
+        let table = Lock::on(&self.table);
+        let Some(sender) = table.get(id) else {
+            return false;
+        };
+
+        // A full queue would drop the datagram anyway: it is not copied.
+        if sender.capacity() > 0 {
+            let _ = sender.try_send(make());
+        }
+        true
+    }
+
 
     /// Routes `id` to `sender`, unless `id` is already routed somewhere.
     ///
@@ -120,39 +163,42 @@ impl QUICRoutes {
     /// packets already on their way arrive later, within a few round trips.
     /// A reset for one would close a live connection at a peer that checks
     /// the token of a retired ID — which `quiche` does, against the first ID.
+    ///
+    /// The default; [`QUICConfig::retired_for`] sets a listener's own.
     pub const RETIRED_FOR: Duration = Duration::from_secs(30);
-    /// The most retired IDs remembered at once; past it the oldest is
-    /// forgotten first.
+    /// The most retired IDs remembered at once by default; past it the
+    /// oldest is forgotten first. [`QUICConfig::max_retired`] sets a
+    /// listener's own.
     pub const MAX_RETIRED: usize = 65536;
 
-    /// Stops routing `id`, and remembers it as retired for
-    /// [`QUICRoutes::RETIRED_FOR`].
+    /// Stops routing `id`, and remembers it as retired for as long as the
+    /// table was made to ([`QUICRoutes::new`]).
     pub fn retire(&self, id: &[u8]) {
         self.remove(id);
 
         let now = Instant::now();
         let mut retired = Lock::on(&self.retired);
-        Self::forget_retired(&mut retired, now);
-        while retired.order.len() >= Self::MAX_RETIRED {
+        self.forget_retired(&mut retired, now);
+        while !retired.order.is_empty() && retired.order.len() >= self.max_retired {
             if let Some((old, _)) = retired.order.pop_front() {
                 retired.ids.remove(&old);
             }
         }
-        if retired.ids.insert(id.to_vec()) {
+        if self.max_retired > 0 && retired.ids.insert(id.to_vec()) {
             retired.order.push_back((id.to_vec(), now));
         }
     }
 
-    /// Whether `id` was retired within [`QUICRoutes::RETIRED_FOR`].
+    /// Whether `id` was retired recently enough to be remembered.
     pub fn retired(&self, id: &[u8]) -> bool {
         let mut retired = Lock::on(&self.retired);
-        Self::forget_retired(&mut retired, Instant::now());
+        self.forget_retired(&mut retired, Instant::now());
         retired.ids.contains(id)
     }
 
-    fn forget_retired(retired: &mut Retired, now: Instant) {
+    fn forget_retired(&self, retired: &mut Retired, now: Instant) {
         while let Some((id, at)) = retired.order.front() {
-            if now.saturating_duration_since(*at) < Self::RETIRED_FOR {
+            if now.saturating_duration_since(*at) < self.retired_for {
                 break;
             }
             retired.ids.remove(id);
@@ -296,18 +342,19 @@ impl QUICListener {
             None => Arc::new(StatelessResets::new()?),
         };
         let (accepted, incoming) = mpsc::channel(config.backlog.clamp(1, tokio::sync::Semaphore::MAX_PERMITS));
+        let retired_for = crate::helpers::sync::Timeout::duration(config.retired_for).unwrap_or(Duration::ZERO);
 
         let listener = Self {
             socket,
             local,
             config: quiche,
             settings: config.clone(),
-            routes: QUICRoutes::default(),
+            routes: QUICRoutes::new(retired_for, config.max_retired),
             tokens,
             resets,
             batching,
             accepted,
-            reply: vec![0; QUICConfig::MAX_UDP_PAYLOAD],
+            reply: vec![0; config.udp_payload()],
         };
 
         Ok((listener, incoming))
@@ -343,14 +390,29 @@ impl QUICListener {
                         self.route(datagram, from);
                     }
                 }
-                Some(Err(error)) if !Self::transient(&error) => tokio::time::sleep(Self::PAUSE).await,
+                Some(Err(error)) if !Self::transient(&error) => tokio::time::sleep(self.pause()).await,
                 Some(Err(_)) | None => {}
             }
         }
     }
 
-    /// How long a read that failed for no known reason pauses the listener.
+    /// How long a read that failed for no known reason pauses the listener
+    /// by default; [`QUICConfig::read_error_pause`] sets a listener's own.
     pub const PAUSE: Duration = Duration::from_millis(10);
+
+    /// How long a read that failed for no known reason pauses this listener:
+    /// [`QUICConfig::read_error_pause`], or no time at all when it is zero
+    /// or less.
+    pub fn pause(&self) -> Duration {
+        crate::helpers::sync::Timeout::duration(self.settings.read_error_pause).unwrap_or(Duration::ZERO)
+    }
+
+    /// In octets, the largest datagram this listener routes to a
+    /// connection: [`QUICListener::MAX_DATAGRAM`], or the
+    /// [`QUICConfig::max_udp_payload`] it accepts if that is larger.
+    pub fn max_datagram(&self) -> usize {
+        Self::MAX_DATAGRAM.max(self.settings.udp_payload())
+    }
 
     /// Whether a failed read belongs to one datagram rather than the socket.
     pub fn transient(error: &std::io::Error) -> bool {
@@ -363,8 +425,15 @@ impl QUICListener {
     /// A short header carries its destination connection ID at a fixed
     /// place, so it is looked up without parsing anything; one that matches
     /// nothing is answered with a Stateless Reset ([`QUICListener::reset`]).
-    /// A long header is parsed, and one that matches nothing may start a
+    /// A long header is read in place ([`LongHeader`]) and copied only once
+    /// it is known to be wanted; one that matches nothing may start a
     /// connection. A datagram whose connection is not keeping up is dropped.
+    ///
+    /// A datagram of under 1200 octets that carries an Initial is dropped
+    /// whatever it is for, a connection that exists included: RFC 9000
+    /// §14.1 says a server MUST discard it. Only version 1 is read so
+    /// ([`InitialHeader::carried`]); every other version this end speaks
+    /// none of, and is answered by [`QUICListener::negotiate`].
     pub fn route(&mut self, data: &[u8], from: SocketAddr) {
         let Some(first) = data.first() else {
             return;
@@ -372,16 +441,19 @@ impl QUICListener {
 
         // Bounds what a connection's queue can hold, as datagrams are
         // copied into it; see [`QUICListener::MAX_DATAGRAM`].
-        if data.len() > Self::MAX_DATAGRAM {
+        if data.len() > self.max_datagram() {
             return;
         }
 
+        let local = self.local;
+        let datagram = || QUICDatagram { data: data.to_vec(), from, to: local };
+
         if first & 0x80 == 0 {
             if let Some(id) = data.get(1..1 + QUICRoutes::ID_LEN) {
-                match self.routes.get(id) {
-                    Some(sender) => drop(sender.try_send(QUICDatagram { data: data.to_vec(), from, to: self.local })),
-                    None if self.routes.retired(id) => {}
-                    None => self.reset(id, data.len(), from),
+                match self.routes.deliver(id, datagram) {
+                    true => {}
+                    false if self.routes.retired(id) => {}
+                    false => self.reset(id, data.len(), from),
                 }
             }
             return;
@@ -391,15 +463,25 @@ impl QUICListener {
             return;
         }
 
+        // Version 1, the one version left once negotiation has answered the
+        // rest; a Retry or Version Negotiation packet, which no client sends
+        // a server, does not read and is dropped.
+        let Some(header) = LongHeader::parse(data) else {
+            return;
+        };
+
+        if data.len() < quiche::MIN_CLIENT_INITIAL_LEN && InitialHeader::carried(data) {
+            return;
+        }
+
+        if self.routes.deliver(header.dcid, datagram) {
+            return;
+        }
+
         let mut data = data.to_vec();
         let Ok(header) = quiche::Header::from_slice(&mut data, QUICRoutes::ID_LEN) else {
             return;
         };
-
-        if let Some(sender) = self.routes.get(&header.dcid) {
-            let _ = sender.try_send(QUICDatagram { data, from, to: self.local });
-            return;
-        }
 
         self.arrive(data, &header, from);
     }
@@ -494,6 +576,7 @@ impl QUICListener {
         driver.resets = Some(Arc::clone(&self.resets));
         driver.ack_hold = self.settings.ack_hold();
         driver.batching = Arc::clone(&self.batching);
+        driver.max_udp_payload = self.settings.udp_payload();
         permit.send(QUICIncoming { driver, datagrams: self.settings.enable_dgram });
     }
 
@@ -705,6 +788,10 @@ pub struct QUICDriver {
     /// keeps sessions to resume with ([`QUICClientTLS::sessions`]); taken
     /// once it has been handed one.
     pub sessions: Option<Arc<dyn Fn(crate::tls::SessionTicket) + Send + Sync>>,
+    /// In octets, the largest UDP payload sent: what the connection's
+    /// configuration says ([`QUICConfig::udp_payload`]);
+    /// [`QUICConfig::MAX_UDP_PAYLOAD`] unless set.
+    pub max_udp_payload: usize,
 }
 
 /// What woke a [`QUICDriver`] up.
@@ -760,6 +847,7 @@ impl QUICDriver {
             held_since: None,
             batching: Arc::new(UDPBatching::none()),
             sessions: None,
+            max_udp_payload: QUICConfig::MAX_UDP_PAYLOAD,
         }
     }
 
@@ -794,6 +882,7 @@ impl QUICDriver {
             held_since: None,
             batching: Arc::new(UDPBatching::none()),
             sessions: None,
+            max_udp_payload: QUICConfig::MAX_UDP_PAYLOAD,
         })
     }
 
@@ -1073,7 +1162,8 @@ impl QUICDriver {
     /// not waited for: pacing is off ([`QUICConfig::quiche`]).
     pub async fn flush(&mut self) {
         let limit = if self.batching.segmentation() { UDPBatching::MAX_SEGMENTS } else { 1 };
-        let room = limit * QUICConfig::MAX_UDP_PAYLOAD;
+        let payload = self.max_udp_payload.max(1);
+        let room = limit * payload;
         if self.send.len() < room {
             self.send.resize(room, 0);
         }
@@ -1085,7 +1175,7 @@ impl QUICDriver {
 
         loop {
             let start = run.len;
-            let (len, info) = match self.conn.send(&mut self.send[start..start + QUICConfig::MAX_UDP_PAYLOAD]) {
+            let (len, info) = match self.conn.send(&mut self.send[start..start + payload]) {
                 Ok(sent) => sent,
                 Err(quiche::Error::Done) => break,
                 // `quiche` closes the connection itself for most failures,
@@ -1274,6 +1364,7 @@ impl QUICDialer {
         let mut driver = QUICDriver::client(conn, Arc::new(udp), started, config.handshake_deadline(started), established)?;
         driver.batching = batching;
         driver.sessions = tls.sessions.clone();
+        driver.max_udp_payload = config.udp_payload();
 
         let task = AbortOnDrop::new(tokio::spawn(driver.run(application)));
         let outcome = outcome.await.unwrap_or_else(|_| Err(Error::TLS("the QUIC connection ended during the handshake".into())));

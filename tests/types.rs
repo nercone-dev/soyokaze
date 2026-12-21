@@ -261,8 +261,61 @@ fn methods_map_to_and_from_their_names() {
         assert_eq!(method.to_string(), method.as_str());
     }
 
-    assert_eq!(Method::from_str("get"), Err(()), "method names are case sensitive");
-    assert_eq!(Method::from_str("BREW"), Err(()));
+    // RFC 9110 §9.1: "The method token is case-sensitive", so `get` is a
+    // method of its own rather than GET.
+    let lower = Method::from_str("get").expect("get is a token");
+    assert_ne!(lower, Method::GET, "method names are case sensitive");
+    assert_eq!(lower.as_str(), "get");
+
+    // §16.1: the set of methods is open; any token is one.
+    let brew = Method::from_str("BREW").expect("BREW is a token");
+    assert!(matches!(brew, Method::Other(_)));
+    assert_eq!(brew.to_string(), "BREW");
+}
+
+/// RFC 9110 §9.1: `method = token`, and §5.6.2:
+/// `token = 1*tchar`, `tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" /
+/// "+" / "-" / "." / "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA`.
+#[test]
+fn a_method_is_exactly_a_token() {
+    for name in ["PROPFIND", "M-SEARCH", "QUERY", "a", "0", "!", "#$%&'*+-.^_`|~", "VERSION-CONTROL"] {
+        let method = Method::from_str(name).unwrap_or_else(|()| panic!("{name:?} is a token"));
+        assert_eq!(method.as_str(), name, "a method is kept exactly as written");
+    }
+
+    for name in ["", " ", "GET ", " GET", "G T", "G\tT", "(", ")", ",", "/", ":", ";", "<", "=", ">", "?", "@", "[", "\\", "]", "{", "}", "\"", "Ü", "G\u{7f}"] {
+        assert_eq!(Method::from_str(name), Err(()), "{name:?} is not a token");
+        assert!(soyokaze::ExtensionMethod::new(name).is_err(), "{name:?} is not a token");
+    }
+}
+
+#[test]
+fn an_extension_method_is_held_up_to_its_capacity() {
+    let capacity = soyokaze::ExtensionMethod::CAPACITY;
+    assert!(capacity >= "UPDATEREDIRECTREF".len(), "the longest registered method fits");
+
+    let longest = "M".repeat(capacity);
+    assert_eq!(Method::from_str(&longest).map(|method| method.to_string()), Ok(longest.clone()));
+    assert!(matches!(Method::from_bytes("M".repeat(capacity + 1).as_bytes()), Err(Error::Limit(_))));
+    assert!(matches!(Method::from_bytes(b"NOT A TOKEN"), Err(Error::Invalid(_))));
+}
+
+/// A method has one form: the nine standard names are never an
+/// `ExtensionMethod`, so equality between methods is equality of names.
+#[test]
+fn a_standard_name_is_never_an_extension_method() {
+    for method in [
+        Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::DELETE,
+        Method::CONNECT, Method::OPTIONS, Method::TRACE, Method::PATCH,
+    ] {
+        assert!(soyokaze::ExtensionMethod::new(method.as_str()).is_err(), "{method} has a variant of its own");
+        assert_eq!(Method::standard(method.as_str().as_bytes()), Some(method));
+    }
+
+    let a = Method::from_str("PROPFIND").expect("a token");
+    let b = Method::Other(soyokaze::ExtensionMethod::new("PROPFIND").expect("a token"));
+    assert_eq!(a, b);
+    assert_ne!(a, Method::from_str("PROPPATCH").expect("a token"));
 }
 
 #[test]
@@ -274,6 +327,33 @@ fn safe_methods_are_idempotent_and_writes_mostly_are_not() {
     assert!(!Method::DELETE.is_safe() && Method::DELETE.is_idempotent());
     assert!(!Method::POST.is_safe() && !Method::POST.is_idempotent());
     assert!(!Method::PATCH.is_idempotent());
+}
+
+/// RFC 9110 §9.2.1 and §9.2.2 name the safe and idempotent methods this end
+/// knows; one it does not know it cannot assume either of, and §9.2.2 has a
+/// client not retry a non-idempotent request on its own unless it knows
+/// better.
+#[test]
+fn an_extension_method_is_neither_safe_nor_idempotent() {
+    for name in ["PROPFIND", "QUERY", "LOCK", "BREW"] {
+        let method = Method::from_str(name).expect("a token");
+        assert!(!method.is_safe(), "{name} is not known to be safe");
+        assert!(!method.is_idempotent(), "{name} is not known to be idempotent");
+    }
+}
+
+/// RFC 9110 §9.1 sets no rule against content in a request of a method it
+/// does not define, and only a response to `HEAD` (§9.3.2) or a 2xx to
+/// `CONNECT` (§9.3.6) is read without a body.
+#[test]
+fn an_extension_method_carries_a_body_and_its_response_one() {
+    let method = Method::from_str("REPORT").expect("a token");
+    let request = Request::new(method, "/").with_body("<report/>");
+    assert!(request.body.is_some());
+
+    let response = Message::response(200, Version::V1_1);
+    assert!(!response.is_bodyless(Some(method)));
+    assert!(!response.opens_tunnel(Some(method)));
 }
 
 #[test]

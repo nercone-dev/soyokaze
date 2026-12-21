@@ -362,6 +362,31 @@ impl InitialHeader {
         packets
     }
 
+    /// Whether any version 1 packet coalesced in `datagram` (RFC 9000 §12.2)
+    /// is an Initial, as far as the headers say: the datagrams a server MUST
+    /// discard when they are smaller than 1200 octets (§14.1).
+    ///
+    /// Packets are walked as [`InitialHeader::packets`] walks them, without
+    /// allocating; a short header, a long header of another version, and a
+    /// header that does not parse end the walk, since nothing after them can
+    /// be told apart.
+    pub fn carried(datagram: &[u8]) -> bool {
+        let mut rest = datagram;
+
+        while let Some(header) = LongHeader::parse(rest) {
+            if rest[0] & 0x30 == InitialKeys::INITIAL {
+                return true;
+            }
+
+            let Some(end) = header.pn_offset.checked_add(header.length).filter(|end| *end <= rest.len()) else {
+                return false;
+            };
+            rest = &rest[end..];
+        }
+
+        false
+    }
+
     /// The length of the version 1 long-header packet at the front of
     /// `packet`, when it has one that fits.
     fn long_length(packet: &[u8]) -> Option<usize> {

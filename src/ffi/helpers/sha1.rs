@@ -63,7 +63,7 @@ pub unsafe extern "C" fn soyokaze_sha1(data: *const u8, data_len: usize) -> Buff
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
         let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
-        Buffer::new(crate::helpers::sha1::sha1(data).to_vec())
+        Buffer::new(crate::helpers::sha1::SHA1::digest(data).to_vec())
     })
 }
 

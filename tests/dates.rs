@@ -233,3 +233,30 @@ fn an_http_date_is_case_sensitive() {
         assert_eq!(HTTPDate::parse(text, NOW), None, "{text:?}");
     }
 }
+
+#[test]
+fn a_leap_second_is_read_as_the_last_second_of_its_day() {
+    // §5.6.7: second = 2DIGIT, "00:00:00 - 23:59:60 (leap second)". A leap
+    // second was inserted at the end of 2016-12-31; 2016-12-31T23:59:59Z is
+    // 1483228799 (calendar.timegm), and seconds since the epoch have no
+    // place for the leap second but that one.
+    for text in ["Sat, 31 Dec 2016 23:59:60 GMT", "Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"] {
+        assert_eq!(HTTPDate::parse(text, NOW), Some(1_483_228_799), "{text:?}");
+    }
+}
+
+#[test]
+fn a_second_past_the_grammars_range_is_refused() {
+    // §5.6.7 gives time-of-day the range 00:00:00 to 23:59:60.
+    for text in ["Sat, 31 Dec 2016 23:59:61 GMT", "Sat, 31 Dec 2016 23:59:99 GMT", "Sat Dec 31 23:60:00 2016", "Sunday, 01-Jan-17 24:00:00 GMT"] {
+        assert_eq!(HTTPDate::parse(text, NOW), None, "{text:?}");
+    }
+}
+
+#[test]
+fn a_leap_second_is_never_written() {
+    // §5.6.7: a sender generates IMF-fixdate; nothing it writes names
+    // second 60, whatever it was given.
+    assert_eq!(HTTPDate::format(1_483_228_799), "Sat, 31 Dec 2016 23:59:59 GMT");
+    assert_eq!(HTTPDate::format(1_483_228_800), "Sun, 01 Jan 2017 00:00:00 GMT");
+}

@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use crate::codecs::base64;
+use crate::codecs::base64::Base64;
 use crate::errors::Error;
 
 /// One bare value: what an Item, a parameter or an Inner List member holds
@@ -370,30 +370,41 @@ impl BareItem {
 
     /// RFC 9651 §4.2.7. Padding is not required, but nothing but padding
     /// may follow it, and the bits it would displace are not checked, as
-    /// the section recommends.
+    /// the section recommends. Content that base64 cannot decode fails, as
+    /// the section requires: a last group of one symbol, which carries less
+    /// than an octet, and padding of any length but the one that completes
+    /// the last group (RFC 4648 §4).
     fn bytes(input: &mut Input) -> Result<Self, Error> {
         input.next();
         let mut sextets = Vec::new();
-        let mut padded = false;
+        let mut padding = 0usize;
 
         loop {
             match input.next() {
                 None => return Err(Input::fail("a byte sequence is not closed")),
                 Some(b':') => break,
-                Some(b'=') => padded = true,
-                Some(_) if padded => return Err(Input::fail("a byte sequence goes on after its padding")),
-                Some(symbol) => match base64::value(symbol) {
+                Some(b'=') => padding += 1,
+                Some(_) if padding > 0 => return Err(Input::fail("a byte sequence goes on after its padding")),
+                Some(symbol) => match Base64::value(symbol) {
                     Some(value) => sextets.push(value),
                     None => return Err(Input::fail("a byte sequence holds a symbol outside base64")),
                 },
             }
         }
 
+        if sextets.len() % 4 == 1 {
+            return Err(Input::fail("a byte sequence ends in a symbol that carries no whole octet"));
+        }
+
+        if padding > 0 && padding != (4 - sextets.len() % 4) % 4 {
+            return Err(Input::fail("a byte sequence is padded to the wrong length"));
+        }
+
         let mut out = Vec::with_capacity(sextets.len() * 3 / 4);
         for group in sextets.chunks(4) {
             let packed = group.iter().fold(0u32, |packed, value| packed << 6 | u32::from(*value)) << (6 * (4 - group.len()));
             let octets = [(packed >> 16) as u8, (packed >> 8) as u8, packed as u8];
-            // One symbol alone carries less than an octet.
+            // Two symbols carry one octet and three carry two.
             let whole = (group.len() * 6) / 8;
             out.extend_from_slice(&octets[..whole]);
         }
@@ -511,7 +522,7 @@ impl fmt::Display for BareItem {
                 f.write_str("\"")
             }
             Self::Token(token) => f.write_str(token),
-            Self::ByteSequence(octets) => write!(f, ":{}:", base64::encode(octets)),
+            Self::ByteSequence(octets) => write!(f, ":{}:", Base64::encode(octets)),
             Self::Boolean(value) => f.write_str(if *value { "?1" } else { "?0" }),
             Self::Date(seconds) => write!(f, "@{seconds}"),
             Self::DisplayString(text) => {

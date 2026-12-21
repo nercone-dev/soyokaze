@@ -16,6 +16,7 @@ from typing import Optional
 
 from . import ffi
 from .codecs.date import HTTPDate
+from .errors import InvalidError
 from .ffi import library
 from .hsts import HSTSPolicy
 from .types import Message, Role
@@ -42,9 +43,14 @@ class DateCache:
         """:meth:`HTTPDate.format <soyokaze.codecs.date.HTTPDate.format>`, for a caller that has a cache to hand."""
         return HTTPDate.format(unix_seconds)
 
-    def now(self) -> str:
-        """The current time as an HTTP date, written again only when the second has turned."""
-        return library.soyokaze_date_cache_now(self.handle).take().decode()
+    def now(self) -> Optional[str]:
+        """The current time as an HTTP date, written again only when the second has turned.
+
+        ``None`` when the clock gives no reasonable approximation of the
+        current time (RFC 9110 §6.6.1), as the crate's ``DateCache::now``.
+        """
+        octets = library.soyokaze_date_cache_now(self.handle).taken()
+        return None if octets is None else octets.decode()
 
 class ResponseFinalizer:
     """What a server puts on a response before it goes out."""
@@ -93,10 +99,25 @@ class RequestFinalizer:
         """The authority the finalizer fills in, or ``None``."""
         return library.soyokaze_request_finalizer_authority(self.handle).text()
 
-    def finalize(self, role: Role, message: Message) -> None:
+    @property
+    def alt_used(self) -> Optional[str]:
+        """The ``Alt-Used`` value the finalizer adds to every request, or ``None``."""
+        return library.soyokaze_request_finalizer_alt_used(self.handle).text()
+
+    def with_alt_used(self, value: str) -> "RequestFinalizer":
+        """The same finalizer, adding ``Alt-Used: value`` to every request
+        (RFC 7838 §5): the crate's ``RequestFinalizer::with_alt_used``."""
+        encoded = ffi.Library.encoded(value)
+        if not library.soyokaze_request_finalizer_with_alt_used(self.handle, encoded, len(encoded)):
+            raise InvalidError("the Alt-Used value was refused")
+        return self
+
+    def finalize(self, role: Role, message: Message, content_codings: bool = True) -> None:
         """Puts the finishing fields on a request about to go out.
 
         Does nothing unless ``role`` sends requests and the message is a
-        request.
+        request. ``Accept-Encoding`` is added only when ``content_codings``
+        is true as well, as a connection whose ``Limits.content_codings`` is
+        off asks for none: the crate's ``finalize`` and ``finalize_with``.
         """
-        library.soyokaze_request_finalizer_finalize(self.handle, int(role), message.handle)
+        library.soyokaze_request_finalizer_finalize_with(self.handle, int(role), bool(content_codings), message.handle)

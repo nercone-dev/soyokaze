@@ -73,6 +73,11 @@ class Buffer(Structure):
         """The octets held here, releasing the buffer as they are read."""
         octets = ctypes.string_at(self.data, self.len) if self.data else b""
         library.soyokaze_buffer_free(self)
+        # The octets are gone: a second take, or a free by anyone else, must
+        # find an empty buffer rather than free the same allocation again.
+        self.data = None
+        self.len = 0
+        self.capacity = 0
         return octets
 
     def taken(self) -> Optional[bytes]:
@@ -152,6 +157,10 @@ class Limits(Structure):
         ("max_capsule_size", c_uint64),
         ("websocket_deflate", c_bool),
         ("websocket_deflate_no_context_takeover", c_bool),
+        ("h2_initial_window_size", c_uint32),
+        ("h2_max_send_frame_size", c_uint32),
+        ("disable_grease", c_bool),
+        ("disable_content_codings", c_bool),
     ]
 
 class ClientLimits(Structure):
@@ -211,6 +220,7 @@ class OriginCredentials(Structure):
 # does not expose as a type to annotate with.
 RESOLVE: Any = CFUNCTYPE(c_int64, c_void_p, POINTER(c_uint8), c_size_t, c_uint16, POINTER(c_uint8), c_size_t)
 REDIRECT_POLICY: Any = CFUNCTYPE(c_bool, c_void_p, c_void_p, c_void_p, c_uint16, c_int32, c_uint32)
+INTERIM_CALLBACK: Any = CFUNCTYPE(None, c_void_p, c_void_p)
 
 class ClientConfig(Structure):
     """How a client is configured: ``soyokaze_client_config_t``."""
@@ -260,6 +270,7 @@ class ClientConfig(Structure):
         ("expect_timeout", c_double),
         ("redirect_policy", REDIRECT_POLICY),
         ("redirect_context", c_void_p),
+        ("role", c_int32),
     ]
 
 class RequestOptions(Structure):
@@ -359,6 +370,7 @@ class ServerEvent(Structure):
         ("response_bytes", c_int64),
         ("duration", c_double),
         ("error", Slice),
+        ("method_name", Slice),
     ]
 
 # Any: CFUNCTYPE builds a function-pointer type at run time, which ctypes
@@ -438,6 +450,7 @@ class H1Limits(Structure):
         ("brotli_quality", c_uint32),
         ("brotli_window", c_uint32),
         ("deflate_level", c_uint32),
+        ("content_codings", c_bool),
     ]
 
 class H2Limits(Structure):
@@ -473,6 +486,10 @@ class H2Limits(Structure):
         ("keepalive_interval", c_double),
         ("keepalive_timeout", c_double),
         ("fair_share", c_uint32),
+        ("initial_window_size", c_uint32),
+        ("max_send_frame_size", c_uint32),
+        ("max_requests_per_connection", c_uint64),
+        ("content_codings", c_bool),
     ]
 
 class H3Limits(Structure):
@@ -511,6 +528,8 @@ class H3Limits(Structure):
         ("keepalive_timeout", c_double),
         ("max_datagram_size", c_uint64),
         ("max_queued_datagrams", c_uint32),
+        ("grease", c_bool),
+        ("content_codings", c_bool),
     ]
 
 class H2FrameHeader(Structure):
@@ -792,6 +811,9 @@ Library.declare("soyokaze_method_name", Slice, c_int32)
 Library.declare("soyokaze_method_parse", c_int32, c_char_p, c_size_t)
 Library.declare("soyokaze_method_is_safe", c_bool, c_int32)
 Library.declare("soyokaze_method_is_idempotent", c_bool, c_int32)
+Library.declare("soyokaze_message_method_name", Slice, c_void_p)
+Library.declare("soyokaze_message_set_method_name", c_bool, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_request_new_named", c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_role_is_client", c_bool, c_int32)
 Library.declare("soyokaze_role_is_server", c_bool, c_int32)
 Library.declare("soyokaze_header_case_from_version", c_int32, c_int32)
@@ -892,6 +914,7 @@ Library.declare("soyokaze_message_quic_version", c_int64, c_void_p)
 Library.declare("soyokaze_message_peer_certificate", Slice, c_void_p)
 Library.declare("soyokaze_message_informational_count", c_size_t, c_void_p)
 Library.declare("soyokaze_message_informational_at", c_void_p, c_void_p, c_size_t)
+Library.declare("soyokaze_message_set_interim_callback", c_bool, c_void_p, INTERIM_CALLBACK, c_void_p)
 Library.declare("soyokaze_message_set_body_data", c_bool, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_message_set_body_text", c_bool, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_message_set_body_file", c_bool, c_void_p, c_char_p, c_size_t)
@@ -905,6 +928,7 @@ Library.declare("soyokaze_message_body", c_int32, c_void_p, c_void_p, POINTER(Bu
 Library.declare("soyokaze_message_set_body_channel", c_void_p, c_void_p, c_size_t, c_int64)
 Library.declare("soyokaze_body_sender_send", c_int32, c_void_p, c_char_p, c_size_t, POINTER(c_void_p))
 Library.declare("soyokaze_body_sender_abort", None, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_body_sender_set_trailers", c_int32, c_void_p, c_void_p, POINTER(c_void_p))
 Library.declare("soyokaze_body_sender_free", None, c_void_p)
 Library.declare("soyokaze_message_move_body", c_bool, c_void_p, c_void_p)
 Library.declare("soyokaze_message_client", Buffer, c_void_p)
@@ -1223,7 +1247,10 @@ Library.declare("soyokaze_response_finalizer_finalize", c_bool, c_void_p, c_int3
 Library.declare("soyokaze_request_finalizer_new", c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_request_finalizer_free", None, c_void_p)
 Library.declare("soyokaze_request_finalizer_authority", Slice, c_void_p)
+Library.declare("soyokaze_request_finalizer_with_alt_used", c_bool, c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_request_finalizer_alt_used", Slice, c_void_p)
 Library.declare("soyokaze_request_finalizer_finalize", c_bool, c_void_p, c_int32, c_void_p)
+Library.declare("soyokaze_request_finalizer_finalize_with", c_bool, c_void_p, c_int32, c_bool, c_void_p)
 Library.declare("soyokaze_message_finalize_response", c_bool, c_void_p, c_void_p, POINTER(HSTSPolicy))
 Library.declare("soyokaze_message_finalize_request", c_bool, c_void_p, c_char_p, c_size_t)
 
@@ -1776,6 +1803,7 @@ Library.declare("soyokaze_alt_service_port", c_uint16, c_void_p)
 Library.declare("soyokaze_alt_service_max_age", c_uint64, c_void_p)
 Library.declare("soyokaze_alt_service_persist", c_bool, c_void_p)
 Library.declare("soyokaze_alt_service_same", c_bool, c_void_p, c_void_p)
+Library.declare("soyokaze_alt_service_alt_used", Buffer, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_altsvc_parse", c_int32, c_char_p, c_size_t, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_altsvc_new_clear", c_void_p)
 Library.declare("soyokaze_altsvc_new_services", c_void_p, POINTER(c_void_p), c_size_t)

@@ -202,14 +202,14 @@ class TLSConfig:
     """The TLS details a context is built with, beyond its identity and roots.
 
     Every field has a default that is safe on its own: TLS 1.2 and 1.3 only,
-    forward-secret AEAD suites, post-quantum groups before the NIST curves,
-    ECDSA signatures only, and the server's suite order. Each string is an
+    forward-secret AEAD suites, post-quantum groups before the classical
+    curves, ECDSA signatures before RSA-PSS and RSA-PKCS#1 (SHA-256 and up,
+    never SHA-1), and the server's suite order. Each string is an
     OpenSSL list, entries separated by ``:`` and most preferred first;
     ``None`` takes soyokaze's safe list, never BoringSSL's wider default. In
     ``ciphers``, entries with an RFC 8446 name (``TLS_AES_256_GCM_SHA384``
     and so on) restrict and order TLS 1.3, and the rest TLS 1.2. The defaults
-    serve and reach only peers with an ECDSA certificate; widen ``ciphers``
-    and ``signature_algorithms`` to deal with RSA ones.
+    serve and reach peers with ECDSA and RSA certificates alike.
 
     ``minimum_version`` is the oldest TLS version to negotiate, as a
     :class:`TLSVersion` (``TLSVersion.V1_2`` by default; ``TLSVersion.V1_3``

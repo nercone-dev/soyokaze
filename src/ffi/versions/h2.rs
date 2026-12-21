@@ -81,6 +81,15 @@ pub struct H2Limits {
     pub keepalive_timeout: f64,
     /// One frame in this many goes to the stream that has waited longest, whatever its priority (0 leaves the order to priority alone).
     pub fair_share: u32,
+    /// In bytes, the flow control window each stream gives the peer.
+    pub initial_window_size: u32,
+    /// In bytes, the largest frame this end sends.
+    pub max_send_frame_size: u32,
+    /// How many streams the peer may open before the connection is wound down (0 serves forever).
+    pub max_requests_per_connection: u64,
+    /// Whether a client connection adds `Accept-Encoding` and decodes the
+    /// responses it receives (`Limits::content_codings`). Added after 0.9.0.
+    pub content_codings: bool,
 }
 
 impl H2Limits {
@@ -116,6 +125,10 @@ impl H2Limits {
             keepalive_interval: limits.keepalive_interval,
             keepalive_timeout: limits.keepalive_timeout,
             fair_share: limits.fair_share,
+            initial_window_size: limits.initial_window_size,
+            max_send_frame_size: limits.max_send_frame_size,
+            max_requests_per_connection: limits.max_requests_per_connection,
+            content_codings: limits.content_codings,
         }
     }
 }

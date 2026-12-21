@@ -39,40 +39,50 @@ class DecodeError(enum.IntEnum):
         """A fixed description of the error."""
         return library.soyokaze_base64_error_message(int(self)).text() or ""
 
-def symbol(value: int) -> int:
-    """The symbol for a sextet; only the low six bits of ``value`` are read."""
-    return int(library.soyokaze_base64_symbol(value))
+class Base64:
+    """Strict, padded base64 with the standard alphabet."""
 
-def value(symbol: int) -> Optional[int]:
-    """The sextet a symbol stands for, or ``None`` when it is outside the alphabet."""
-    sextet: int = library.soyokaze_base64_value(symbol)
-    return None if sextet < 0 else sextet
+    @staticmethod
+    def symbol(value: int) -> int:
+        """The symbol for a sextet; only the low six bits of ``value`` are read."""
+        return int(library.soyokaze_base64_symbol(value))
 
-def encoded_len(input: Union[str, bytes]) -> int:
-    """How many octets :func:`encode` will produce, padding included."""
-    data = ffi.Library.encoded(input)
-    return int(library.soyokaze_base64_encoded_len(data, len(data)))
+    @staticmethod
+    def value(symbol: int) -> Optional[int]:
+        """The sextet a symbol stands for, or ``None`` when it is outside the alphabet."""
+        sextet: int = library.soyokaze_base64_value(symbol)
+        return None if sextet < 0 else sextet
 
-def sextets(group: Union[str, bytes]) -> int:
-    """The 24 bits one four-symbol group stands for.
+    @staticmethod
+    def encoded_len(input: Union[str, bytes]) -> int:
+        """How many octets :meth:`encode` will produce, padding included."""
+        data = ffi.Library.encoded(input)
+        return int(library.soyokaze_base64_encoded_len(data, len(data)))
 
-    Raises :class:`InvalidError` when the group is not four valid symbols.
-    """
-    encoded = ffi.Library.encoded(group)
-    out, error, detail = ctypes.c_uint32(), ctypes.c_int32(), ctypes.c_uint64()
-    if not library.soyokaze_base64_sextets(encoded, len(encoded), ctypes.byref(out), ctypes.byref(error), ctypes.byref(detail)):
-        raise InvalidError(f"{DecodeError(error.value).message()} ({detail.value})")
-    return out.value
+    @staticmethod
+    def sextets(group: Union[str, bytes]) -> int:
+        """The 24 bits one four-symbol group stands for.
 
-def encode(input: Union[str, bytes]) -> str:
-    """Encodes octets as base64 text."""
-    data = ffi.Library.encoded(input)
-    return library.soyokaze_base64_encode(data, len(data)).take().decode()
+        Raises :class:`InvalidError` when the group is not four valid symbols.
+        """
+        encoded = ffi.Library.encoded(group)
+        out, error, detail = ctypes.c_uint32(), ctypes.c_int32(), ctypes.c_uint64()
+        if not library.soyokaze_base64_sextets(encoded, len(encoded), ctypes.byref(out), ctypes.byref(error), ctypes.byref(detail)):
+            raise InvalidError(f"{DecodeError(error.value).message()} ({detail.value})")
+        return out.value
 
-def decode(input: Union[str, bytes]) -> bytes:
-    """Decodes base64 text, raising :class:`InvalidError` when it is not valid."""
-    encoded = ffi.Library.encoded(input)
-    out, error, detail = ffi.Buffer(), ctypes.c_int32(), ctypes.c_uint64()
-    if not library.soyokaze_base64_decode(encoded, len(encoded), ctypes.byref(out), ctypes.byref(error), ctypes.byref(detail)):
-        raise InvalidError(f"{DecodeError(error.value).message()} ({detail.value})")
-    return out.take()
+    @staticmethod
+    def encode(input: Union[str, bytes]) -> str:
+        """Encodes octets as base64 text."""
+        data = ffi.Library.encoded(input)
+        return library.soyokaze_base64_encode(data, len(data)).take().decode()
+
+    @staticmethod
+    def decode(input: Union[str, bytes]) -> bytes:
+        """Decodes base64 text, raising :class:`InvalidError` when it is not valid."""
+        encoded = ffi.Library.encoded(input)
+        out, error, detail = ffi.Buffer(), ctypes.c_int32(), ctypes.c_uint64()
+        if not library.soyokaze_base64_decode(encoded, len(encoded), ctypes.byref(out), ctypes.byref(error), ctypes.byref(detail)):
+            raise InvalidError(f"{DecodeError(error.value).message()} ({detail.value})")
+        return out.take()
+

@@ -1102,7 +1102,7 @@ fn an_integer_prefix_no_representation_uses_is_refused_across_the_c_interface() 
 /// in one or the other, not all of them in one shared class.
 #[test]
 fn a_class_mask_of_several_bits_is_their_union() {
-    use soyokaze::helpers::scan;
+    use soyokaze::helpers::scan::Scan;
 
     const DIGIT: u8 = 1 << 0;
     const LETTER: u8 = 1 << 1;
@@ -1117,15 +1117,15 @@ fn a_class_mask_of_several_bits_is_their_union() {
 
     // Short and long, so both the word-wide loop and the tail are walked.
     for text in [&b"a1"[..], b"abc123def456ghi789"] {
-        assert!(scan::all_in_class(text, &table, DIGIT | LETTER), "{text:?}");
-        assert!(!scan::all_in_class(text, &table, DIGIT), "{text:?}");
-        assert!(!scan::all_in_class(text, &table, LETTER), "{text:?}");
+        assert!(Scan::all_in_class(text, &table, DIGIT | LETTER), "{text:?}");
+        assert!(!Scan::all_in_class(text, &table, DIGIT), "{text:?}");
+        assert!(!Scan::all_in_class(text, &table, LETTER), "{text:?}");
     }
 
     for text in [&b"a-1"[..], b"abc123def456ghi78-"] {
-        assert!(!scan::all_in_class(text, &table, DIGIT | LETTER), "{text:?}");
+        assert!(!Scan::all_in_class(text, &table, DIGIT | LETTER), "{text:?}");
     }
 
-    assert!(!scan::all_in_class(b"a", &table, 0), "an empty mask names no class");
-    assert!(scan::all_in_class(b"", &table, 0), "an empty text is all of anything");
+    assert!(!Scan::all_in_class(b"a", &table, 0), "an empty mask names no class");
+    assert!(Scan::all_in_class(b"", &table, 0), "an empty text is all of anything");
 }

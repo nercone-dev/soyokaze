@@ -23,11 +23,11 @@ FIPS_180_4_EXAMPLES = [
 
 @pytest.mark.parametrize("message, digest", RFC_1321_SUITE)
 def test_md5_matches_the_rfc_1321_test_suite(message: bytes, digest: str) -> None:
-    assert md5.md5(message).hex() == digest
+    assert md5.MD5.digest(message).hex() == digest
 
 @pytest.mark.parametrize("message, digest", FIPS_180_4_EXAMPLES)
 def test_sha256_matches_the_fips_180_4_examples(message: bytes, digest: str) -> None:
-    assert sha256.sha256(message).hex() == digest
+    assert sha256.SHA256.digest(message).hex() == digest
 
 def test_sha256_of_a_million_a_fed_in_uneven_pieces_matches_nist() -> None:
     hash = sha256.SHA256()

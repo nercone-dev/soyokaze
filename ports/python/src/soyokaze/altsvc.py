@@ -102,6 +102,18 @@ class AltService:
             library.soyokaze_alt_service_free(mine)
             library.soyokaze_alt_service_free(theirs)
 
+    def alt_used(self, origin_host: str) -> str:
+        """The ``Alt-Used`` value (RFC 7838 §5) naming this alternative, for
+        a request made over it to an origin whose host is ``origin_host``:
+        ``uri-host ":" port``, the host being ``origin_host`` when the
+        alternative left its own empty."""
+        handle = self.build()
+        try:
+            encoded = ffi.Library.encoded(origin_host)
+            return library.soyokaze_alt_service_alt_used(handle, encoded, len(encoded)).take().decode()
+        finally:
+            library.soyokaze_alt_service_free(handle)
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, AltService):
             return NotImplemented

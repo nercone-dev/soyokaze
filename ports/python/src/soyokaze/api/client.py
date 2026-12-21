@@ -28,7 +28,7 @@ from ..finalizer import RequestFinalizer
 from ..hsts import HSTSStore
 from ..auth import Credentials
 from ..tls import Identity, TLSConfig
-from ..types import URL, Body, Headers, Limits, Message, Method, Port, Request, Response, Role, Version
+from ..types import URL, Body, ExtensionMethod, Headers, Limits, Message, Method, Port, Request, Response, Role, Version
 from ..runtime import Handle, Runtime
 from ..websocket import WebSocketConnection
 from ..priority import Priority
@@ -49,13 +49,16 @@ class Redirect:
     (``origin``) and the one it points to (``target``), both absolute, with
     the redirect's status, the method of the request that was redirected,
     and ``hop``, which redirect of the request this is, counting from 1.
+    ``method`` is ``None`` for an extension method: the C callback is told
+    only ``SOYOKAZE_METHOD_OTHER``, not the name, which is the request's own
+    (only a 303 changes an extension method, to ``GET``).
     """
 
-    def __init__(self, origin: str, target: str, status: int, method: Method, hop: int) -> None:
+    def __init__(self, origin: str, target: str, status: int, method: Optional[Method], hop: int) -> None:
         self.origin: str = origin
         self.target: str = target
         self.status: int = status
-        self.method: Method = method
+        self.method: Optional[Method] = method
         self.hop: int = hop
 
     @classmethod
@@ -182,9 +185,15 @@ class ClientConfig:
     request carrying ``Expect: 100-continue`` waits for the interim response
     before sending its content anyway (1 second). ``redirect_policy`` is
     asked before each redirect is followed.
+
+    ``role`` is what the client's connections act as: :attr:`Role.USER_AGENT`
+    (the default) adds ``Accept-Encoding`` and decodes coded responses;
+    :attr:`Role.PROXY` does neither, which is what a gateway or reverse proxy
+    forwarding its clients' requests wants (RFC 9110 §7.7). A role that does
+    not send requests fails each connection with :class:`InvalidError`.
     """
 
-    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ClientLimits] = None, secure: bool = True, roots: Optional[Sequence[Union[str, bytes]]] = None, tls: Optional[TLSConfig] = None, ech: Optional[Mapping[str, Union[str, bytes]]] = None, cookies: bool = True, hsts: bool = True, max_informational_responses: Optional[int] = None, request_timeout: Optional[float] = None, connection_attempt_delay: Optional[float] = None, max_redirects: int = 0, pool_idle_per_origin: Optional[int] = None, pool_idle_total: Optional[int] = None, pool_idle_timeout: Optional[float] = None, total_timeout: Optional[float] = None, identity: Optional[Identity] = None, unix_sockets: Optional[Mapping[str, str]] = None, proxy: Optional[str] = None, no_proxy: Optional[str] = None, proxy_from_environment: bool = False, resolver: Optional[Resolver] = None, tls_resumption: bool = True, max_tls_sessions: Optional[int] = None, alt_svc: bool = True, retry: Optional[RetryPolicy] = None, credentials: Optional[Mapping[str, Credentials]] = None, basic_over_plaintext: bool = False, expect_timeout: Optional[float] = None, redirect_policy: Optional[RedirectPolicy] = None) -> None:
+    def __init__(self, versions: Optional[Sequence[Union[Version, int]]] = None, limits: Optional[ClientLimits] = None, secure: bool = True, roots: Optional[Sequence[Union[str, bytes]]] = None, tls: Optional[TLSConfig] = None, ech: Optional[Mapping[str, Union[str, bytes]]] = None, cookies: bool = True, hsts: bool = True, max_informational_responses: Optional[int] = None, request_timeout: Optional[float] = None, connection_attempt_delay: Optional[float] = None, max_redirects: int = 0, pool_idle_per_origin: Optional[int] = None, pool_idle_total: Optional[int] = None, pool_idle_timeout: Optional[float] = None, total_timeout: Optional[float] = None, identity: Optional[Identity] = None, unix_sockets: Optional[Mapping[str, str]] = None, proxy: Optional[str] = None, no_proxy: Optional[str] = None, proxy_from_environment: bool = False, resolver: Optional[Resolver] = None, tls_resumption: bool = True, max_tls_sessions: Optional[int] = None, alt_svc: bool = True, retry: Optional[RetryPolicy] = None, credentials: Optional[Mapping[str, Credentials]] = None, basic_over_plaintext: bool = False, expect_timeout: Optional[float] = None, redirect_policy: Optional[RedirectPolicy] = None, role: Union[Role, int] = Role.USER_AGENT) -> None:
         self.versions: Optional[Sequence[Union[Version, int]]] = versions
         self.limits: Optional[ClientLimits] = limits
         self.secure: bool = secure
@@ -215,6 +224,7 @@ class ClientConfig:
         self.basic_over_plaintext: bool = basic_over_plaintext
         self.expect_timeout: Optional[float] = expect_timeout
         self.redirect_policy: Optional[RedirectPolicy] = redirect_policy
+        self.role: Role = Role(role)
 
     POOL_COMPACT: ClassVar[Tuple[int, int]] = (2, 8)
     """The idle connections per origin and in all the crate's ``PoolLimits::compact`` keeps."""
@@ -344,7 +354,7 @@ class ClientConfig:
 
         def decide(context: Optional[int], origin: int, target: int, status: int, method: int, hop: int) -> bool:
             try:
-                return bool(policy(Redirect(Redirect.text(origin), Redirect.text(target), status, Method(method), hop)))
+                return bool(policy(Redirect(Redirect.text(origin), Redirect.text(target), status, None if method == ExtensionMethod.CODE else Method(method), hop)))
             except Exception:
                 # An exception cannot cross into C; the redirect is not followed.
                 return False
@@ -400,6 +410,8 @@ class ClientConfig:
             callback = self.redirect_callback(self.redirect_policy)
             keepalive.append(callback)
             struct.redirect_policy = callback
+
+        struct.role = int(self.role)
 
 class Connection:
     """A connection of whichever version was negotiated.
@@ -782,7 +794,7 @@ class Client:
 
         return Response.from_message(await self.offload(send, owned=(owned,)))
 
-    async def fetch(self, method: Method, url: str, body: Body = None, headers: HeadersArgument = None, params: ParamsArgument = None, timeout: Optional[float] = None, total_timeout: Optional[float] = None, priority: Optional[Priority] = None) -> Response:
+    async def fetch(self, method: Union[Method, ExtensionMethod, str], url: str, body: Body = None, headers: HeadersArgument = None, params: ParamsArgument = None, timeout: Optional[float] = None, total_timeout: Optional[float] = None, priority: Optional[Priority] = None) -> Response:
         """Builds a request from the verbs' arguments and sends it; see :meth:`send`.
 
         What :meth:`get` and the other verbs do: the Python form of the

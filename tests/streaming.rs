@@ -514,6 +514,27 @@ mod serve {
         fetch(client, request).await.expect("the exchange failed")
     }
 
+    /// RFC 9110 §9.1: a method the server does not recognise SHOULD be
+    /// answered 501; §15.5.6 keeps 405 for one it knows but the resource
+    /// does not allow. The extension method reaches the handler, and the
+    /// file server answers it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_extension_method_is_not_implemented_on_every_version() {
+        let file = Arc::new(Fixture::new("serve-extension", 16));
+
+        for version in VERSIONS {
+            let served = serve(version, Streamer { file: Arc::clone(&file) }).await;
+
+            let unknown = ask(&served, "PROPFIND".parse().expect("PROPFIND is a token"), &[]).await;
+            assert_eq!(unknown.status_code, 501, "{version}");
+
+            let known = ask(&served, Method::PUT, &[]).await;
+            assert_eq!(known.status_code, 405, "{version}");
+
+            served.0.close(Some(2.0)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn ranges_and_preconditions_on_every_version() {
         let file = Arc::new(Fixture::new("serve", 10_000));

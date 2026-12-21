@@ -2112,6 +2112,10 @@ fn a_server_accepts_a_retried_connection_for_every_original_connection_id_length
         max_streams_bidi: Some(u64::from(u32::MAX)),
         idle_timeout: 3600.0,
         dgram_queue: limits.max_queued_datagrams as usize,
+        max_data: u64::MAX,
+        max_stream_data: u64::MAX,
+        max_udp_payload: usize::MAX,
+        active_connection_id_limit: u64::MAX,
         ..QUICConfig::default()
     };
     let resets = soyokaze::versions::quic::StatelessResets::new().expect("no reset key");
@@ -2134,4 +2138,219 @@ fn a_server_accepts_a_retried_connection_for_every_original_connection_id_length
 
         assert!(accepted.is_ok(), "a Retry'd connection whose original destination ID is {len} octets was refused: {:?}", accepted.err());
     }
+}
+
+
+/// Encodes a QUIC variable-length integer (RFC 9000 §16).
+fn varint(out: &mut Vec<u8>, value: u64) {
+    soyokaze::versions::quic::Varint::encode(out, value);
+}
+
+/// A client Initial carrying PING and padding, protected with the client's
+/// Initial keys for `dcid` (RFC 9001 §5.2), numbered `pn` and `payload`
+/// octets of plaintext long.
+fn ping_initial(dcid: &[u8], scid: &[u8], pn: u8, payload: usize) -> Vec<u8> {
+    use soyokaze::versions::quic::InitialKeys;
+
+    let mut frames = vec![0x01];
+    frames.resize(payload, 0);
+
+    let mut header = vec![0xc0];
+    header.extend_from_slice(&1u32.to_be_bytes());
+    header.push(dcid.len() as u8);
+    header.extend_from_slice(dcid);
+    header.push(scid.len() as u8);
+    header.extend_from_slice(scid);
+    varint(&mut header, 0);
+    header.extend_from_slice(&(0x4000 | (1 + frames.len() + InitialKeys::TAG_LEN) as u16).to_be_bytes());
+    header.push(pn);
+
+    InitialKeys::client(dcid).expect("no keys").protect(&header, 1, u64::from(pn), &frames).expect("the Initial was not protected")
+}
+
+/// The Largest Acknowledged of the first ACK frame in the server Initial
+/// that opens `datagram`, if it carries one (RFC 9000 §19.3).
+fn acknowledged(datagram: &[u8], dcid: &[u8]) -> Option<u64> {
+    use soyokaze::versions::quic::{InitialHeader, InitialKeys, Varint};
+
+    let header = InitialHeader::parse(datagram)?;
+    let (_, payload) = InitialKeys::server(dcid).ok()?.open(datagram, &header).ok()?;
+
+    let mut at = 0;
+    while at < payload.len() {
+        let (used, kind) = Varint::decode(&payload[at..]);
+        at += used;
+        match kind {
+            0x00 | 0x01 => {}
+            0x02 | 0x03 => return Some(Varint::decode(&payload[at..]).1),
+            0x06 => {
+                let (used, _) = Varint::decode(&payload[at..]);
+                at += used;
+                let (used, length) = Varint::decode(&payload[at..]);
+                at += used + length as usize;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Every datagram `socket` receives until it has been quiet for a while.
+async fn drain(socket: &tokio::net::UdpSocket) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    while let Some(datagram) = reply(socket).await {
+        all.push(datagram);
+    }
+    all
+}
+
+/// RFC 9000 §14.1: a server MUST discard an Initial packet carried in a UDP
+/// datagram with a payload smaller than 1200 octets — one for a connection
+/// it already holds included. The same packet padded to 1200 octets is
+/// processed, and acknowledged at once (§13.2.1).
+#[test]
+fn a_short_initial_for_a_connection_in_progress_is_discarded() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+    runtime.block_on(async {
+        let (address, mut incoming) = quic_listener(QUICConfig { address_validation: false, handshake_timeout: 30.0, ..QUICConfig::default() });
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
+        client.connect(address).await.expect("no route");
+
+        let (_conn, initial) = client_initial(address, client.local_addr().unwrap());
+        let header = soyokaze::versions::quic::InitialHeader::parse(&initial).expect("not an Initial");
+        client.send(&initial).await.expect("the Initial did not go out");
+        incoming.recv().await.expect("the connection was not accepted").start(Idle);
+
+        let flight = drain(&client).await;
+        assert!(!flight.is_empty(), "the server did not answer the first Initial");
+
+        let short = ping_initial(&header.dcid, &header.scid, 5, 64);
+        assert!(short.len() < 1200);
+        client.send(&short).await.expect("the probe did not go out");
+        let answers = drain(&client).await;
+        assert!(answers.iter().all(|datagram| acknowledged(datagram, &header.dcid).is_none_or(|largest| largest < 5)), "an Initial in a datagram under 1200 octets was processed");
+
+        let padded = ping_initial(&header.dcid, &header.scid, 6, 1200);
+        assert!(padded.len() >= 1200);
+        client.send(&padded).await.expect("the probe did not go out");
+        let answers = drain(&client).await;
+        assert!(answers.iter().any(|datagram| acknowledged(datagram, &header.dcid) == Some(6)), "the same Initial at 1200 octets was not acknowledged");
+    });
+}
+
+/// Which packets of a datagram are Initials is read from version 1 long
+/// headers, coalesced ones included (RFC 9000 §12.2, §17.2.2).
+#[test]
+fn an_initial_is_found_wherever_it_is_coalesced() {
+    use soyokaze::versions::quic::InitialHeader;
+
+    let initial = ping_initial(&[1; 8], &[2; 8], 0, 32);
+    assert!(InitialHeader::carried(&initial));
+
+    // A Handshake packet (type 2) ahead of the Initial.
+    let mut handshake = vec![0xe0];
+    handshake.extend_from_slice(&1u32.to_be_bytes());
+    handshake.extend_from_slice(&[8, 1, 1, 1, 1, 1, 1, 1, 1, 8, 2, 2, 2, 2, 2, 2, 2, 2]);
+    varint(&mut handshake, 20);
+    handshake.resize(handshake.len() + 20, 0);
+    assert!(!InitialHeader::carried(&handshake));
+
+    let coalesced = [handshake.clone(), initial.clone()].concat();
+    assert!(InitialHeader::carried(&coalesced));
+
+    // A short header, and another version, say nothing.
+    assert!(!InitialHeader::carried(&[0x40, 1, 2, 3]));
+    let mut other = initial.clone();
+    other[1..5].copy_from_slice(&0x6b33_43cfu32.to_be_bytes());
+    assert!(!InitialHeader::carried(&other));
+}
+
+/// RFC 9001 §8.1: QUIC requires the handshake to settle on an application
+/// protocol by ALPN; one that settles on none is refused rather than taken
+/// for HTTP/1.x, which does not run over QUIC, and so is a selection of a
+/// version that does not.
+#[test]
+fn a_quic_handshake_settles_only_on_a_version_over_quic() {
+    use soyokaze::versions::quic::QUICNegotiated;
+
+    let negotiated = |alpn: &[u8], versions: &[Version]| QUICNegotiated { alpn: alpn.to_vec(), version: 1, peer_certificate: None }.negotiated(versions);
+
+    assert_eq!(negotiated(b"h3", &[Version::V3_0]).ok(), Some(Version::V3_0));
+    assert!(negotiated(b"", &[Version::V3_0, Version::V1_1]).is_err(), "no ALPN fell back to HTTP/1.1");
+    assert!(negotiated(b"", &[Version::V3_0]).is_err());
+    assert!(negotiated(b"h2", &[Version::V2_0, Version::V3_0]).is_err(), "HTTP/2 does not run over QUIC");
+    assert!(negotiated(b"http/1.1", &[Version::V1_1]).is_err(), "HTTP/1.1 does not run over QUIC");
+    assert!(negotiated(b"h3", &[Version::V1_1]).is_err(), "a version not offered was taken");
+}
+
+/// RFC 9000 §4.6: an endpoint that has used up the streams its peer allows
+/// waits for MAX_STREAMS; a write on a stream past the limit is held back,
+/// not a failure of the connection.
+#[test]
+fn a_stream_past_the_peers_limit_is_blocked_not_failed() {
+    use soyokaze::versions::quic::{QUICTransport, StreamWrite};
+
+    let local: std::net::SocketAddr = "127.0.0.1:50000".parse().unwrap();
+    let peer: std::net::SocketAddr = "127.0.0.1:50001".parse().unwrap();
+    // Before the handshake the peer has allowed no stream at all.
+    let (mut conn, _) = client_initial(peer, local);
+
+    assert_eq!(QUICTransport::send(&mut conn, 0, b"request", false).ok(), Some(StreamWrite::Blocked));
+    assert_eq!(QUICTransport::send(&mut conn, 2, b"\x00", false).ok(), Some(StreamWrite::Blocked));
+}
+
+/// RFC 9000 §18.2: max_udp_payload_size below 1200 is invalid, and
+/// active_connection_id_limit below 2 is; a configuration asking for less
+/// is held to the least that is valid.
+#[test]
+fn quic_transport_parameters_are_held_to_valid_values() {
+    let config = QUICConfig { max_udp_payload: 100, ..QUICConfig::default() };
+    assert_eq!(config.udp_payload(), 1200);
+    let config = QUICConfig { max_udp_payload: 1500, ..QUICConfig::default() };
+    assert_eq!(config.udp_payload(), 1500);
+
+    let defaults = QUICConfig::default();
+    assert_eq!(defaults.udp_payload(), QUICConfig::MAX_UDP_PAYLOAD);
+    assert_eq!(defaults.max_data, QUICConfig::MAX_DATA);
+    assert_eq!(defaults.max_stream_data, QUICConfig::MAX_STREAM_DATA);
+    assert!(defaults.active_connection_id_limit >= 2);
+}
+
+/// A listener remembers retired connection IDs for as long, and as many,
+/// as it is configured to.
+#[test]
+fn retired_connection_ids_are_remembered_as_configured() {
+    use soyokaze::versions::quic::QUICRoutes;
+
+    let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+
+    let forgetful = QUICRoutes::new(std::time::Duration::ZERO, 16);
+    assert!(forgetful.insert(b"a", &sender));
+    forgetful.retire(b"a");
+    assert!(!forgetful.retired(b"a"), "remembered past a zero retention");
+
+    let small = QUICRoutes::new(std::time::Duration::from_secs(60), 1);
+    assert!(small.insert(b"a", &sender) && small.insert(b"b", &sender));
+    small.retire(b"a");
+    small.retire(b"b");
+    assert!(small.retired(b"b"));
+    assert!(!small.retired(b"a"), "more were remembered than allowed");
+}
+
+/// A datagram is handed to the connection its ID is routed to, and to no
+/// other; an ID routed nowhere is reported as such.
+#[test]
+fn a_datagram_is_delivered_by_its_connection_id() {
+    use soyokaze::versions::quic::{QUICDatagram, QUICRoutes};
+
+    let routes = QUICRoutes::default();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+    assert!(routes.insert(b"routed", &sender));
+
+    let address: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let datagram = || QUICDatagram { data: b"octets".to_vec(), from: address, to: address };
+
+    assert!(routes.deliver(b"routed", datagram));
+    assert_eq!(receiver.try_recv().map(|datagram| datagram.data).ok().as_deref(), Some(&b"octets"[..]));
+    assert!(!routes.deliver(b"elsewhere", || panic!("a datagram for no connection was built")));
 }

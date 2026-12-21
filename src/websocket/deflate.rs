@@ -383,14 +383,28 @@ impl std::fmt::Debug for MessageDeflater {
 /// at a time, never producing more than it is allowed to.
 ///
 /// The window is held across messages unless the peer agreed to give up
-/// its own, in which case it is let go once each message is done.
+/// its own, in which case it is let go once each message is done. It is
+/// held across a DEFLATE block with `BFINAL` set as well: the stream that
+/// follows one starts with the window the last one left (RFC 7692 §7.2.2
+/// keeps "the LZ77 sliding window" of the last message, whatever blocks
+/// ended it).
 pub struct MessageInflater {
     no_context_takeover: bool,
     #[cfg(feature = "deflate")]
     stream: Option<flate2::Decompress>,
+    /// The last [`MessageInflater::WINDOW`] octets decompressed (at most
+    /// twice that between trims): what a stream begun after a `BFINAL`
+    /// block may refer back to.
+    #[cfg(feature = "deflate")]
+    history: Vec<u8>,
 }
 
 impl MessageInflater {
+    /// The farthest back a DEFLATE back-reference reaches: 32 KiB
+    /// (RFC 1951 §2, §3.2.5), and so the most of the window a restarted
+    /// stream needs.
+    pub const WINDOW: usize = 32 * 1024;
+
     /// A decompressor, forgetting its window after every message when
     /// `no_context_takeover` is set (the peer does too).
     pub fn new(no_context_takeover: bool) -> Self {
@@ -398,6 +412,8 @@ impl MessageInflater {
             no_context_takeover,
             #[cfg(feature = "deflate")]
             stream: None,
+            #[cfg(feature = "deflate")]
+            history: Vec::new(),
         }
     }
 
@@ -410,7 +426,8 @@ impl MessageInflater {
     /// four octets of [`TAIL`] put back after the frame that ends it (`ends`).
     ///
     /// A DEFLATE block with `BFINAL` set ends the stream it is in; what
-    /// follows it in the message begins a new one (RFC 7692 §7.2.3.4).
+    /// follows it, in this message or the next, begins a new one
+    /// (RFC 7692 §7.2.3.4) that may still refer back into the window.
     ///
     /// # Errors
     ///
@@ -427,24 +444,48 @@ impl MessageInflater {
 
         #[cfg(feature = "deflate")]
         {
-            let stream = self.stream.get_or_insert_with(|| flate2::Decompress::new(false));
+            let mut stream = self.stream.take().unwrap_or_else(|| flate2::Decompress::new(false));
             let mut out = Vec::new();
+            let mut restarts: u64 = 0;
 
             let tail: &[u8] = if ends { &TAIL } else { &[] };
             for piece in [input, tail] {
-                Self::feed(stream, piece, max, &mut out)?;
+                self.feed(&mut stream, piece, max, &mut out, &mut restarts)?;
             }
 
             if ends && self.no_context_takeover {
-                self.stream = None;
+                self.history = Vec::new();
+                return Ok(out);
             }
+
+            self.remember(&out);
+            self.stream = Some(stream);
             Ok(out)
         }
     }
 
-    /// Runs `input` through `stream` into `out`, which may grow to `max`.
+    /// Adds `out`, just decompressed, to the window kept for a restarted
+    /// stream, keeping the last [`MessageInflater::WINDOW`] octets.
     #[cfg(feature = "deflate")]
-    fn feed(stream: &mut flate2::Decompress, input: &[u8], max: u64, out: &mut Vec<u8>) -> Result<(), Error> {
+    fn remember(&mut self, out: &[u8]) {
+        self.history.extend_from_slice(&out[out.len().saturating_sub(Self::WINDOW)..]);
+        // Trimmed only once it doubles, so each octet is moved at most once.
+        if self.history.len() > 2 * Self::WINDOW {
+            self.history.drain(..self.history.len() - Self::WINDOW);
+        }
+    }
+
+    /// Runs `input` through `stream` into `out`, which may grow to `max`.
+    ///
+    /// Each stream a `BFINAL` block ends, and the restart that follows it,
+    /// is charged [`MessageInflater::WINDOW`] octets against `max`
+    /// (`restarts` counts them across the frame): restarting costs a reset
+    /// and replaying the window, work a peer could otherwise ask for
+    /// without end with two-octet empty streams that inflate to nothing.
+    /// A sender ends a stream at most a few times a message, so this never
+    /// touches one that is not abusing it.
+    #[cfg(feature = "deflate")]
+    fn feed(&self, stream: &mut flate2::Decompress, input: &[u8], max: u64, out: &mut Vec<u8>, restarts: &mut u64) -> Result<(), Error> {
         let too_large = || Error::Limit(format!("a decompressed message exceeds {max} octets"));
         let mut used = 0;
 
@@ -471,7 +512,12 @@ impl MessageInflater {
             }
 
             if status == flate2::Status::StreamEnd {
+                *restarts += 1;
+                if (out.len() as u64).saturating_add(restarts.saturating_mul(Self::WINDOW as u64)) > max {
+                    return Err(too_large());
+                }
                 stream.reset(false);
+                self.prime(stream, out)?;
                 continue;
             }
 
@@ -483,6 +529,51 @@ impl MessageInflater {
                     return Ok(());
                 }
             }
+        }
+    }
+
+    /// Gives a freshly reset `stream` the window the one before it left:
+    /// the last [`MessageInflater::WINDOW`] octets of what was kept from
+    /// earlier frames followed by `out`, this frame's output so far.
+    ///
+    /// `flate2`'s Rust backend has no `set_dictionary` for a decompressor,
+    /// so the window goes in as one non-final stored block (RFC 1951
+    /// §3.2.4), whose output is thrown away: decoding it leaves exactly
+    /// those octets in the window, as any decoder must.
+    #[cfg(feature = "deflate")]
+    fn prime(&self, stream: &mut flate2::Decompress, out: &[u8]) -> Result<(), Error> {
+        let from_out = out.len().min(Self::WINDOW);
+        let from_history = (Self::WINDOW - from_out).min(self.history.len());
+        let length = from_history + from_out;
+        if length == 0 {
+            return Ok(());
+        }
+
+        // BFINAL 0 and BTYPE 00 padded to the octet, then LEN and NLEN.
+        let length16 = u16::try_from(length).map_err(|_| Error::Invalid("a DEFLATE window longer than a stored block".into()))?;
+        let mut block = Vec::with_capacity(5 + length);
+        block.push(0x00);
+        block.extend_from_slice(&length16.to_le_bytes());
+        block.extend_from_slice(&(!length16).to_le_bytes());
+        block.extend_from_slice(&self.history[self.history.len() - from_history..]);
+        block.extend_from_slice(&out[out.len() - from_out..]);
+
+        let mut discard = Vec::with_capacity(length);
+        let mut used = 0;
+        while used < block.len() {
+            let (taken, made) = (stream.total_in(), discard.len());
+            let status = stream
+                .decompress_vec(&block[used..], &mut discard, flate2::FlushDecompress::Sync)
+                .map_err(|error| Error::Protocol(format!("permessage-deflate: {error}")))?;
+            let taken = (stream.total_in() - taken) as usize;
+            used += taken;
+            if status == flate2::Status::StreamEnd || (taken == 0 && discard.len() == made) {
+                return Err(Error::Invalid("permessage-deflate: the window did not carry over".into()));
+            }
+        }
+        match discard.len() == length {
+            true => Ok(()),
+            false => Err(Error::Invalid("permessage-deflate: the window did not carry over".into())),
         }
     }
 }

@@ -221,7 +221,7 @@ pub mod helpers {
 }
 
 pub use errors::Error;
-pub use types::{ALPN, Body, BodyReader, BodySender, BodyStream, ConnectionID, HeaderCase, Headers, Interim, InterimReceiver, Limits, Message, Method, Piece, Port, Request, Response, Role, StreamID, TransportKind, URL, Version};
+pub use types::{ALPN, Body, BodyReader, BodySender, BodyStream, ConnectionID, ExtensionMethod, HeaderCase, Headers, Interim, InterimReceiver, Limits, Message, Method, Piece, Port, Request, Response, Role, StreamID, TransportKind, URL, Version};
 pub use cookies::{BundledSuffixes, Cookie, CookieJar, CookieLimits, PublicSuffixList, PublicSuffixes, SameSite, SetCookie, SingleLabel, StoredCookie};
 pub use finalizer::{DateCache, RequestFinalizer, ResponseFinalizer};
 pub use responses::{ByteRange, ByteRanges, ByteRangesBody, EntityTag, FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status, TextResponse};
@@ -231,8 +231,10 @@ pub use api::pool::PoolLimits;
 pub use api::server::{AcceptBackoff, Handler, RawSocket, Server, ServerConfig, ServerHandle, ServerLimits, Shutdown};
 pub use api::gate::{Gate, Permit};
 pub use api::cluster::Cluster;
-pub use api::observer::{EventKind, Observation, Observer, ServerEvent};
+pub use api::observer::{EventKind, Observation, ObservedConnection, Observer, ServerEvent};
 pub use tls::{ECHConfig, ECHConfigList, ECHKeys, ECHStatus, Format, Identity, IdentityStore, NamedIdentity, Security, TLSCipher, TLSConfig, TLSGroup, TLSVersion};
+#[cfg(feature = "tls")]
+pub use tls::PlatformRoots;
 pub use hsts::{HSTSLimits, HSTSPolicy, HSTSStore};
 pub use codecs::compression::Compression;
 pub use helpers::octets::Octets;

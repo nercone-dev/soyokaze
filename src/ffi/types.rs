@@ -248,6 +248,32 @@ pub unsafe extern "C" fn soyokaze_request_new(method: i32, target: *const u8, ta
     })
 }
 
+/// [`soyokaze_request_new`] with the method given by name: any token
+/// (RFC 9110 §9.1), exactly as written, of at most
+/// [`ExtensionMethod::CAPACITY`] octets.
+///
+/// [`ExtensionMethod::CAPACITY`]: crate::types::ExtensionMethod::CAPACITY
+///
+/// # Safety
+///
+/// `method` must point to `method_len` readable octets and `target` to
+/// `target_len`. Returns null when the method is not such a token or the
+/// target is not UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_request_new_named(method: *const u8, method_len: usize, target: *const u8, target_len: usize) -> *mut Message {
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `method` is null or points to
+        // `method_len` readable octets, which outlive this call.
+        let method = unsafe { Slice::borrow(method, method_len) }.and_then(|name| Method::from_bytes(name).ok());
+        // SAFETY: the caller promises `target` is null or points to `target_len`
+        // readable octets, which outlive this call.
+        match (method, unsafe { Slice::borrow_text(target, target_len) }) {
+            (Some(method), Some(target)) => Box::into_raw(Box::new(Message::from(crate::types::Request::new(method, target)))),
+            _ => std::ptr::null_mut(),
+        }
+    })
+}
+
 /// Builds a response.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_response(status_code: u16, version: i32) -> *mut Message {
@@ -281,14 +307,21 @@ pub extern "C" fn soyokaze_message_version(message: Option<&Message>) -> Version
     })
 }
 
-/// The method, or `-1` on a response.
+/// The method, or `-1` on a response. An extension method reads as
+/// `SOYOKAZE_METHOD_OTHER`; [`soyokaze_message_method_name`] gives its name.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_method(message: Option<&Message>) -> i32 {
     crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.method) {
-            Some(method) => method as i32,
-            None => -1,
-        }
+        message.and_then(|message| message.method).map_or(-1, |method| method.code())
+    })
+}
+
+/// The method's name as written on the wire, borrowed from `message`; absent
+/// on a response. Any method, one of the nine or an extension method.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_message_method_name(message: Option<&Message>) -> Slice {
+    crate::ffi::Guard::run(move || {
+        Slice::maybe(message.and_then(|message| message.method.as_ref()).map(|method| method.as_str()))
     })
 }
 
@@ -334,16 +367,6 @@ pub extern "C" fn soyokaze_message_query(message: Option<&Message>) -> Slice {
     })
 }
 
-/// The decoded query parameters of a message's target, as
-/// [`Request::params`] reads them.
-fn params_of(message: Option<&Message>) -> Vec<(String, String)> {
-    message
-        .and_then(|message| message.target.as_deref())
-        .and_then(crate::types::URL::target_query)
-        .map(crate::codecs::percent::Form::parse)
-        .unwrap_or_default()
-}
-
 /// How many query parameters the target carries: the length of
 /// [`Request::params`].
 ///
@@ -351,7 +374,7 @@ fn params_of(message: Option<&Message>) -> Vec<(String, String)> {
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_param_count(message: Option<&Message>) -> usize {
     crate::ffi::Guard::run(move || {
-        params_of(message).len()
+        message.and_then(|message| message.target.as_deref()).map(crate::types::URL::target_params).unwrap_or_default().len()
     })
 }
 
@@ -369,7 +392,7 @@ pub extern "C" fn soyokaze_message_param_count(message: Option<&Message>) -> usi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_message_param_at(message: Option<&Message>, index: usize, name: *mut Buffer, value: *mut Buffer) -> bool {
     crate::ffi::Guard::run(move || {
-        let Some((key, found)) = params_of(message).into_iter().nth(index) else {
+        let Some((key, found)) = message.and_then(|message| message.target.as_deref()).map(crate::types::URL::target_params).unwrap_or_default().into_iter().nth(index) else {
             return false;
         };
 
@@ -403,7 +426,7 @@ pub unsafe extern "C" fn soyokaze_message_param(message: Option<&Message>, name:
             return false;
         };
 
-        let Some((_, found)) = params_of(message).into_iter().find(|(key, _)| key == name) else {
+        let Some((_, found)) = message.and_then(|message| message.target.as_deref()).map(crate::types::URL::target_params).unwrap_or_default().into_iter().find(|(key, _)| key == name) else {
             return false;
         };
 
@@ -847,7 +870,7 @@ pub extern "C" fn soyokaze_message_set_compression(message: Option<&mut Message>
             return true;
         }
 
-        let Some(compression) = crate::ffi::codecs::compression::coding(compression) else {
+        let Some(compression) = crate::codecs::compression::Compression::from_code(compression) else {
             return false;
         };
 
@@ -907,7 +930,7 @@ pub extern "C" fn soyokaze_message_compress(message: Option<&mut Message>, accep
 
         let accepted = match accepted {
             ..0 => None,
-            code => match crate::ffi::codecs::compression::coding(code) {
+            code => match crate::codecs::compression::Compression::from_code(code) {
                 Some(compression) => Some(compression),
                 None => return ErrorHandle::refuse(error, Status::Invalid),
             },
@@ -929,7 +952,7 @@ pub extern "C" fn soyokaze_message_compress_with(message: Option<&mut Message>, 
 
         let accepted = match accepted {
             ..0 => None,
-            code => match crate::ffi::codecs::compression::coding(code) {
+            code => match crate::codecs::compression::Compression::from_code(code) {
                 Some(compression) => Some(compression),
                 None => return ErrorHandle::refuse(error, Status::Invalid),
             },
@@ -1234,6 +1257,20 @@ pub unsafe extern "C" fn soyokaze_body_sender_send(sender: Option<&BodySender>, 
     })
 }
 
+/// Sets the trailer section the body ends with, a copy of `trailers`; see
+/// [`BodySender::set_trailers`](crate::types::BodySender::set_trailers).
+/// Never blocks.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_body_sender_set_trailers(sender: Option<&BodySender>, trailers: Option<&Headers>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    crate::ffi::Guard::status(error, move |error| {
+        let (Some(sender), Some(trailers)) = (sender, trailers) else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
+
+        ErrorHandle::conclude(error, sender.set_trailers(trailers.clone()))
+    })
+}
+
 /// Cuts a body off, so that the peer sees an incomplete message rather than
 /// one that looks complete, and frees the handle. Never blocks.
 ///
@@ -1451,7 +1488,8 @@ pub struct Limits {
 
     /// The number of cookies one jar may hold across all origins.
     pub max_cookies: u32,
-    /// The number of cookies one jar may hold for a single domain.
+    /// The number of cookies one jar may hold for a single registrable
+    /// domain (`example.com` and every host under it).
     pub max_cookies_per_domain: u16,
     /// The number of hosts one HSTS store may remember.
     pub max_hsts_entries: u32,
@@ -1513,6 +1551,23 @@ pub struct Limits {
     /// Whether a compressed WebSocket gives up its window between messages.
     /// Added after 0.9.0; false, the default, keeps it.
     pub websocket_deflate_no_context_takeover: bool,
+
+    /// In bytes, the flow control window each HTTP/2 stream gives the peer.
+    /// Added after 0.9.0, so zero takes the default (1 MiB).
+    pub h2_initial_window_size: u32,
+    /// In bytes, the largest HTTP/2 frame this end sends. Added after 0.9.0,
+    /// so zero takes the default (16384).
+    pub h2_max_send_frame_size: u32,
+    /// Whether this end leaves out the values of no meaning it otherwise
+    /// sends where a protocol reserves them (`Limits::grease`, inverted).
+    /// Added after 0.9.0; false, the default, sends them.
+    pub disable_grease: bool,
+    /// Whether a client connection leaves content codings alone: adds no
+    /// `Accept-Encoding` and decodes no response (`Limits::content_codings`,
+    /// inverted). Added after 0.9.0, in what was padding after
+    /// `disable_grease`, so the struct keeps its size; false, the default,
+    /// negotiates and decodes.
+    pub disable_content_codings: bool,
 }
 
 impl Limits {
@@ -1594,6 +1649,10 @@ impl Limits {
             max_capsule_size: if self.max_capsule_size == 0 { defaults.max_capsule_size } else { self.max_capsule_size },
             websocket_deflate: self.websocket_deflate,
             websocket_deflate_no_context_takeover: self.websocket_deflate_no_context_takeover,
+            h2_initial_window_size: if self.h2_initial_window_size == 0 { defaults.h2_initial_window_size } else { self.h2_initial_window_size },
+            h2_max_send_frame_size: if self.h2_max_send_frame_size == 0 { defaults.h2_max_send_frame_size } else { self.h2_max_send_frame_size },
+            grease: defaults.grease && !self.disable_grease,
+            content_codings: defaults.content_codings && !self.disable_content_codings,
         }
     }
 
@@ -1654,6 +1713,10 @@ impl Limits {
             max_capsule_size: limits.max_capsule_size,
             websocket_deflate: limits.websocket_deflate,
             websocket_deflate_no_context_takeover: limits.websocket_deflate_no_context_takeover,
+            h2_initial_window_size: limits.h2_initial_window_size,
+            h2_max_send_frame_size: limits.h2_max_send_frame_size,
+            disable_grease: !limits.grease,
+            disable_content_codings: !limits.content_codings,
         }
     }
 
@@ -2038,14 +2101,30 @@ pub unsafe extern "C" fn soyokaze_alpn_negotiated(alpn: *const u8, alpn_len: usi
 }
 
 /// The method as it is written on the wire, borrowed from the library.
+///
+/// Absent for `SOYOKAZE_METHOD_OTHER`, which stands for no one name:
+/// [`soyokaze_message_method_name`] reads a message's.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_method_name(method: i32) -> Slice {
     crate::ffi::Guard::run(move || {
-        Slice::maybe(Method::from_code(method).map(|method| method.as_str()))
+        Slice::maybe(Method::from_code(method).map(|method| match method {
+            Method::GET => "GET",
+            Method::HEAD => "HEAD",
+            Method::POST => "POST",
+            Method::PUT => "PUT",
+            Method::DELETE => "DELETE",
+            Method::CONNECT => "CONNECT",
+            Method::OPTIONS => "OPTIONS",
+            Method::TRACE => "TRACE",
+            Method::PATCH => "PATCH",
+            Method::Other(_) => "",
+        }))
     })
 }
 
-/// The method a name spells out, or `-1` when it spells none.
+/// The method a name spells out: one of the nine, `SOYOKAZE_METHOD_OTHER`
+/// for any other token of at most `ExtensionMethod::CAPACITY` octets
+/// (exactly as written: `get` is not `GET`), or `-1` when it spells none.
 ///
 /// # Safety
 ///
@@ -2055,14 +2134,15 @@ pub unsafe extern "C" fn soyokaze_method_parse(name: *const u8, name_len: usize)
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets, which outlive this call.
-        match unsafe { Slice::borrow_text(name, name_len) }.and_then(|name| name.parse::<Method>().ok()) {
-            Some(method) => method as i32,
+        match unsafe { Slice::borrow(name, name_len) }.and_then(|name| Method::from_bytes(name).ok()) {
+            Some(method) => method.code(),
             None => -1,
         }
     })
 }
 
 /// Whether the method is read-only, so that issuing it changes nothing.
+/// False for `SOYOKAZE_METHOD_OTHER`, as for every extension method.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_method_is_safe(method: i32) -> bool {
     crate::ffi::Guard::run(move || {
@@ -2071,6 +2151,7 @@ pub extern "C" fn soyokaze_method_is_safe(method: i32) -> bool {
 }
 
 /// Whether repeating the method has the same effect as issuing it once.
+/// False for `SOYOKAZE_METHOD_OTHER`, as for every extension method.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_method_is_idempotent(method: i32) -> bool {
     crate::ffi::Guard::run(move || {
@@ -2634,10 +2715,35 @@ impl Role {
 }
 
 impl Method {
+    /// The `soyokaze_method_t` code for `SOYOKAZE_METHOD_OTHER`, which every
+    /// [`Method::Other`] has.
+    pub const OTHER_CODE: i32 = 9;
+
+    /// The `soyokaze_method_t` this method is: its own code for one of the
+    /// nine, [`Method::OTHER_CODE`] for an extension method.
+    pub fn code(&self) -> i32 {
+        match self {
+            Self::GET => 0,
+            Self::HEAD => 1,
+            Self::POST => 2,
+            Self::PUT => 3,
+            Self::DELETE => 4,
+            Self::CONNECT => 5,
+            Self::OPTIONS => 6,
+            Self::TRACE => 7,
+            Self::PATCH => 8,
+            Self::Other(_) => Self::OTHER_CODE,
+        }
+    }
+
     /// The method a wire code names, or `None` when it names none.
     ///
     /// A negative code stands for an absent method, which is how a caller says
     /// it does not know which request a response answers.
+    /// [`Method::OTHER_CODE`] is `None` too: it stands for an extension
+    /// method, which a code alone cannot name. Where a call only asks what
+    /// kind of method it is (safe, idempotent, `HEAD`, `CONNECT`), `None`
+    /// answers as every extension method would.
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
             0 => Self::GET,
@@ -2668,6 +2774,10 @@ pub extern "C" fn soyokaze_message_set_version(message: Option<&mut Message>, ve
 }
 
 /// Sets the request method, or clears it with a negative `method`.
+///
+/// False, changing nothing, for `SOYOKAZE_METHOD_OTHER` (which names no
+/// method: [`soyokaze_message_set_method_name`] sets one) and for a code
+/// that names nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_set_method(message: Option<&mut Message>, method: i32) -> bool {
     crate::ffi::Guard::run(move || {
@@ -2675,8 +2785,50 @@ pub extern "C" fn soyokaze_message_set_method(message: Option<&mut Message>, met
             return false;
         };
 
-        message.method = Method::from_code(method);
-        true
+        if method < 0 {
+            message.method = None;
+            return true;
+        }
+
+        match Method::from_code(method) {
+            Some(method) => {
+                message.method = Some(method);
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+/// Sets the request method by name (any token of at most
+/// `ExtensionMethod::CAPACITY` octets, exactly as written), or clears it
+/// with a null `name`. False, changing nothing, when `name` is no such token.
+///
+/// # Safety
+///
+/// `name` must either be null or point to `name_len` readable octets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_message_set_method_name(message: Option<&mut Message>, name: *const u8, name_len: usize) -> bool {
+    crate::ffi::Guard::run(move || {
+        let Some(message) = message else {
+            return false;
+        };
+
+        // SAFETY: the caller promises `name` is null or points to `name_len`
+        // readable octets, which outlive this call.
+        match unsafe { Slice::borrow(name, name_len) } {
+            None => {
+                message.method = None;
+                true
+            }
+            Some(name) => match Method::from_bytes(name) {
+                Ok(method) => {
+                    message.method = Some(method);
+                    true
+                }
+                Err(_) => false,
+            },
+        }
     })
 }
 

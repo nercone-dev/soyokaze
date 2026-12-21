@@ -167,6 +167,21 @@ impl AltService {
     pub fn same(&self, other: &Self) -> bool {
         self.protocol == other.protocol && self.host == other.host && self.port == other.port
     }
+
+    /// The `Alt-Used` value (RFC 7838 §5) naming this alternative, for a
+    /// request made over it to an origin whose host is `origin_host`.
+    ///
+    /// `uri-host ":" port`: the alternative's host, or `origin_host` when the
+    /// alternative left it empty (§3), bracketed when it is an IPv6 literal,
+    /// and always the port, since an alternative is told apart from the
+    /// origin by its port as often as by its host.
+    pub fn alt_used(&self, origin_host: &str) -> String {
+        let host = self.host.as_deref().unwrap_or(origin_host);
+        match host.contains(':') {
+            true => format!("[{host}]:{}", self.port),
+            false => format!("{host}:{}", self.port),
+        }
+    }
 }
 
 /// An `Alt-Svc` field value (RFC 7838 §3).

@@ -223,12 +223,27 @@ def test_a_tls_config_floors_at_tls_1_2():
 # -------------------------------------------------------------- requests
 
 def test_a_request_needs_a_method_it_can_name():
-    """``Request::new(method: Method, ...)`` cannot hold an unknown method."""
+    """``Request::new(method: Method, ...)`` holds any method (RFC 9110 §9.1:
+    any token), and nothing that is not one."""
     assert Request("GET", "/").method == Method.GET
     assert Request(Method.POST, "/").method == Method.POST
 
-    with pytest.raises(soyokaze.InvalidError):
-        Request("FROB", "/")
+    frob = Request("FROB", "/").method
+    assert isinstance(frob, soyokaze.ExtensionMethod) and frob == "FROB"
+
+    for name in ["FR OB", "", "GET/", "M" * 33]:
+        with pytest.raises(soyokaze.InvalidError):
+            Request(name, "/")
+
+def test_the_extension_method_capacity_is_the_crates():
+    """``ExtensionMethod::CAPACITY`` in ``src/types.rs``."""
+    import pathlib
+    import re
+
+    source = (pathlib.Path(__file__).resolve().parents[3] / "src" / "types.rs").read_text()
+    match = re.search(r"pub const CAPACITY: usize = (\d+);", source)
+    assert match is not None
+    assert soyokaze.ExtensionMethod.CAPACITY == int(match.group(1))
 
 def test_a_response_needs_its_status_code():
     """``Response::new(status_code)``."""
@@ -579,6 +594,17 @@ def test_finalizing_a_request_without_an_authority_leaves_host_out() -> None:
     message.finalize_request("example.test")
     assert message.headers.get_all("host") == ["example.test"], "RFC 9112 §3.2"
 
+def test_a_request_finalizer_adds_alt_used_once_set() -> None:
+    # RequestFinalizer::with_alt_used: RFC 7838 §5, Alt-Used on every request.
+    finalizer = RequestFinalizer("example.test")
+    assert finalizer.alt_used is None
+    assert finalizer.with_alt_used("alt.example:443") is finalizer
+    assert finalizer.alt_used == "alt.example:443"
+
+    message = Message.request(Method.GET, "/", Version.V1_1)
+    finalizer.finalize(soyokaze.Role.USER_AGENT, message)
+    assert message.headers.get_all("alt-used") == ["alt.example:443"]
+
 # ---------------------------------------------------------------- settings
 
 def test_the_http_2_defaults_are_the_crates() -> None:
@@ -653,8 +679,10 @@ NOT_EXPORTED = {
     "InterimReceiver": "the server's end of Interim, which the library holds",
     "ByteRangesBody": "the multipart/byteranges body FileResponse.serve builds and sends itself",
     "Observation": "the per-connection state the server keeps; ServerConfig(observer=) is the hook",
+    "ObservedConnection": "the guard the server holds to tell an observer a connection opened and closed",
     "Observer": "ServerConfig(observer=) takes any function of a ServerEvent",
     "IdentityStore": "the server's replaceable identities, which Server.reload replaces",
+    "PlatformRoots": "the platform trust store the native library loads itself when no roots are given",
     "NamedIdentity": "ServerConfig(server_names=) and Server.reload take (name, Identity) pairs",
     "ForwardedNode": "ForwardedElement carries each node as the text it was sent as",
     "IPNetwork": "TrustedProxies takes its networks as text",
@@ -757,3 +785,27 @@ def test_a_ready_made_response_takes_its_status_code():
     assert PlainTextResponse("x", status_code=201, headers={"x-a": "b"}).headers.get("x-a") == "b"
     assert RedirectResponse("/new").status_code == 307
     assert RedirectResponse("/new", status_code=308).status_code == 308
+
+# ------------------------------------------------- functions live on types
+
+@pytest.mark.parametrize("module, owner, names", [
+    ("soyokaze.codecs.base64", "Base64", ["symbol", "value", "encoded_len", "sextets", "encode", "decode"]),
+    ("soyokaze.codecs.huffman", "Huffman", ["table", "encoded_len", "encode", "decode"]),
+    ("soyokaze.helpers.scan", "Scan", ["holds_zero", "holds_less", "marks_zero", "word_at", "find", "copy", "same", "classify_field_value", "is_field_value", "all_in_class"]),
+    ("soyokaze.helpers.sha1", "SHA1", ["digest"]),
+    ("soyokaze.helpers.sha256", "SHA256", ["digest"]),
+    ("soyokaze.helpers.md5", "MD5", ["digest"]),
+    ("soyokaze.runtime", "Threads", ["offload"]),
+    ("soyokaze.runtime", "Runtime", ["resolved"]),
+])
+def test_functions_are_on_the_type_the_crate_puts_them_on(module: str, owner: str, names: List[str]):
+    # As in the crate, a module's top level holds types and its functions
+    # belong to one: `Base64::encode`, `SHA1::digest`.
+    import importlib
+
+    loaded = importlib.import_module(module)
+    kind = getattr(loaded, owner)
+    assert all(callable(getattr(kind, name, None)) for name in names), [name for name in names if not callable(getattr(kind, name, None))]
+    # Dunder names are the interpreter's own (Python 3.14 adds `__annotate__`).
+    free = [name for name, value in vars(loaded).items() if inspect.isfunction(value) and value.__module__ == loaded.__name__ and not name.startswith("__")]
+    assert free == [], f"{module} has functions at its top level: {free}"

@@ -133,7 +133,7 @@ pub extern "C" fn soyokaze_base64_values() -> Slice {
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_base64_symbol(value: u8) -> u8 {
     crate::ffi::Guard::run(move || {
-        crate::codecs::base64::symbol(value)
+        crate::codecs::base64::Base64::symbol(value)
     })
 }
 
@@ -141,7 +141,7 @@ pub extern "C" fn soyokaze_base64_symbol(value: u8) -> u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_base64_value(symbol: u8) -> i32 {
     crate::ffi::Guard::run(move || {
-        match crate::codecs::base64::value(symbol) {
+        match crate::codecs::base64::Base64::value(symbol) {
             Some(value) => value as i32,
             None => -1,
         }
@@ -160,7 +160,7 @@ pub unsafe extern "C" fn soyokaze_base64_encoded_len(data: *const u8, data_len: 
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
-        crate::codecs::base64::encoded_len(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default())
+        crate::codecs::base64::Base64::encoded_len(unsafe { Slice::borrow(data, data_len) }.unwrap_or_default())
     })
 }
 
@@ -184,7 +184,7 @@ pub unsafe extern "C" fn soyokaze_base64_sextets(group: *const u8, group_len: us
             return false;
         };
 
-        match crate::codecs::base64::sextets(group) {
+        match crate::codecs::base64::Base64::sextets(group) {
             Ok(bits) => {
                 if let Some(out) = out {
                     out.write(bits);
@@ -215,7 +215,7 @@ pub unsafe extern "C" fn soyokaze_base64_encode(data: *const u8, data_len: usize
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
         match unsafe { Slice::borrow(data, data_len) } {
-            Some(data) => Buffer::new(crate::codecs::base64::encode(data).into_bytes()),
+            Some(data) => Buffer::new(crate::codecs::base64::Base64::encode(data).into_bytes()),
             None => Buffer::EMPTY,
         }
     })
@@ -241,7 +241,7 @@ pub unsafe extern "C" fn soyokaze_base64_decode(text: *const u8, text_len: usize
             return false;
         };
 
-        match crate::codecs::base64::decode(text) {
+        match crate::codecs::base64::Base64::decode(text) {
             Ok(octets) => {
                 if let Some(out) = out {
                     out.write(Buffer::new(octets));

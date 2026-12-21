@@ -34,6 +34,15 @@ offer, the lower one is extended publicly.
 | `codecs::compression` | `zstd`, `br`, `gzip`, `deflate` as both token vocabulary and codec |
 | `codecs::base64`, `percent`, `punycode`, `date` | Text encodings and the HTTP date |
 
+`HTTPDate` reads the leap second `23:59:60` (RFC 9110 §5.6.7 gives
+`time-of-day` that range) as `23:59:59`; `Civil` keeps seconds at 0 to 59,
+since Unix time has no place for second 60 and every caller compares
+seconds. Only `23:59:60` is taken, the one time a leap second is inserted
+at; `12:00:60` names nothing. The structured-field Byte Sequence parser
+refuses content base64 cannot decode (RFC 9651 §4.2.7): a last group of one
+symbol, which the first version dropped silently, and padding of the wrong
+length. Missing padding is still accepted, as the section asks.
+
 The reason these are standalone is the design rule in [conventions.md](conventions.md):
 no piece exists "only for internal use". HPACK and QPACK share a Huffman coder that
 is a complete Huffman library, not a private helper, so it stays usable and testable
@@ -50,6 +59,9 @@ without either.
   well-known names (so a lookup of an absent name skips the walk), and never folds
   repeated fields.
 - `Body` is `Data | Text | File | Stream`; only the first two are held in memory.
+- `Method` is the nine methods RFC 9110 and RFC 5789 define plus
+  `Other(ExtensionMethod)` for any other token; see
+  [Extension methods](#extension-methods) for why it has that shape.
 - `Limits` is the one list of ceilings; see [limits.md](../docs/limits.md).
 - `Port`, `TransportKind` and `Version` are how transports and versions relate:
   **a port carries a version iff the transports agree** (`Port::carries`), and nothing
@@ -113,6 +125,30 @@ A message is handed over as soon as its field section has arrived; its body foll
 through an `IncomingBody`, and a stream's credit is returned only as the body is
 read, so a reader that stops reading stops the peer.
 
+Each stream's receive window is `h2_initial_window_size` (1 MiB by default, as Go's
+server gives). It used to be fixed at RFC 9113's 65,535, which capped one upload at
+one window per round trip. A window below 65,535 is only held to once the peer has
+acknowledged it: until then the peer sends by 65,535, and RFC 9113 §6.9.3 has the
+receiver accept that, so streams opened before the acknowledgement start at 65,535
+and are shrunk by the difference when it arrives (`H2Session::acknowledged`), as the
+peer shrinks its own view (§6.9.2). Outgoing DATA and field-block frames are held to
+`h2_max_send_frame_size` (16 384) even when the peer allows 16 MiB, since a frame is
+written whole before any other stream's.
+
+Streams that have closed but whose body a reader has not finished are kept in the
+stream map until it has; `H2Session::open_streams` counts only those not closed, as
+RFC 9113 §5.1.2 counts, so they do not hold back new streams.
+
+The HPACK encoder's dynamic table is a `codecs::table::Table::indexed`: beside the
+entries it keeps, per name mark and per name-and-value mark, the insertion numbers
+of the entries carrying them. Entries leave oldest first, so the evicted one is the
+front of each list it is on and upkeep is constant per insertion and eviction. The
+alternative of keeping the table small was rejected because `max_encoder_table_size`
+is the user's choice, and at 64 KiB a table holds up to 2048 entries, each compared
+for every field encoded. Decoders never search, so their tables are not indexed; the
+QPACK encoder still walks its table, since its search also has to respect the peer's
+acknowledged insert count.
+
 ### HTTP/3 and QUIC (`versions::h3`, `versions::quic`)
 
 QUIC supplies streams and flow control, so HTTP/3 keeps only frames inside a stream,
@@ -138,6 +174,73 @@ Reset) is this crate's, in `quic/endpoint.rs`, `token.rs`, `reset.rs`, `initial.
 and `udp.rs` (Linux UDP segmentation offload). Each connection runs in a task of its
 own, so connections spread over the runtime's threads, and the listener does nothing
 per datagram but parse a header and look up a table.
+
+Decisions in the HTTP/3 and QUIC layers, and why:
+
+- **A stream this end stopped reading reads as done.** `quiche` forgets a stream
+  once both sides are finished, and a later `stream_recv` answers
+  `InvalidStreamState`. The read loop met this after abandoning a unidirectional
+  stream of unknown type (RFC 9114 §6.2, which forbids treating one as a
+  connection error) and after refusing a request past GOAWAY, and took it for a
+  failure of the connection. `StreamRead::from_quiche` now reads a gone stream as
+  `Done` (only a read of a local unidirectional stream, which has no receiving
+  side, stays an error), and the loop also stops reading a unidirectional stream
+  it has abandoned. Rejected: a new `StreamRead` variant, which would break every
+  exhaustive match for a case callers treat as `Done` anyway.
+- **A stream past the peer's MAX_STREAMS is blocked, not failed.**
+  `QUICTransport::send` answers `quiche`'s `StreamLimit` with
+  `StreamWrite::Blocked`, as it does running out of flow-control credit (RFC 9000
+  §4.6). What was framed stays in the worker's outbound buffer, which is flushed
+  on every pass, so it goes out once the peer grants streams; the buffer stays
+  bounded by `accepting_writes`.
+- **STOP_SENDING on this end's control or QPACK stream** is
+  `H3_CLOSED_CRITICAL_STREAM` (RFC 9114 §6.2.1, RFC 9204 §4.2), whether a write
+  meets it or `notice_stops` (asked on every read pass) finds it first: these
+  streams can go long without a write.
+- **No request after GOAWAY.** `H3Session::open_request` refuses with
+  `Error::Closed` once the peer's GOAWAY has arrived (RFC 9114 §5.2), and the
+  worker opens request streams only through it, so neither `H3Connection::open`
+  nor a message without a stream reaches the network. The handle also checks the
+  shared `going_away` flag first, to fail without a round trip to the worker.
+- **Greasing.** SETTINGS carries one reserved setting, `0x1f * N + 0x21` with a
+  random `N` and value (RFC 9114 §7.2.4.1 SHOULD), unless `Limits::grease` is
+  off. It is added where the frame is built (`H3Session::control_frame`) rather
+  than kept in `Settings`, which describes what an end means, and a grease
+  setting means nothing. Rejected: a fixed identifier, which a peer could
+  special-case.
+- **Messages handed over count until taken.** The worker's event channel is
+  unbounded so that no failure is dropped for want of room; the bodies held in
+  memory by the messages in it are counted in `H3Session::handed`, shared with
+  the handle, so `max_connection_buffer_size` still bounds a connection whose
+  caller has stopped receiving. Rejected: a bounded channel with put-back,
+  which would need the worker to hold failures it could not deliver.
+- **Request streams are read straight into their frame reader.** A request
+  stream the session already holds is read with `QUICTransport::receive_into`
+  (`quiche`'s `stream_recv_buf`) into the stream's `FrameReader` buffer, saving
+  the copy out of the worker's scratch buffer. The first read of a new stream,
+  and every unidirectional stream, still goes through the scratch buffer, since
+  where those octets go depends on what they are.
+- **Initials under 1200 octets are dropped at the listener**, a connection's
+  included (RFC 9000 §14.1: a server MUST discard them). Only version 1 headers
+  are read to find one (`InitialHeader::carried`); every other version is
+  answered by Version Negotiation before this point.
+- **Routing without per-datagram clones.** `QUICRoutes::deliver` hands the
+  datagram over while the table's lock is held (`try_send` never waits), so no
+  sender is cloned and a datagram for nothing, or for a full queue, is never
+  copied; a long header is read in place (`LongHeader`) and copied only once it
+  is wanted. The table stays a plain mutex: its only reader is the listener task,
+  so a read-write lock would cost more and relieve nothing.
+- **QUIC needs ALPN.** `QUICNegotiated::negotiated` refuses a handshake that
+  settled on no protocol (RFC 9001 §8.1) and any version whose transport is not
+  QUIC. It used to fall back to HTTP/1.x as TLS over TCP does, which would have
+  named a version that cannot run over the connection.
+- **Transport knobs are configuration.** `QUICConfig` carries `max_data`,
+  `max_stream_data`, `max_connection_window`, `max_stream_window`,
+  `max_udp_payload`, `active_connection_id_limit`, `retired_for`, `max_retired`
+  and `read_error_pause`, defaulting to the constants that used to be fixed. The
+  transport parameters among them are held to the sizes the defaults take
+  (`MAX_PARAMETER`, `MAX_UDP_PAYLOAD_CEILING`, `MAX_ACTIVE_CONNECTION_IDS`), for
+  the budget described in "The 128-octet transport parameter budget" below.
 
 ### Negotiation (`versions::negotiation`)
 
@@ -250,7 +353,17 @@ in. The decisions, with what was rejected:
   on failure) was the first design; it made every later connection on a network
   that drops UDP pay the delay, about 250 ms each, which a test caught. The cost of
   forgetting is one more TCP connection before the server's next `Alt-Svc`
-  teaches it again.
+  teaches it again. A connection the alternative won gets a `RequestFinalizer`
+  carrying `Alt-Used` (RFC 7838 §5), so every request over it, on any handle
+  the pool lends, names the alternative. Recording the alternative on the
+  finalizer, which every version already applies the same way, was chosen over
+  a pool key per alternative (the pool would need to know about `Alt-Svc`) and
+  over a field on the HTTP/3 connection (an alternative is not tied to one
+  version).
+- **`ws` and `wss` URLs are keyed by their HTTP origin** (`URL::http_origin`)
+  for `unix_sockets` and `credentials`, as the proxy selection already does:
+  the handshake is an HTTP request to that origin (RFC 6455 §3), and keying by
+  `URL::origin` made `wss://h` never match a key `https://h`.
 - **HTTP/2 connections are shared through exact stream reservations.** The pool
   keeps one shared HTTP/2 connection per origin. `H2Connection::reserve` hands out
   a handle only when `open + reserved` is below the peer's
@@ -352,9 +465,52 @@ in. The decisions, with what was rejected:
   closing. Today, a server that answers early and closes leaves the client with
   a write error instead of that response.
 
-- **Interim responses are kept, bounded.** `Message::informational` holds up to
-  `Message::MAX_INFORMATIONAL` (16) 1xx responses on the final response;
-  `max_informational_responses` still bounds how many are read past.
+- **Interim responses are kept, bounded, and delivered as they arrive.**
+  `Message::informational` holds up to `Message::MAX_INFORMATIONAL` (16) 1xx
+  responses on the final response; `max_informational_responses` still bounds
+  how many are read past. The same ones are posted to the request's
+  `Message::interim` as each arrives: by `AnyConnection::request` for
+  HTTP/1.x, and by the HTTP/2 session and the HTTP/3 worker, which take the
+  request's `Interim` with its responder (`Head::interim`,
+  `H3Command::Expect`). Posting never waits (`Interim::post`), because the
+  session and the worker must go on reading; only those kept are posted, so
+  what waits to be sent on is bounded however many 1xx a peer sends. The
+  request's own `interim` is reused rather than a separate client-side type:
+  on a request a server received it already is "where interim responses to
+  this request go", so a proxy that sends such a request on forwards the next
+  hop's 1xx with no code of its own. *Set aside:* a callback argument to
+  `request` (a second way to say the same thing, and one each version's
+  internals would have to carry anyway), and handing them over only with the
+  final response, which is what made `103 Early Hints` useless through a
+  proxy.
+- **Trailers end a stream.** A trailer section used to have to be on the
+  message before it was sent, and a streamed body's is only known at its
+  end, so a proxy could not forward one without holding the body.
+  `BodyReader::trailers` gives the source's section once `Piece::End` has
+  been read: a body arriving from a peer (`IncomingBody::trailers`) or a
+  channel (`BodySender::set_trailers`). Each version asks
+  `BodyReader::end_trailers` (the message's own section, then the stream's)
+  after the last piece and frames the result. A body arriving from a peer is
+  read to its own end even after its declared length has arrived (its
+  framing bounds the wait), because HTTP/2 and HTTP/3 allow a trailer
+  section after a `Content-Length` body and because a body cut off after its
+  last octet must not pass for complete. A channel with a length still ends
+  at its length without waiting for its senders, so a producer sets its
+  trailers before the last piece. HTTP/1.1 chunks a message whose own
+  trailer section is known even when the length is too (RFC 9112 §7.1.2:
+  only chunked carries one); a stream's trailers after a `Content-Length`
+  body are dropped there, since the length went out in the head. *Set
+  aside:* sending trailers in band through the channel (a second item type
+  for every reader, for no gain in ordering, since the end is what reads
+  them).
+- **A client may act as a proxy.** `ClientConfig::role` (default
+  `Role::UserAgent`) is the role `Client::assemble` and the QUIC dial give
+  their connections. `Role::Proxy` turns off adding `Accept-Encoding` and
+  decoding (RFC 9110 §7.7) in the connections themselves, where the role was
+  already consulted (`RequestFinalizer`, `Message::decode_received`). A role
+  that sends no requests is refused when a connection opens rather than
+  when the client is made, because `Client::new` cannot fail. soyox was the
+  reason: it duplicated the connection assembly to get `Role::Proxy`.
 - **The Public Suffix List is built in** (`BundledSuffixes`, feature `psl`), as
   three sorted newline-joined blobs searched by binary search over line
   boundaries: no index, no allocation, no start-up cost. A `phf` map or a `HashSet`
@@ -409,6 +565,47 @@ consumer would stall connections, or the events would need an unbounded
 buffer). Request events come only from the default loop, and a WebSocket's
 finished event carries no status, since the upgrade's 101 is not a final
 response for the exchange.
+
+The close is told by `ObservedConnection`'s `Drop`, not by a line after the
+connection's `.await`. A shutdown aborts the connections still running when
+its grace period ends, and an aborted task never runs code after the await
+it was dropped at, so the first version told those connections opened and
+never closed, and an open-connection gauge kept from the events drifted up
+on every restart. `Drop` runs exactly once, so the close is told once
+whichever way the task ends. The observer is called inside `catch_unwind`
+there: a drop during the unwinding from a handler's panic that panicked
+again would abort the process. Rejected: emitting the close from
+`ServerHandle::close` for the aborted tasks (the handle would need the
+observation of every connection, which only the task has).
+
+**File serving.** `FileResponse::serve` opens the file through
+`BodyStream::open_file`, which opens with `O_NONBLOCK | O_NOCTTY`, checks the
+type on the descriptor, and clears `O_NONBLOCK` before reading. A plain open
+of a FIFO waits for a writer and one of some devices waits on the device,
+each holding a thread of tokio's blocking pool, so a FIFO in a served tree
+was a way to exhaust the pool. Rejected: `stat` on the path before the open
+(the path can be swapped for a FIFO between the two), and keeping
+`O_NONBLOCK` on the regular file (Linux and macOS ignore it there, but POSIX
+leaves it unspecified). The path is not confined to a directory: that is a
+policy of whoever maps targets to paths, and the docs say so.
+
+**Ranges and conditions.** `ByteRange::parse_set` merges on a copy sorted by
+offset that keeps each range's position in the request, then puts the merged
+ranges back in request order, a merged one at the earliest position it
+absorbed: RFC 9110 §14.6 says the parts SHOULD keep the request's order,
+and merging "regardless of the order" is allowed by the same section.
+Sorting for good (the first version) was simpler but ignored the SHOULD. A
+non-zero suffix of an empty file is satisfiable (§14.1.1) yet selects no
+octets, and `Content-Range` has no form for zero octets (`first-pos` and
+`last-pos` are inclusive), so it is answered as an ignored range: `200`
+with the empty file, never `416`. `If-Modified-Since`,
+`If-Unmodified-Since`, `If-Range` and `Range` are read only when exactly
+one field line carries them. RFC 9110 §13.1.3 and §13.1.4 say to ignore a
+date field with more than one member; an HTTP-date holds a comma, so one
+line cannot be split into members without parsing it as a date, and a list
+on one line simply fails to parse. Reading the first line (the first
+version) acted on half of what the client sent, and a cache in front that
+read the last line would disagree with the origin.
 
 `BodyStream::tally` made `Body` 8 octets larger, which trips
 `clippy::result_large_err` on `Body::into_inline` and
@@ -480,7 +677,14 @@ bytes in hand, on a body stream, and from C. Its delimiter search
 looks for the delimiter's first octet and compares from there, with no
 dependency added (a delimiter is at most 74 octets: CRLF, `--` and a boundary
 of at most 70, RFC 2046 §5.1.1), and content is handed out as soon as it cannot be
-the start of a delimiter, so a part is never held whole. `Request::form` does
+the start of a delimiter, so a part is never held whole. Only the first
+delimiter may come without the CRLF before it, and only at the very start of
+the body: once preamble octets have been dropped, a `--boundary` found at the
+head of what is left is mid-line and not a delimiter (RFC 2046 §5.1.1), so the
+result never depends on how the body was split. The search for the end of a
+part's field section resumes where it stopped, as `EventStream` does for its
+lines, so a section arriving an octet at a time is scanned once rather than
+once per octet. `Request::form` does
 hold the form, bounded by `MultipartLimits`; uploads larger than memory are
 what the parser is for.
 
@@ -665,11 +869,14 @@ Decisions:
   `SETTINGS_H3_DATAGRAM = 1` is sent. The cost when unused is a transport
   parameter and an empty queue. Off, an HTTP/3 UDP tunnel would fall back to
   capsules, which works but brings head-of-line blocking to traffic that
-  would rather be lost than late. A peer that sends
-  `SETTINGS_H3_DATAGRAM = 1` without the QUIC `max_datagram_frame_size`
-  transport parameter is `H3_SETTINGS_ERROR`, and a datagram for a stream
-  that cannot carry one is `H3_DATAGRAM_ERROR`, as RFC 9297 §2.1 and §2.1.1
-  require.
+  would rather be lost than late. A datagram for a stream that cannot
+  carry one is `H3_DATAGRAM_ERROR`, as RFC 9297 §2 requires. A peer that
+  sends `SETTINGS_H3_DATAGRAM = 1` without the QUIC
+  `max_datagram_frame_size` transport parameter is *not* an error: drafts
+  of RFC 9297 made it `H3_SETTINGS_ERROR`, and this crate first followed
+  them, but the published §2.1.1 has no such requirement. HTTP/3 Datagrams
+  are then simply unavailable, and `H3Worker::send_datagram` sends none
+  (a datagram falls back to a capsule).
 - **Context ID 0 only.** RFC 9298 defines only 0 and leaves others to
   extensions; datagrams with other IDs are dropped (§4 allows dropping).
   Unknown capsule types are skipped (RFC 9297 §3.2).
@@ -960,6 +1167,74 @@ clamped where it is used rather than rejected, so no setting can fail a message.
   Rejected: pooling encoders across messages (state that outlives a message, for
   bodies that are mostly small), and lowering the defaults (would change what every
   existing user sends; `Limits::compact()` lowers them instead).
+
+## Extension methods
+
+RFC 9110 §9.1 makes a method any `token`, case-sensitive, from a set that is
+open (§16.1). `Method` was a closed, field-less enum of nine, so a client could
+not send `PROPFIND` and a server answered any other method `501` from the
+HTTP/1 parser before a handler saw it. It is now the nine plus
+`Other(ExtensionMethod)`, where `ExtensionMethod` is a token of at most 32
+octets held inline (`[u8; 32]` and a length).
+
+- **Inline and bounded, so `Method` stays `Copy`.** `Method` is copied all over
+  the crate (`Option<Method>` on `Message`, on the HTTP/2 command structs, in
+  redirect and retry decisions, in the observer's events) and compared with
+  `==` in match arms. A `Copy` value keeps all of that as it was and costs no
+  allocation per request. `Method` grows from one octet to 34, which a
+  `Message` (hundreds of octets) does not notice.
+- **Why 32.** The IANA HTTP Method Registry's longest name is
+  `UPDATEREDIRECTREF`, 17 octets; 32 leaves room for private methods and
+  future ones while keeping the inline array at half a cache line. RFC 9112 §3
+  has a server answer a method "longer than any that it implements" with
+  `501`, which is what a longer one gets over HTTP/1.x
+  (`StartLine::error_status`); over HTTP/2 and HTTP/3 it is refused as a
+  malformed field section, like a `:method` that is not a token.
+- **One form per method.** `ExtensionMethod` refuses the nine standard names,
+  and `Method::from_bytes` maps those to their variants, so the derived
+  equality is equality of names: `Other("GET")` cannot exist beside `GET`.
+- **Semantics of an unknown method.** Not safe and not idempotent (§9.2: this
+  end cannot know), so a client never retries it on its own; it may carry
+  content; only `HEAD` and `CONNECT` change how a response is framed, so a
+  response to it is framed like any other; target forms other than origin and
+  absolute are refused for it (`TargetForm::allows`, RFC 9112 §3.2.3–3.2.4);
+  a redirect keeps it except a 303, which makes it `GET` (§15.4.4; the
+  POST-only rewrite of 301 and 302 does not reach it).
+- **The server.** A method that is a token reaches the handler; whether it is
+  implemented is the handler's to say. Where the library answers on its own
+  (`FileResponse::serve`), an extension method gets `501` and a known method the
+  resource does not allow `405` (RFC 9110 §9.1, §15.5.6).
+- **Not taken:** `Other(Text)` or `Other(Box<str>)`, which would make `Method`
+  `Clone` but not `Copy` (every `message.method` read becomes a clone and many
+  call sites change, for the rare request with an unusual method) and allocate
+  per request; an unbounded inline buffer (no such thing without allocation);
+  a smaller bound such as 16 (would refuse `UPDATEREDIRECTREF`); and keeping the
+  enum closed with a separate `method_name: Option<Text>` on `Message` (two
+  fields that can disagree).
+- **A source change for Rust callers:** `Method` is no longer `#[repr(C)]` and
+  `method as i32` does not compile; the ABI's number is `Method::code` (ffi
+  feature), and `as_str` returns `&str` borrowed from the method rather than
+  `&'static str`.
+
+The ABI keeps every `soyokaze_method_t` value and adds `SOYOKAZE_METHOD_OTHER`
+(9) with the name crossing separately; see [ffi.md](ffi.md).
+
+## A client that leaves content codings alone
+
+`Limits::content_codings` (default `true`) lets a client connection neither add
+`Accept-Encoding` nor decode a coded response. It is a per-connection `Limits`
+field, rather than a `ClientConfig` field, because the two places that act on it
+are the connections' own (`RequestFinalizer::finalize_with`, called from each
+version's send path, and the guard on `Message::decode_received` in each
+version's receive path), and `H1Limits`/`H2Limits`/`H3Limits` are views of one
+`Limits`; a `Client` passes `ClientLimits::message` to every connection it makes.
+Off means off for the response too: a request that carries its own
+`Accept-Encoding` is sent as written and its response is not decoded, since a
+caller that wanted decoding leaves the switch on. Rejected: a per-request option
+(the decision is made by the connection that reads the response, which a
+pooled HTTP/2 connection shares between requests) and deciding by whether the
+caller wrote `Accept-Encoding` (the default behaviour already leaves such a
+field alone but still decodes, which many callers rely on).
 
 ## Compact presets
 

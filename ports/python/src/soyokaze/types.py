@@ -21,8 +21,10 @@ import pathlib
 import asyncio
 import builtins
 import json
+import itertools
 import threading
 import traceback
+import weakref
 
 from typing import TYPE_CHECKING, Any, AsyncIterable, AsyncIterator, BinaryIO, Callable, ClassVar, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, TypeAlias, TypeVar, Union, cast
 
@@ -32,7 +34,7 @@ from .ffi import library
 from .codecs.compression import Compression, EncoderSettings
 from .codecs.percent import Form
 from .helpers.text import Token
-from .runtime import Handle, Runtime, offload
+from .runtime import Handle, Runtime, Threads
 
 if TYPE_CHECKING:
     # These modules import this one, so they are imported for type checking only.
@@ -83,7 +85,14 @@ class Version(Token):
         return None if version < 0 else cls(version)
 
 class Method(Token):
-    """A request method."""
+    """A request method: one of the nine the crate's ``Method`` has a
+    variant of its own for.
+
+    Any other token is a method too (RFC 9110 §9.1, §16.1), and is an
+    :class:`ExtensionMethod`, the crate's ``Method::Other``: an enumeration
+    member cannot hold a name of its own, so the two classes together are the
+    crate's ``Method``. :meth:`parse` gives whichever a name spells.
+    """
 
     GET = 0
     HEAD = 1
@@ -100,11 +109,45 @@ class Method(Token):
         return library.soyokaze_method_name(int(self)).text()
 
     @classmethod
-    def parse(cls, name: Union[str, bytes]) -> Optional["Method"]:
-        """The method a name spells out, or ``None``."""
-        name = ffi.Library.encoded(name)
-        method = library.soyokaze_method_parse(name, len(name))
-        return None if method < 0 else cls(method)
+    def parse(cls, name: Union[str, bytes]) -> Optional[Union["Method", "ExtensionMethod"]]:
+        """The method a name spells out, exactly as written (``"get"`` is not
+        :attr:`GET`): a member for one of the nine, an
+        :class:`ExtensionMethod` for any other token of at most
+        :attr:`ExtensionMethod.CAPACITY` octets, or ``None``. The crate's
+        ``Method::from_str``.
+        """
+        encoded = ffi.Library.encoded(name)
+        method = library.soyokaze_method_parse(encoded, len(encoded))
+        if method < 0:
+            return None
+        if method == ExtensionMethod.CODE:
+            return ExtensionMethod(encoded.decode("ascii"))
+        return cls(method)
+
+    @classmethod
+    def of(cls, code: int, name: Optional[str]) -> Optional[Union["Method", "ExtensionMethod"]]:
+        """The method a ``soyokaze_method_t`` and the name beside it stand
+        for: ``None`` for a negative code, an :class:`ExtensionMethod` named
+        ``name`` for :attr:`ExtensionMethod.CODE`, a member otherwise."""
+        if code < 0:
+            return None
+        if code == ExtensionMethod.CODE:
+            return None if name is None else ExtensionMethod(name)
+        return cls(code)
+
+    @classmethod
+    def code(cls, method: Union["Method", "ExtensionMethod", str]) -> int:
+        """The ``soyokaze_method_t`` a method crosses as: a member's number,
+        or :attr:`ExtensionMethod.CODE` for any other method. Raises
+        :class:`InvalidError` for a name that is no method."""
+        if isinstance(method, Method):
+            return int(method)
+        if isinstance(method, str):
+            parsed = cls.parse(method)
+            if parsed is None:
+                raise InvalidError(f"{method!r} is not a method")
+            return int(parsed) if isinstance(parsed, Method) else ExtensionMethod.CODE
+        raise TypeError(f"a method is a Method or its name, not {type(method).__name__}")
 
     def is_safe(self) -> bool:
         """Whether the method is read-only, so that issuing it changes nothing."""
@@ -113,6 +156,46 @@ class Method(Token):
     def is_idempotent(self) -> bool:
         """Whether repeating the method has the same effect as issuing it once."""
         return library.soyokaze_method_is_idempotent(int(self))
+
+class ExtensionMethod(str):
+    """A method other than the nine :class:`Method` members: the crate's
+    ``ExtensionMethod``, which ``Method::Other`` holds.
+
+    A token (RFC 9110 §5.6.2) of at most :attr:`CAPACITY` octets, kept
+    exactly as written, and a ``str`` that equals its name:
+    ``ExtensionMethod("PROPFIND") == "PROPFIND"``. One of the nine names is
+    refused, since each has one form only (the member). Neither safe nor
+    idempotent: this end does not know what it does (RFC 9110 §9.2).
+    """
+
+    CAPACITY: ClassVar[int] = 32
+    """The longest name held, in octets: the crate's ``ExtensionMethod::CAPACITY``."""
+
+    CODE: ClassVar[int] = 9
+    """The ``soyokaze_method_t`` every extension method crosses the ABI as (``SOYOKAZE_METHOD_OTHER``)."""
+
+    def __new__(cls, name: str) -> "ExtensionMethod":
+        if not isinstance(name, str):
+            raise TypeError(f"a method name is a str, not {type(name).__name__}")
+        encoded = name.encode("utf-8")
+        if library.soyokaze_method_parse(encoded, len(encoded)) != cls.CODE:
+            raise InvalidError(f"{name!r} is not a token of at most {cls.CAPACITY} octets other than the nine Method names")
+        return super().__new__(cls, name)
+
+    def as_str(self) -> str:
+        """The method as it is written on the wire."""
+        return str.__str__(self)
+
+    def is_safe(self) -> bool:
+        """Whether the method is read-only: never, for a method this end does not know."""
+        return library.soyokaze_method_is_safe(self.CODE)
+
+    def is_idempotent(self) -> bool:
+        """Whether repeating the method has the same effect: never known, for a method this end does not know."""
+        return library.soyokaze_method_is_idempotent(self.CODE)
+
+    def __repr__(self) -> str:
+        return f"ExtensionMethod({str.__repr__(self)})"
 
 class Role(enum.IntEnum):
     """What one end of a connection is doing on it."""
@@ -163,7 +246,8 @@ class HeaderCase(enum.IntEnum):
 
     def apply_in_place(self, name: Union[str, bytes]) -> bytes:
         """Re-cases a field name already written into a mutable buffer."""
-        buffer = (ctypes.c_uint8 * len(name)).from_buffer_copy(ffi.Library.encoded(name))
+        encoded = ffi.Library.encoded(name)
+        buffer = (ctypes.c_uint8 * len(encoded)).from_buffer_copy(encoded)
         library.soyokaze_header_case_apply_in_place(int(self), buffer, len(buffer))
         return bytes(buffer)
 
@@ -672,13 +756,18 @@ class Message:
         return await Handle.offload(lambda: call(runtime.native.current(), self.native.current()), exclusive=self.native, shared=(runtime.native,))
 
     @classmethod
-    def request(cls, method: Method, target: Union[str, bytes], version: Version) -> "Message":
-        """A request for ``target``, framed as ``version``."""
+    def request(cls, method: Union[Method, "ExtensionMethod", str], target: Union[str, bytes], version: Version) -> "Message":
+        """A request for ``target``, framed as ``version``. ``method`` is any
+        method, or its name."""
+        code = Method.code(method)
         encoded = ffi.Library.encoded(target)
-        handle = library.soyokaze_message_request(int(Method(method)), encoded, len(encoded), int(Version(version)))
+        handle = library.soyokaze_message_request(int(Method.GET) if code == ExtensionMethod.CODE else code, encoded, len(encoded), int(Version(version)))
         if not handle:
             raise InvalidError("the target was refused")
-        return cls.adopt(handle)
+        message = cls.adopt(handle)
+        if code == ExtensionMethod.CODE:
+            message.method = method
+        return message
 
     @classmethod
     def response(cls, status_code: int, version: Version) -> "Message":
@@ -700,14 +789,23 @@ class Message:
         library.soyokaze_message_set_version(self.handle, int(Version(version)))
 
     @property
-    def method(self) -> Optional[Method]:
-        """The request method, or ``None`` on a response."""
-        method = library.soyokaze_message_method(self.handle)
-        return None if method < 0 else Method(method)
+    def method(self) -> Optional[Union[Method, "ExtensionMethod"]]:
+        """The request method, or ``None`` on a response: a :class:`Method`
+        member, or an :class:`ExtensionMethod` for any other."""
+        return Method.of(library.soyokaze_message_method(self.handle), library.soyokaze_message_method_name(self.handle).text())
 
     @method.setter
-    def method(self, method: Optional[Method]) -> None:
-        library.soyokaze_message_set_method(self.handle, -1 if method is None else int(Method(method)))
+    def method(self, method: Optional[Union[Method, "ExtensionMethod", str]]) -> None:
+        if method is None:
+            library.soyokaze_message_set_method(self.handle, -1)
+            return
+        code = Method.code(method)
+        if code != ExtensionMethod.CODE:
+            library.soyokaze_message_set_method(self.handle, code)
+            return
+        encoded = ffi.Library.encoded(str.__str__(cast(str, method)))
+        if not library.soyokaze_message_set_method_name(self.handle, encoded, len(encoded)):
+            raise InvalidError(f"{method!r} is not a method")
 
     @property
     def status_code(self) -> Optional[int]:
@@ -729,13 +827,13 @@ class Message:
         encoded = None if target is None else ffi.Library.encoded(target)
         library.soyokaze_message_set_target(self.handle, encoded, 0 if encoded is None else len(encoded))
 
-    def opens_tunnel(self, method: Optional[Method] = None) -> bool:
+    def opens_tunnel(self, method: Optional[Union[Method, "ExtensionMethod"]] = None) -> bool:
         """Whether the message opens a tunnel rather than carrying a body.
 
         ``method`` is the request method a response is being read against, and
         is ignored on a request.
         """
-        return library.soyokaze_message_opens_tunnel(self.handle, -1 if method is None else int(Method(method)))
+        return library.soyokaze_message_opens_tunnel(self.handle, -1 if method is None else Method.code(method))
 
     def is_request(self) -> bool:
         """Whether this message is a request."""
@@ -1053,6 +1151,12 @@ class Message:
         if request.connection_id is not None:
             message.connection_id = request.connection_id
         message.secure = request.security.secure
+        if request.interim is not None:
+            key = InterimHooks.register(request.interim)
+            # Forgotten with the request: a call that comes after finds no
+            # hook and does nothing, so the native side never outlives it.
+            weakref.finalize(request, InterimHooks.forget, key)
+            library.soyokaze_message_set_interim_callback(message.handle, InterimHooks.TRAMPOLINE, key)
         return message
 
     @classmethod
@@ -1206,7 +1310,7 @@ class Message:
 
     def __repr__(self) -> str:
         if self.is_request():
-            return f"Message({self.method.name if self.method is not None else '?'} {self.target} {self.version})"
+            return f"Message({self.method.as_str() if self.method is not None else '?'} {self.target} {self.version})"
         if self.is_response():
             return f"Message({self.status_code} {self.version})"
         return f"Message({self.version})"
@@ -1216,10 +1320,18 @@ class Limits:
 
     Every attribute is a ceiling and mirrors its namesake in the crate;
     timeouts are in seconds and zero waits forever. Construct one with only
-    the ceilings to change: ``Limits(max_header_count=32)``.
+    the ceilings to change: ``Limits(max_header_count=32)``. ``grease`` and
+    ``content_codings`` are the crate's names and sense; the ABI carries
+    them inverted, as ``disable_grease`` and ``disable_content_codings``, so
+    that zero keeps the default.
     """
 
+    # The ABI's name for each switch it carries inverted, and the crate's.
+    INVERTED: ClassVar[Dict[str, str]] = {"disable_grease": "grease", "disable_content_codings": "content_codings"}
+    # The ABI's names with the inverted ones replaced (a comprehension in a
+    # class body cannot see INVERTED, so map does the lookup).
     FIELDS: List[str] = [name for name, kind in ffi.Limits._fields_]
+    FIELDS = list(map(INVERTED.get, FIELDS, FIELDS))
 
     max_message_size: int
     max_message_body_size: int
@@ -1275,6 +1387,10 @@ class Limits:
     max_capsule_size: int
     websocket_deflate: bool
     websocket_deflate_no_context_takeover: bool
+    h2_initial_window_size: int
+    h2_max_send_frame_size: int
+    grease: bool
+    content_codings: bool
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         self.load(library.soyokaze_limits_default())
@@ -1293,6 +1409,9 @@ class Limits:
         """
         for name, kind in ffi.Limits._fields_:
             value = getattr(struct, name)
+            if name in self.INVERTED:
+                setattr(self, self.INVERTED[name], not value)
+                continue
             setattr(self, name, ffi.Double.load(value) if kind is ctypes.c_double else value)
         self.min_body_rate = int(self.min_body_rate)
         # The ABI's zero takes the default share, so the crate's zero (off)
@@ -1324,6 +1443,9 @@ class Limits:
         """The ``soyokaze_limits_t`` this stands for."""
         struct = ffi.Limits()
         for name, kind in ffi.Limits._fields_:
+            if name in self.INVERTED:
+                setattr(struct, name, not getattr(self, self.INVERTED[name]))
+                continue
             value = getattr(self, name)
             if name in EncoderSettings.LEVELS:
                 value = EncoderSettings.build_level(value)
@@ -1378,7 +1500,7 @@ class BodySender:
         :meth:`blocking_send`, made on a worker thread so the event loop
         keeps running; it raises what that raises.
         """
-        await offload(self.blocking_send, data)
+        await Threads.offload(self.blocking_send, data)
 
     def blocking_send(self, data: bytes) -> None:
         """:meth:`send`, blocking the calling thread instead of awaiting.
@@ -1401,6 +1523,41 @@ class BodySender:
             error = Error.out()
             status = library.soyokaze_body_sender_send(pointer, data, len(data), ctypes.byref(error))
             Error.raise_for(status, error)
+        finally:
+            with self.guard:
+                self.busy -= 1
+                closing = self.closing if self.busy == 0 else None
+            if closing is not None:
+                self.close(*closing)
+
+    def set_trailers(self, trailers: "Headers") -> None:
+        """Sets the trailer section the body ends with: the crate's ``BodySender::set_trailers``.
+
+        Sent after the last piece, as chunked trailers over HTTP/1.1 (none
+        under ``Content-Length`` or to HTTP/1.0) and as a trailing HEADERS
+        over HTTP/2 and HTTP/3, after the message's own
+        :attr:`Message.trailers`. Set it before :meth:`end`, or, for a
+        stream with a length, before its last piece is sent: such a stream
+        ends as soon as that many octets have been read. Raises
+        :class:`InvalidError` for a field a trailer section may not carry
+        (RFC 9110 §6.5.1) and for a second section, and
+        :class:`ClosedError <soyokaze.errors.ClosedError>` once nothing will
+        read the stream. Never blocks.
+        """
+        if not isinstance(trailers, Headers):
+            raise TypeError(f"trailers are Headers, not {type(trailers).__name__}")
+        with self.guard:
+            pointer = self.pointer
+            if pointer is None or self.closing is not None:
+                raise ClosedError()
+            self.busy += 1
+        try:
+            native = trailers.build()
+            try:
+                error = Error.out()
+                Error.raise_for(library.soyokaze_body_sender_set_trailers(pointer, native.peek(), ctypes.byref(error)), error)
+            finally:
+                native.release()
         finally:
             with self.guard:
                 self.busy -= 1
@@ -1472,6 +1629,13 @@ class BodyStream:
     ``BodySender::send`` returning ``Error::Limit``) and the body is cut off
     there.
     A stream can be sent once.
+
+    The :attr:`trailers` attribute, when set, is the trailer section the body ends with
+    (:meth:`BodySender.set_trailers`): given before the stream is sent it
+    goes out whatever the length; set by the source as it runs (a digest of
+    what it produced, say) it is taken once the source is done, which for a
+    stream with a length may be after the body has ended, and then is not
+    sent.
     """
 
     CAPACITY: ClassVar[int] = 4
@@ -1487,6 +1651,8 @@ class BodyStream:
         self.source: BodySource = source
         self.length: Optional[int] = length
         self.capacity: int = capacity
+        self.trailers: Optional[Headers] = None
+        self.trailed: bool = False
         self.used: bool = False
         try:
             self.loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
@@ -1507,6 +1673,13 @@ class BodyStream:
             raise InvalidError("the stream was refused")
         sender = BodySender(pointer)
 
+        if self.trailers is not None:
+            try:
+                self.trail(sender)
+            except BaseException:
+                sender.abort("the trailer section was refused")
+                raise
+
         if hasattr(self.source, "__aiter__"):
             loop = self.loop
             if loop is None:
@@ -1515,6 +1688,15 @@ class BodyStream:
             asyncio.run_coroutine_threadsafe(self.feed(sender), loop)
         else:
             threading.Thread(target=self.feed_blocking, args=(sender,), name="soyokaze-body", daemon=True).start()
+
+    def trail(self, sender: BodySender) -> None:
+        """Hands :attr:`trailers` to ``sender``, once, if they are set."""
+        if self.trailers is None or self.trailed:
+            return
+        self.trailed = True
+        if not isinstance(self.trailers, Headers):
+            raise TypeError(f"trailers are Headers, not {type(self.trailers).__name__}")
+        sender.set_trailers(self.trailers)
 
     def pieces(self) -> Iterator[bytes]:
         """The pieces of a source that is not asynchronous."""
@@ -1536,6 +1718,7 @@ class BodyStream:
         try:
             async for piece in self.source:  # type: ignore[union-attr]
                 await sender.send(bytes(piece))
+            self.trail(sender)
         except ClosedError:
             # Nothing reads the stream any more: stop producing.
             return
@@ -1553,6 +1736,7 @@ class BodyStream:
         try:
             for piece in self.pieces():
                 sender.blocking_send(piece)
+            self.trail(sender)
         except ClosedError:
             # Nothing reads the stream any more: stop producing.
             return
@@ -1567,7 +1751,7 @@ class BodyStream:
         self.claim()
         if hasattr(self.source, "__aiter__"):
             return b"".join([bytes(piece) async for piece in self.source])  # type: ignore[union-attr]
-        return await offload(lambda: b"".join(self.pieces()))
+        return await Threads.offload(lambda: b"".join(self.pieces()))
 
 class NativeBody:
     """A body the library holds and Python cannot: a stream it is reading.
@@ -1755,6 +1939,54 @@ class Payload:
         # Any: JSON decodes to whatever the document holds, nested arbitrarily.
         return json.loads(await self.text())
 
+class InterimHooks:
+    """The functions :attr:`Request.interim` names, by the number the library is given in their place.
+
+    A native request may be read on a library thread after the Python call
+    that sent it has returned, so the library holds a number rather than a
+    Python object; one static trampoline looks the number up. A number whose
+    request is gone finds nothing, and the response is dropped.
+    """
+
+    lock: ClassVar[threading.Lock] = threading.Lock()
+    hooks: ClassVar[Dict[int, Callable[["Response"], None]]] = {}
+    numbers: ClassVar[Iterator[int]] = itertools.count(1)
+
+    @classmethod
+    def register(cls, hook: Callable[["Response"], None]) -> int:
+        """Keeps ``hook`` and returns the number it is known by."""
+        with cls.lock:
+            key = next(cls.numbers)
+            cls.hooks[key] = hook
+        return key
+
+    @classmethod
+    def forget(cls, key: int) -> None:
+        """Lets go of the hook known by ``key``."""
+        with cls.lock:
+            cls.hooks.pop(key, None)
+
+    @classmethod
+    def call(cls, context: Optional[int], pointer: Optional[int]) -> None:
+        """The ``soyokaze_interim_callback_t``: copies the borrowed response out and calls the hook."""
+        with cls.lock:
+            hook = cls.hooks.get(context or 0)
+        if hook is None or not pointer:
+            return
+        try:
+            # Borrowed for the call only, so the view frees nothing.
+            view = Message.__new__(Message)
+            view.native = Handle(pointer, None, "message")
+            hook(Response.from_message(view))
+        except Exception:
+            # An exception cannot cross into C.
+            traceback.print_exc()
+
+    # Any: a CFUNCTYPE instance has no type to annotate with. Made once and
+    # never freed, so no native request can call into a freed one; it
+    # reaches `call` through the class, which is defined by then.
+    TRAMPOLINE: ClassVar[Any] = ffi.INTERIM_CALLBACK(lambda context, pointer: InterimHooks.call(context, pointer))
+
 class Request(Payload):
     """An HTTP request, as a handler receives it and a client sends it.
 
@@ -1770,24 +2002,25 @@ class Request(Payload):
     :meth:`from_message`.
     """
 
-    def __init__(self, method: Union["Method", str], target: str, *, headers: Optional[Union[Headers, Mapping[str, Union[str, bytes]], Iterable[Tuple[str, Union[str, bytes]]]]] = None, body: Body = None, version: Optional["Version"] = None, trailers: Optional[Headers] = None, compression: Optional[Compression] = None) -> None:
+    def __init__(self, method: Union["Method", "ExtensionMethod", str], target: str, *, headers: Optional[Union[Headers, Mapping[str, Union[str, bytes]], Iterable[Tuple[str, Union[str, bytes]]]]] = None, body: Body = None, version: Optional["Version"] = None, trailers: Optional[Headers] = None, compression: Optional[Compression] = None) -> None:
         """A request for ``target``, framed as HTTP/1.1 until a connection says otherwise.
 
-        ``method`` is a :class:`Method` or its name; a name that spells out
-        no method raises :class:`InvalidError`, since the crate's ``Request``
-        always holds one.
+        ``method`` is a :class:`Method`, an :class:`ExtensionMethod`, or the
+        name of either (any token, exactly as written: RFC 9110 §9.1); a name
+        that spells out no method raises :class:`InvalidError`, since the
+        crate's ``Request`` always holds one.
         """
         if not isinstance(target, str):
             raise TypeError(f"a target is a str, not {type(target).__name__}")
         if not isinstance(method, (Method, str)):
             raise TypeError(f"a method is a Method or its name, not {type(method).__name__}")
         Payload.checked(body, version, trailers, compression)
-        if isinstance(method, str) and not isinstance(method, Method):
+        if isinstance(method, str) and not isinstance(method, (Method, ExtensionMethod)):
             parsed = Method.parse(method)
             if parsed is None:
                 raise InvalidError(f"{method!r} is not a method")
             method = parsed
-        self.method: Method = Method(method)
+        self.method: Union[Method, ExtensionMethod] = method
         self.target: str = target
         self.version: Version = Version.V1_1 if version is None else Version(version)
         self.headers: Headers = headers.copy() if isinstance(headers, Headers) else Headers(headers)
@@ -1796,6 +2029,13 @@ class Request(Payload):
         self.compression: Optional[Compression] = compression
         self.connection_id: Optional[bytes] = None
         self.client: Optional[str] = None
+        self.interim: Optional[Callable[["Response"], None]] = None
+        """Called with each interim (1xx) response to this request as it
+        arrives, ahead of the final one, when a client sends it: the crate's
+        ``Request::interim`` holding an ``Interim::hook``. Called on one of
+        the library's threads, in the order they arrive; it must not block,
+        and an exception it raises is printed and dropped. At most 16 are
+        delivered, the ones :meth:`Message.informational` lists too."""
         self.message: Optional[Message] = None
         """The message a server received this request as, when it was; what
         :meth:`send_interim` answers on and what

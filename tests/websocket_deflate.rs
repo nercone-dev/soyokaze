@@ -109,6 +109,126 @@ async fn decompresses_a_block_with_bfinal_set() {
     assert_eq!(messages, vec![bytes::Bytes::from_static(b"Hello"), bytes::Bytes::from_static(b"Hello")]);
 }
 
+// RFC 7692 §7.2.2: with context takeover a message decompresses with the
+// window the last one left, and §7.2.3.4 lets that one end in a BFINAL block.
+// The second message is §7.2.3.2's back-reference to "Hello".
+#[tokio::test]
+async fn a_message_after_a_bfinal_block_refers_back_through_the_window() {
+    let last: &[u8] = &[0xc1, 0x08, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00];
+    let referring: &[u8] = &[0xc1, 0x05, 0xf2, 0x00, 0x11, 0x00, 0x00];
+    let messages = received(&[last, referring], agreed(false, false)).await;
+    assert_eq!(messages, vec![bytes::Bytes::from_static(b"Hello"), bytes::Bytes::from_static(b"Hello")]);
+}
+
+/// A DEFLATE bit stream (RFC 1951 §3.1.1): fields packed from the least
+/// significant bit, Huffman codes from their most significant.
+struct Bits {
+    octets: Vec<u8>,
+    used: u32,
+}
+
+impl Bits {
+    fn new() -> Self {
+        Self { octets: Vec::new(), used: 0 }
+    }
+
+    fn field(&mut self, value: u32, count: u32) {
+        for bit in 0..count {
+            if self.used.is_multiple_of(8) {
+                self.octets.push(0);
+            }
+            let last = self.octets.len() - 1;
+            self.octets[last] |= (((value >> bit) & 1) as u8) << (self.used % 8);
+            self.used += 1;
+        }
+    }
+
+    fn code(&mut self, code: u32, count: u32) {
+        for bit in (0..count).rev() {
+            self.field((code >> bit) & 1, 1);
+        }
+    }
+
+    /// A final block of fixed Huffman codes (RFC 1951 §3.2.6) holding one
+    /// match of length 3 at distance 32768 (length code 257; distance code
+    /// 29, extra 32768 - 24577), followed, as RFC 7692 §7.2.3.4 does, by the
+    /// 0x00 that lets the tail be put back.
+    fn farthest_match() -> Vec<u8> {
+        let mut bits = Self::new();
+        bits.field(1, 1);
+        bits.field(1, 2);
+        bits.code(0b0000001, 7);
+        bits.code(29, 5);
+        bits.field(32768 - 24577, 13);
+        bits.code(0b0000000, 7);
+        bits.octets.push(0x00);
+        bits.octets
+    }
+
+    /// A stored block (RFC 1951 §3.2.4) holding `data`, then the 0x00 that
+    /// begins the empty stored block the tail completes, as in RFC 7692
+    /// §7.2.3.3 and §7.2.3.4.
+    fn stored(data: &[u8], last: bool) -> Vec<u8> {
+        let length = u16::try_from(data.len()).expect("a stored block holds at most 65535 octets");
+        let mut block = vec![u8::from(last)];
+        block.extend_from_slice(&length.to_le_bytes());
+        block.extend_from_slice(&(!length).to_le_bytes());
+        block.extend_from_slice(data);
+        block.push(0x00);
+        block
+    }
+}
+
+// RFC 1951 §2: a back-reference reaches 32768 octets back, which after a
+// BFINAL block (RFC 7692 §7.2.3.4) still reaches across earlier messages
+// (RFC 7692 §7.2.2). The window here spans two messages.
+#[test]
+fn the_whole_window_outlives_a_bfinal_block() {
+    let earlier = wandering(30_000, 7, 1);
+    let ending = wandering(5_000, 11, 2);
+    let mut inflater = MessageInflater::new(false);
+
+    // A stored block without BFINAL (RFC 7692 §7.2.3.3).
+    let first = Bits::stored(&earlier, false);
+    assert_eq!(inflater.inflate(&first, true, 1 << 20).expect("the first message did not decompress"), earlier);
+    assert_eq!(inflater.inflate(&Bits::stored(&ending, true), true, 1 << 20).expect("the BFINAL message did not decompress"), ending);
+
+    let mut window = earlier.clone();
+    window.extend_from_slice(&ending);
+    let expected = window[window.len() - 32768..window.len() - 32768 + 3].to_vec();
+    assert_eq!(inflater.inflate(&Bits::farthest_match(), true, 1 << 20).expect("the back-reference did not decompress"), expected);
+}
+
+// RFC 7692 §7.2.2: without context takeover each message starts from an empty
+// window, so a reference into the last one is not valid DEFLATE.
+#[test]
+fn a_window_given_up_is_not_carried_over_a_bfinal_block() {
+    let earlier = wandering(40_000, 7, 3);
+    let mut inflater = MessageInflater::new(true);
+    assert_eq!(inflater.inflate(&Bits::stored(&earlier, true), true, 1 << 20).expect("the message did not decompress"), earlier);
+
+    // A decoder may refuse the reference or fill it from an empty window, but
+    // never with the octets of the message before.
+    let carried = earlier[earlier.len() - 32768..earlier.len() - 32768 + 3].to_vec();
+    assert_ne!(carried, vec![0, 0, 0]);
+    let result = inflater.inflate(&Bits::farthest_match(), true, 1 << 20);
+    assert!(result.as_ref().map_or(true, |out| *out != carried), "{result:?}");
+}
+
+// A BFINAL block may end a frame in the middle of a message, and the window
+// carries over to the frames after it within the message too.
+#[test]
+fn a_bfinal_block_inside_a_message_keeps_the_window_for_the_rest_of_it() {
+    let earlier = wandering(40_000, 13, 4);
+    let mut inflater = MessageInflater::new(true);
+    let mut first = Bits::stored(&earlier, true);
+    first.pop();
+    assert_eq!(inflater.inflate(&first, false, 1 << 20).expect("the first frame did not decompress"), earlier);
+
+    let expected = earlier[earlier.len() - 32768..earlier.len() - 32768 + 3].to_vec();
+    assert_eq!(inflater.inflate(&Bits::farthest_match(), true, 1 << 20).expect("the back-reference did not decompress"), expected);
+}
+
 // RFC 7692 §7.2.3.5: two DEFLATE blocks in one message.
 #[tokio::test]
 async fn decompresses_two_blocks_in_one_message() {
@@ -512,4 +632,30 @@ fn a_client_and_server_negotiate_and_echo_over_http_1_1() {
     }
 
     runtime.block_on(handle.close(Some(1.0)));
+}
+
+
+/// Ending a DEFLATE stream is allowed in a message (RFC 7692 §7.2.3.4), but
+/// each restart replays the whole window; a run of two-octet empty final
+/// blocks (`03 00`) must be bounded by the message's size limit rather than
+/// cost work without end.
+#[test]
+fn a_run_of_empty_final_blocks_is_held_to_the_message_limit() {
+    let mut inflater = soyokaze::websocket::deflate::MessageInflater::new(false);
+    let payload: Vec<u8> = std::iter::repeat_n([0x03u8, 0x00], 4096).flatten().collect();
+    let started = std::time::Instant::now();
+    let result = inflater.inflate(&payload, true, 1024 * 1024);
+    assert!(matches!(result, Err(soyokaze::Error::Limit(_))), "{result:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A few streams ended inside one message are ordinary and still decode.
+#[test]
+fn a_message_of_a_few_final_blocks_decodes() {
+    let mut inflater = soyokaze::websocket::deflate::MessageInflater::new(false);
+    // Two complete streams, each a final fixed-Huffman block holding "a".
+    let one: [u8; 3] = [0x4b, 0x04, 0x00];
+    let payload: Vec<u8> = one.iter().chain(one.iter()).copied().collect();
+    let out = inflater.inflate(&payload, true, 1024 * 1024).unwrap();
+    assert_eq!(out, b"aa");
 }

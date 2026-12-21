@@ -17,12 +17,14 @@ use crate::cookies::SetCookie;
 use crate::types::{Body, Message, Response, Version};
 use crate::responses::{FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse};
 
-/// A response handle, or null when the text argument it was built from was
-/// null or not UTF-8.
-fn boxed(response: Option<Response>) -> *mut Message {
-    match response {
-        Some(response) => Box::into_raw(Box::new(Message::from(response))),
-        None => std::ptr::null_mut(),
+impl Response {
+    /// `response` as a message handle, or null when there is none, which is
+    /// when the text argument it was built from was null or not UTF-8.
+    pub fn boxed(response: Option<Self>) -> *mut Message {
+        match response {
+            Some(response) => Box::into_raw(Box::new(Message::from(response))),
+            None => std::ptr::null_mut(),
+        }
     }
 }
 
@@ -45,7 +47,7 @@ pub unsafe extern "C" fn soyokaze_response_new(status_code: u16, body: *const u8
             response.body = Some(Body::Data(Bytes::copy_from_slice(body)));
         }
 
-        boxed(Some(response))
+        Response::boxed(Some(response))
     })
 }
 
@@ -61,7 +63,7 @@ pub unsafe extern "C" fn soyokaze_plain_text_response(content: *const u8, conten
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `content` is null or points to `content_len`
         // readable octets, which outlive this call.
-        boxed(unsafe { Slice::borrow_text(content, content_len) }.map(PlainTextResponse::new))
+        Response::boxed(unsafe { Slice::borrow_text(content, content_len) }.map(PlainTextResponse::new))
     })
 }
 
@@ -75,7 +77,7 @@ pub unsafe extern "C" fn soyokaze_html_response(content: *const u8, content_len:
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `content` is null or points to `content_len`
         // readable octets, which outlive this call.
-        boxed(unsafe { Slice::borrow_text(content, content_len) }.map(HTMLResponse::new))
+        Response::boxed(unsafe { Slice::borrow_text(content, content_len) }.map(HTMLResponse::new))
     })
 }
 
@@ -89,7 +91,7 @@ pub unsafe extern "C" fn soyokaze_markdown_response(content: *const u8, content_
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `content` is null or points to `content_len`
         // readable octets, which outlive this call.
-        boxed(unsafe { Slice::borrow_text(content, content_len) }.map(MarkdownResponse::new))
+        Response::boxed(unsafe { Slice::borrow_text(content, content_len) }.map(MarkdownResponse::new))
     })
 }
 
@@ -105,7 +107,7 @@ pub unsafe extern "C" fn soyokaze_json_response(content: *const u8, content_len:
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `content` is null or points to `content_len`
         // readable octets, which outlive this call.
-        boxed(unsafe { Slice::borrow_text(content, content_len) }.map(JSONResponse::new))
+        Response::boxed(unsafe { Slice::borrow_text(content, content_len) }.map(JSONResponse::new))
     })
 }
 
@@ -122,7 +124,7 @@ pub unsafe extern "C" fn soyokaze_file_response(path: *const u8, path_len: usize
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `path` is null or points to `path_len`
         // readable octets, which outlive this call.
-        boxed(unsafe { Slice::borrow_text(path, path_len) }.map(FileResponse::new))
+        Response::boxed(unsafe { Slice::borrow_text(path, path_len) }.map(FileResponse::new))
     })
 }
 
@@ -156,7 +158,7 @@ pub unsafe extern "C" fn soyokaze_file_response_serve(runtime: Option<&crate::ff
         let mut request = crate::types::Request::new(method, message.target.clone().unwrap_or_default());
         request.headers = message.headers.clone();
 
-        boxed(Some(runtime.block_on(FileResponse::serve(&request, path))))
+        Response::boxed(Some(runtime.block_on(FileResponse::serve(&request, path))))
     })
 }
 
@@ -170,7 +172,7 @@ pub unsafe extern "C" fn soyokaze_redirect_response(location: *const u8, locatio
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `location` is null or points to
         // `location_len` readable octets, which outlive this call.
-        boxed(unsafe { Slice::borrow_text(location, location_len) }.map(RedirectResponse::new))
+        Response::boxed(unsafe { Slice::borrow_text(location, location_len) }.map(RedirectResponse::new))
     })
 }
 

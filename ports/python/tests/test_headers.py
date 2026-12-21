@@ -30,9 +30,18 @@ def test_a_setcookie_parses_every_attribute():
     assert cookie.secure and cookie.http_only
     assert cookie.same_site == SameSite.LAX
 
-def test_a_setcookie_without_a_pair_is_refused():
+def test_a_setcookie_without_equals_is_a_nameless_cookie():
+    # RFC 6265bis §5.6 step 3: no "=" makes the name empty and the whole
+    # name-value pair the value; step 4 trims both.
+    cookie = SetCookie.parse("no pair here ; Path=/")
+    assert cookie.name == ""
+    assert cookie.value == "no pair here"
+    assert cookie.path == "/"
+
+def test_a_setcookie_with_a_control_character_is_refused():
+    # RFC 6265bis §5.6 step 1.
     with pytest.raises(soyokaze.ProtocolError):
-        SetCookie.parse("no pair here")
+        SetCookie.parse("a=\x01")
 
 def test_a_setcookie_builds_what_was_set():
     cookie = SetCookie("sid", "abc")

@@ -272,6 +272,11 @@ pub struct ClientConfig {
     pub redirect_policy: Option<RedirectCallback>,
     /// Passed to `redirect_policy` as is.
     pub redirect_context: *mut std::ffi::c_void,
+    /// What the client's connections act as, a `soyokaze_role_t`: zero, the
+    /// default, is a user agent; `SOYOKAZE_ROLE_PROXY` neither adds
+    /// `Accept-Encoding` nor decodes responses. See
+    /// [`ClientConfig::role`](crate::api::client::ClientConfig::role).
+    pub role: i32,
 }
 
 /// An origin and the Unix socket that reaches it, for
@@ -308,6 +313,42 @@ pub type ResolveCallback = extern "C" fn(context: *mut std::ffi::c_void, host: *
 /// the call, `method` is a `soyokaze_method_t`. Called from the client's
 /// runtime, from any thread at once; it must not block.
 pub type RedirectCallback = extern "C" fn(context: *mut std::ffi::c_void, from: *const URL, to: *const URL, status: u16, method: i32, hop: u32) -> bool;
+
+/// Told an interim (1xx) response to a request as it arrives, ahead of the
+/// final one: `response` is borrowed for the call. Called from the client's
+/// runtime, on the task reading the connection; it must not block.
+pub type InterimCallback = extern "C" fn(context: *mut std::ffi::c_void, response: *const Message);
+
+/// Has the interim (1xx) responses to `message`, a request about to be
+/// sent, handed to `callback` as they arrive, ahead of the final response
+/// that `soyokaze_client_send` or `soyokaze_client_request` returns;
+/// see [`Message::interim`]. A null `callback` takes the request's interim
+/// delivery off, which on a request a server received also stops what the
+/// next hop sends from being passed back to that server's client. Returns
+/// false for a null message.
+///
+/// The connection holds the callback for as long as it holds the request's
+/// stream, which can outlast the send that gave up on it (a timeout), so
+/// `context` must stay valid until that connection is closed, or the client
+/// that opened it freed.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_message_set_interim_callback(message: Option<&mut Message>, callback: Option<InterimCallback>, context: *mut std::ffi::c_void) -> bool {
+    crate::ffi::Guard::run(move || {
+        let Some(message) = message else {
+            return false;
+        };
+
+        let context = Context(context);
+        message.interim = callback.map(|callback| {
+            crate::types::Interim::hook(move |response| {
+                let context = context;
+                let response = Message::from(response);
+                callback(context.0, &response);
+            })
+        });
+        true
+    })
+}
 
 /// A C callback's `context`, which the caller promised may be reached from
 /// any thread at once.
@@ -472,6 +513,7 @@ impl ClientConfig {
         expect_timeout: 0.0,
         redirect_policy: None,
         redirect_context: std::ptr::null_mut(),
+        role: 0,
     };
 
     /// The [`Client`] this configures.
@@ -479,7 +521,8 @@ impl ClientConfig {
     /// `None` when an entry is unusable: a number that names no version, a
     /// null root, a TLS list that is not UTF-8, an ECH host that is null
     /// or not UTF-8, a proxy that is not a proxy URL, or a Unix socket or
-    /// credentials entry whose text is absent or not UTF-8.
+    /// credentials entry whose text is absent or not UTF-8, or a role that
+    /// names none.
     ///
     /// # Safety
     ///
@@ -637,9 +680,11 @@ impl ClientConfig {
             let context = Context(self.redirect_context);
             config.redirect_policy = Some(std::sync::Arc::new(move |redirect: &crate::api::client::Redirect<'_>| {
                 let context = context;
-                callback(context.0, redirect.from, redirect.to, redirect.status, redirect.method as i32, redirect.hop)
+                callback(context.0, redirect.from, redirect.to, redirect.status, redirect.method.code(), redirect.hop)
             }));
         }
+
+        config.role = Role::from_code(self.role)?;
 
         Some(())
     }
@@ -724,6 +769,36 @@ impl RequestOptions {
     pub fn parse(&self) -> crate::api::client::RequestOptions {
         crate::api::client::RequestOptions { timeout: Double::optional(self.timeout), total_timeout: Double::optional(self.total_timeout) }
     }
+
+    /// Sends `request` with these options and writes the response to `out`:
+    /// the body of [`soyokaze_client_send`] and [`soyokaze_client_send_with`],
+    /// run under their guard.
+    ///
+    /// `request` is consumed whatever happens. A missing runtime, client,
+    /// request or `out`, or a message that is not a request, is refused with
+    /// [`Status::Invalid`].
+    ///
+    /// # Safety
+    ///
+    /// `request` must either be null or be a message handle from
+    /// `Box::into_raw` that the caller owns and hands over here.
+    pub unsafe fn send(&self, runtime: Option<&Runtime>, client: Option<&Client>, request: *mut Message, out: Option<&mut MaybeUninit<*mut Message>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+        // SAFETY: `request` is not null, and the caller promises it is a message
+        // handle from `Box::into_raw` that it hands over here.
+        let request = (!request.is_null()).then(|| *unsafe { Box::from_raw(request) });
+
+        let (Some(runtime), Some(client), Some(request)) = (runtime, client, request.and_then(|message| Request::try_from(message).ok()))
+        else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
+
+        let Some(out) = out else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
+
+        let result = runtime.block_on(client.send_with(request, self.parse()));
+        ErrorHandle::complete(out, error, result.map(|response| Box::into_raw(Box::new(Message::from(response)))))
+    }
 }
 
 /// The options a null pointer stands for, to be adjusted and passed to
@@ -750,9 +825,9 @@ pub extern "C" fn soyokaze_request_options_default() -> RequestOptions {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_client_send(runtime: Option<&Runtime>, client: Option<&Client>, request: *mut Message, out: Option<&mut MaybeUninit<*mut Message>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
     crate::ffi::Guard::status(error, move |error| {
-        // SAFETY: the caller's promises are the ones `soyokaze_client_send_with`
-        // asks for, with no options.
-        unsafe { send_with(runtime, client, request, None, out, error) }
+        // SAFETY: the caller's promises are the ones `RequestOptions::send`
+        // asks for.
+        unsafe { RequestOptions::DEFAULT.send(runtime, client, request, out, error) }
     })
 }
 
@@ -765,33 +840,10 @@ pub unsafe extern "C" fn soyokaze_client_send(runtime: Option<&Runtime>, client:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_client_send_with(runtime: Option<&Runtime>, client: Option<&Client>, request: *mut Message, options: Option<&RequestOptions>, out: Option<&mut MaybeUninit<*mut Message>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
     crate::ffi::Guard::status(error, move |error| {
-        // SAFETY: the caller's promises are the ones `send_with` asks for.
-        unsafe { send_with(runtime, client, request, options, out, error) }
+        // SAFETY: the caller's promises are the ones `RequestOptions::send`
+        // asks for.
+        unsafe { options.copied().unwrap_or(RequestOptions::DEFAULT).send(runtime, client, request, out, error) }
     })
-}
-
-/// The body of [`soyokaze_client_send_with`], run under its guard.
-///
-/// # Safety
-///
-/// As [`soyokaze_client_send`].
-unsafe fn send_with(runtime: Option<&Runtime>, client: Option<&Client>, request: *mut Message, options: Option<&RequestOptions>, out: Option<&mut MaybeUninit<*mut Message>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
-    // SAFETY: `request` is not null, and the caller promises it is a message
-    // handle from `Box::into_raw` that it hands over here.
-    let request = (!request.is_null()).then(|| *unsafe { Box::from_raw(request) });
-
-    let (Some(runtime), Some(client), Some(request)) = (runtime, client, request.and_then(|message| Request::try_from(message).ok()))
-    else {
-        return ErrorHandle::refuse(error, Status::Invalid);
-    };
-
-    let Some(out) = out else {
-        return ErrorHandle::refuse(error, Status::Invalid);
-    };
-
-    let options = options.copied().unwrap_or(RequestOptions::DEFAULT).parse();
-    let result = runtime.block_on(client.send_with(request, options));
-    ErrorHandle::complete(out, error, result.map(|response| Box::into_raw(Box::new(Message::from(response)))))
 }
 
 /// A `GET` of `url`: [`Client::get`].

@@ -315,6 +315,60 @@ fn a_multipart_body_parses_the_same_however_it_is_split() {
     assert_eq!(results[0].1, b"firstsecond");
 }
 
+/// Every event `chunks` yield, pushed in order and then finished, or the
+/// first error.
+fn multipart_events(boundary: &str, chunks: &[&[u8]]) -> Result<Vec<MultipartEvent>, Error> {
+    let mut parser = MultipartParser::new(boundary, MultipartLimits::default())?;
+    let mut events = Vec::new();
+    for chunk in chunks {
+        parser.push(chunk)?;
+        while let Some(event) = parser.next_event()? {
+            events.push(event);
+        }
+    }
+    parser.finish()?;
+    while let Some(event) = parser.next_event()? {
+        events.push(event);
+    }
+    Ok(events)
+}
+
+/// RFC 2046 §5.1.1: a boundary delimiter "MUST occur at the beginning of a
+/// line"; the first may begin the body, but one later on the first line of
+/// the preamble is only preamble, however the body is split.
+#[test]
+fn a_delimiter_in_the_middle_of_a_preamble_line_is_not_one() {
+    let body: &[u8] = b"zzz--XyZ--\r\n";
+    for size in 1..=body.len() {
+        let chunks: Vec<&[u8]> = body.chunks(size).collect();
+        let result = multipart_events("XyZ", &chunks);
+        assert!(matches!(result, Err(Error::Protocol(_))), "split every {size} octets: {result:?}");
+    }
+
+    let real: &[u8] = b"zzz--XyZ--\r\n--XyZ\r\n\r\nbody\r\n--XyZ--\r\n";
+    for size in 1..=real.len() {
+        let chunks: Vec<&[u8]> = real.chunks(size).collect();
+        let events = multipart_events("XyZ", &chunks).expect("the body did not parse");
+        let content: Vec<u8> = events.iter().filter_map(|event| match event { MultipartEvent::Data(piece) => Some(piece.to_vec()), _ => None }).flatten().collect();
+        assert_eq!(content, b"body", "split every {size} octets");
+        assert!(matches!(events.last(), Some(MultipartEvent::End)), "split every {size} octets");
+    }
+}
+
+/// A field section split anywhere, its blank line included, reads the same.
+#[test]
+fn a_part_field_section_split_anywhere_reads_the_same() {
+    let body: &[u8] = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--";
+    for at in 0..body.len() {
+        let events = multipart_events("b", &[&body[..at], &body[at..]]).expect("the body did not parse");
+        let Some(MultipartEvent::Part(headers)) = events.first() else {
+            panic!("split at {at}: no part came first: {events:?}");
+        };
+        assert_eq!(headers.get("content-type"), Some("text/plain"), "split at {at}");
+        assert_eq!(headers.len(), 2, "split at {at}");
+    }
+}
+
 #[derive(Clone, Default)]
 struct FormReader {
     seen: Arc<Mutex<Vec<Option<String>>>>,
@@ -523,14 +577,44 @@ async fn a_server_takes_the_client_from_a_proxy_header_and_only_from_its_sources
 
 /// RFC 9110 §14.1.1 and §14.2: ranges may come in any order and overlap; a
 /// set is unsatisfiable only when every range is, and an unknown unit is
-/// ignored.
+/// ignored. §14.6: overlapping ranges may be coalesced "regardless of the
+/// order", and the parts that remain SHOULD keep the order the request
+/// named them in.
 #[test]
-fn several_ranges_are_sorted_merged_or_refused_as_rfc_9110_says() {
-    assert_eq!(ByteRange::parse_set("bytes=500-599,0-99,50-149", 10_000, 8), ByteRanges::Satisfiable(vec![(0, 149), (500, 599)]));
+fn several_ranges_are_merged_kept_in_order_or_refused_as_rfc_9110_says() {
+    // 0-99 and 50-149 overlap and become one, which stands where the first
+    // of them (0-99, named second) stood: after 500-599.
+    assert_eq!(ByteRange::parse_set("bytes=500-599,0-99,50-149", 10_000, 8), ByteRanges::Satisfiable(vec![(500, 599), (0, 149)]));
     assert_eq!(ByteRange::parse_set("bytes=1000-", 1000, 8), ByteRanges::Unsatisfiable);
     assert_eq!(ByteRange::parse_set("bytes=1000-,0-0", 1000, 8), ByteRanges::Satisfiable(vec![(0, 0)]));
     assert_eq!(ByteRange::parse_set("items=0-1", 1000, 8), ByteRanges::Ignored);
     assert_eq!(ByteRange::parse_set("bytes=0-1,500-501,900-901", 1000, 2), ByteRanges::Ignored);
+}
+
+/// RFC 9110 §14.6: "A server that generates a multipart response SHOULD send
+/// the parts in the same order that the corresponding range-spec appeared in
+/// the received Range header field, excluding those ranges that were deemed
+/// unsatisfiable or that were coalesced into other ranges."
+#[test]
+fn ranges_that_are_not_merged_keep_the_order_they_were_asked_in() {
+    assert_eq!(ByteRange::parse_set("bytes=900-901,0-1,500-501", 1000, 8), ByteRanges::Satisfiable(vec![(900, 901), (0, 1), (500, 501)]));
+    assert_eq!(ByteRange::parse_set("bytes=-10,0-1", 1000, 8), ByteRanges::Satisfiable(vec![(990, 999), (0, 1)]));
+    // The unsatisfiable range is left out, and the rest keep their order.
+    assert_eq!(ByteRange::parse_set("bytes=500-501,2000-,0-1", 1000, 8), ByteRanges::Satisfiable(vec![(500, 501), (0, 1)]));
+    // A range absorbed into one named earlier leaves that one in place.
+    assert_eq!(ByteRange::parse_set("bytes=900-950,0-1,920-999", 1000, 8), ByteRanges::Satisfiable(vec![(900, 999), (0, 1)]));
+}
+
+/// RFC 9110 §14.1.1: "When a selected representation has zero length, the
+/// only satisfiable form of range-spec in a GET request is a suffix-range
+/// with a non-zero suffix-length." It selects no octets, which no
+/// Content-Range can describe (§14.4), so the set must not be answered 416.
+#[test]
+fn a_non_zero_suffix_of_an_empty_representation_is_not_unsatisfiable() {
+    assert_ne!(ByteRange::parse_set("bytes=-5", 0, 8), ByteRanges::Unsatisfiable);
+    assert_ne!(ByteRange::parse_set("bytes=0-1,-5", 0, 8), ByteRanges::Unsatisfiable);
+    assert_eq!(ByteRange::parse_set("bytes=-0", 0, 8), ByteRanges::Unsatisfiable, "a zero suffix is satisfiable by nothing");
+    assert_eq!(ByteRange::parse_set("bytes=0-", 0, 8), ByteRanges::Unsatisfiable, "§14.1.1: a first-pos is satisfiable only below the length");
 }
 
 #[derive(Clone)]
@@ -648,6 +732,41 @@ async fn the_observer_is_told_of_each_connection_and_exchange() {
     assert_eq!((finished.status_code, finished.response_bytes, finished.error.as_deref()), (Some(200), Some(5), None));
     assert!(events.iter().all(|event| event.connection_id == events[0].connection_id));
     assert_eq!(events[0].client.map(|client| client.ip()), Some([127, 0, 0, 1].into()));
+}
+
+/// A connection still running when a shutdown's grace period ends is
+/// aborted, and its observer is told it closed all the same, once: every
+/// connection that opened ends in a close, so a count of open connections
+/// kept from the events returns to zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_observer_is_told_of_a_connection_aborted_at_shutdown() {
+    async fn never(_request: Request) -> Response {
+        std::future::pending::<()>().await;
+        Response::new(200)
+    }
+
+    let events: Arc<Mutex<Vec<ServerEvent>>> = Arc::default();
+    let log = events.clone();
+    let observer: Arc<dyn soyokaze::Observer> = Arc::new(move |event: &ServerEvent| log.lock().expect("poisoned").push(event.clone()));
+    let (_server, handle, port) = start(never, ServerConfig { observer: Some(observer), ..http1() }).await;
+
+    let mut stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.expect("no connection");
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await.expect("the request did not go out");
+
+    let started = async {
+        while !events.lock().expect("poisoned").iter().any(|event| event.kind == EventKind::RequestStarted) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, started).await.expect("the request never reached the handler");
+
+    handle.close(Some(0.2)).await;
+
+    let kinds: Vec<EventKind> = events.lock().expect("poisoned").iter().map(|event| event.kind).collect();
+    assert_eq!(kinds.iter().filter(|kind| **kind == EventKind::ConnectionOpened).count(), 1);
+    assert_eq!(kinds.iter().filter(|kind| **kind == EventKind::ConnectionClosed).count(), 1, "the aborted connection must be told closed, once: {kinds:?}");
+    assert_eq!(kinds.last(), Some(&EventKind::ConnectionClosed));
+    drop(stream);
 }
 
 // ----------------------------------------------------------------------- TLS

@@ -41,6 +41,9 @@ else awaiting is held up.
   call; `Client.get()` and `response.text()` are awaited.
 - Library worker threads are `soyokaze.Threads`; a runtime is `soyokaze.Runtime`.
   One default of each serves the process. Most code never touches either.
+  `Threads.offload(call, *arguments)` awaits a blocking call of your own on those
+  threads, and `Runtime.resolved(value, loop)` waits on `loop` for what a
+  handler produced when it is awaitable.
 
 ## Serving
 
@@ -205,6 +208,13 @@ written as and hash as it: `request.method == "POST"`,
 other spellings. A member does not equal its number (`int(member)` gives that),
 since equality has to agree with the hash.
 
+Any other token is a method too (RFC 9110 §9.1) and is an `ExtensionMethod`, a
+`str` equal to its name: `Method.parse("PROPFIND")`, `Request("PROPFIND", url)`
+and `await client.fetch("PROPFIND", url, body=...)` take one, and
+`request.method` is one for such a request. It is at most
+`ExtensionMethod.CAPACITY` (32) octets, neither safe nor idempotent, and never
+one of the nine `Method` names.
+
 Query parameters: `request.params()`, `request.param(name)`, and
 `request.with_params(pairs)` / `add_params(pairs)` to add them, encoded.
 `soyokaze.codecs.percent` (`Percent`, `Form`) and `soyokaze.codecs.punycode`
@@ -230,7 +240,11 @@ Response(200, headers={"content-type": "text/event-stream"},
 (both read on a thread of their own). `length` `None` means chunked over HTTP/1.1
 and ended by the stream over HTTP/2 and HTTP/3. A source that raises, or yields
 past `length`, cuts the body off so the peer sees an incomplete message. A stream
-can be sent once. Over HTTP/2 and HTTP/3, `Client.send` returns a response that
+can be sent once. Its `trailers` attribute, a `Headers` set before the stream
+is sent or by the source before it is done, is the trailer section the body
+ends with; see
+[Trailers on a streamed body](messages.md#trailers-on-a-streamed-body). The
+crate's `BodySender::set_trailers` is `BodySender.set_trailers`. Over HTTP/2 and HTTP/3, `Client.send` returns a response that
 arrives before a streamed request body has ended. The rest of the body is still
 sent; see [Responses that arrive before the request body ends](client.md#responses-that-arrive-before-the-request-body-ends).
 
@@ -280,13 +294,23 @@ config = ClientConfig(
   worker thread, and raising fails the name.
 - `redirect_policy` takes a `Redirect` whose `origin` and `target` are the
   absolute URLs as text, with `status`, `method` and `hop`; raising refuses the
-  redirect.
+  redirect. `method` is `None` for an extension method, which the redirect
+  keeps unless it is a 303.
+- `ClientLimits(Limits(content_codings=False))` makes the client's connections
+  add no `Accept-Encoding` and hand every response over as it was coded (see
+  [Limits](limits.md#content-codings)).
 - `tls_resumption=False` (or `max_tls_sessions=0`) turns resumption off;
   `alt_svc=False` stops following `Alt-Svc`.
 - `client.websocket(url, headers=..., protocols=[...])` offers subprotocols;
   `socket.subprotocol` is the one chosen.
 - `response.informational` lists the interim responses, and
   `response.security.peer_certificate` is the server's certificate as DER.
+  `request.interim = callback` has `callback(response)` called with each
+  interim response as it arrives, ahead of the final one, on one of the
+  library's threads; it must not block.
+- `ClientConfig(role=Role.PROXY)` makes the client's connections act as a
+  proxy: no `Accept-Encoding` added, nothing decoded (see
+  [Client](client.md)).
 - `client.network_changed()`, `client.clear_alternatives()` and
   `client.alternative_count()` reach the `Alt-Svc` and session caches.
 - `ServerConfig(client_auth_roots=[ca_pem], client_auth_required=True)` asks
@@ -382,7 +406,7 @@ Proxy`.
 
 | Module | Holds |
 |---|---|
-| `soyokaze.helpers.md5`, `soyokaze.helpers.sha256` | `md5(data)` / `sha256(data)` and the incremental `MD5` / `SHA256`, shaped like `soyokaze.helpers.sha1` |
+| `soyokaze.helpers.md5`, `soyokaze.helpers.sha256` | `MD5.digest(data)` / `SHA256.digest(data)` and the incremental `MD5` / `SHA256`, shaped like `soyokaze.helpers.sha1` (`SHA1.digest(data)`, `SHA1`) |
 | `soyokaze.auth` | `Challenge.parse_all(value)`, `Challenge.preferred(challenges)`, `Credentials(username, password).basic()`, `DigestAlgorithm`, `Digest.from_challenge(challenge).authorization(credentials, method, uri, nc, cnonce)`, `Digest.cnonce()` |
 | `soyokaze.proxy` | `Proxy.parse(url)`, `ProxyScheme`, `ProxyCredentials`, `NoProxy(list)`, `ProxyEnvironment.read()` / `.from_lookup(callable)` / `.select(scheme, host, port)`, `ProxyTarget(host).authority(port)` |
 | `soyokaze.altsvc` | `AltSvc.parse(value)`, `AltService`, `AltSvcCache(limits).learn(origin, field)` / `.lookup(origin, protocol)` / `.forget(origin, service)`, `AltSvcLimits` |

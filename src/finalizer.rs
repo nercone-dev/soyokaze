@@ -51,11 +51,19 @@ impl DateCache {
 
     /// The current time as an HTTP date, written again only when the second has turned.
     ///
-    /// A clock that fails to read falls back to the Unix epoch rather than failing.
-    pub fn now(&self) -> Text {
-        let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0);
+    /// `None` when the clock gives no reasonable approximation of the
+    /// current time: one that reads at or before the Unix epoch, or past
+    /// the last second an HTTP date can name ([`HTTPDate::MAX`]). RFC 9110
+    /// §6.6.1 has an origin server without such a clock send no `Date` at
+    /// all, rather than a wrong one a cache would take for the truth.
+    pub fn now(&self) -> Option<Text> {
+        let seconds = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
 
-        CACHED_DATE.with(|cell| {
+        if seconds == 0 || seconds > HTTPDate::MAX {
+            return None;
+        }
+
+        Some(CACHED_DATE.with(|cell| {
             let (cached, mut octets) = cell.get();
 
             if cached != seconds || octets[0] == 0 {
@@ -64,7 +72,7 @@ impl DateCache {
             }
 
             Text::from_utf8_lossy(&octets)
-        })
+        }))
     }
 }
 
@@ -113,10 +121,23 @@ impl ResponseFinalizer {
     /// response goes out as `500 Internal Server Error` with what else it
     /// carries, rather than as nothing at all when the connection refuses
     /// to write it.
+    ///
+    /// A `205 (Reset Content)` goes out without content, whatever the
+    /// handler gave it: RFC 9110 §15.3.6 says a server MUST NOT generate
+    /// content in one. Its body, trailers and framing fields are dropped,
+    /// and each version frames it as empty — HTTP/1.1 with
+    /// `Content-Length: 0`, HTTP/2 and HTTP/3 by ending the stream with
+    /// the field section.
     pub fn finalize(&self, role: Role, secure: bool, message: &mut Message) {
         if role.is_server() && message.is_response() {
             if message.status_code.is_some_and(|code| !(100..600).contains(&code)) {
                 message.status_code = Some(500);
+            }
+            if message.status_code == Some(205) {
+                message.body = None;
+                message.trailers = None;
+                message.headers.remove("content-length");
+                message.headers.remove("transfer-encoding");
             }
             message.security.secure = secure;
             message.finalize_response_with(&DateCache, self.hsts.as_ref(), self.server);
@@ -127,7 +148,8 @@ impl ResponseFinalizer {
 impl Message {
     /// Fills in the fields a server owes on a response.
     ///
-    /// Adds `Date` and `Server` when the handler left them out, and
+    /// Adds `Date` and `Server` when the handler left them out — `Date`
+    /// only when the clock can be trusted ([`DateCache::now`]) — and
     /// `Strict-Transport-Security` when a policy is configured and the message
     /// went over a secure transport. Nothing the handler set is overwritten.
     ///
@@ -152,8 +174,10 @@ impl Message {
 
         let headers = &mut self.headers;
 
-        if !headers.contains("date") {
-            headers.append_lowercase("date", date.now());
+        if !headers.contains("date")
+            && let Some(now) = date.now()
+        {
+            headers.append_lowercase("date", now);
         }
 
         if server && !headers.contains("server") {
@@ -186,6 +210,13 @@ impl Message {
     ///
     /// [`Fields::of`]: crate::versions::common::Fields::of
     pub fn finalize_request(&mut self, authority: Option<&str>) {
+        self.finalize_request_with(authority, true);
+    }
+
+    /// [`Message::finalize_request`], adding `Accept-Encoding` only when
+    /// `accept_encoding` is true: a proxy forwarding a request leaves it to
+    /// the user agent, as [`RequestFinalizer::finalize`] explains.
+    pub fn finalize_request_with(&mut self, authority: Option<&str>, accept_encoding: bool) {
         if !self.is_request() {
             return;
         }
@@ -199,7 +230,7 @@ impl Message {
             headers.append_lowercase("host", authority);
         }
 
-        if !tunneling && !headers.contains("accept-encoding") {
+        if accept_encoding && !tunneling && !headers.contains("accept-encoding") {
             headers.append_lowercase("accept-encoding", Compression::ACCEPTED);
         }
     }
@@ -218,12 +249,28 @@ pub struct RequestFinalizer {
     /// A connection built over a transport the caller already had knows no
     /// authority, and leaves this unset rather than inventing one.
     pub authority: Option<Text>,
+    /// The `Alt-Used` value to send (RFC 7838 §5), when the connection
+    /// reached an alternative service rather than the origin itself; see
+    /// [`AltService::alt_used`].
+    ///
+    /// [`AltService::alt_used`]: crate::altsvc::AltService::alt_used
+    pub alt_used: Option<Text>,
 }
 
 impl RequestFinalizer {
     /// A finalizer supplying `authority`, when there is one to supply.
     pub fn new(authority: Option<impl Into<Text>>) -> Self {
-        Self { authority: authority.map(Into::into) }
+        Self { authority: authority.map(Into::into), alt_used: None }
+    }
+
+    /// The same finalizer, adding `Alt-Used: value` to every request.
+    ///
+    /// RFC 7838 §5: a client SHOULD send `Alt-Used` in every request made
+    /// over an alternative service, so a connection that reached one is
+    /// given its finalizer this way.
+    pub fn with_alt_used(mut self, value: impl Into<Text>) -> Self {
+        self.alt_used = Some(value.into());
+        self
     }
 
     /// Finalises a request about to leave a client connection.
@@ -231,10 +278,35 @@ impl RequestFinalizer {
     /// Does nothing on a server, or to a response: only a client owes the
     /// request the fields [`Message::finalize_request`] fills in, and only a
     /// request carries them. A connection that knows no authority still runs,
-    /// because only the `Host` half of that depends on one.
+    /// because only the `Host` half of that depends on one. With
+    /// [`RequestFinalizer::alt_used`] set, `Alt-Used` is added unless the
+    /// request carries one already.
+    ///
+    /// A [`Role::Proxy`] is given the `Host` alone. `Accept-Encoding` is a
+    /// user agent's to send: a proxy that added it would receive content
+    /// coded that its client never asked for, and would have to undo the
+    /// coding — transforming the content, which RFC 9110 §7.7 forbids a
+    /// proxy whenever `Cache-Control: no-transform` is present — or hand
+    /// on what the client cannot read.
     pub fn finalize(&self, role: Role, message: &mut Message) {
+        self.finalize_with(role, true, message);
+    }
+
+    /// [`RequestFinalizer::finalize`], adding `Accept-Encoding` only when
+    /// `content_codings` is true as well: a connection whose
+    /// [`Limits::content_codings`] is off leaves the request's fields as the
+    /// caller gave them.
+    ///
+    /// [`Limits::content_codings`]: crate::types::Limits::content_codings
+    pub fn finalize_with(&self, role: Role, content_codings: bool, message: &mut Message) {
         if role.is_client() && message.is_request() {
-            message.finalize_request(self.authority.as_deref());
+            message.finalize_request_with(self.authority.as_deref(), content_codings && role == Role::UserAgent);
+
+            if let Some(alt_used) = &self.alt_used
+                && !message.headers.contains("alt-used")
+            {
+                message.headers.append_lowercase("alt-used", alt_used.as_str());
+            }
         }
     }
 }

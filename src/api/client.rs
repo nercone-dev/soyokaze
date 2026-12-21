@@ -45,7 +45,7 @@ use crate::hsts::HSTSStore;
 use crate::helpers::text::Text;
 #[cfg(feature = "tls")]
 use crate::types::ALPN;
-use crate::types::{Body, ConnectionID, Headers, Limits, Message, Method, Port, Request, Response, TransportKind, URL, Version};
+use crate::types::{Body, ConnectionID, Headers, Limits, Message, Method, Port, Request, Response, Role, TransportKind, URL, Version};
 #[cfg(feature = "tls")]
 use crate::tls::Security;
 use crate::versions::connection::{AnyConnection, Connection, Transport};
@@ -184,11 +184,14 @@ pub struct ClientConfig {
     /// default, presents nothing.
     pub identity: Option<crate::tls::Identity>,
 
-    /// Unix domain sockets to reach origins through, keyed by an `http` or
-    /// `https` URL whose origin they stand for (`http://api.internal`,
+    /// Unix domain sockets to reach origins through, keyed by a URL whose
+    /// origin they stand for (`http://api.internal`,
     /// `https://example.com:8443`); the path and anything past the origin
     /// in the key are ignored, and a key that is not such a URL matches
-    /// nothing.
+    /// nothing. Keys and requests are compared by [`URL::http_origin`], so
+    /// a `ws` URL reaches the socket listed for `http` at the same host and
+    /// port, and a `wss` URL the one listed for `https` (RFC 6455 §3: the
+    /// WebSocket handshake is an HTTP request to that origin).
     ///
     /// A request to a listed origin goes over the socket and keeps its URL
     /// as it is — `Host`, cookies, HSTS and redirects all see the origin,
@@ -282,6 +285,23 @@ pub struct ClientConfig {
     /// at once. HTTP/2 and HTTP/3 send the content at once whatever this
     /// says, as RFC 9110 §10.1.1 lets a client.
     pub expect_timeout: f64,
+
+    /// What the connections this client opens act as: [`Role::UserAgent`],
+    /// the default, or [`Role::Proxy`].
+    ///
+    /// A user agent adds `Accept-Encoding` to a request that has none and
+    /// decodes a coded response before handing it over
+    /// ([`Limits::content_codings`]). A proxy does neither: it forwards
+    /// requests for clients of its own, and coding or decoding on their
+    /// behalf would transform the content they asked for (RFC 9110 §7.7)
+    /// and change its validators. A gateway or reverse proxy that reaches
+    /// its upstreams through a `Client` sets this to [`Role::Proxy`].
+    ///
+    /// Only the connections change. Cookies, HSTS, `Alt-Svc`, redirects and
+    /// credentials keep their own settings, which a proxy usually turns off.
+    /// A role that does not send requests ([`Role::is_client`] false) is
+    /// refused when a connection is opened, with [`Error::Invalid`].
+    pub role: Role,
 }
 
 impl ClientConfig {
@@ -355,6 +375,7 @@ impl Default for ClientConfig {
             credentials: HashMap::new(),
             basic_over_plaintext: false,
             expect_timeout: Self::EXPECT_TIMEOUT,
+            role: Role::UserAgent,
         }
     }
 }
@@ -653,7 +674,7 @@ impl Client {
         let racing = cfg!(feature = "http3") && config.versions.contains(&Version::V3_0) && config.versions.iter().any(|version| version.transport() == TransportKind::Stream);
         let alternatives = (config.alt_svc && racing).then(|| Arc::new(AltSvcCache::new().with_limits(config.alt_svc_limits)));
 
-        let by_origin = |key: &String| URL::parse(key).ok().filter(|url| matches!(url.scheme.as_str(), "http" | "https")).map(|url| url.origin());
+        let by_origin = |key: &String| URL::parse(key).ok().map(|url| url.http_origin());
         let credentials = config.credentials.iter().filter_map(|(key, credentials)| Some((by_origin(key)?, credentials.clone()))).collect();
         let sockets = config.unix_sockets.iter().filter_map(|(key, path)| Some((by_origin(key)?, path.clone()))).collect();
 
@@ -778,6 +799,27 @@ impl Client {
         }
 
         Ok(response)
+    }
+
+    /// A request of any `method` to `url`, sent once awaited; see
+    /// [`RequestBuilder`] and [`Client::send`]. An extension method
+    /// ([`Method::Other`]) is sent as written, carries a body if one is
+    /// given with [`RequestBuilder::body`], and is never retried on its own
+    /// (it is not idempotent: [`Method::is_idempotent`]).
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), soyokaze::Error> {
+    /// use soyokaze::{Client, Method};
+    ///
+    /// let client = Client::default();
+    /// let method: Method = "PROPFIND".parse().map_err(|_| soyokaze::Error::Invalid("not a method".into()))?;
+    /// let response = client.fetch(method, "https://example.com/dav/").header("depth", "1").await?;
+    /// # let _ = response;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn fetch(&self, method: Method, url: &str) -> RequestBuilder<'_> {
+        RequestBuilder::new(self, Request::new(method, url))
     }
 
     /// A `GET` of `url`, sent once awaited; see [`RequestBuilder`] and [`Client::send`].
@@ -973,7 +1015,7 @@ impl Client {
         let authority = url.authority();
 
         sync::Timeout::within(self.config.limits.connection_timeout, async move {
-            if let Some(path) = self.sockets.get(&url.origin()) {
+            if let Some(path) = self.sockets.get(&url.http_origin()) {
                 return self.connect_unix(url, path, id, &authority).await;
             }
 
@@ -1147,6 +1189,10 @@ impl Client {
     /// above all — would otherwise cost every later connection that head
     /// start for as long as it is remembered.
     ///
+    /// A connection the alternative won sends `Alt-Used` naming it with every
+    /// request (RFC 7838 §5, [`AltService::alt_used`]), so the server can
+    /// tell the alternative was used and which.
+    ///
     /// # Errors
     ///
     /// The TCP attempt's error, when both fail.
@@ -1169,7 +1215,8 @@ impl Client {
             let addresses = self.resolve(host, service.port).await?;
             // The certificate is checked against the origin's host, not the
             // alternative's: RFC 7838 §2.1.
-            self.connect_quic_to(&url.host, &addresses, id.clone(), authority).await
+            let connection = self.connect_quic_to(&url.host, &addresses, id.clone(), authority).await?;
+            Ok(connection.with_request_finalizer(self.request_finalizer(authority).with_alt_used(service.alt_used(&url.host))))
         };
         let tcp = async {
             let transport = self.dial_tcp(&url.host, url.port).await?;
@@ -1270,7 +1317,11 @@ impl Client {
     pub async fn request_within(&self, connection: &mut AnyConnection, request: Message, timeout: f64) -> Result<Message, Error> {
         let allowed = self.config.max_informational_responses;
 
-        sync::Timeout::within(timeout, connection.request(request, allowed))
+        // Boxed: the exchange of whichever version is the largest part of
+        // every future that sends a request (some 20 KB), and a caller that
+        // awaits several sends in one function would otherwise hold a copy
+        // of it per call site in an unoptimised build's stack frames.
+        Box::pin(sync::Timeout::within(timeout, connection.request(request, allowed)))
         .await?
     }
 }
@@ -1698,8 +1749,8 @@ impl Client {
                     // RFC 9114 §6.1: a server never opens a bidirectional
                     // stream, so a client has none to allow it.
                     max_streams_bidi: Some(0),
-                    // RFC 9297 §2.1.1: SETTINGS_H3_DATAGRAM is advertised,
-                    // so the QUIC transport parameter must be too.
+                    // SETTINGS_H3_DATAGRAM is advertised, and HTTP/3
+                    // Datagrams travel only in QUIC DATAGRAM frames (RFC 9297 §2.1).
                     enable_dgram: true,
                     dgram_queue: self.config.limits.message.max_queued_datagrams as usize,
                     ..quic::QUICConfig::default()
@@ -1716,7 +1767,7 @@ impl Client {
                     sessions: resumes.then(|| Arc::new(move |ticket| sessions.put(&key, ticket)) as Arc<dyn Fn(SessionTicket) + Send + Sync>),
                 };
 
-                let session = H3Session::new(crate::types::Role::UserAgent, id, self.config.limits.message).with_datagrams(config.enable_dgram);
+                let session = H3Session::new(self.role()?, id, self.config.limits.message).with_datagrams(config.enable_dgram);
                 let (connection, worker) = H3Connection::pair(session);
                 let connection = connection.with_request_finalizer(self.request_finalizer(authority));
                 let application = ALPNCheckedApplication::new(versions.to_vec(), version, worker);
@@ -1770,7 +1821,7 @@ impl Client {
     /// Returns [`Error::Version`] for [`Version::V3_0`], which cannot run over
     /// a stream transport.
     pub async fn assemble(&self, version: Version, transport: Box<dyn Transport>, id: ConnectionID, authority: &str) -> Result<AnyConnection, Error> {
-        let role = crate::types::Role::UserAgent;
+        let role = self.role()?;
         let finalizer = self.request_finalizer(authority);
 
         match version {
@@ -1783,6 +1834,19 @@ impl Client {
                 Ok(AnyConnection::H2(connection))
             }
             Version::V3_0 => Err(Error::Version("HTTP/3 needs a QUIC port".into())),
+        }
+    }
+
+    /// The role every connection this client opens acts in; see
+    /// [`ClientConfig::role`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] for a role that does not send requests.
+    pub fn role(&self) -> Result<Role, Error> {
+        match self.config.role {
+            role if role.is_client() => Ok(role),
+            role => Err(Error::Invalid(format!("a client's connections cannot act as {role:?}, which does not send requests"))),
         }
     }
 
@@ -1906,7 +1970,7 @@ impl Client {
             return Ok(());
         }
 
-        let origin = url.origin();
+        let origin = url.http_origin();
         let Some(credentials) = self.credentials.get(&origin) else {
             return Ok(());
         };
@@ -1945,7 +2009,7 @@ impl Client {
     ///
     /// As [`Credentials::basic`] and [`Digest::from_challenge`].
     pub fn challenged(&self, url: &URL, response: &Message) -> Result<bool, Error> {
-        let origin = url.origin();
+        let origin = url.http_origin();
         let Some(credentials) = self.credentials.get(&origin) else {
             return Ok(false);
         };
@@ -2135,7 +2199,9 @@ impl Client {
     /// - The method becomes `GET` on a 303 (a `HEAD` stays `HEAD`), and on a
     ///   301 or 302 that answered a `POST` (§15.4.2, §15.4.3, which allow
     ///   it, as every browser does). The content goes with it: the body,
-    ///   trailers and the content-specific fields §15.4 lists.
+    ///   trailers and the content-specific fields §15.4 lists, and
+    ///   `Expect`, whose only expectation, `100-continue`, may not be sent
+    ///   without content (§10.1.1).
     /// - Otherwise the method and content are sent again, which needs a body
     ///   that can be ([`Body::try_clone`]); a streamed one cannot be, and the
     ///   redirect is not followed. `previous` is the request that was sent,
@@ -2170,6 +2236,9 @@ impl Client {
                 for field in Self::CONTENT_FIELDS {
                     onward.headers.remove(field);
                 }
+                // RFC 9110 §10.1.1: a client MUST NOT send 100-continue in a
+                // request without content, which this one now is.
+                onward.headers.remove("expect");
                 onward
             }
             (None, Some(previous)) => previous.try_clone()?,

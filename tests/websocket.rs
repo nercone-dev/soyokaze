@@ -158,7 +158,7 @@ fn the_accept_key_matches_the_specification_example() {
 #[test]
 fn a_nonce_is_sixteen_octets_of_base64() {
     let nonce = websocket::Upgrade::nonce().expect("no randomness was available");
-    assert_eq!(soyokaze::codecs::base64::decode(&nonce).map(|key| key.len()), Ok(16));
+    assert_eq!(soyokaze::codecs::base64::Base64::decode(&nonce).map(|key| key.len()), Ok(16));
 }
 
 #[test]
@@ -212,6 +212,49 @@ fn refuses_a_response_that_does_not_confirm_the_upgrade() {
     let mut without_upgrade = websocket::Upgrade::response(key, Version::V1_1);
     without_upgrade.headers.remove("upgrade");
     assert!(websocket::Upgrade::verify_response(&without_upgrade, key, &[]).is_err());
+}
+
+// RFC 6455 §11.3.1 and §11.3.5: Sec-WebSocket-Key and Sec-WebSocket-Version
+// MUST NOT appear more than once in a request, even with equal values.
+#[test]
+fn refuses_a_handshake_request_that_repeats_a_field_said_to_appear_once() {
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+
+    for (name, value) in [("sec-websocket-key", key), ("sec-websocket-key", "YW5vdGhlciBub25jZSEh"), ("sec-websocket-version", "13")] {
+        let mut request = websocket::Upgrade::request("example.test", "/chat", key, Version::V1_1);
+        request.headers.append(name, value);
+        assert!(websocket::Upgrade::verify_request(&request).is_err(), "a request with two {name} was accepted");
+        assert!(websocket::Handshake::verify(&request).is_err(), "a request with two {name} was accepted");
+    }
+
+    // RFC 8441 §5 carries Sec-WebSocket-Version over unchanged.
+    for version in [Version::V2_0, Version::V3_0] {
+        let mut request = websocket::Connect::request("example.test", "/chat", version);
+        request.headers.append("sec-websocket-version", "13");
+        assert!(websocket::Connect::verify_request(&request).is_err(), "an extended CONNECT with two Sec-WebSocket-Version was accepted");
+    }
+}
+
+// RFC 6455 §11.3.3: Sec-WebSocket-Accept MUST NOT appear more than once in a
+// response.
+#[test]
+fn refuses_a_response_that_repeats_sec_websocket_accept() {
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let accept = websocket::Upgrade::accept_key(key);
+
+    let mut twice = websocket::Upgrade::response(key, Version::V1_1);
+    twice.headers.append("sec-websocket-accept", accept.as_str());
+    assert!(websocket::Upgrade::verify_response(&twice, key, &[]).is_err());
+}
+
+#[test]
+fn a_field_said_to_appear_once_is_read_only_when_it_does() {
+    let mut headers = Headers::new();
+    assert_eq!(websocket::Handshake::single(&headers, "sec-websocket-key"), None);
+    headers.append("sec-websocket-key", "a");
+    assert_eq!(websocket::Handshake::single(&headers, "sec-websocket-key"), Some("a"));
+    headers.append("Sec-WebSocket-Key", "a");
+    assert_eq!(websocket::Handshake::single(&headers, "sec-websocket-key"), None);
 }
 
 #[test]
@@ -658,6 +701,30 @@ async fn an_oversized_frame_is_refused_from_its_header_alone() {
 
     let received = tokio::time::timeout(std::time::Duration::from_secs(2), connection.receive_message()).await;
     assert!(matches!(received, Ok(Err(Error::Limit(_)))), "{received:?}");
+}
+
+// RFC 6455 §5.2: the payload length counts payload octets only, so a frame
+// whose payload is exactly at the limit is a message within it however the
+// octets arrive; its header is not counted against the limit.
+#[tokio::test]
+async fn a_frame_at_the_limit_arriving_in_pieces_is_received() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, transport) = tokio::io::duplex(256 * 1024);
+    let mut connection = WebSocketConnection::new(transport, Role::Origin, id(), Limits { max_message_size: 16, ..limits() });
+
+    let wire = masked(Opcode::Binary, &[7u8; 16]);
+    let sender = tokio::spawn(async move {
+        for octet in wire {
+            peer.write_all(&[octet]).await.expect("the fixture did not write");
+            tokio::task::yield_now().await;
+        }
+        peer
+    });
+
+    let received = connection.receive_message().await;
+    let _peer = sender.await.expect("the writer failed");
+    let (opcode, payload) = received.expect("a message at the limit was refused");
+    assert_eq!((opcode, &payload[..]), (Opcode::Binary, &[7u8; 16][..]));
 }
 
 #[tokio::test]

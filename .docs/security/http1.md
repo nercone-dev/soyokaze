@@ -29,7 +29,9 @@ The code is `versions::h1`; the tests are `tests/h1.rs`.
 | Request target that holds a space or CRLF | Refused when writing: it would write a second request line | `StartLine::write`, `URL::is_target` |
 | Status code outside 100..=599, or not three digits | Refused | `StartLine` |
 | `Host`: none on 1.1; more than one; a value that is not an authority | Refused (`400`) | `Routing::settle` |
-| Target form not allowed for the method (RFC 9112 §3.2) | Refused | `Routing`, `TargetForm` |
+| `Host` when sending: an HTTP/1.1 request with none and no authority to name, or with two | Refused (`Error::Invalid`); an absolute-form or `CONNECT` target's authority **replaces** any `Host` given (RFC 9112 §3.2: identical to the target's authority) | `Routing::address` |
+| Target form not allowed for the method (RFC 9112 §3.2) | Refused, received (`400`) and sent | `Routing::settle`, `StartLine::write`, `TargetForm` |
+| An origin-form target outside RFC 3986's path and query grammar: `#`, `"`, `<`, `>`, a space-like octet, `\` or `{`, `}`, `` ` `` in the path, a `%` in the path not followed by two hex digits | Answered with `400` (RFC 9112 §3). See [below](#why-the-origin-form-check-tolerates-what-browsers-send) for what is tolerated | `TargetForm::is_origin` |
 | A version that is not `HTTP/<digit>.<digit>` | Refused. Any `HTTP/1.x` is read: `HTTP/1.0` as 1.0 and `HTTP/1.1` or any higher minor version as 1.1, as RFC 9110 §2.5 asks (refusing with 505 would lock out a future 1.2 for no benefit) | `StartLine` |
 | A request whose version is well formed but whose major version is not 1 (`HTTP/2.0`, `HTTP/0.9`) | Answered with `505` (RFC 9110 §15.6.6: the server does not support the **major** version) | `StartLine::error_status_bytes`, `StartLine::is_version_syntax` |
 | A request line that is not `method SP target SP HTTP/d.d` (a space in the target, a third space, a lowercase `http/`, `HTTP/1.10`) | Answered with `400` (RFC 9112 §3: an invalid request line). Not `505`: reading `GET /a b HTTP/1.1` as a request for version `b HTTP/1.1` and answering that the version is unsupported tells the client the wrong thing, and a proxy that splits differently may be lined up against it | `StartLine::error_status_bytes` |
@@ -41,6 +43,26 @@ A lax reader that skips "everything up to the CRLF" in a chunk-size line skips t
 stricter one splits on: a bare CR, a control octet. One stream is then read as two
 messages. Reading to the grammar closes that, at the cost of refusing extensions
 nobody sends.
+
+### Why the origin-form check tolerates what browsers send
+
+RFC 9112 §3.2.1 makes an origin-form target `absolute-path [ "?" query ]` of RFC
+3986 characters. Held to that exactly, a server refuses requests every browser sends:
+the WHATWG URL Standard, which browsers follow, leaves `[`, `]`, `|` and `^` unencoded
+in a path and also `` ` ``, `{`, `}` and `\` in a query, and `?filter[name]=x` is the
+everyday shape of a query. Compatibility ranks above the letter of a grammar here, so
+those octets are admitted (`Octets::PATH`, `Octets::QUERY`). What is refused is what
+no browser sends unencoded and what makes two readers disagree: a `#` (some cut the
+target there, some do not), `"`, `<`, `>`, a `\` in the path (some backends read it
+as `/`), and a malformed `%` escape in the path, which is what a server decodes to
+route. A query's `%` is not checked: a browser sends a stray one as typed, and the
+query is the application's to decode. Strict RFC 3986 everywhere was considered and
+rejected for that reason; checking nothing beyond visible ASCII, as before, was
+rejected because it let a fragment and path-confusion octets through.
+
+The sending side does not apply this check, only the form-for-method one: a client
+sends the target the caller's URL holds, as curl does, and leaves it to the server
+to judge.
 
 ### Why a bare LF is refused instead of accepted
 
@@ -58,6 +80,19 @@ connection is closed rather than reused: `reusable()` is false.
 A response to `HEAD` carries no body however it is labelled, and a 2xx to `CONNECT`
 opens a tunnel instead of carrying one; `H1Connection` tracks the pipelined requests'
 methods so each response is framed by the request it answers.
+
+A `101` or a `2xx` to `CONNECT`, sent or received, **switches** the connection
+(RFC 9110 §7.8, §9.3.6): from then on it is never `reusable()`, nothing more is read
+or written on it as HTTP/1.x, and only `H1Connection::upgrade` hands the transport,
+with whatever was buffered past the head, to whoever takes it over. Before this, a
+client pool could reuse the connection and a server loop could read tunnelled octets
+as the next request — a desync a peer controls.
+
+A server that read a request saying `close` reads no further request on the
+connection, not even one pipelined before the answer went out (RFC 9112 §9.6 MUST NOT
+process). A final message sent on a closing connection says `close`, added beside
+any options the handler's own `Connection` lists; a 1xx is given no option, since the
+final response is what decides, and a 101's `Connection` names the upgrade.
 
 ## Writing, too
 

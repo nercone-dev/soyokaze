@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use soyokaze::tls;
-use soyokaze::codecs::base64;
+use soyokaze::codecs::base64::Base64;
 use soyokaze::types::{Body, ConnectionID, Message, Method, Port, Version};
 use soyokaze::tls::Security;
 use soyokaze::versions::connection::Connection;
@@ -123,7 +123,7 @@ fn der(pem: &str) -> Vec<u8> {
         .take_while(|line| !line.starts_with("-----END"))
         .collect();
 
-    base64::decode(&body).expect("the test material is not PEM")
+    Base64::decode(&body).expect("the test material is not PEM")
 }
 
 /// A freshly issued certificate and its key, in both formats.
@@ -166,7 +166,7 @@ fn a_format_is_told_from_the_first_byte_that_is_not_whitespace() {
         assert_eq!(der(pem)[0], Format::SEQUENCE, "the test material is not a DER SEQUENCE");
     }
 
-    assert_eq!(Format::of(&base64::decode(BUNDLE_PKCS12).expect("the archive is not Base64")), Format::DER);
+    assert_eq!(Format::of(&Base64::decode(BUNDLE_PKCS12).expect("the archive is not Base64")), Format::DER);
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn a_blob_that_is_not_a_key_is_refused() {
 
 #[test]
 fn a_pkcs12_archive_gives_back_the_certificate_and_key_it_carries() {
-    let archive = base64::decode(BUNDLE_PKCS12).expect("the archive is not Base64");
+    let archive = Base64::decode(BUNDLE_PKCS12).expect("the archive is not Base64");
     let identity = Identity::from_pkcs12(&archive, "secret").expect("the archive did not open");
 
     let chain = identity.chain().expect("the chain did not parse");
@@ -303,7 +303,7 @@ fn a_pkcs12_archive_gives_back_the_certificate_and_key_it_carries() {
 
 #[test]
 fn a_pkcs12_archive_gives_its_leaf_first_and_never_twice() {
-    let archive = base64::decode(CHAINED_PKCS12).expect("the archive is not Base64");
+    let archive = Base64::decode(CHAINED_PKCS12).expect("the archive is not Base64");
     let identity = Identity::from_pkcs12(&archive, "secret").expect("the archive did not open");
 
     let chain = identity.chain().expect("the chain did not parse");
@@ -312,7 +312,7 @@ fn a_pkcs12_archive_gives_its_leaf_first_and_never_twice() {
 
 #[test]
 fn a_pkcs12_archive_will_not_open_under_the_wrong_passphrase() {
-    let archive = base64::decode(BUNDLE_PKCS12).expect("the archive is not Base64");
+    let archive = Base64::decode(BUNDLE_PKCS12).expect("the archive is not Base64");
 
     assert!(Identity::from_pkcs12(&archive, "").is_err());
     assert!(Identity::from_pkcs12(&archive, "wrong").is_err());
@@ -321,7 +321,7 @@ fn a_pkcs12_archive_will_not_open_under_the_wrong_passphrase() {
 
 #[test]
 fn a_pkcs12_archive_carrying_no_key_is_refused() {
-    let archive = base64::decode(CERT_ONLY_PKCS12).expect("the archive is not Base64");
+    let archive = Base64::decode(CERT_ONLY_PKCS12).expect("the archive is not Base64");
 
     assert!(Identity::from_pkcs12(&archive, "secret").is_err());
 }
@@ -763,7 +763,7 @@ fn a_cipher_list_the_profile_recognises_is_accepted() {
 
 #[test]
 fn a_pkcs12_identity_serves_tls() {
-    let archive = base64::decode(BUNDLE_PKCS12).expect("the archive is not Base64");
+    let archive = Base64::decode(BUNDLE_PKCS12).expect("the archive is not Base64");
     let identity = Identity::from_pkcs12(&archive, "secret").expect("the archive did not open");
 
     let server = Server::new(ServerConfig { versions: vec![Version::V1_1], identity: Some(identity), ..ServerConfig::default() });
@@ -845,6 +845,23 @@ fn an_ech_config_names_the_key_it_was_built_around() {
     assert_eq!(parsed.configs.len(), 1);
     assert_eq!(parsed.configs[0].public_name, "public.test");
     assert_eq!(parsed.configs[0].maximum_name_length, tls::ECHKeys::MAXIMUM_NAME_LENGTH);
+}
+
+/// RFC 9849 §4: an `ECHConfigList` is `ECHConfig ECHConfigList<4..2^16-1>`, a
+/// vector of configs and nothing else, so octets left over after the last
+/// config (too few to be one) make the list malformed, even when its own
+/// length counts them.
+#[test]
+fn an_ech_config_list_with_octets_after_its_last_config_is_refused() {
+    let config = tls::ECHKeys::encode("public.test", 9, &[7u8; 32]).expect("an ordinary config did not encode");
+
+    for trailing in 1..=3usize {
+        let mut list = ((config.len() + trailing) as u16).to_be_bytes().to_vec();
+        list.extend_from_slice(&config);
+        list.extend(std::iter::repeat_n(0u8, trailing));
+
+        assert!(matches!(tls::ECHConfigList::parse(&list), Err(soyokaze::Error::TLS(_))), "{trailing} trailing octets must be refused");
+    }
 }
 
 /// An ECHConfig is published inside an ECHConfigList whose own length is two
@@ -1214,6 +1231,8 @@ const ECDHE_ECDSA_AES256_GCM_SHA384: u16 = 0xc02c;
 /// X25519MLKEM768 and MLKEM1024.
 const X25519MLKEM768: u16 = 0x11ec;
 const MLKEM1024: u16 = 0x0202;
+/// RFC 8446 §4.2.7: x25519.
+const X25519: u16 = 0x001d;
 
 /// RFC 5246 §A.1: TLS 1.2 is 0x0303.
 const TLS_1_2: u16 = 0x0303;
@@ -1290,14 +1309,17 @@ fn a_default_server_admits_only_the_listed_tls13_suites() {
 }
 
 #[test]
-fn a_default_server_admits_only_the_listed_tls12_suite() {
-    let settled = offer_to(tls::TLSConfig::default(), |builder| offer_tls12(builder, "ECDHE-ECDSA-AES256-GCM-SHA384"))
-        .expect("the one TLS 1.2 suite on the default list must be admitted");
+fn a_default_server_admits_only_the_listed_tls12_suites() {
+    // The server holds an ECDSA certificate, so the ECDHE-ECDSA half of the
+    // list is what it can use.
+    for (suite, code) in [("ECDHE-ECDSA-AES256-GCM-SHA384", ECDHE_ECDSA_AES256_GCM_SHA384), ("ECDHE-ECDSA-AES128-GCM-SHA256", ECDHE_ECDSA_AES128_GCM_SHA256)] {
+        let settled = offer_to(tls::TLSConfig::default(), |builder| offer_tls12(builder, suite)).unwrap_or_else(|| panic!("{suite} is on the default list (RFC 9325 §4.2)"));
 
-    assert_eq!(settled.tls_version.map(|version| version.0), Some(TLS_1_2));
-    assert_eq!(settled.tls_cipher.map(|cipher| cipher.0), Some(ECDHE_ECDSA_AES256_GCM_SHA384));
+        assert_eq!(settled.tls_version.map(|version| version.0), Some(TLS_1_2));
+        assert_eq!(settled.tls_cipher.map(|cipher| cipher.0), Some(code));
+    }
 
-    for unlisted in ["ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-ECDSA-CHACHA20-POLY1305", "ECDHE-ECDSA-AES256-SHA", "AES256-GCM-SHA384"] {
+    for unlisted in ["ECDHE-ECDSA-CHACHA20-POLY1305", "ECDHE-ECDSA-AES256-SHA", "ECDHE-ECDSA-AES128-SHA", "AES256-GCM-SHA384", "AES128-GCM-SHA256"] {
         assert!(
             offer_to(tls::TLSConfig::default(), |builder| offer_tls12(builder, unlisted)).is_none(),
             "{unlisted} is not on the default list and must not be negotiated",
@@ -1361,17 +1383,14 @@ fn an_unknown_signature_algorithm_is_refused() {
 
 #[test]
 fn a_default_server_admits_only_the_listed_groups() {
-    for (group, code) in [("X25519MLKEM768", X25519MLKEM768), ("MLKEM1024", MLKEM1024), ("P-384", SECP384R1), ("P-256", SECP256R1)] {
+    for (group, code) in [("X25519MLKEM768", X25519MLKEM768), ("MLKEM1024", MLKEM1024), ("X25519", X25519), ("P-384", SECP384R1), ("P-256", SECP256R1)] {
         let settled = offer_to(tls::TLSConfig::default(), |builder| builder.set_curves_list(group).expect("the test's group was refused"));
 
         assert_eq!(settled.and_then(|security| security.tls_group).map(|group| group.0), Some(code), "{group} is on the default list");
     }
 
-    for unlisted in ["X25519", "P-521"] {
-        let settled = offer_to(tls::TLSConfig::default(), |builder| builder.set_curves_list(unlisted).expect("the test's group was refused"));
-
-        assert!(settled.is_none(), "{unlisted} is not on the default list and must not be negotiated");
-    }
+    let settled = offer_to(tls::TLSConfig::default(), |builder| builder.set_curves_list("P-521").expect("the test's group was refused"));
+    assert!(settled.is_none(), "P-521 is not on the default list and must not be negotiated");
 }
 
 #[test]
@@ -1397,69 +1416,168 @@ fn a_default_server_prefers_its_own_suite_order() {
     assert_eq!(settled.tls_cipher.map(|cipher| cipher.0), Some(ECDHE_ECDSA_AES128_GCM_SHA256), "TLS 1.2: with preference off, the client's order wins");
 }
 
-/// A self-signed RSA certificate for `localhost` and its key, as PEM.
+/// A self-signed RSA (2048-bit, signed with SHA-256) certificate for
+/// `localhost` and its key, as PEM. rcgen's backend cannot make RSA keys, so
+/// BoringSSL makes the key and rcgen the certificate.
 fn issue_rsa() -> (Vec<u8>, Vec<u8>) {
-    use boring::asn1::Asn1Time;
-    use boring::hash::MessageDigest;
-    use boring::pkey::PKey;
-    use boring::rsa::Rsa;
-    use boring::x509::extension::SubjectAlternativeName;
-    use boring::x509::{X509Builder, X509NameBuilder};
+    let rsa = boring::pkey::PKey::from_rsa(boring::rsa::Rsa::generate(2048).expect("no RSA key")).expect("no key");
+    let key_pem = String::from_utf8(rsa.private_key_to_pem_pkcs8().expect("no key PEM")).expect("PEM is ASCII");
 
-    let key = PKey::from_rsa(Rsa::generate(2048).expect("no RSA key")).expect("no key");
+    let key = rcgen::KeyPair::from_pkcs8_pem_and_sign_algo(&key_pem, &rcgen::PKCS_RSA_SHA256).expect("rcgen refused the RSA key");
+    let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .expect("no certificate parameters")
+        .self_signed(&key)
+        .expect("no certificate");
 
-    let mut name = X509NameBuilder::new().expect("no name");
-    name.append_entry_by_text("CN", "localhost").expect("no common name");
-    let name = name.build();
+    (certificate.pem().into_bytes(), key_pem.into_bytes())
+}
 
-    let mut builder = X509Builder::new().expect("no certificate");
-    builder.set_version(2).expect("no version");
-    builder.set_subject_name(&name).expect("no subject");
-    builder.set_issuer_name(&name).expect("no issuer");
-    builder.set_pubkey(&key).expect("no public key");
-    builder.set_not_before(&Asn1Time::days_from_now(0).expect("no time")).expect("no start");
-    builder.set_not_after(&Asn1Time::days_from_now(1).expect("no time")).expect("no end");
-    let san = SubjectAlternativeName::new().dns("localhost").build(&builder.x509v3_context(None, None)).expect("no SAN");
-    builder.append_extension(&san).expect("the SAN was refused");
-    builder.sign(&key, MessageDigest::sha256()).expect("the certificate was not signed");
+/// Dials `localhost:port` over TLS with a client whose only root is `root`
+/// and whose TLS settings are `tls`, and reports what the handshake settled.
+fn dial(port: u16, root: &[u8], tls: tls::TLSConfig) -> Result<Security, soyokaze::versions::common::Error> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
 
-    (builder.build().to_pem().expect("no PEM"), key.private_key_to_pem_pkcs8().expect("no key PEM"))
+    runtime.block_on(async move {
+        let client = Client::new(ClientConfig { versions: vec![Version::V1_1], roots: Some(vec![root.to_vec()]), tls, ..ClientConfig::default() });
+        let mut connection = tokio::time::timeout(std::time::Duration::from_secs(10), client.connect("localhost", Port::TCP(port))).await.expect("the dial hung")?;
+        let security = connection.security();
+        connection.close().await;
+        Ok(security)
+    })
+}
+
+/// RFC 5288 / RFC 5289: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 and
+/// TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384.
+const ECDHE_RSA_AES128_GCM_SHA256: u16 = 0xc02f;
+const ECDHE_RSA_AES256_GCM_SHA384: u16 = 0xc030;
+
+#[test]
+fn a_default_client_reaches_a_default_server_holding_an_rsa_certificate() {
+    let (certificate, key) = issue_rsa();
+
+    for version in [Version::V1_1, Version::V2_0] {
+        let server = Server::new(ServerConfig {
+            versions: vec![version],
+            identity: Some(Identity::new(vec![certificate.clone()], key.clone())),
+            ..ServerConfig::default()
+        });
+
+        let cluster = server.run(Echo, &[Port::TCP(0)], 1).expect("a default server must start with an RSA identity");
+        let port = cluster.address().expect("the cluster has no address").port();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
+        let settled = runtime.block_on(async {
+            let client = Client::new(ClientConfig { versions: vec![version], roots: Some(vec![certificate.clone()]), ..ClientConfig::default() });
+            client.connect("localhost", Port::TCP(port)).await.map(|connection| connection.security())
+        });
+
+        cluster.close(Some(1.0));
+
+        let settled = settled.unwrap_or_else(|err| panic!("{version}: a default client must reach an RSA server: {err}"));
+        assert_eq!(settled.tls_version, Some(tls::TLSVersion::V1_3), "{version}");
+    }
 }
 
 #[test]
-fn a_default_client_refuses_an_rsa_server_until_told_otherwise() {
+fn a_default_server_signs_tls12_with_an_rsa_key_too() {
     let (certificate, key) = issue_rsa();
-    let rsa = tls::TLSConfig {
-        ciphers: Some("TLS_AES_256_GCM_SHA384:ECDHE-RSA-AES256-GCM-SHA384".into()),
-        signature_algorithms: Some("rsa_pss_rsae_sha256".into()),
-        ..tls::TLSConfig::default()
-    };
 
     let server = Server::new(ServerConfig {
         versions: vec![Version::V1_1],
         identity: Some(Identity::new(vec![certificate.clone()], key)),
-        tls: rsa.clone(),
         ..ServerConfig::default()
     });
-
     let cluster = server.run(Echo, &[Port::TCP(0)], 1).expect("the port did not open");
     let port = cluster.address().expect("the cluster has no address").port();
 
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("no connection");
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).expect("no timeout");
 
-    let (default, widened) = runtime.block_on(async move {
-        let dial = |tls: tls::TLSConfig| {
-            let client = Client::new(ClientConfig { versions: vec![Version::V1_1], roots: Some(vec![certificate.clone()]), tls, ..ClientConfig::default() });
-            async move { client.connect("localhost", Port::TCP(port)).await.map(|connection| connection.security()) }
-        };
-
-        (dial(tls::TLSConfig::default()).await, dial(rsa).await)
-    });
+    let mut builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).expect("no connector");
+    builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_2)).expect("no maximum");
+    builder.set_verify(boring::ssl::SslVerifyMode::NONE);
+    let handshake = builder.build().connect("localhost", stream).map(|tls| tls.ssl().current_cipher().map(|cipher| cipher.name().to_owned()));
 
     cluster.close(Some(1.0));
 
-    assert!(default.is_err(), "the default list accepts ECDSA signatures only");
-    assert!(widened.is_ok(), "a client that lists an RSA signature algorithm must reach an RSA server");
+    assert_eq!(handshake.expect("a TLS 1.2 client must reach a default RSA server").as_deref(), Some("ECDHE-RSA-AES256-GCM-SHA384"), "the server's first RSA suite wins");
+}
+
+/// A bare BoringSSL server that speaks nothing newer than TLS 1.2, holds an
+/// RSA certificate, and allows only `ciphers` and `sigalgs`; it completes
+/// one handshake (or fails it) and goes away. Returns its port.
+fn tls12_rsa_server(certificate: &[u8], key: &[u8], ciphers: &str, sigalgs: &str) -> (u16, std::thread::JoinHandle<()>) {
+    let mut builder = boring::ssl::SslAcceptor::mozilla_intermediate_v5(boring::ssl::SslMethod::tls()).expect("no acceptor");
+    builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_2)).expect("no maximum");
+    builder.set_cipher_list(ciphers).expect("the cipher list was refused");
+    builder.set_sigalgs_list(sigalgs).expect("the signature algorithms were refused");
+    builder.set_certificate(&boring::x509::X509::from_pem(certificate).expect("no certificate")).expect("the certificate was refused");
+    builder.set_private_key(&boring::pkey::PKey::private_key_from_pem(key).expect("no key")).expect("the key was refused");
+    let acceptor = builder.build();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("no listener");
+    let port = listener.local_addr().expect("no address").port();
+
+    let server = std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else { return };
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).expect("no timeout");
+        if let Ok(mut tls) = acceptor.accept(stream) {
+            // Wait for the client to go, so the handshake is never cut short.
+            let _ = std::io::Read::read(&mut tls, &mut [0; 1]);
+        }
+    });
+
+    (port, server)
+}
+
+/// The shape of https://self-signed.badssl.com/ (TLS 1.2 only,
+/// ECDHE-RSA-AES128-GCM-SHA256, rsa_pkcs1_sha512), which a default client
+/// could not reach while the defaults were ECDSA-only.
+#[test]
+fn a_default_client_reaches_a_tls12_only_rsa_server() {
+    let (certificate, key) = issue_rsa();
+
+    for (suite, code) in [("ECDHE-RSA-AES128-GCM-SHA256", ECDHE_RSA_AES128_GCM_SHA256), ("ECDHE-RSA-AES256-GCM-SHA384", ECDHE_RSA_AES256_GCM_SHA384)] {
+        for sigalg in ["rsa_pkcs1_sha512", "rsa_pkcs1_sha256", "rsa_pss_rsae_sha256"] {
+            let (port, server) = tls12_rsa_server(&certificate, &key, suite, sigalg);
+            let settled = dial(port, &certificate, tls::TLSConfig::default());
+            server.join().expect("the server panicked");
+
+            let settled = settled.unwrap_or_else(|err| panic!("{suite} with {sigalg}: {err}"));
+            assert_eq!(settled.tls_version, Some(tls::TLSVersion::V1_2), "{suite} with {sigalg}");
+            assert_eq!(settled.tls_cipher.map(|cipher| cipher.0), Some(code), "{suite} with {sigalg}");
+        }
+    }
+}
+
+#[test]
+fn a_default_client_still_refuses_sha1_signatures() {
+    let (certificate, key) = issue_rsa();
+
+    // RFC 9155: SHA-1 MUST NOT be used in TLS 1.2 signatures. A server that
+    // can sign with nothing else must fail the handshake.
+    let (port, server) = tls12_rsa_server(&certificate, &key, "ECDHE-RSA-AES128-GCM-SHA256", "rsa_pkcs1_sha1");
+    let settled = dial(port, &certificate, tls::TLSConfig::default());
+    server.join().expect("the server panicked");
+    assert!(settled.is_err(), "a default client must not accept an rsa_pkcs1_sha1 signature");
+
+    let sha1 = tls::TLSConfig { signature_algorithms: Some("rsa_pkcs1_sha1".into()), ..tls::TLSConfig::default() };
+    let (port, server) = tls12_rsa_server(&certificate, &key, "ECDHE-RSA-AES128-GCM-SHA256", "rsa_pkcs1_sha1");
+    let settled = dial(port, &certificate, sha1);
+    server.join().expect("the server panicked");
+    assert!(settled.is_ok(), "the same server is reached by a client that asks for SHA-1, so it is the default list that refuses");
+}
+
+#[test]
+fn a_default_client_still_refuses_cbc_and_rsa_key_transport() {
+    let (certificate, key) = issue_rsa();
+
+    for suite in ["ECDHE-RSA-AES128-SHA", "AES128-GCM-SHA256", "AES256-GCM-SHA384", "AES128-SHA"] {
+        let (port, server) = tls12_rsa_server(&certificate, &key, suite, "rsa_pkcs1_sha256");
+        let settled = dial(port, &certificate, tls::TLSConfig::default());
+        server.join().expect("the server panicked");
+        assert!(settled.is_err(), "{suite} is CBC or has no forward secrecy and must not be negotiated");
+    }
 }
 
 #[test]
@@ -1467,14 +1585,15 @@ fn the_default_groups_keep_the_listed_order() {
     let groups: Vec<&str> = tls::TLSConfig::default_groups().split(':').collect();
     let position = |name: &str| groups.iter().position(|group| *group == name).unwrap_or_else(|| panic!("{name} must be on the default list"));
 
-    // Every BoringSSL this crate builds with implements these four; the
+    // Every BoringSSL this crate builds with implements these five; the
     // others on the requested list join between them once it does.
     assert!(position("X25519MLKEM768") < position("MLKEM1024"));
-    assert!(position("MLKEM1024") < position("P-384"));
+    assert!(position("MLKEM1024") < position("X25519"), "post-quantum groups come before classical ones");
+    assert!(position("X25519") < position("P-384"), "X25519 is the first classical group, so it is the classical key share sent");
     assert!(position("P-384") < position("P-256"));
     assert_eq!(groups.first(), Some(&"X25519MLKEM768"), "the most preferred group comes first");
 
-    for unlisted in ["X25519", "P-521", "X25519Kyber768Draft00", "P256Kyber768Draft00"] {
+    for unlisted in ["P-521", "X25519Kyber768Draft00", "P256Kyber768Draft00"] {
         assert!(!groups.contains(&unlisted), "{unlisted} is not on the requested list");
     }
 }
@@ -1491,7 +1610,11 @@ fn a_default_client_offers_only_the_listed_suites_and_groups() {
     assert_eq!(aes128.security.tls_cipher.map(|cipher| cipher.0), Some(TLS_AES_128_GCM_SHA256));
 
     let x25519 = tls::TLSConfig { groups: Some("X25519".into()), ..tls::TLSConfig::default() };
-    assert!(tls_exchange(x25519, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).is_err(), "a default client must not settle on X25519 alone");
+    let settled = tls_exchange(x25519, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).expect("a default client offers X25519 (RFC 9325 §4.2.1)");
+    assert_eq!(settled.security.tls_group.map(|group| group.0), Some(X25519));
+
+    let p521 = tls::TLSConfig { groups: Some("P-521".into()), ..tls::TLSConfig::default() };
+    assert!(tls_exchange(p521, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).is_err(), "a default client must not settle on a group it does not list");
 
     let mlkem = tls::TLSConfig { groups: Some("MLKEM1024".into()), ..tls::TLSConfig::default() };
     let settled = tls_exchange(mlkem, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).expect("a default client offers MLKEM1024");
@@ -1505,7 +1628,8 @@ fn the_default_lists_hold_over_quic_too() {
 
     assert!(quic(tls::TLSConfig::default()).is_ok(), "two default ends complete an HTTP/3 handshake");
     assert!(quic(tls13_only("TLS_CHACHA20_POLY1305_SHA256")).is_err(), "ChaCha20-Poly1305 is not on the default list");
-    assert!(quic(tls::TLSConfig { groups: Some("X25519".into()), ..tls::TLSConfig::default() }).is_err(), "X25519 alone is not on the default list");
+    assert!(quic(tls::TLSConfig { groups: Some("X25519".into()), ..tls::TLSConfig::default() }).is_ok(), "X25519 is on the default list");
+    assert!(quic(tls::TLSConfig { groups: Some("P-521".into()), ..tls::TLSConfig::default() }).is_err(), "P-521 is not on the default list");
     assert!(quic(tls13_only("TLS_AES_128_GCM_SHA256")).is_ok(), "AES-128-GCM is on the default list");
 }
 
@@ -1564,8 +1688,14 @@ fn a_server_refuses_an_identity_no_configured_signature_algorithm_can_sign_with(
     let ecdsa = Identity::new(vec![issued.certificate_der.clone()], issued.key_der.clone());
 
     let default = tls::TLSConfig::default();
-    assert!(default.check_key(&rsa).is_err(), "an RSA key cannot sign under the ECDSA-only default");
+    assert!(default.check_key(&rsa).is_ok(), "the default list carries RSA-PSS and PKCS#1, so an RSA key can sign under it");
     assert!(default.check_key(&ecdsa.private_key().unwrap()).is_ok());
+
+    let ecdsa_only = tls::TLSConfig { signature_algorithms: Some("ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256".into()), ..tls::TLSConfig::default() };
+    assert!(ecdsa_only.check_key(&rsa).is_err(), "an RSA key cannot sign under an ECDSA-only list");
+
+    let ed25519 = boring::pkey::PKey::generate(boring::pkey::Id::ED25519).expect("no Ed25519 key");
+    assert!(default.check_key(&ed25519).is_err(), "Ed25519 is not on the default list");
 
     let widened = tls::TLSConfig { signature_algorithms: Some("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256".into()), ..tls::TLSConfig::default() };
     assert!(widened.check_key(&rsa).is_ok());
@@ -1583,7 +1713,7 @@ fn building_a_context_for_a_key_nothing_can_sign_with_fails_at_start_up() {
     let issued = issue("localhost");
     let identity = Identity::new(vec![issued.certificate_der.clone()], rsa.private_key_to_der_pkcs8().unwrap());
 
-    let tls = tls::TLSConfig::default();
+    let tls = tls::TLSConfig { signature_algorithms: Some("ecdsa_secp256r1_sha256".into()), ..tls::TLSConfig::default() };
     assert!(tls.server(&identity, &[Version::V2_0], None, None, None).is_err());
     assert!(tls.quic_server(&identity, None, None, None).is_err());
 }
@@ -1655,4 +1785,244 @@ fn an_obs_text_value_crosses_every_version_octet_for_octet() {
         assert_eq!(response.headers.get("x-opaque"), None, "{version}: the first value is not UTF-8 and has no string view");
         assert_eq!(response.headers.get_all("x-opaque").collect::<Vec<_>>(), ["caf\u{e9}"], "{version}");
     }
+}
+
+/// A fresh, empty directory for one test, removed when dropped.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("soyokaze-tls-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("no scratch directory");
+        Self(path)
+    }
+
+    fn write(&self, name: &str, contents: &[u8]) -> std::path::PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, contents).expect("the scratch file was not written");
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A self-signed CA certificate, and the issuer that signs with its key.
+fn issue_ca(name: &str) -> (rcgen::Certificate, rcgen::Issuer<'static, rcgen::KeyPair>) {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("no key");
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("no certificate parameters");
+    params.distinguished_name.push(rcgen::DnType::CommonName, name);
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let certificate = params.self_signed(&key).expect("no certificate");
+    (certificate, rcgen::Issuer::new(params, key))
+}
+
+/// The DER of each certificate, to compare stores.
+fn roots_der(roots: &tls::PlatformRoots) -> Vec<Vec<u8>> {
+    chain_der(&roots.certificates)
+}
+
+#[test]
+fn a_probe_reads_the_first_file_that_exists_and_every_directory_that_does() {
+    let scratch = Scratch::new("probe");
+    let (first, _) = issue_ca("first");
+    let (second, _) = issue_ca("second");
+    let (in_directory, _) = issue_ca("in a directory");
+
+    let first_file = scratch.write("first.pem", first.pem().as_bytes());
+    let second_file = scratch.write("second.pem", second.pem().as_bytes());
+    let directory = scratch.0.join("certs");
+    std::fs::create_dir(&directory).expect("no directory");
+    std::fs::write(directory.join("root.pem"), in_directory.pem()).expect("no file");
+
+    let missing = scratch.0.join("missing.pem");
+    let missing_directory = scratch.0.join("missing");
+    let roots = tls::PlatformRoots::probe(&[&missing, &first_file, &second_file], &[&missing_directory, &directory]).expect("the probe found nothing");
+
+    assert_eq!(roots_der(&roots), vec![first.der().to_vec(), in_directory.der().to_vec()], "the first existing file, then the directory; never the second file");
+}
+
+#[test]
+fn a_directory_is_read_whatever_else_it_holds() {
+    let scratch = Scratch::new("directory");
+    let (pem_root, _) = issue_ca("pem");
+    let (der_root, _) = issue_ca("der");
+
+    scratch.write("b.pem", pem_root.pem().as_bytes());
+    scratch.write("a.der", der_root.der());
+    scratch.write("README", b"not a certificate");
+    scratch.write("empty.pem", b"");
+    // OpenSSL's form that carries trust per purpose; read as a plain
+    // certificate it would be trusted for every purpose, so it is skipped.
+    let trusted = issue_ca("trusted").0.pem().replace("BEGIN CERTIFICATE", "BEGIN TRUSTED CERTIFICATE").replace("END CERTIFICATE", "END TRUSTED CERTIFICATE");
+    let trusted_file = scratch.write("trusted.pem", trusted.as_bytes());
+    assert!(tls::PlatformRoots::read_file(&trusted_file).is_err(), "a TRUSTED CERTIFICATE block is not a certificate here");
+    std::fs::create_dir(scratch.0.join("nested")).expect("no directory");
+    std::fs::write(scratch.0.join("nested").join("ignored.pem"), issue_ca("nested").0.pem()).expect("no file");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(scratch.0.join("b.pem"), scratch.0.join("1a2b3c4d.0")).expect("no link");
+
+    let certificates = tls::PlatformRoots::read_directory(&scratch.0).expect("the directory was not read");
+
+    // By name: the hash link `1a2b3c4d.0` (to `b.pem`) comes first, then
+    // `a.der`; `b.pem` itself is the same file and is not read again.
+    #[cfg(unix)]
+    let expected = vec![pem_root.der().to_vec(), der_root.der().to_vec()];
+    #[cfg(not(unix))]
+    let expected = vec![der_root.der().to_vec(), pem_root.der().to_vec()];
+    assert!(chain_der(&certificates) == expected, "subdirectories and files that are not certificates are passed over, and a linked file is read once");
+}
+
+#[test]
+fn a_store_that_would_trust_nothing_is_an_error() {
+    let scratch = Scratch::new("nothing");
+    scratch.write("README", b"no certificates here");
+
+    let error = tls::PlatformRoots::probe(&[scratch.0.join("missing.pem")], &[&scratch.0]).expect_err("an empty store must be refused");
+    assert!(error.to_string().contains("missing.pem"), "the error names where it looked: {error}");
+
+    assert!(tls::PlatformRoots::from_certificates(Vec::new()).is_err());
+    assert!(tls::PlatformRoots::probe::<&str, &str>(&[], &[]).is_err());
+}
+
+#[test]
+fn a_named_location_that_cannot_be_read_is_an_error() {
+    let scratch = Scratch::new("named");
+    let (root, _) = issue_ca("root");
+    let file = scratch.write("root.pem", root.pem().as_bytes());
+
+    let missing_file = tls::PlatformRoots::from_locations::<&std::path::Path>(Some(&scratch.0.join("missing.pem")), &[]).expect_err("a missing SSL_CERT_FILE must be refused");
+    assert!(missing_file.to_string().contains("SSL_CERT_FILE"), "{missing_file}");
+
+    let missing_directory = tls::PlatformRoots::from_locations(Some(&file), &[scratch.0.join("missing")]).expect_err("a missing SSL_CERT_DIR entry must be refused");
+    assert!(missing_directory.to_string().contains("SSL_CERT_DIR"), "{missing_directory}");
+
+    let not_certificates = scratch.write("junk.pem", b"-----BEGIN NOTHING-----\n-----END NOTHING-----\n");
+    assert!(tls::PlatformRoots::from_locations::<&std::path::Path>(Some(&not_certificates), &[]).is_err(), "a named file with no certificate must be refused");
+
+    let found = tls::PlatformRoots::from_locations::<&std::path::Path>(Some(&file), &[]).expect("the file was not read");
+    assert_eq!(roots_der(&found), vec![root.der().to_vec()]);
+}
+
+#[test]
+fn platform_roots_keep_each_certificate_once() {
+    let (root, _) = issue_ca("root");
+    let (other, _) = issue_ca("other");
+    let parse = |der: &[u8]| boring::x509::X509::from_der(der).expect("no certificate");
+
+    let roots = tls::PlatformRoots::from_certificates(vec![parse(root.der()), parse(other.der()), parse(root.der())]).expect("no roots");
+    assert_eq!(roots_der(&roots), vec![root.der().to_vec(), other.der().to_vec()]);
+}
+
+/// The environment the child below is run with: the leaf a test server
+/// presents and its key, as PEM files.
+const CHILD_LEAF: &str = "SOYOKAZE_TEST_LEAF";
+const CHILD_KEY: &str = "SOYOKAZE_TEST_KEY";
+
+/// Run by `ssl_cert_file_and_dir_replace_the_platform_roots` in a process of
+/// its own, with `SSL_CERT_FILE` or `SSL_CERT_DIR` set: environment variables
+/// cannot be changed safely while other tests run on other threads. Run
+/// without that environment, it has nothing to do.
+#[test]
+#[ignore = "run by ssl_cert_file_and_dir_replace_the_platform_roots in a child process"]
+fn platform_roots_child() {
+    let (Some(leaf), Some(key)) = (std::env::var_os(CHILD_LEAF), std::env::var_os(CHILD_KEY)) else { return };
+    let leaf = std::fs::read(leaf).expect("no leaf");
+    let key = std::fs::read(key).expect("no key");
+
+    let loaded = tls::PlatformRoots::load().expect("the roots the environment names did not load");
+    assert_eq!(loaded.certificates.len(), 1, "only the environment's root, never the platform's beside it");
+
+    let server = Server::new(ServerConfig { versions: vec![Version::V1_1], identity: Some(Identity::new(vec![leaf], key)), ..ServerConfig::default() });
+    let cluster = server.run(Echo, &[Port::TCP(0)], 1).expect("the port did not open");
+    let port = cluster.address().expect("the cluster has no address").port();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
+    let response = runtime.block_on(async {
+        let client = Client::default();
+        client.get(&format!("https://localhost:{port}/")).send().await
+    });
+    cluster.close(Some(1.0));
+
+    assert_eq!(response.expect("a default client must trust the root SSL_CERT_FILE or SSL_CERT_DIR names").status_code, 200);
+}
+
+#[test]
+fn ssl_cert_file_and_dir_replace_the_platform_roots() {
+    let scratch = Scratch::new("environment");
+    let (root, issuer) = issue_ca("environment root");
+
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("no key");
+    let leaf = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("no parameters").signed_by(&leaf_key, &issuer).expect("no leaf");
+
+    let leaf_file = scratch.write("leaf.pem", leaf.pem().as_bytes());
+    let key_file = scratch.write("leaf.key", leaf_key.serialize_pem().as_bytes());
+    let root_file = scratch.write("root.pem", root.pem().as_bytes());
+    let directory = scratch.0.join("certs");
+    std::fs::create_dir(&directory).expect("no directory");
+    std::fs::write(directory.join("root.pem"), root.pem()).expect("no file");
+
+    let child = |variable: &str, value: &std::path::Path, other: &str| {
+        let output = std::process::Command::new(std::env::current_exe().expect("no test binary"))
+            .args(["platform_roots_child", "--exact", "--ignored", "--nocapture"])
+            .env(variable, value)
+            .env_remove(other)
+            .env(CHILD_LEAF, &leaf_file)
+            .env(CHILD_KEY, &key_file)
+            .output()
+            .expect("the child did not run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{variable}: {stdout}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("1 passed"), "{variable}: the child test did not run: {stdout}");
+    };
+
+    child("SSL_CERT_FILE", &root_file, "SSL_CERT_DIR");
+    child("SSL_CERT_DIR", &directory, "SSL_CERT_FILE");
+}
+
+/// Reads this machine's trust store. Ignored by default because a machine
+/// without one (a bare container) is not a failure of the crate.
+#[test]
+#[ignore = "reads this machine's trust store"]
+fn the_platform_roots_load_on_this_machine() {
+    let roots = tls::PlatformRoots::from_platform().expect("the platform's roots did not load");
+    assert!(roots.certificates.len() > 10, "a platform store holds more than a handful of roots: {}", roots.certificates.len());
+
+    #[cfg(target_os = "macos")]
+    {
+        let keychain = tls::PlatformRoots::keychain().expect("the macOS trust settings did not load");
+        let names: Vec<String> = keychain.certificates.iter().filter_map(|certificate| certificate.subject_name().entries().last().and_then(|entry| entry.data().as_utf8().ok()).map(|name| name.to_string())).collect();
+        println!("{} roots in the macOS trust settings", names.len());
+        assert!(names.iter().any(|name| name == "SSL.com TLS ECC Root CA 2022"), "a root /etc/ssl/cert.pem lacks must come from the keychain");
+    }
+}
+
+/// Reaches the public web with every default. Ignored by default because it
+/// needs the network.
+#[test]
+#[ignore = "needs the network"]
+fn a_default_client_reaches_the_public_web() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
+
+    // badssl.com resets a connection whose ClientHello carries an
+    // X25519MLKEM768 share (curl does the same with `--curves
+    // X25519MLKEM768:X25519`), so it is also dialled with classical groups.
+    let classical = tls::TLSConfig { groups: Some("X25519:P-256".into()), ..tls::TLSConfig::default() };
+    for tls in [tls::TLSConfig::default(), classical] {
+        for url in ["https://example.com/", "https://www.google.com/", "https://rsa2048.badssl.com/", "https://rsa4096.badssl.com/", "https://ecc256.badssl.com/", "https://tls-v1-2.badssl.com:1012/", "https://self-signed.badssl.com/", "https://sha1-intermediate.badssl.com/"] {
+            let result = runtime.block_on(async {
+                let client = Client::new(ClientConfig { tls: tls.clone(), ..ClientConfig::default() });
+                tokio::time::timeout(std::time::Duration::from_secs(20), client.get(url).send()).await.expect("the request hung")
+            });
+            println!("{:?} {url}: {:?}", tls.groups, result.as_ref().map(|response| response.status_code).map_err(ToString::to_string));
+        }
+    }
+
+    let client = Client::default();
+    let response = runtime.block_on(async { client.get("https://example.com/").send().await }).expect("example.com must be reachable with the platform roots");
+    assert_eq!(response.status_code, 200);
 }

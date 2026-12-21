@@ -1069,6 +1069,29 @@ fn rate_history_forgets_the_least_recently_seen_address() {
     assert!(gate.admit(Some(abuser), at(4)).is_none(), "the address still connecting must be remembered, and refused");
 }
 
+/// Each rate limit counts only the attempts within its own period, however
+/// many older ones the address's history still holds for a longer period.
+#[test]
+fn each_rate_limit_counts_only_its_own_period() {
+    let gate = soyokaze::Gate::new(0, 0, vec![(1.0, 2), (10.0, 3)], 16);
+    let start = std::time::Instant::now();
+    let at = |milliseconds: u64| start + std::time::Duration::from_millis(milliseconds);
+    let ip: std::net::IpAddr = "192.0.2.1".parse().expect("not an address");
+
+    for (milliseconds, admitted) in [
+        (0, true),
+        (500, true),
+        (900, false), // two within a second
+        (2_000, true),
+        (3_500, false), // three within ten seconds
+        (10_400, true), // the first has left the ten seconds
+        (10_600, true),
+        (10_700, false), // two within a second again
+    ] {
+        assert_eq!(gate.admit(Some(ip), at(milliseconds)).is_some(), admitted, "at {milliseconds} ms");
+    }
+}
+
 /// A gate with no per-address limit has nothing to remember per address.
 #[test]
 fn a_gate_without_per_address_limits_remembers_no_address() {

@@ -185,11 +185,12 @@ pub extern "C" fn soyokaze_quic_stream_first_uni(role: i32) -> u64 {
 
 /// The version a QUIC handshake's ALPN identifier settles on.
 ///
-/// A null or empty `alpn` stands for a handshake that agreed on nothing. As
-/// with `soyokaze_alpn_negotiated`, that settles on the first HTTP/1.x in
-/// `versions` when one is there, and fails with [`Status::Version`] when none
-/// is — the same rule over QUIC as over TLS, though HTTP/1.x never runs over
-/// QUIC itself. A null `versions` is the empty list.
+/// A null or empty `alpn` stands for a handshake that agreed on nothing,
+/// which fails with [`Status::Version`]: unlike `soyokaze_alpn_negotiated`
+/// over TLS, there is no HTTP/1.x to fall back to, since RFC 9001 §8.1
+/// requires a QUIC handshake to settle on an application protocol. So does
+/// one that settled on a version that does not run over QUIC. A null
+/// `versions` is the empty list.
 ///
 /// # Safety
 ///

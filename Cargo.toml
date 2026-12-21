@@ -20,7 +20,7 @@ default = ["full", "ffi"]
 full = ["tls", "http3", "gzip", "deflate", "brotli", "zstd", "psl"]
 # TLS through BoringSSL: https, TLS client and server identities, ECH, and
 # the certificate compression TLS uses (zlib, hence flate2).
-tls = ["dep:boring", "dep:boring-sys", "dep:tokio-boring", "dep:foreign-types", "dep:flate2"]
+tls = ["dep:boring", "dep:boring-sys", "dep:tokio-boring", "dep:foreign-types", "dep:flate2", "dep:security-framework", "dep:security-framework-sys", "dep:core-foundation"]
 # HTTP/3 over QUIC through quiche, which takes its TLS from BoringSSL.
 http3 = ["tls", "dep:quiche"]
 # The content codings, one feature each.
@@ -52,6 +52,15 @@ zstd = { version = "0.14", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# The roots macOS trusts live in its keychains, not in a file BoringSSL can
+# read; PlatformRoots reads them through the Security framework. The -sys
+# crate and core-foundation are named for the one call security-framework
+# does not wrap (whether a certificate's trust settings are empty).
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", optional = true }
+security-framework = { version = "3.7", default-features = false, optional = true }
+security-framework-sys = { version = "2.17", default-features = false, optional = true }
 
 [dev-dependencies]
 rcgen = "0.14.5"
