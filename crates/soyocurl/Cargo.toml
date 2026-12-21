@@ -17,7 +17,7 @@ name = "soyocurl"
 path = "src/lib.rs"
 
 [dependencies]
-soyokaze = { path = "../..", default-features = false, features = ["full"] }
+soyokaze = { path = "../..", version = "1.1.0", default-features = false, features = ["full"] }
 # The same BoringSSL the library is built on, pinned to the same version
 # for the same reason (see the root Cargo.toml): the TLS options curl has
 # that Soyokaze's TLSConfig does not are set on the context builder.

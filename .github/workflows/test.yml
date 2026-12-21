@@ -1,6 +1,6 @@
 name: Test
 
-# Tests, every Cargo feature on its own, FFI, Python, docs, OSV-Scanner,
+# The Build, then tests, every Cargo feature on its own, FFI, Python, docs, OSV-Scanner,
 # cargo-deny and CodeQL through nercone-dev/workflows, and conformance.yml. Runs on
 # pushes to main and on pull requests, and is called
 # from release.yml with profile: release, so the release gate runs exactly the
@@ -17,6 +17,10 @@ on:
         description: Cargo profile to build and test with (dev or release)
         type: string
         default: dev
+      build:
+        description: Build here (false when the calling workflow has built, as release.yml does)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -28,14 +32,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Prepares what the test job would prepare for itself (see nercone-dev/workflows, docs/build.md).
-  # macOS is left out: its runners are scarce, and its jobs prepare for themselves.
+  # What the tests use, built once for every platform they run on; the tests unpack it
+  # (nercone-dev/workflows, docs/build.md). A release has its own Build, which serves
+  # the tests it calls this workflow for (build: false).
   build:
     name: Build
+    if: ${{ format('{0}', inputs.build) != 'false' }}
     uses: nercone-dev/workflows/.github/workflows/build.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64
+      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
       apt-packages: cmake clang libclang-dev golang-go perl
+      brew-packages: cmake go
       rust-feature-sets: |
         --no-default-features
         --no-default-features --features tls
@@ -54,15 +61,14 @@ jobs:
   test:
     name: Test
     needs: build
-    # The Build makes the tests faster; it does not gate them.
-    if: ${{ !cancelled() }}
+    # Not run after a failed Build; a skipped one is the release's, which the caller waits for.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
     # security-events: write is for test-codeql, which uploads to code scanning.
     permissions:
       contents: read
       security-events: write
     uses: nercone-dev/workflows/.github/workflows/test.yml@main
     with:
-      build: true
       platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
       # BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
       apt-packages: cmake clang libclang-dev golang-go perl

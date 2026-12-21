@@ -29,9 +29,44 @@ jobs:
       - id: release
         uses: nercone-dev/workflows/actions/release@main
 
+  # Every platform and architecture the tests, the release and the benchmarks build for,
+  # built once; they unpack it (nercone-dev/workflows, docs/build.md). It is the
+  # tests' Build too, so the inputs that say what the tests use are those of test.yml.
+  build:
+    name: Build
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    uses: nercone-dev/workflows/.github/workflows/build.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      # The benchmarks only.
+      experimental-platforms: windows-x86_64 windows-aarch64
+      apt-packages: cmake clang libclang-dev golang-go perl
+      dnf-packages: cmake clang clang-devel golang perl
+      brew-packages: cmake go
+      choco-packages: cmake strawberryperl llvm nasm
+      rust-feature-sets: |
+        --no-default-features
+        --no-default-features --features tls
+        --no-default-features --features http3
+        --no-default-features --features gzip
+        --no-default-features --features deflate
+        --no-default-features --features brotli
+        --no-default-features --features zstd
+        --no-default-features --features full
+      python-directory: ports/python
+      python-platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      build-rust: true
+      # The release profile is the tests' here, and the release's.
+      rust-profiles: release
+      rust-docs: true
+      # The wheels carry the library, built in the manylinux containers.
+      rust-wheels: true
+      build-python: true
+
   test:
     name: Test
-    needs: plan
+    needs: [plan, build]
     if: needs.plan.outputs.skip != 'true'
     # What test.yml's test job asks for (security-events: write is for CodeQL).
     permissions:
@@ -40,15 +75,16 @@ jobs:
     uses: ./.github/workflows/test.yml
     with:
       profile: release
+      # The Build above is the tests' too.
+      build: false
 
   release:
     name: Release
-    needs: test
+    needs: [build, test]
     permissions:
       contents: write
     uses: nercone-dev/workflows/.github/workflows/release.yml@main
     with:
-      build: true
       platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
       apt-packages: cmake clang libclang-dev golang-go perl
       dnf-packages: cmake clang clang-devel golang perl
@@ -57,7 +93,7 @@ jobs:
       choco-packages: cmake strawberryperl llvm nasm
 
       version: true
-      version-files: Cargo.toml ports/python/pyproject.toml
+      version-files: Cargo.toml crates/soyocurl/Cargo.toml crates/soyox/Cargo.toml ports/python/pyproject.toml
 
       build-rust: true
       rust-build-args: --lib
@@ -66,7 +102,9 @@ jobs:
         target/release/libsoyokaze.a
         target/release/libsoyokaze.rlib
       build-rust-docs: true
+      # The library and the tools built on it (soyocurl, soyox), dependencies first.
       publish-rust: true
+      rust-publish-args: --workspace
 
       build-python: true
       python-directory: ports/python

@@ -13,10 +13,14 @@ crate uses them.
 | `fuzz.yml` | weekly (Monday 03:17 UTC), manual | Shared `fuzz.yml`: a short cargo-fuzz run of every target |
 | `conformance.yml` | called from `test.yml`; manual | h2spec, Autobahn, curl and nginx interoperability |
 | `bench.yml` | manual | Shared `bench.yml`: `cargo bench`, then `.github/scripts/bench.sh` |
-| `release.yml` | a pushed `vX.Y.Z` tag, or a published GitHub release | `test.yml` in the release profile, then the shared `release.yml` |
+| `release.yml` | a pushed `vX.Y.Z` tag, or a published GitHub release | Its own Build, `test.yml` in the release profile, then the shared `release.yml` |
 
-`test.yml` takes a `profile` input (`dev` or `release`). `release.yml` calls it with
-`release`, so **the release gate runs exactly the same checks, in the profile that is
+Each of `test.yml`, `release.yml` and `bench.yml` starts with a job `build` that calls the shared
+`build.yml` for every platform the later jobs run on, and the jobs after it unpack what it built
+(and fail without it; there is no second way to prepare them). The inputs that say what is built
+must agree with those of the jobs that use it. `test.yml` takes a `profile` input (`dev` or
+`release`) and a `build` input (`false` when the caller has built). `release.yml` calls it with
+`release` and `build: false`, so **the release gate runs exactly the same checks, in the profile that is
 shipped**.
 
 ## `test.yml`
@@ -161,8 +165,12 @@ published. Publishing a release with a new tag sends both events; `plan` runs fi
 skips the tests and the release for the push (the release is already published) and for a
 prerelease, so only one run does the work. `release.yml`:
 
-1. **test**: the full `test.yml` in the `release` profile (a failure stops everything).
-2. **version**: sets the version from the tag in `Cargo.toml` and
+0. **build**: every platform (Windows, experimental, for the benchmarks only), the `release` profile
+   as the tests' and the release's, the feature sets, rustdoc, the manylinux builds of the library
+   for the wheels, and the Python environments.
+1. **test**: the full `test.yml` in the `release` profile, without its own Build (a failure stops everything).
+2. **version**: sets the version from the tag in `Cargo.toml`, the `Cargo.toml` of `soyocurl` and
+   `soyox` (and their `version` of the path dependency on `soyokaze`) and
    `ports/python/pyproject.toml`, refreshes `Cargo.lock` and `uv.lock`, commits
    "Release vX.Y.Z" to `main` when anything changed and moves the tag onto that commit.
    The tag must be at the tip of `main`. The version in the repository is therefore
@@ -177,7 +185,8 @@ prerelease, so only one run does the work. `release.yml`:
 6. **package**: assembles `soyokaze-<version>-<arch>-<os>/` with `lib/`, `include/`,
    `wheel/`, the README and the licence, and attaches `.tar.gz`, `.tar.xz`, `.zip`
    and `.7z` and `SHA256SUMS` to the release (created when the run is for a pushed tag).
-7. **publish-rust** and **publish-python**: `cargo publish` to crates.io and the wheels
+7. **publish-rust** and **publish-python**: `cargo publish --workspace` to crates.io (`soyokaze`,
+   then `soyocurl` and `soyox`, which depend on it, each with a `version` next to its `path`) and the wheels
    to PyPI with API tokens. A version that is already published is skipped, so a
    second run for the same release does no harm.
 8. **bench**: `bench.yml`'s jobs, for the record.
@@ -188,7 +197,11 @@ published to with API tokens.
 
 ## Things that bite
 
-- The first build compiles BoringSSL; CI uses `Swatinem/rust-cache` keyed per job.
+- The first build compiles BoringSSL; the Build does it once per platform and unit, and
+  `Swatinem/rust-cache` keeps it warm for the next run's Build. `conformance.yml` and `fuzz.yml` are
+  not part of the Build.
+- rustdoc runs on Linux, so an intra-doc link to an item that exists on macOS only
+  (`PlatformRoots::keychain`) is broken there even when a macOS `cargo doc` passes.
 - `cargo doc` and `cargo clippy` run with warnings denied, so a broken intra-doc link
   or a new lint fails CI.
 - A job added to `conformance.yml` that touches macOS: add the shared concurrency group

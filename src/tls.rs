@@ -343,7 +343,8 @@ impl Format {
 ///    locations they name are read, as `rustls-native-certs` does, so a
 ///    caller who names a store is never handed a wider one.
 /// 2. On macOS, the certificates the user, admin and system trust settings
-///    trust as roots for TLS servers ([`PlatformRoots::keychain`]).
+///    trust as roots for TLS servers (`PlatformRoots::keychain`, which exists
+///    only on macOS).
 /// 3. The first of [`PlatformRoots::FILES`] that exists and every directory of
 ///    [`PlatformRoots::DIRECTORIES`] that exists ([`PlatformRoots::probe`]):
 ///    the locations Linux distributions keep their bundles in. On macOS this

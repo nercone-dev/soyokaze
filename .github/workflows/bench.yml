@@ -25,8 +25,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # What the benchmarks build, once per platform; they unpack it (nercone-dev/workflows, docs/build.md).
+  build:
+    name: Build
+    uses: nercone-dev/workflows/.github/workflows/build.yml@main
+    with:
+      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      experimental-platforms: windows-x86_64 windows-aarch64
+      apt-packages: cmake clang libclang-dev golang-go perl
+      brew-packages: cmake go
+      choco-packages: cmake strawberryperl llvm nasm
+      build-rust: true
+      rust-profiles: release
+
   bench:
     name: Bench
+    needs: build
     uses: nercone-dev/workflows/.github/workflows/bench.yml@main
     with:
       platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
