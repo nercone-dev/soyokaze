@@ -10,7 +10,7 @@
 //!
 //! [`connection`]: crate::versions::connection
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::codecs::fields::HeaderField;
@@ -296,8 +296,8 @@ impl Buffer {
             // a read into an allocated buffer would have had. What is not
             // there yet is left for the next read.
             if filled && count < self.chunk {
-                self.data.reserve(self.chunk - count);
-                if let std::task::Poll::Ready(Ok(more)) = std::pin::pin!(transport.read_buf(&mut self.data)).poll(context) {
+                let mut room = (&mut self.data).limit(self.chunk - count);
+                if let std::task::Poll::Ready(Ok(more)) = std::pin::pin!(transport.read_buf(&mut room)).poll(context) {
                     count += more;
                 }
             }
@@ -305,7 +305,10 @@ impl Buffer {
         }
 
         self.data.reserve(self.chunk);
-        let polled = std::pin::pin!(transport.read_buf(&mut self.data)).poll(context);
+        // reserve() sets a minimum. Spare capacity from an earlier read
+        // must not increase the amount offered to this one.
+        let mut room = (&mut self.data).limit(self.chunk);
+        let polled = std::pin::pin!(transport.read_buf(&mut room)).poll(context);
         if polled.is_pending() && self.data.is_empty() {
             self.data = BytesMut::new();
         }

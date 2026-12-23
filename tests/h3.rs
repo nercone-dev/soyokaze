@@ -3605,3 +3605,126 @@ async fn a_request_read_in_pieces_arrives_whole() {
     message.collect_body(1 << 20).await.expect("the body did not arrive");
     assert_eq!(message.body, Some(Body::Data(bytes::Bytes::from_static(b"hello world"))));
 }
+
+/// RFC 9110 §6.4.1 and RFC 9114 §4.1.2. Metadata can describe a
+/// representation, but the response itself has no content.
+#[test]
+fn a_bodyless_response_refuses_nonempty_data() {
+    for (method, status) in [(Method::HEAD, "200"), (Method::GET, "304"), (Method::GET, "204")] {
+        let (mut session, stream) = asking(method);
+        let (block, _) = section(&mut Encoder::new(), stream.0, &[HeaderField::new(":status", status)]);
+        session.on_stream_bytes(stream, &Frame::Headers(block.into()).encode(), false).unwrap();
+        session.on_stream_bytes(stream, &[0, 0], false).unwrap();
+        let result = session.on_stream_bytes(stream, &[0, 1, b'x'], true);
+        assert!(malformed(&result), "{method:?} {status}: {result:?}");
+        assert!(session.take_ready().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_piece_past_the_limit_never_reaches_an_active_reader() {
+    let stream = StreamID(0);
+    for (declared, code) in [(true, h3::Code::MESSAGE_ERROR), (false, h3::Code::EXCESSIVE_LOAD)] {
+        let mut fields = request_fields();
+        let mut limits = limits();
+        if declared {
+            fields.push(length("3"));
+        } else {
+            limits.max_message_body_size = 3;
+        }
+        let mut session = H3Session::new(Role::Origin, id(), limits);
+        let (block, _) = section(&mut Encoder::new(), 0, &fields);
+        session.on_stream_bytes(stream, &Frame::Headers(block.into()).encode(), false).unwrap();
+        session.deliver();
+        let Some(Body::Stream(body)) = session.take_ready().unwrap().body else { panic!("expected a stream") };
+        let mut reader = body.into_incoming().unwrap();
+        session.on_stream_bytes(stream, &[0, 3, b'a', b'b', b'c'], false).unwrap();
+        let error = session.on_stream_bytes(stream, &[0, 1, b'd'], true).unwrap_err();
+        session.fail_body(stream, &error);
+        assert_eq!(reader.progress().received(), 3);
+        assert_eq!(reader.next().await.unwrap().unwrap(), &b"abc"[..]);
+        assert!(matches!(reader.next().await, Some(Err(Error::Stream { code: got, .. })) if got == code));
+        assert!(reader.next().await.is_none());
+    }
+}
+
+#[test]
+fn the_message_limit_counts_field_blocks_and_data_across_reads() {
+    let (block, _) = section(&mut Encoder::new(), 0, &request_fields());
+    let limit = block.len() as u64 + 32;
+    let mut session = H3Session::new(Role::Origin, id(), Limits { max_message_size: limit, ..limits() });
+    let stream = StreamID(0);
+    session.on_stream_bytes(stream, &Frame::Headers(block.into()).encode(), false).unwrap();
+    for _ in 0..32 {
+        session.on_stream_bytes(stream, &[0, 1, 42], false).unwrap();
+    }
+    let result = session.on_stream_bytes(stream, &[0, 1, 42], true);
+    assert!(matches!(result, Err(Error::Stream { code, .. }) if code == h3::Code::EXCESSIVE_LOAD), "{result:?}");
+    assert!(session.take_ready().is_none());
+}
+
+#[tokio::test]
+async fn queued_body_octets_count_even_after_the_stream_is_gone() {
+    for finish in [false, true] {
+        let (mut session, result) = sent_with(&[], b"", false);
+        result.unwrap();
+        let stream = StreamID(0);
+        session.deliver();
+        let mut message = session.take_ready().unwrap();
+        session.on_stream_bytes(stream, &[0, 2, 1, 2], false).unwrap();
+        assert_eq!(session.buffered(), 2);
+        session.on_stream_bytes(stream, &[0, 1, 3], finish).unwrap();
+        session.forget(stream);
+        assert_eq!(session.buffered(), 3);
+        assert_eq!(message.next_body_piece().await.unwrap().unwrap(), &[1, 2][..]);
+        assert_eq!(session.buffered(), 1);
+        drop(message);
+        assert_eq!(session.buffered(), 0);
+    }
+}
+
+#[test]
+fn a_blocked_field_section_counts_once_until_the_decoder_catches_up() {
+    let mut encoder = permitted();
+    let mut fields = request_fields();
+    fields.push(HeaderField::new("x-example", "value"));
+    let (_, instructions) = section(&mut encoder, 0, &fields);
+    encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: encoder.dynamic_table().inserted_count() }).unwrap();
+    let (block, _) = section(&mut encoder, 4, &fields);
+    let limit = block.len() as u64;
+    let mut session = H3Session::new(Role::Origin, id(), Limits { max_message_size: limit, ..limits() });
+    session.on_control_bytes(&Frame::Settings(Settings::default().parameters()).encode()).unwrap();
+    session.on_stream_bytes(StreamID(4), &Frame::Headers(block.into()).encode(), true).unwrap();
+    assert_eq!(session.blocked_count(), 1);
+    assert_eq!(session.buffered(), limit);
+    session.on_encoder_bytes(&instructions).unwrap();
+    assert_eq!(session.buffered(), 0);
+    assert!(session.take_ready().is_some());
+}
+
+#[test]
+fn the_message_limit_is_independent_of_read_boundaries_and_includes_trailers() {
+    let mut encoder = Encoder::new();
+    let (head, _) = section(&mut encoder, 0, &request_fields());
+    let (trailers, _) = section(&mut encoder, 0, &[HeaderField::new("x-end", "yes")]);
+    let size = (head.len() + 3 + trailers.len()) as u64;
+    let mut wire = Frame::Headers(head.into()).encode();
+    wire.extend_from_slice(&[0, 3, b'a', b'b', b'c']);
+    wire.extend_from_slice(&Frame::Headers(trailers.into()).encode());
+    for split in 0..=wire.len() {
+        for limit in [size - 1, size] {
+            let mut session = H3Session::new(Role::Origin, id(), Limits { max_message_size: limit, ..limits() });
+            let result = session.on_stream_bytes(StreamID(0), &wire[..split], false)
+                .and_then(|()| session.on_stream_bytes(StreamID(0), &wire[split..], true));
+            if limit == size {
+                result.unwrap();
+                let message = session.take_ready().unwrap();
+                assert_eq!(message.trailers.unwrap().get("x-end"), Some("yes"));
+                assert_eq!(message.body.unwrap().inline().unwrap(), &b"abc"[..]);
+            } else {
+                assert!(matches!(result, Err(Error::Stream { code, .. }) if code == h3::Code::EXCESSIVE_LOAD), "split at {split}");
+                assert!(session.take_ready().is_none());
+            }
+        }
+    }
+}

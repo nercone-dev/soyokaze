@@ -73,6 +73,13 @@ endpoint fills in for itself just before a message goes out: `Date`, `Server`, H
 `Host`, `Accept-Encoding`), `body` (`IncomingBody`: bodies that arrive a piece at a
 time with credit returned as they are read), `websocket`, `tls`, `errors`.
 
+The body queue packs adjacent short copies into buffers of up to 4 KiB.
+Lengths preserve piece boundaries, and only payload bytes count toward credit.
+A reader collecting an already finished, uncoded body can detach that queue in
+one lock acquisition. Its final allocation uses the actual bytes on hand.
+Dropping the reader returns the outstanding credit exactly once. Wakeups
+happen after the queue lock is released.
+
 ## `versions`
 
 `versions::connection` defines what a connection is before any version makes it
@@ -101,6 +108,12 @@ tracks pipelined requests so a response is matched to the request's method (a
 response to `HEAD` has no body however it is labelled). Parsing is strict about what
 request smuggling is built from (see [security/http1.md](security/http1.md)).
 
+The field scanner keeps the last possible terminator across reads. Chunked
+lookahead keeps the next size-line offset, the part searched so far and the
+transition to trailers. It stops on a pending read and leaves validation to
+the consuming parser. The read buffer limits each poll to the current step of
+its ramp even when an earlier message left it with spare capacity.
+
 ### HTTP/2 (`versions::h2`, `h2/frames.rs`)
 
 Three parts:
@@ -123,7 +136,9 @@ leave a window legitimately negative.
 
 A message is handed over as soon as its field section has arrived; its body follows
 through an `IncomingBody`, and a stream's credit is returned only as the body is
-read, so a reader that stops reading stops the peer.
+read, so a reader that stops reading stops the peer. A reset takes the queued
+and consumed counts under one lock. Both END_STREAM paths check the declared
+length before the reader can observe EOF or trailers.
 
 Each stream's receive window is `h2_initial_window_size` (1 MiB by default, as Go's
 server gives). It used to be fixed at RFC 9113's 65,535, which capped one upload at
@@ -208,6 +223,11 @@ Decisions in the HTTP/3 and QUIC layers, and why:
   than kept in `Settings`, which describes what an end means, and a grease
   setting means nothing. Rejected: a fixed identifier, which a peer could
   special-case.
+- **Check each DATA piece before delivery.** HTTP/3 counts field blocks on
+  arrival, once even when QPACK retries them. It checks a DATA piece against
+  the declared length and cumulative limits before waking the reader. Unread
+  data stays charged to the connection through a counter shared with the
+  readers, which may outlive the corresponding stream entries.
 - **Messages handed over count until taken.** The worker's event channel is
   unbounded so that no failure is dropped for want of room; the bodies held in
   memory by the messages in it are counted in `H3Session::handed`, shared with

@@ -294,3 +294,29 @@ impl Wire {
         head
     }
 }
+
+/// A queued body of 64 KiB. Each round includes handover and collection so
+/// the count covers both sides of the queue.
+pub async fn gathered(piece: &Bytes, count: usize, incoming: bool) -> Body {
+    use soyokaze::body::{BodyFeed, BodySignal};
+    use soyokaze::types::{BodyStream, StreamID};
+
+    let stream = if incoming {
+        let (feed, body) = BodyFeed::channel(StreamID(1), BodySignal::new(), None);
+        for _ in 0..count {
+            assert!(feed.push(piece.clone()));
+        }
+        feed.finish(None);
+        BodyStream::incoming(body)
+    } else {
+        let (sender, stream) = BodyStream::channel(count, None);
+        for _ in 0..count {
+            sender.send(piece.clone()).await.expect("the channel closed");
+        }
+        stream
+    };
+    let mut body = Body::Stream(stream);
+    body.read_in(65_536).await.expect("the body did not arrive");
+    assert_eq!(body.len(), Some(65_536));
+    body
+}

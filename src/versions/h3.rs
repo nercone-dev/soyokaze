@@ -152,7 +152,7 @@ use crate::codecs::fields::HeaderField;
 use crate::codecs::qpack::{self, Decoder, DecoderInstruction, Encoder, EncoderInstruction};
 use crate::priority::Priority;
 use crate::types::{Body, ConnectionID, Limits, Message, Method, Piece, Role, StreamID, Version};
-use crate::body::{BodyFeed, BodySignal};
+use crate::body::{BodyFeed, BodySignal, Gathered};
 use crate::tls::Security;
 use crate::versions::connection::{Connection, Stream};
 use crate::versions::common::{self, Error};
@@ -252,15 +252,11 @@ impl Sending {
 pub struct StreamState {
     /// The frames arriving on the stream, as far as they have been read.
     frames: FrameReader,
-    /// DATA payloads gathered so far and not yet handed over, as they arrived.
-    ///
-    /// Kept as the payloads themselves rather than copied into one buffer: a
-    /// payload is already a view of the octets read off the stream, so a body
-    /// that arrives in one piece — the common case — is handed over without
-    /// being copied again. [`StreamState::take_body`] joins them otherwise.
-    body: Vec<Bytes>,
-    /// How many octets [`StreamState::body`] holds.
-    held: u64,
+    /// DATA waiting for delivery. Keep one payload without copying,
+    /// joining subsequent fragments as they arrive.
+    body: Gathered,
+    /// Compressed field sections including interim responses and trailers.
+    head: u64,
     /// How many DATA octets have arrived over the stream's life, which is
     /// what `Content-Length` is checked against.
     received: u64,
@@ -303,8 +299,8 @@ impl StreamState {
     pub fn new(max_frame_size: u64) -> Self {
         Self {
             frames: FrameReader::new(max_frame_size),
-            body: Vec::new(),
-            held: 0,
+            body: Gathered::default(),
+            head: 0,
             received: 0,
             expected: None,
             method: None,
@@ -366,33 +362,19 @@ impl StreamState {
         self.sending.done() && self.eof && self.receiving.read()
     }
 
-    /// Octets received on the stream and not yet parsed into frames.
+    /// Octets awaiting framing or a QPACK insertion needed to decode them.
     pub fn unparsed(&self) -> u64 {
-        self.frames.buffered() as u64
+        self.frames.buffered() as u64 + self.pending.as_ref().map_or(0, |block| block.len() as u64)
     }
 
     /// Body octets received and not yet taken by whoever reads them.
     pub fn unread(&self) -> u64 {
-        self.held + self.receiving.feed().map_or(0, BodyFeed::queued)
+        self.body.len() as u64 + self.receiving.feed().map_or(0, BodyFeed::queued)
     }
 
     /// Takes the DATA payloads gathered so far as one run of octets.
-    ///
-    /// A single payload is handed over as it is; several are joined, which is
-    /// the only copy a body costs beyond the one that took it off the wire.
     pub fn take_body(&mut self) -> Bytes {
-        self.held = 0;
-
-        if self.body.len() == 1 {
-            return self.body.pop().unwrap_or_default();
-        }
-
-        let mut joined = BytesMut::with_capacity(self.body.iter().map(Bytes::len).sum());
-        for payload in self.body.drain(..) {
-            joined.extend_from_slice(&payload);
-        }
-
-        joined.freeze()
+        std::mem::take(&mut self.body).finish()
     }
 }
 
@@ -588,7 +570,7 @@ impl H3Session {
             blocked_since: common::StreamMap::default(),
             ready: VecDeque::new(),
             undelivered: VecDeque::new(),
-            signal: BodySignal::new(),
+            signal: BodySignal::counted(),
             buffered_bound: 0,
             handed: std::sync::Arc::new(crate::helpers::sync::Counter::new(0)),
             control: FrameReader::new(limits.max_headers_size),
@@ -1472,22 +1454,23 @@ impl H3Session {
         if fin {
             state.eof = true;
         }
-        let unparsed = state.unparsed();
-
         self.buffered_bound = self.buffered_bound.saturating_add(received as u64);
-
-        let limit = self.limits.max_message_size;
-        if unparsed > limit {
-            let reason = format!("unparsed stream data exceeds {limit} octets");
-            return Err(Error::stream(stream_id, Code::EXCESSIVE_LOAD, reason));
-        }
 
         if self.overbuffered() {
             let limit = self.limits.max_connection_buffer_size;
             return Err(Error::Limit(format!("buffered messages exceed {limit} octets")));
         }
 
-        self.advance(stream_id)
+        self.advance(stream_id)?;
+
+        // Only bytes still waiting to be parsed count here. Counting the
+        // entire read would charge frame headers only on coalesced reads.
+        let limit = self.limits.max_message_size;
+        if self.streams.get(&stream_id).is_some_and(|state| state.unparsed() > limit) {
+            let reason = format!("unparsed stream data exceeds {limit} octets");
+            return Err(Error::stream(stream_id, Code::EXCESSIVE_LOAD, reason));
+        }
+        Ok(())
     }
 
     /// How much unparsed and unread data the connection is holding.
@@ -1497,13 +1480,13 @@ impl H3Session {
     /// taken by the caller, whether still here or already handed to the
     /// paired [`H3Connection`] ([`H3Session::handed`]): a caller that stops
     /// receiving must not let the connection go on taking in octets that are
-    /// only moved out of a stream, never let go of. A body still arriving is
-    /// counted on its stream, as it arrives, and not again here.
+    /// only moved out of a stream, never let go of. The shared queue count
+    /// includes unread pieces even after the stream ends or is reset.
     pub fn buffered(&self) -> u64 {
-        let streams: u64 = self.streams.values().map(|state| state.unparsed() + state.unread()).sum();
+        let streams: u64 = self.streams.values().map(|state| state.unparsed() + state.body.len() as u64).sum();
         let ready: u64 = self.ready.iter().map(Self::held_octets).sum();
 
-        streams + ready + self.handed.load()
+        streams + ready + self.handed.load() + self.signal.queued()
     }
 
     /// The body octets `message` holds in memory: a body of
@@ -1582,7 +1565,8 @@ impl H3Session {
     /// violation for PUSH_PROMISE at a client that never allowed a push
     /// (§4.6), and a `FRAME_ERROR` violation for a stream that ends inside a
     /// frame (§7.1). Returns [`Error::Stream`] when a field section is longer
-    /// than [`Limits::max_headers_size`] or the body goes past its limit,
+    /// than [`Limits::max_headers_size`], when the body or the message
+    /// (compressed field sections and DATA) goes past its limit,
     /// when the body disagrees with `Content-Length` (§4.1.2), or the stream
     /// ends with no field section at all, and otherwise as
     /// [`H3Session::undecodable`], [`H3Session::absorb_headers`] and
@@ -1621,6 +1605,13 @@ impl H3Session {
                         return Err(self.violation(Code::FRAME_UNEXPECTED, "HEADERS arrived after the stream's last field section"));
                     }
 
+                    // Charge each block once, even if QPACK must retry it.
+                    let limit = self.limits.max_message_size;
+                    let size = block.len() as u64;
+                    if size > limit.saturating_sub(state.head).saturating_sub(state.received) {
+                        return Err(Error::stream(stream_id, Code::EXCESSIVE_LOAD, format!("message exceeds {limit} octets")));
+                    }
+                    state.head += size;
                     if !self.decode_block(stream_id, block)? {
                         return Ok(());
                     }
@@ -1633,35 +1624,33 @@ impl H3Session {
                         return Err(self.violation(Code::FRAME_UNEXPECTED, "DATA arrived outside a message body"));
                     }
 
-                    state.received += data.len() as u64;
+                    // A feed wakes its reader immediately. Check the whole
+                    // piece before making any of it visible to that reader.
+                    let size = data.len() as u64;
+                    let tunnel = matches!(state.receiving, Receiving::Tunnel);
+                    let prior = if tunnel { state.body.len() as u64 } else { state.received };
+                    let limit = self.limits.max_message_body_size;
+                    if size > limit.saturating_sub(prior) {
+                        return Err(Error::stream(stream_id, Code::EXCESSIVE_LOAD, format!("body exceeds {limit} octets")));
+                    }
+                    if !tunnel {
+                        let received = state.received + size;
+                        if let Some(expected) = state.expected.filter(|expected| received > *expected) {
+                            let reason = format!("DATA runs past the {expected} octets Content-Length declared");
+                            return Err(Error::stream(stream_id, Code::MESSAGE_ERROR, reason));
+                        }
+                        let limit = self.limits.max_message_size;
+                        if received > limit.saturating_sub(state.head) {
+                            return Err(Error::stream(stream_id, Code::EXCESSIVE_LOAD, format!("message exceeds {limit} octets")));
+                        }
+                        state.received = received;
+                    }
 
-                    // A body being read goes straight to its reader; one that
-                    // has not been handed over yet gathers here.
                     match state.receiving.feed() {
                         Some(feed) => {
                             feed.push(data);
                         }
-                        None if !data.is_empty() => {
-                            state.held += data.len() as u64;
-                            state.body.push(data);
-                        }
-                        None => {}
-                    }
-
-                    // A message's body is held to its ceiling as it arrives;
-                    // a tunnel's octets only while nobody has claimed them.
-                    let limit = self.limits.max_message_body_size;
-                    let counted = match state.receiving {
-                        Receiving::Tunnel => state.held,
-                        _ => state.received,
-                    };
-                    if counted > limit {
-                        return Err(Error::stream(stream_id, Code::EXCESSIVE_LOAD, format!("body exceeds {limit} octets")));
-                    }
-
-                    if let Some(expected) = state.expected.filter(|expected| state.received > *expected) {
-                        let reason = format!("DATA runs past the {expected} octets Content-Length declared");
-                        return Err(Error::stream(stream_id, Code::MESSAGE_ERROR, reason));
+                        None => state.body.push(data),
                     }
                 }
 
@@ -1821,11 +1810,12 @@ impl H3Session {
 
         // RFC 9114 §4.1.2: a message that never has content may carry a
         // Content-Length it does not carry out — a response to HEAD, a 204,
-        // a 304 — so only one that may have content is held to it.
-        if !message.is_bodyless(state.method) {
-            let declared = common::Fields::content_length(&message.headers);
-            state.expected = declared.map_err(|err| err.on_stream(stream_id, Code::MESSAGE_ERROR))?;
-        }
+        // a 304 — but must carry no content in DATA.
+        state.expected = if message.is_bodyless(state.method) {
+            Some(0)
+        } else {
+            common::Fields::content_length(&message.headers).map_err(|err| err.on_stream(stream_id, Code::MESSAGE_ERROR))?
+        };
 
         state.receiving = Receiving::Body(message);
         self.undelivered.push_back(stream_id);
@@ -1860,7 +1850,7 @@ impl H3Session {
 
             let (feed, mut body) = BodyFeed::channel(stream_id, signal, state.expected);
             body.pace(Pace::new(self.limits.min_body_rate, self.limits.body_rate_grace));
-            if state.held > 0 {
+            if !state.body.is_empty() {
                 feed.push(state.take_body());
             }
 

@@ -212,7 +212,8 @@ Response::new(200)
 
 - `capacity` is how many pieces the channel holds before `send` waits for the
   connection to take one. That is what keeps a fast producer from running ahead of
-  a slow peer.
+  a slow peer. Cancelling a pending `send` leaves the remaining length available
+  for another send.
 - With no length, the body is chunked over HTTP/1.1 and closed by the end of the
   stream over HTTP/2 and HTTP/3. With a length (`channel(8, Some(n))` or
   `BodyStream::with_length`), it is framed with `Content-Length` and must deliver
@@ -220,9 +221,9 @@ Response::new(200)
   octets past the length with `Error::Limit`.
 - `sender.send` returns `Error::Closed` once the stream is gone, so a producer
   knows to stop.
-- `sender.abort(reason)` cuts the body off rather than ending it: the peer sees
-  a reset stream or a connection closed partway through a chunked body, not a
-  message that looks complete but is not.
+- `sender.abort(reason)` wakes a waiting reader even if another sender is
+  still alive. The peer sees a reset stream or a connection closed partway
+  through a chunked body.
 - `BodyStream::new(reader, length)` wraps any `AsyncRead`.
 
 ### Reading a received body
@@ -249,6 +250,11 @@ piece. Once a body arriving from the peer has ended, the trailer section it
 ended with is in `trailers`. A small body may arrive whole, with its trailer
 section already in `trailers`; one still arriving brings its own at its end.
 Code that passes a message on takes both, `body` and `trailers`.
+
+Cancelling a Rust `chunk()` call while it waits for incoming data leaves the
+reader in place. The next call resumes the same body. To collect a stream,
+`Body::read_in(max)` checks the limit as the pieces arrive and returns any
+trailers on success, including trailers set by a channel producer.
 
 ### Trailers on a streamed body
 
@@ -360,9 +366,8 @@ Codings: `zstd`, `br` (Brotli), `gzip`, `deflate`, and `Auto`.
   `Role::Proxy` does neither: it forwards what its own client asked for and hands
   the response on as the origin coded it, since undoing a coding is a
   transformation RFC 9110 §7.7 forbids a proxy under `Cache-Control: no-transform`. Decoding is held to
-  `Limits::max_decompressed_body_size` (256 MiB), because a compressed body is
-  small on the wire and can be enormous decoded; decoding past it is
-  `Error::Limit` and the decoded body is never held. **Only a user agent decodes what it
+  `Limits::max_decompressed_body_size` (64 MiB by default). Decoding past
+  this limit returns `Error::Limit` even when reading one piece at a time. **Only a user agent decodes what it
   receives.** A server hands a request body over still coded (check
   `Content-Encoding`), and a handler that decodes it chooses its own ceiling: convert
   with `Message::from(request)`, call `message.decompress(max)`, and convert back with

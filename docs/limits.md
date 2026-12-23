@@ -22,7 +22,7 @@ let config = ServerConfig { limits: ServerLimits { message: limits, ..ServerLimi
 
 | Field | Default | Meaning |
 |---|---|---|
-| `max_message_size` | 64 MiB | Total size of one received message |
+| `max_message_size` | 64 MiB | Total size of one received message. HTTP/2 and HTTP/3 count compressed field sections, including interim responses and trailers, plus DATA payloads across all reads |
 | `max_message_body_size` | 64 MiB | Body of one received message, as it arrived |
 | `max_decompressed_body_size` | 64 MiB | A received **response** body once its content coding is undone (only a user agent decodes what it receives; a proxy hands responses on, and a server hands request bodies over, still coded). Separate because a compressed body is small on the wire and enormous decoded. See below |
 | `max_start_line_size` | 8 KiB | Request or status line |
@@ -35,7 +35,7 @@ let config = ServerConfig { limits: ServerLimits { message: limits, ..ServerLimi
 | Field | Default | Meaning |
 |---|---|---|
 | `read_chunk_size` | 16 KiB | Room each transport read is given. Reads start at a fraction and ramp up while they keep coming back full |
-| `stream_chunk_size` | 64 KiB | Largest piece a file or stream body is read and sent in; also about the most of such a body held in memory at once |
+| `stream_chunk_size` | 64 KiB | Target piece size for a file or stream. Reader buffers are capped at 64 MiB and the streaming decoder uses at most 64 KiB of output scratch space |
 | `idle_capacity` | 64 KiB | Buffer size above which an idle connection gives memory back |
 | `inline_body_size` | 64 KiB | HTTP/1: body size up to which head and body go out as one write |
 | `output_high_water` | 64 KiB | Buffered output size at which a body write flushes rather than growing |
@@ -78,14 +78,11 @@ does not trust.
 
 ### Compressed bodies
 
-A body is decoded as it is read, a piece at a time, so reading a body as a
-stream holds only one piece in memory, whatever its coding.
-`max_decompressed_body_size` is spent only by a reader that gathers the whole
-body (`bytes`, `text`). Its default equals `max_message_body_size`, so
-decoding never lets a body take more memory than one sent plain could. A
-coding can multiply what a peer sends by about a thousand (deflate's ceiling
-is 1032:1), so 64 MiB can still be forced with some 64 KiB. Lower it if you
-expect small bodies, or stream the body instead of gathering it.
+A user agent applies `max_decompressed_body_size` to the cumulative decoded
+output. This includes responses read with `chunk()`. Streaming reduces the
+memory needed to hold the output. The limit still applies across pieces, and
+exceeding it returns `Error::Limit`. The default is 64 MiB. Lower it if you
+expect small responses.
 
 `ClientConfig::request_timeout` (300 s) bounds each exchange up to the response
 head, and `ClientConfig::total_timeout` (off by default) the whole request up to
@@ -126,7 +123,9 @@ Per-address and total connection limits are `ServerLimits`; see [Server](server.
 
 The bodies of complete messages the connection has handed to its handle and the
 caller has not yet received count against `max_connection_buffer_size` until they
-are received.
+are received. For streamed messages the unread octets count until the caller
+reads them or drops the body, even after FIN or a stream reset. Field sections
+waiting for QPACK instructions also count toward this connection limit.
 
 ### QUIC transport (`QUICConfig`)
 

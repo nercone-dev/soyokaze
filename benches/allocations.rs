@@ -353,7 +353,20 @@ fn connection_cycles() {
     }
 }
 
+fn gather_bodies() {
+    let runtime = runtime();
+    let mut group = Group::new("gather bodies");
+    for (source, incoming) in [("channel", false), ("incoming", true)] {
+        for count in [1, 4, 1024] {
+            let piece = Payload::of(65_536 / count);
+            let name = format!("{source}, {count} x {} B", piece.len());
+            group.footprint(&name, CYCLES, |_| runtime.block_on(support::fixtures::gathered(&piece, count, incoming)));
+        }
+    }
+}
+
 fn main() {
+    gather_bodies();
     assert!(Counter::installed(), "the counting allocator was not installed");
 
     vocabulary();

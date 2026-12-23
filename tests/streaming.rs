@@ -1010,3 +1010,202 @@ mod pace {
         sender.await.expect("the sender panicked");
     }
 }
+
+mod body_lifecycle {
+    use super::*;
+    use soyokaze::body::{BodyFeed, BodySignal};
+    use soyokaze::types::{BodyReader, Piece};
+    use soyokaze::{Error, StreamID};
+    use std::time::Duration;
+    use tokio::time::{advance, timeout};
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_blocked_send_leaves_room_in_the_declared_length() {
+        let (sender, stream) = BodyStream::channel(1, Some(2));
+        sender.send(&b"a"[..]).await.unwrap();
+        assert!(timeout(Duration::from_secs(1), sender.send(&b"b"[..])).await.is_err());
+        let mut reader = BodyReader::new(stream, 8).unwrap();
+        assert_eq!(reader.next(true).await.unwrap(), Piece::Data(Bytes::from_static(b"a")));
+        sender.send(&b"c"[..]).await.unwrap();
+        assert_eq!(reader.collect().await.unwrap(), &b"c"[..]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abort_wakes_a_waiting_reader_even_with_another_sender_alive() {
+        let (sender, stream) = BodyStream::channel(1, None);
+        let other = sender.clone();
+        let reading = tokio::spawn(stream.collect());
+        tokio::task::yield_now().await;
+        sender.abort("source failed");
+        let error = timeout(Duration::from_secs(1), reading).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "source failed");
+        assert!(other.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collecting_a_channel_stops_at_the_first_excess_piece() {
+        let (sender, stream) = BodyStream::channel(2, None);
+        sender.send(&b"abc"[..]).await.unwrap();
+        sender.send(&b"d"[..]).await.unwrap();
+        let mut body = Body::Stream(stream);
+        let result = timeout(Duration::from_secs(1), body.read_in(3)).await.expect("waited for EOF past the limit");
+        assert!(matches!(result, Err(Error::Limit(_))));
+        assert!(body.is_empty() && sender.is_closed());
+    }
+
+    #[tokio::test]
+    async fn collecting_a_channel_at_the_limit_keeps_its_trailers() {
+        let (sender, stream) = BodyStream::channel(2, None);
+        let mut trailers = Headers::new();
+        trailers.append("x-end", "yes");
+        sender.set_trailers(trailers.clone()).unwrap();
+        sender.send(&b"a"[..]).await.unwrap();
+        sender.send(&b"bc"[..]).await.unwrap();
+        drop(sender);
+        let mut body = Body::Stream(stream);
+        assert_eq!(body.read_in(3).await.unwrap(), Some(trailers));
+        assert_eq!(body.bytes().await.unwrap(), &b"abc"[..]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_chunk_read_keeps_the_incoming_body() {
+        let (feed, incoming) = BodyFeed::channel(StreamID(1), BodySignal::new(), None);
+        let mut body = Some(Body::Stream(BodyStream::incoming(incoming)));
+        let mut trailers = None;
+        assert!(timeout(Duration::from_secs(1), Body::next_piece(&mut body, &mut trailers)).await.is_err());
+        assert!(feed.push(Bytes::from_static(b"next")));
+        feed.finish(None);
+        assert_eq!(Body::next_piece(&mut body, &mut trailers).await.unwrap().unwrap(), &b"next"[..]);
+        assert!(Body::next_piece(&mut body, &mut trailers).await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn demand_wakes_every_observer() {
+        let (feed, mut body) = BodyFeed::channel(StreamID(1), BodySignal::new(), None);
+        let first = feed.progress();
+        let second = first.clone();
+        feed.finish(None);
+        let observers = async { tokio::join!(first.wait_demand(), second.wait_demand()) };
+        let wait = async { tokio::join!(biased; observers, body.next()) };
+        timeout(Duration::from_secs(1), wait).await.expect("one observer missed demand");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_also_bounds_output_already_in_the_decoder() {
+        let (feed, mut body) = BodyFeed::channel(StreamID(1), BodySignal::new(), None);
+        body.decode(Compression::Gzip, 1024, 1).unwrap();
+        body.deadline(Some((tokio::time::Instant::now() + Duration::from_secs(1)).into_std()));
+        feed.push(Compression::Gzip.encode(&[42; 512]).unwrap());
+        feed.finish(None);
+        assert_eq!(body.next().await.unwrap().unwrap().as_ref(), &[42]);
+        advance(Duration::from_secs(2)).await;
+        assert!(matches!(body.next().await, Some(Err(Error::Timeout(_)))));
+        assert!(body.next().await.is_none());
+        assert!(feed.abandoned());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_cannot_reopen_a_completed_or_failed_body() {
+        for failed in [false, true] {
+            let (feed, mut body) = BodyFeed::channel(StreamID(1), BodySignal::new(), None);
+            body.deadline(Some((tokio::time::Instant::now() + Duration::from_secs(1)).into_std()));
+            if failed {
+                feed.fail(Error::Closed);
+                assert!(matches!(body.next().await, Some(Err(Error::Closed))));
+            } else {
+                feed.finish(None);
+                assert!(body.next().await.is_none());
+            }
+            advance(Duration::from_secs(2)).await;
+            assert!(body.next().await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn queued_pieces_keep_their_boundaries_and_release_credit_exactly_once() {
+    use soyokaze::body::{BodyFeed, BodySignal};
+    let (feed, mut body) = BodyFeed::channel(soyokaze::StreamID(1), BodySignal::new(), None);
+    let mut expected = std::collections::VecDeque::new();
+    let mut queued = 0;
+    for i in 0..3000 {
+        let len = [1, 3, 17, 64, 511, 4095, 4096, 4097][i % 8];
+        let piece = Bytes::from(vec![i as u8; len]);
+        expected.push_back(piece.clone());
+        assert!(feed.push(piece));
+        queued += len as u64;
+        if i % 3 == 2 {
+            let piece = expected.pop_front().unwrap();
+            assert_eq!(body.next().await.unwrap().unwrap(), piece);
+            assert_eq!(feed.take_consumed(), piece.len() as u64);
+            queued -= piece.len() as u64;
+        }
+        assert_eq!(feed.queued(), queued);
+    }
+    feed.finish(None);
+    for piece in expected {
+        assert_eq!(body.next().await.unwrap().unwrap(), piece);
+    }
+    assert!(body.next().await.is_none());
+    assert_eq!(feed.take_consumed(), queued);
+    assert_eq!(feed.take_consumed(), 0);
+    assert_eq!(feed.queued(), 0);
+}
+
+#[tokio::test]
+async fn collecting_an_already_finished_body_checks_the_limit_and_returns_credit() {
+    use soyokaze::body::{BodyFeed, BodySignal};
+    let expected = (0..65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    for size in [1, 64, 3071, 4095, 4096, 16385, 65536] {
+        for limit in [65535, 65536] {
+            let (feed, incoming) = BodyFeed::channel(soyokaze::StreamID(1), BodySignal::new(), None);
+            for piece in expected.chunks(size) {
+                assert!(feed.push(Bytes::copy_from_slice(piece)));
+            }
+            let mut trailers = Headers::new();
+            trailers.append("x-end", "yes");
+            feed.finish(Some(trailers.clone()));
+            let mut body = Body::Stream(BodyStream::incoming(incoming));
+            let result = body.read_in(limit).await;
+            if limit < expected.len() as u64 {
+                assert!(matches!(result, Err(soyokaze::Error::Limit(_))));
+                assert!(body.is_empty());
+            } else {
+                assert_eq!(result.unwrap(), Some(trailers));
+                assert_eq!(body.bytes().await.unwrap(), expected);
+            }
+            assert!(feed.progress().demanded());
+            assert_eq!(feed.queued(), 0);
+            assert_eq!(feed.take_consumed(), expected.len() as u64);
+            assert_eq!(feed.take_consumed(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_decoder_never_needs_a_buffer_as_large_as_an_unlimited_piece() {
+    use soyokaze::body::{BodyFeed, BodySignal};
+    for limit in [2, 3, u64::MAX] {
+        let (feed, mut incoming) = BodyFeed::channel(soyokaze::StreamID(1), BodySignal::new(), None);
+        incoming.decode(Compression::Gzip, limit, usize::MAX).unwrap();
+        feed.push(Compression::Gzip.encode(b"abc").unwrap());
+        feed.finish(None);
+        let first = incoming.next().await.unwrap();
+        if limit == 2 {
+            assert!(matches!(first, Err(soyokaze::Error::Limit(_))));
+        } else {
+            assert_eq!(first.unwrap(), &b"abc"[..]);
+        }
+        assert!(incoming.next().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_bounded_collection_reads_only_one_octet_past_the_limit() {
+    use soyokaze::types::BodyReader;
+    let mut stream = BodyStream::new(&b"abcdef"[..], None);
+    let count = stream.tally();
+    let result = BodyReader::new(stream, usize::MAX).unwrap().collect_within(3).await;
+    assert!(matches!(result, Err(soyokaze::Error::Limit(_))));
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 4);
+}

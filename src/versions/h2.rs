@@ -174,7 +174,7 @@ use crate::codecs::compression::{Compression, EncoderSettings};
 use crate::codecs::fields::HeaderField;
 use crate::codecs::hpack::{Decoder as HPACKDecoder, Encoder as HPACKEncoder, Error as HPACKError};
 use crate::priority::Priority;
-use crate::types::{Body, BodyStream, ConnectionID, Limits, Message, Method, Piece, Role, StreamID, Version};
+use crate::types::{Body, BodyStream, ConnectionID, Headers, Limits, Message, Method, Piece, Role, StreamID, Version};
 use crate::tls::Security;
 use crate::versions::connection::Connection;
 use crate::versions::common::{self, Buffer, Error};
@@ -532,7 +532,7 @@ impl H2Stream {
     /// yet read, and those read but not yet reported (see
     /// [`BodyFeed::take_consumed`]). Taking them clears the report.
     fn counted(&self) -> u64 {
-        self.unread() + self.feed.as_ref().map_or(0, BodyFeed::take_consumed)
+        self.early.len() as u64 + self.feed.as_ref().map_or(0, BodyFeed::take_counted)
     }
 
     /// Fails everything waiting on the stream: its body's reader, a client
@@ -1914,17 +1914,7 @@ impl H2Session {
             Err(error) => return self.malformed(stream_id, error.to_string()),
         };
 
-        if let Some(stream) = self.streams.get_mut(&stream_id) {
-            match (&mut stream.pending, &stream.feed) {
-                // Not handed over yet: the trailers travel with the message.
-                (Some(message), _) => message.trailers = Some(trailers),
-                // Being read: the body ends with them.
-                (None, Some(feed)) => feed.finish(Some(trailers)),
-                (None, None) => {}
-            }
-        }
-
-        self.finish_stream(stream_id)
+        self.end_body(stream_id, Some(trailers))
     }
 
     /// Ends the peer's side of a stream, holding its body to the length its
@@ -1935,6 +1925,12 @@ impl H2Session {
     /// A body that does not add up to its `Content-Length` (RFC 9113 §8.1.1)
     /// resets the stream, as [`H2Session::reject`] does.
     pub fn finish_stream(&mut self, stream_id: StreamID) -> Result<(), Error> {
+        self.end_body(stream_id, None)
+    }
+
+    // Finish the feed only after checking the length. Once a reader sees
+    // EOF, a subsequent reset cannot retract it or the trailers.
+    fn end_body(&mut self, stream_id: StreamID, trailers: Option<Headers>) -> Result<(), Error> {
         let short = self.streams.get(&stream_id).is_some_and(|stream| stream.expected.is_some_and(|expected| expected != stream.body));
 
         if short {
@@ -1946,10 +1942,10 @@ impl H2Session {
             stream.state = stream.state.close_remote();
             self.closed_streams += usize::from(before != StreamState::Closed && stream.state == StreamState::Closed);
 
-            if let Some(feed) = &stream.feed
-                && !feed.ended()
-            {
-                feed.finish(None);
+            if let Some(feed) = &stream.feed {
+                feed.finish(trailers);
+            } else if let Some(message) = &mut stream.pending {
+                message.trailers = trailers;
             }
         }
 

@@ -10,6 +10,7 @@ use std::str::FromStr;
 
 use bytes::Bytes;
 
+use crate::body::Gathered;
 use crate::errors::Error;
 use crate::codecs::compression::{Compression, EncoderSettings};
 use crate::codecs::fields::HeaderField;
@@ -1191,12 +1192,20 @@ pub struct BodyStream {
     tally: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
+/// An abort must wake a parked reader independently of queue capacity
+/// and of any other producers still holding a handle.
+#[derive(Debug, Default)]
+struct ChannelAbort {
+    reason: std::sync::OnceLock<String>,
+    waiting: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
 /// Where a [`BodyStream`]'s octets come from.
 enum Source {
     Reader(std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>),
     /// The pieces, the reason the producer gave if it aborted, what the
     /// producer may still send, and the trailer section it set.
-    Channel(tokio::sync::mpsc::Receiver<Bytes>, std::sync::Arc<std::sync::OnceLock<String>>, std::sync::Arc<std::sync::Mutex<SendBudget>>, std::sync::Arc<std::sync::OnceLock<Headers>>),
+    Channel(tokio::sync::mpsc::Receiver<Bytes>, std::sync::Arc<ChannelAbort>, std::sync::Arc<std::sync::Mutex<SendBudget>>, std::sync::Arc<std::sync::OnceLock<Headers>>),
     /// A body arriving from a peer.
     Incoming(crate::body::IncomingBody),
 }
@@ -1233,12 +1242,12 @@ impl BodyStream {
     /// the most a channel can hold.
     pub fn channel(capacity: usize, length: Option<u64>) -> (BodySender, Self) {
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS));
-        let aborted = std::sync::Arc::new(std::sync::OnceLock::new());
+        let aborted = std::sync::Arc::new(ChannelAbort::default());
         let budget = std::sync::Arc::new(std::sync::Mutex::new(SendBudget::new(length)));
         let trailers = std::sync::Arc::new(std::sync::OnceLock::new());
         let source = Source::Channel(receiver, std::sync::Arc::clone(&aborted), std::sync::Arc::clone(&budget), std::sync::Arc::clone(&trailers));
         let stream = Self { source: std::sync::Mutex::new(source), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None };
-        (BodySender { sender, aborted, budget, trailers }, stream)
+        (BodySender { sender, aborted: std::sync::Arc::downgrade(&aborted), budget, trailers }, stream)
     }
 
     /// A stream over a body arriving from a peer, as long as the peer
@@ -1511,13 +1520,14 @@ impl Eq for BodyStream {}
 #[derive(Debug, Clone)]
 pub struct BodySender {
     sender: tokio::sync::mpsc::Sender<Bytes>,
-    aborted: std::sync::Arc<std::sync::OnceLock<String>>,
+    aborted: std::sync::Weak<ChannelAbort>,
     budget: std::sync::Arc<std::sync::Mutex<SendBudget>>,
     trailers: std::sync::Arc<std::sync::OnceLock<Headers>>,
 }
 
 impl BodySender {
     /// Sends one piece of the body, waiting while the channel is full.
+    /// Cancelling this wait leaves the full remaining length available.
     ///
     /// # Errors
     ///
@@ -1528,8 +1538,22 @@ impl BodySender {
     /// away or the send failed — so a producer knows to stop.
     pub async fn send(&self, data: impl Into<Bytes>) -> Result<(), Error> {
         let data = data.into();
-        crate::helpers::sync::Lock::on(&self.budget).spend(data.len() as u64)?;
-        self.sender.send(data).await.map_err(|_| Error::Closed)
+        let length = data.len() as u64;
+        let permit = match self.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Err(Error::Closed),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                // Fail an overrun even on a full channel. Check a copy here
+                // so cancelling the wait never spends the producer's budget.
+                let mut available = *crate::helpers::sync::Lock::on(&self.budget);
+                available.spend(length)?;
+                self.sender.reserve().await.map_err(|_| Error::Closed)?
+            }
+        };
+        // Another producer may have spent the remaining length meanwhile.
+        crate::helpers::sync::Lock::on(&self.budget).spend(length)?;
+        permit.send(data);
+        Ok(())
     }
 
     /// [`BodySender::send`], blocking the thread instead of awaiting.
@@ -1556,11 +1580,16 @@ impl BodySender {
     /// This never waits, whatever thread it is called on: the reason is set
     /// beside the channel rather than queued in it, so a full channel cannot
     /// hold it back, and the reader fails at its next read, before any piece
-    /// still queued. A reader already waiting for a piece is woken by this
-    /// handle being dropped when it is the last one; with other handles still
-    /// alive it fails on the next piece or end instead.
+    /// still queued. A reader already waiting for a piece is woken even
+    /// when another producer still holds a handle.
     pub fn abort(self, reason: impl Into<String>) {
-        let _ = self.aborted.set(reason.into());
+        let Some(aborted) = self.aborted.upgrade() else { return };
+        if aborted.reason.set(reason.into()).is_ok() {
+            let waiting = crate::helpers::sync::Lock::on(&aborted.waiting).take();
+            if let Some(waker) = waiting {
+                waker.wake();
+            }
+        }
     }
 
     /// Sets the trailer section the body ends with (RFC 9110 §6.5): the
@@ -1686,7 +1715,8 @@ impl BodyReader {
     pub const CHUNK_SIZE: usize = 64 * 1024;
 
     /// A reader over `stream`, in pieces of up to `chunk_size` octets, coded
-    /// in [`BodyStream::coding`] if the stream has one.
+    /// in [`BodyStream::coding`] if the stream has one. Reader buffers have
+    /// the same 64 MiB ceiling as transport reads.
     ///
     /// # Errors
     ///
@@ -1695,7 +1725,8 @@ impl BodyReader {
         let encoder = stream.coding.map(|coding| crate::codecs::compression::Encoder::with_settings(coding, &stream.encoder)).transpose()?;
         let source = stream.source.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        Ok(Self { source, remaining: stream.length, encoder, unflushed: false, steady: stream.steady, chunk_size: chunk_size.max(1), buffer: bytes::BytesMut::new(), ended: false, tally: stream.tally, trailed: false })
+        let chunk_size = chunk_size.clamp(1, crate::versions::common::Buffer::MAXIMUM_CHUNK_SIZE);
+        Ok(Self { source, remaining: stream.length, encoder, unflushed: false, steady: stream.steady, chunk_size, buffer: bytes::BytesMut::new(), ended: false, tally: stream.tally, trailed: false })
     }
 
     /// The trailer section the body ended with, once [`BodyReader::next`]
@@ -1780,20 +1811,7 @@ impl BodyReader {
     /// and [`Error::IO`] as [`BodyReader::next`].
     pub async fn collect_within(self, max: u64) -> Result<Bytes, Error> {
         let mut reader = self;
-        let mut collected = bytes::BytesMut::new();
-
-        loop {
-            match reader.next(true).await? {
-                Piece::Data(data) => {
-                    if (collected.len() as u64).saturating_add(data.len() as u64) > max {
-                        return Err(Error::Limit(format!("a body to be measured runs past {max} octets")));
-                    }
-                    collected.extend_from_slice(&data);
-                }
-                Piece::Pending => {}
-                Piece::End => return Ok(collected.freeze()),
-            }
-        }
+        reader.gather(max).await
     }
 
     /// Reads everything that is left, coded as it would have been sent.
@@ -1801,15 +1819,31 @@ impl BodyReader {
     /// # Errors
     ///
     /// As [`BodyReader::next`].
-    pub async fn collect(self) -> Result<Bytes, std::io::Error> {
-        let mut reader = self;
-        let mut collected = bytes::BytesMut::new();
+    pub async fn collect(mut self) -> Result<Bytes, std::io::Error> {
+        self.gather(u64::MAX).await.map_err(|error| match error {
+            Error::IO(error) => error,
+            error => std::io::Error::other(error),
+        })
+    }
 
+    async fn gather(&mut self, max: u64) -> Result<Bytes, Error> {
+        let mut collected = Gathered::default();
         loop {
-            match reader.next(true).await? {
-                Piece::Data(data) => collected.extend_from_slice(&data),
+            // For an uncoded reader one byte beyond the budget suffices
+            // to distinguish EOF at the limit from an overrun.
+            let left = max.saturating_sub(collected.len() as u64);
+            if self.encoder.is_none() && left < self.chunk_size as u64 {
+                self.chunk_size = left as usize + 1;
+            }
+            match self.next(true).await? {
+                Piece::Data(data) => {
+                    if data.len() as u64 > left {
+                        return Err(Error::Limit(format!("a body to be measured runs past {max} octets")));
+                    }
+                    collected.push(data);
+                }
                 Piece::Pending => {}
-                Piece::End => return Ok(collected.freeze()),
+                Piece::End => return Ok(collected.finish()),
             }
         }
     }
@@ -1977,15 +2011,22 @@ impl BodyReader {
             // A loop rather than a recursive call, so that any number of
             // empty pieces in a row costs no stack.
             Source::Channel(receiver, aborted, _, _) => loop {
-                if let Some(reason) = aborted.get() {
+                if let Some(reason) = aborted.reason.get() {
                     return Poll::Ready(Err(std::io::Error::other(reason.clone())));
                 }
 
                 match receiver.poll_recv(context) {
-                    Poll::Pending => return Poll::Pending,
-                    // Every handle is gone; one may have aborted on its way
-                    // out, which the top of the loop reports.
-                    Poll::Ready(None) if aborted.get().is_some() => continue,
+                    Poll::Pending => {
+                        let mut waiting = crate::helpers::sync::Lock::on(&aborted.waiting);
+                        if aborted.reason.get().is_some() {
+                            continue;
+                        }
+                        let previous = waiting.replace(context.waker().clone());
+                        drop(waiting);
+                        drop(previous);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(None) if aborted.reason.get().is_some() => continue,
                     Poll::Ready(None) => break None,
                     Poll::Ready(Some(data)) if data.is_empty() => continue,
                     Poll::Ready(Some(data)) => break Some(data),
@@ -3018,7 +3059,8 @@ impl Body {
     /// A body arriving from a peer comes a piece at a time, as it arrives;
     /// once it has ended, the trailer section it ended with is put in
     /// `trailers` and `body` is left empty. Any other body is taken whole, as
-    /// one piece, and an empty one gives no piece at all.
+    /// one piece, and an empty one gives no piece at all. Cancelling a wait
+    /// for an incoming piece leaves that body available for the next call.
     ///
     /// # Errors
     ///
@@ -3026,36 +3068,27 @@ impl Body {
     /// (once; `None` follows), and [`Error::IO`] when a file or a stream
     /// cannot be read.
     pub async fn next_piece(body: &mut Option<Self>, trailers: &mut Option<Headers>) -> Result<Option<Bytes>, Error> {
+        // Borrow the incoming reader across the wait. Taking it out here
+        // would abandon the whole stream if a select! arm lost the race.
+        if let Some(Self::Stream(stream)) = body
+            && let Source::Incoming(incoming) = stream.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            let result = incoming.next().await;
+            if matches!(result, Some(Ok(_))) {
+                return result.transpose();
+            }
+            if result.is_none() && let Some(received) = incoming.trailers() {
+                *trailers = Some(received);
+            }
+            *body = None;
+            return result.transpose();
+        }
+
         let Some(taken) = body.take() else {
             return Ok(None);
         };
-
-        let Self::Stream(stream) = taken else {
-            let data = taken.into_bytes().await?;
-            return Ok((!data.is_empty()).then_some(data));
-        };
-
-        let mut incoming = match stream.into_incoming() {
-            Ok(incoming) => incoming,
-            Err(stream) => {
-                let data = Box::pin(stream.collect()).await?;
-                return Ok((!data.is_empty()).then_some(data));
-            }
-        };
-
-        match incoming.next().await {
-            Some(Ok(piece)) => {
-                *body = Some(Self::Stream(BodyStream::incoming(incoming)));
-                Ok(Some(piece))
-            }
-            Some(Err(error)) => Err(error),
-            None => {
-                if let Some(received) = incoming.trailers() {
-                    *trailers = Some(received);
-                }
-                Ok(None)
-            }
-        }
+        let data = taken.into_bytes().await?;
+        Ok((!data.is_empty()).then_some(data))
     }
 
     /// Reads a [`Body::Stream`] in, so that the body holds the octets it
@@ -3079,31 +3112,16 @@ impl Body {
             return Ok(None);
         };
 
-        let mut collected = bytes::BytesMut::new();
-        let mut trailers = None;
-        let too_long = || Error::Limit(format!("body exceeds {max} octets"));
+        let (data, trailers) = match stream.into_incoming() {
+            Ok(incoming) => incoming.gather(max).await?,
+            Err(stream) => Box::pin(async move {
+                let mut reader = BodyReader::new(stream, BodyReader::CHUNK_SIZE)?;
+                let data = reader.gather(max).await?;
+                Ok::<_, Error>((data, reader.trailers()))
+            }).await?,
+        };
 
-        match stream.into_incoming() {
-            Ok(mut incoming) => {
-                while let Some(piece) = incoming.next().await {
-                    let piece = piece?;
-                    if collected.len() as u64 + piece.len() as u64 > max {
-                        return Err(too_long());
-                    }
-                    collected.extend_from_slice(&piece);
-                }
-                trailers = incoming.trailers();
-            }
-            Err(stream) => {
-                let data = Box::pin(stream.collect()).await?;
-                if data.len() as u64 > max {
-                    return Err(too_long());
-                }
-                collected.extend_from_slice(&data);
-            }
-        }
-
-        *self = Self::Data(collected.freeze());
+        *self = Self::Data(data);
         Ok(trailers)
     }
 
@@ -4040,19 +4058,11 @@ pub struct Limits {
     pub max_message_body_size: u64,
     /// In bytes, the size a received body may reach once its content coding is undone.
     ///
-    /// A compressed body is small on the wire and can be enormous once it is
-    /// decoded, so [`Limits::max_message_body_size`] does not bound it: that
-    /// counts the octets that arrived. Decoding past this produces
-    /// [`Error::Limit`] and the decoded body is never held.
-    ///
-    /// A body is decoded as it is read, a piece at a time, so this is spent
-    /// only by a reader that gathers the whole body (`bytes`, `text`). The
-    /// default is that of [`Limits::max_message_body_size`], 64 MiB: decoding
-    /// then never lets a body take more memory than one sent plain could. A
-    /// coding multiplies what a peer sends by up to about a thousand (deflate's
-    /// ceiling is 1032:1), so this much can still be forced with some 64 KiB;
-    /// a reader that expects small bodies should lower it, or stream the body
-    /// instead of gathering it.
+    /// The wire limit counts the encoded octets. This separate ceiling
+    /// applies to all decoded output, including a response read in pieces.
+    /// Reading in pieces reduces peak memory use. It still returns
+    /// [`Error::Limit`] if the cumulative output exceeds this limit.
+    /// The default is 64 MiB, the same as [`Limits::max_message_body_size`].
     pub max_decompressed_body_size: u64,
 
     /// In bytes, the request/status line ceiling.
@@ -4369,7 +4379,7 @@ impl Limits {
     ///
     /// | Field | Default | Compact | Why |
     /// |---|---|---|---|
-    /// | [`max_message_size`](Limits::max_message_size), [`max_message_body_size`](Limits::max_message_body_size), [`max_decompressed_body_size`](Limits::max_decompressed_body_size) | 64 MiB | 1 MiB | what one gathered body may take; a larger body can still be streamed through a reader |
+    /// | [`max_message_size`](Limits::max_message_size), [`max_message_body_size`](Limits::max_message_body_size), [`max_decompressed_body_size`](Limits::max_decompressed_body_size) | 64 MiB | 1 MiB | limits on received messages, body octets and decoded output, including streamed bodies |
     /// | [`max_headers_size`](Limits::max_headers_size) | 64 KiB | 16 KiB | twice nginx's 8 KiB per header line, and above the 8 KiB a field section usually stays within |
     /// | [`read_chunk_size`](Limits::read_chunk_size) | 16 KiB | 4 KiB | one page; a request's field section usually fits in it, and a larger one takes more reads |
     /// | [`stream_chunk_size`](Limits::stream_chunk_size), [`inline_body_size`](Limits::inline_body_size), [`output_high_water`](Limits::output_high_water), [`idle_capacity`](Limits::idle_capacity) | 64 KiB | 16 KiB | the largest TLS record, so a piece still fills one |

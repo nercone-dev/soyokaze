@@ -21,12 +21,61 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use bytes::Bytes;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::codecs::compression::{Compression, Decoder};
 use crate::errors::Error;
-use crate::helpers::sync::{Lock, Pace};
+use crate::helpers::sync::{Counter, Lock, Pace};
 use crate::types::{Headers, StreamID};
+
+/// A body being collected. Keep the first piece intact, then join as
+/// pieces arrive so even very small fragments cost no metadata per piece.
+#[derive(Default)]
+pub(crate) enum Gathered {
+    #[default]
+    Empty,
+    One(Bytes),
+    Joined(BytesMut),
+}
+
+impl Gathered {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(first) => first.len(),
+            Self::Joined(data) => data.len(),
+        }
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub(crate) fn push(&mut self, piece: Bytes) {
+        if piece.is_empty() {
+            return;
+        }
+        match self {
+            Self::Empty => *self = Self::One(piece),
+            Self::One(first) => {
+                let mut joined = BytesMut::with_capacity(first.len() + piece.len());
+                joined.extend_from_slice(first);
+                joined.extend_from_slice(&piece);
+                *self = Self::Joined(joined);
+            }
+            Self::Joined(joined) => joined.extend_from_slice(&piece),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Bytes {
+        match self {
+            Self::Empty => Bytes::new(),
+            Self::One(first) => first,
+            Self::Joined(data) => data.freeze(),
+        }
+    }
+}
 
 /// How the readers of one connection's bodies wake the connection.
 ///
@@ -36,6 +85,9 @@ use crate::types::{Headers, StreamID};
 #[derive(Debug, Default)]
 pub struct BodySignal {
     marked: Mutex<Vec<StreamID>>,
+    single: bool,
+    // A reader can outlive the stream which handed it the body.
+    queued: Option<Counter>,
     notify: tokio::sync::Notify,
 }
 
@@ -45,9 +97,27 @@ impl BodySignal {
         Arc::new(Self::default())
     }
 
+    // HTTP/1 waits on only one body at a time. It can consume the
+    // notification without accumulating stream IDs across requests.
+    pub(crate) fn single() -> Arc<Self> {
+        Arc::new(Self { single: true, ..Self::default() })
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn counted() -> Arc<Self> {
+        Arc::new(Self { queued: Some(Counter::default()), ..Self::default() })
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn queued(&self) -> u64 {
+        self.queued.as_ref().map_or(0, Counter::load)
+    }
+
     /// Marks a stream as needing the connection's attention, and wakes it.
     pub fn mark(&self, stream_id: StreamID) {
-        Lock::on(&self.marked).push(stream_id);
+        if !self.single {
+            Lock::on(&self.marked).push(stream_id);
+        }
         self.notify.notify_one();
     }
 
@@ -81,10 +151,49 @@ enum Ending {
     Failed(Option<Error>),
 }
 
+/// Small pieces must be copied out of the transport buffer anyway. Pack
+/// adjacent copies together so a byte at a time costs a length per piece
+/// instead of a separate allocation and queue entry. The first length is
+/// kept outside the buffer so a lone piece can be frozen as is.
+#[derive(Debug)]
+enum Queued {
+    Whole(Bytes),
+    Small { first: usize, data: BytesMut },
+}
+
+impl Queued {
+    fn push_small(queue: &mut VecDeque<Self>, piece: &[u8]) {
+        let len = piece.len();
+        if let Some(Self::Small { data, .. }) = queue.back_mut()
+            && data.len() + 2 + len <= BodyFeed::COPY_BELOW
+        {
+            const { assert!(BodyFeed::COPY_BELOW <= u16::MAX as usize) }
+            data.put_u16(len as u16);
+            data.extend_from_slice(piece);
+        } else {
+            queue.push_back(Self::Small { first: len, data: BytesMut::from(piece) });
+        }
+    }
+
+    fn pop(queue: &mut VecDeque<Self>) -> Option<Bytes> {
+        if let Self::Small { first, data } = queue.front_mut()?
+            && *first < data.len()
+        {
+            let piece = data.split_to(*first).freeze();
+            *first = usize::from(data.get_u16());
+            return Some(piece);
+        }
+        match queue.pop_front()? {
+            Self::Whole(piece) => Some(piece),
+            Self::Small { data, .. } => Some(data.freeze()),
+        }
+    }
+}
+
 /// What the two halves of one body share.
 #[derive(Debug)]
 struct State {
-    pieces: VecDeque<Bytes>,
+    pieces: VecDeque<Queued>,
     /// Octets pushed and not yet taken by the reader.
     queued: u64,
     /// Octets taken by the reader and not yet reported to the connection.
@@ -163,7 +272,7 @@ impl BodyFeed {
         let state = State { pieces: VecDeque::new(), queued: 0, taken: 0, ending: Ending::Open, waker: None, abandoned: false, demanded: false, received: 0 };
         let shared = Arc::new(Shared { state: Mutex::new(state), signal, stream_id, demand: tokio::sync::Notify::new() });
 
-        (Self { shared: shared.clone() }, IncomingBody { shared, length, keep_alive: None, decoding: None, pacing: None, deadline: None })
+        (Self { shared: shared.clone() }, IncomingBody { shared, length, over: false, keep_alive: None, decoding: None, pacing: None, deadline: None })
     }
 
     /// The stream the body arrives on.
@@ -193,17 +302,23 @@ impl BodyFeed {
             return true;
         }
 
-        let data = if data.len() < Self::COPY_BELOW { Bytes::copy_from_slice(&data) } else { data };
-
         let mut state = Lock::on(&self.shared.state);
         if state.abandoned || !matches!(state.ending, Ending::Open) {
             return false;
         }
 
-        state.queued += data.len() as u64;
-        state.received += data.len() as u64;
-        state.pieces.push_back(data);
-        Self::wake(&mut state);
+        let length = data.len() as u64;
+        if data.len() < Self::COPY_BELOW {
+            Queued::push_small(&mut state.pieces, &data);
+        } else {
+            state.pieces.push_back(Queued::Whole(data));
+        }
+        state.queued += length;
+        state.received += length;
+        if let Some(queued) = &self.shared.signal.queued {
+            queued.add(length);
+        }
+        Self::wake(state);
         true
     }
 
@@ -212,7 +327,7 @@ impl BodyFeed {
         let mut state = Lock::on(&self.shared.state);
         if matches!(state.ending, Ending::Open) {
             state.ending = Ending::Finished(trailers);
-            Self::wake(&mut state);
+            Self::wake(state);
         }
     }
 
@@ -222,7 +337,7 @@ impl BodyFeed {
         let mut state = Lock::on(&self.shared.state);
         if matches!(state.ending, Ending::Open) {
             state.ending = Ending::Failed(Some(error));
-            Self::wake(&mut state);
+            Self::wake(state);
         }
     }
 
@@ -235,6 +350,14 @@ impl BodyFeed {
     /// the connection may give back to the peer.
     pub fn take_consumed(&self) -> u64 {
         std::mem::take(&mut Lock::on(&self.shared.state).taken)
+    }
+
+    // Read both counters under one lock when retiring a stream. A read
+    // between two separate snapshots could count the same octets twice
+    // and return credit belonging to a different HTTP/2 stream.
+    pub(crate) fn take_counted(&self) -> u64 {
+        let mut state = Lock::on(&self.shared.state);
+        state.queued + std::mem::take(&mut state.taken)
     }
 
     /// Whether the reader has let go of the body.
@@ -252,8 +375,11 @@ impl BodyFeed {
         !matches!(Lock::on(&self.shared.state).ending, Ending::Open)
     }
 
-    fn wake(state: &mut State) {
-        if let Some(waker) = state.waker.take() {
+    fn wake(mut state: std::sync::MutexGuard<'_, State>) {
+        // A waker may run code which queries the same feed.
+        let waker = state.waker.take();
+        drop(state);
+        if let Some(waker) = waker {
             waker.wake();
         }
     }
@@ -291,6 +417,8 @@ impl std::fmt::Debug for KeepAlive {
 pub struct IncomingBody {
     shared: Arc<Shared>,
     length: Option<u64>,
+    /// The reader already saw EOF or its one terminal error.
+    over: bool,
     keep_alive: Option<KeepAlive>,
     decoding: Option<Box<Decoding>>,
     pacing: Option<Box<Pacing>>,
@@ -304,8 +432,6 @@ struct Deadline {
     at: std::time::Instant,
     /// Armed while the reader waits.
     timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
-    /// The reader has been told the body ran past it.
-    passed: bool,
 }
 
 impl Deadline {
@@ -314,10 +440,6 @@ impl Deadline {
     /// while there is time left, with the timer armed to wake the reader
     /// when there is not.
     fn poll(&mut self, shared: &Shared, context: &mut Context<'_>) -> Poll<Error> {
-        if self.passed {
-            return Poll::Pending;
-        }
-
         let now = tokio::time::Instant::now().into_std();
         if now < self.at {
             // Without a runtime there is no timer to arm; the deadline is
@@ -333,7 +455,6 @@ impl Deadline {
             }
         }
 
-        self.passed = true;
         self.timer = None;
 
         let mut state = Lock::on(&shared.state);
@@ -436,8 +557,6 @@ struct Decoding {
     full: bool,
     /// Whether any coded octets arrived at all.
     fed: bool,
-    /// The body has ended, whole or short, and the reader has been told.
-    over: bool,
 }
 
 impl IncomingBody {
@@ -462,9 +581,12 @@ impl IncomingBody {
             return Err(Error::Protocol("the body is already being decoded".into()));
         }
 
-        let piece = piece.max(1);
+        // Decoding needs at most one byte beyond the limit to detect an
+        // overrun. Even an unlimited piece must use bounded scratch space.
+        let room = usize::try_from(max.saturating_add(1)).unwrap_or(usize::MAX);
+        let piece = piece.clamp(1, crate::types::BodyReader::CHUNK_SIZE).min(room);
         let decoder = Decoder::new(coding, max)?;
-        self.decoding = Some(Box::new(Decoding { decoder, input: Bytes::new(), piece, scratch: Vec::new(), full: false, fed: false, over: false }));
+        self.decoding = Some(Box::new(Decoding { decoder, input: Bytes::new(), piece, scratch: Vec::new(), full: false, fed: false }));
         self.length = None;
         Ok(())
     }
@@ -491,7 +613,7 @@ impl IncomingBody {
     /// though the body had been dropped. This is how a client holds a whole
     /// exchange, body included, to one total timeout.
     pub fn deadline(&mut self, at: Option<std::time::Instant>) {
-        self.deadline = at.map(|at| Box::new(Deadline { at, timer: None, passed: false }));
+        self.deadline = at.map(|at| Box::new(Deadline { at, timer: None }));
     }
 
     /// The content coding the body is being decoded from, if it is.
@@ -516,6 +638,58 @@ impl IncomingBody {
         self.shared.stream_id
     }
 
+    /// Collects the remaining body. A complete, uncoded queue can be
+    /// detached under one lock and joined at its exact size. Only use
+    /// bytes already received for that allocation, never Content-Length.
+    pub(crate) async fn gather(mut self, max: u64) -> Result<(Bytes, Option<Headers>), Error> {
+        if !self.over && self.decoding.is_none() && self.deadline.is_none()
+            && let Some((mut pieces, length)) = self.finished_queue()
+        {
+            if length > max {
+                return Err(Error::Limit(format!("body exceeds {max} octets")));
+            }
+            let first = Queued::pop(&mut pieces).unwrap_or_default();
+            let data = if pieces.is_empty() {
+                first
+            } else {
+                let size = usize::try_from(length).map_err(|_| Error::Limit("body does not fit in memory".into()))?;
+                let mut joined = BytesMut::with_capacity(size);
+                joined.extend_from_slice(&first);
+                while let Some(piece) = Queued::pop(&mut pieces) {
+                    joined.extend_from_slice(&piece);
+                }
+                joined.freeze()
+            };
+            return Ok((data, self.trailers()));
+        }
+
+        let mut collected = Gathered::default();
+        while let Some(piece) = self.next().await {
+            let piece = piece?;
+            if piece.len() as u64 > max.saturating_sub(collected.len() as u64) {
+                return Err(Error::Limit(format!("body exceeds {max} octets")));
+            }
+            collected.push(piece);
+        }
+        Ok((collected.finish(), self.trailers()))
+    }
+
+    // The consuming gather drops the reader on every exit. Its usual
+    // let_go path returns credit for the entire detached queue once.
+    fn finished_queue(&mut self) -> Option<(VecDeque<Queued>, u64)> {
+        let mut state = Lock::on(&self.shared.state);
+        if !matches!(state.ending, Ending::Finished(_)) {
+            return None;
+        }
+        let first_demand = !std::mem::replace(&mut state.demanded, true);
+        let queue = (std::mem::take(&mut state.pieces), state.queued);
+        drop(state);
+        if first_demand {
+            self.shared.demand.notify_waiters();
+        }
+        Some(queue)
+    }
+
     /// Takes the next piece, waiting for one to arrive.
     ///
     /// `None` once the body has ended whole. A body that ended short returns
@@ -526,13 +700,35 @@ impl IncomingBody {
 
     /// [`IncomingBody::next`], as a poll.
     pub fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
-        let Some(decoding) = &mut self.decoding else {
-            return Self::poll_piece(&self.shared, &mut self.pacing, &mut self.deadline, context);
-        };
-
-        if decoding.over {
+        if self.over {
             return Poll::Ready(None);
         }
+
+        // A decoder can produce many pieces without reading from the
+        // transport again. The total deadline applies to those pieces too.
+        let result = if let Some(deadline) = &mut self.deadline
+            && let Poll::Ready(error) = deadline.poll(&self.shared, context)
+        {
+            Poll::Ready(Some(Err(error)))
+        } else {
+            self.poll_content(context)
+        };
+        if matches!(result, Poll::Ready(None | Some(Err(_)))) {
+            self.over = true;
+            self.deadline = None;
+            self.pacing = None;
+            if let Some(decoding) = &mut self.decoding {
+                decoding.input = Bytes::new();
+                decoding.scratch = Vec::new();
+            }
+        }
+        result
+    }
+
+    fn poll_content(&mut self, context: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
+        let Some(decoding) = &mut self.decoding else {
+            return Self::poll_piece(&self.shared, &mut self.pacing, context);
+        };
 
         loop {
             if !decoding.input.is_empty() || decoding.full {
@@ -543,8 +739,6 @@ impl IncomingBody {
                 let (used, written) = match decoding.decoder.decode(&decoding.input, &mut decoding.scratch) {
                     Ok(progress) => progress,
                     Err(error) => {
-                        decoding.over = true;
-                        decoding.scratch = Vec::new();
                         Self::let_go(&self.shared);
                         return Poll::Ready(Some(Err(error.into())));
                     }
@@ -558,21 +752,14 @@ impl IncomingBody {
                 }
             }
 
-            match Self::poll_piece(&self.shared, &mut self.pacing, &mut self.deadline, context) {
+            match Self::poll_piece(&self.shared, &mut self.pacing, context) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(piece))) => {
                     decoding.fed = true;
                     decoding.input = piece;
                 }
-                Poll::Ready(Some(Err(error))) => {
-                    decoding.over = true;
-                    decoding.scratch = Vec::new();
-                    return Poll::Ready(Some(Err(error)));
-                }
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
                 Poll::Ready(None) => {
-                    decoding.over = true;
-                    decoding.scratch = Vec::new();
-
                     // Nothing arrived: an empty body, which no coding was
                     // applied to — what a body held in memory is taken for.
                     if !decoding.fed {
@@ -592,23 +779,26 @@ impl IncomingBody {
     /// dropping the reader's half does, so it stops holding or asking for it.
     fn let_go(shared: &Shared) {
         let mut state = Lock::on(&shared.state);
+        if state.abandoned {
+            return;
+        }
         state.abandoned = true;
-        state.pieces.clear();
+        let pieces = std::mem::take(&mut state.pieces);
+        let waker = state.waker.take();
+        if let Some(queued) = &shared.signal.queued {
+            queued.sub(state.queued);
+        }
         state.taken += std::mem::take(&mut state.queued);
         drop(state);
 
         shared.signal.mark(shared.stream_id);
+        drop(waker);
+        drop(pieces);
     }
 
     /// Takes the next piece as it arrived from the connection, before any
     /// decoding, held to the pace if there is one.
-    fn poll_piece(shared: &Shared, pacing: &mut Option<Box<Pacing>>, deadline: &mut Option<Box<Deadline>>, context: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
-        if let Some(deadline) = deadline
-            && let Poll::Ready(error) = deadline.poll(shared, context)
-        {
-            return Poll::Ready(Some(Err(error)));
-        }
-
+    fn poll_piece(shared: &Shared, pacing: &mut Option<Box<Pacing>>, context: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
         match pacing {
             Some(pacing) => pacing.poll(shared, context),
             None => Self::poll_arrived(shared, context),
@@ -620,36 +810,41 @@ impl IncomingBody {
     fn poll_arrived(shared: &Shared, context: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
         let mut state = Lock::on(&shared.state);
 
-        if !state.demanded {
-            state.demanded = true;
-            shared.demand.notify_one();
-        }
-
-        if let Some(piece) = state.pieces.pop_front() {
+        let first_demand = !std::mem::replace(&mut state.demanded, true);
+        let mut mark = false;
+        let mut previous = None;
+        let result = if let Some(piece) = Queued::pop(&mut state.pieces) {
             let length = piece.len() as u64;
             state.queued -= length;
+            if let Some(queued) = &shared.signal.queued {
+                queued.sub(length);
+            }
 
-            // Only the first octets taken out of a queue need to wake the
-            // connection; later ones are picked up when it looks.
-            let first = state.taken == 0;
+            // Only the first take since the connection last looked needs
+            // to wake it. The next look counts every subsequent take too.
+            mark = state.taken == 0;
             state.taken += length;
-            drop(state);
-
-            if first {
-                shared.signal.mark(shared.stream_id);
+            Poll::Ready(Some(Ok(piece)))
+        } else {
+            match &mut state.ending {
+                Ending::Open => {
+                    previous = state.waker.replace(context.waker().clone());
+                    Poll::Pending
+                }
+                Ending::Finished(_) => Poll::Ready(None),
+                Ending::Failed(error) => Poll::Ready(error.take().map(Err)),
             }
+        };
+        drop(state);
+        drop(previous);
 
-            return Poll::Ready(Some(Ok(piece)));
+        if first_demand {
+            shared.demand.notify_waiters();
         }
-
-        match &mut state.ending {
-            Ending::Open => {
-                state.waker = Some(context.waker().clone());
-                Poll::Pending
-            }
-            Ending::Finished(_) => Poll::Ready(None),
-            Ending::Failed(error) => Poll::Ready(error.take().map(Err)),
+        if mark {
+            shared.signal.mark(shared.stream_id);
         }
+        result
     }
 
     /// What the reader has done with the body so far; see [`BodyProgress`].
@@ -671,8 +866,8 @@ impl IncomingBody {
     /// ended, since the decoder may still hold octets after the last piece
     /// arrived.
     pub fn is_done(&self) -> bool {
-        if let Some(decoding) = &self.decoding {
-            return decoding.over;
+        if self.over || self.decoding.is_some() {
+            return self.over;
         }
 
         let state = Lock::on(&self.shared.state);

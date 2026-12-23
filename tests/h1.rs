@@ -3294,3 +3294,63 @@ async fn an_absolute_target_sets_host_and_one_without_an_authority_is_refused() 
     empty.headers.append("host", "stale.example");
     assert!(matches!(Routing::address(&mut empty), Err(soyokaze::Error::Invalid(_))));
 }
+
+/// A ceiling on a line or on field lines excludes the final CRLF.
+/// Its two octets can arrive in separate reads (RFC 9112 §2.1, §7.1).
+#[tokio::test]
+async fn splitting_a_terminator_at_the_limit_preserves_the_message() {
+    let head = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let chunks = b"1;key=v\r\nx\r\n0\r\nX-End: yes\r\n\r\n";
+    let wire = [&head[..], &chunks[..]].concat();
+    let line = b"POST / HTTP/1.1".len();
+    let exact = Limits {
+        max_start_line_size: line as u32,
+        max_headers_size: (head.len() - line - 4) as u64,
+        max_chunk_header_size: 7,
+        ..limits()
+    };
+    for split in 0..=wire.len() {
+        let mut buffer = Buffer::new();
+        buffer.as_bytes_mut().extend_from_slice(&wire[..split]);
+        let mut input = h1::H1Input { buffer, reader: &wire[split..] };
+        let size = h1::Line::end(&mut input.buffer, &mut input.reader, line, 0.0).await.unwrap_or_else(|err| panic!("start line at {split}: {err}"));
+        assert_eq!(size, line);
+        input.buffer.consume(size + 2);
+        input.header_block(&exact.into()).await.unwrap_or_else(|err| panic!("fields at {split}: {err}"));
+        let mut budget = chunks.len() as u64;
+        let (body, trailers) = input.whole(BodyLength::Chunked, &mut budget, &exact.into()).await.unwrap_or_else(|err| panic!("chunks at {split}: {err}"));
+        assert_eq!(body.unwrap(), &b"x"[..]);
+        assert_eq!(trailers.unwrap().get("x-end"), Some("yes"));
+        assert_eq!(budget, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_reused_buffer_respects_the_read_chunk_size() {
+    let mut buffer = Buffer::with_chunk_size(32);
+    buffer.as_bytes_mut().reserve(1 << 16);
+    let mut source = &[42u8; 512][..];
+    let mut read = 0;
+    while buffer.fill(&mut source, 0.0).await.unwrap() {
+        assert!(buffer.len() - read <= 32, "one read returned {} octets", buffer.len() - read);
+        read = buffer.len();
+    }
+    assert_eq!(read, 512);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_deadline_interrupts_a_wait_for_the_trailers() {
+    use soyokaze::body::{BodyFeed, BodySignal};
+    use std::time::Duration;
+    let (mut writer, reader) = tokio::io::duplex(128);
+    writer.write_all(b"0\r\nX-End: ").await.unwrap();
+    let mut input = h1::H1Input { reader, buffer: Buffer::new() };
+    let signal = BodySignal::new();
+    let (feed, mut body) = BodyFeed::channel(soyokaze::StreamID(0), signal.clone(), None);
+    body.deadline(Some((tokio::time::Instant::now() + Duration::from_secs(1)).into_std()));
+    let reading = input.feed(&feed, signal, BodyLength::Chunked, 128, Limits { read_timeout: 0.0, ..limits() }.into());
+    let wait = async { tokio::join!(reading, body.next()) };
+    let (usable, result) = tokio::time::timeout(Duration::from_secs(2), wait).await.unwrap();
+    assert!(matches!(result, Some(Err(Error::Timeout(_)))));
+    assert!(!usable.unwrap());
+}

@@ -15,11 +15,16 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use soyokaze::{Body, BodyReader, BodyStream, Client, ClientConfig, Compression, Error, Handler, Headers, Identity, Interim, Method, Piece, Port, Request, Response, Role, Server, ServerConfig, ServerHandle, Version};
+use soyokaze::{Body, BodyReader, BodyStream, Client, ClientConfig, Error, Handler, Headers, Identity, Interim, Method, Piece, Port, Request, Response, Role, Server, ServerConfig, ServerHandle, Version};
 
 const WAIT: Duration = Duration::from_secs(5);
 
-const VERSIONS: [Version; 3] = [Version::V1_1, Version::V2_0, Version::V3_0];
+const VERSIONS: &[Version] = &[
+    Version::V1_1,
+    Version::V2_0,
+    #[cfg(feature = "http3")]
+    Version::V3_0,
+];
 
 struct Certificate {
     der: Vec<u8>,
@@ -96,7 +101,7 @@ impl Handler for Hinting {
 /// lists it in `informational`.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interim_response_is_delivered_before_the_final_one() {
-    for version in VERSIONS {
+    for &version in VERSIONS {
         let hinting = Hinting::default();
         let (handle, client, base) = serve(version, hinting.clone(), ClientConfig::default()).await;
 
@@ -154,7 +159,7 @@ impl Handler for Gateway {
 /// response back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gateway_passes_an_interim_response_on_as_it_arrives() {
-    for version in VERSIONS {
+    for &version in VERSIONS {
         let hinting = Hinting::default();
         let (origin, client, base) = serve(version, hinting.clone(), ClientConfig { role: Role::Proxy, ..ClientConfig::default() }).await;
 
@@ -277,7 +282,7 @@ impl Handler for TrailerEcho {
 /// (RFC 9113 §8.1) and HTTP/3 (RFC 9114 §4.1) — after the message's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_streamed_body_ends_with_the_trailer_section_its_sender_set() {
-    for version in VERSIONS {
+    for &version in VERSIONS {
         let (handle, client, base) = serve(version, TrailerEcho, ClientConfig::default()).await;
 
         let (sender, stream) = BodyStream::channel(4, None);
@@ -322,7 +327,7 @@ impl Handler for BodyEcho {
 /// trailers, over each version.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_body_passed_on_as_it_arrives_brings_its_trailer_section() {
-    for version in VERSIONS {
+    for &version in VERSIONS {
         let (handle, client, base) = serve(version, BodyEcho, ClientConfig::default()).await;
 
         let (sender, stream) = BodyStream::channel(4, None);
@@ -351,7 +356,7 @@ async fn a_body_passed_on_as_it_arrives_brings_its_trailer_section() {
 /// message goes out complete, without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_body_with_a_length_carries_its_trailers_only_where_the_framing_allows() {
-    for version in VERSIONS {
+    for &version in VERSIONS {
         let (handle, client, base) = serve(version, TrailerEcho, ClientConfig::default()).await;
 
         let (sender, stream) = BodyStream::channel(4, Some(5));
@@ -422,6 +427,9 @@ async fn a_reader_hands_the_trailer_section_over_once_and_only_at_the_end() {
 
 // --------------------------------------------------------------------- roles
 
+// The gzip representation of "plain text", also served by builds without a codec.
+const GZIP: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x2b\xc8\x49\xcc\xcc\x53\x28\x49\xad\x28\x01\x00\xb8\x0f\x0b\x44\x0a\x00\x00\x00";
+
 /// Records the request's `Accept-Encoding`, and answers with a gzip-coded
 /// body labelled as such.
 #[derive(Clone, Default)]
@@ -432,8 +440,7 @@ struct Coded {
 impl Handler for Coded {
     async fn on_request(&self, request: Request) -> Response {
         self.accepted.lock().expect("poisoned").push(request.headers.get("accept-encoding").map(str::to_owned));
-        let coded = Compression::Gzip.encode(b"plain text").expect("gzip failed");
-        Response::new(200).with_header("content-encoding", "gzip").with_body(coded)
+        Response::new(200).with_header("content-encoding", "gzip").with_body(Bytes::from_static(GZIP))
     }
 }
 
@@ -441,10 +448,10 @@ impl Handler for Coded {
 /// content on its own account, and RFC 9110 §12.5.3 makes
 /// `Accept-Encoding` the user agent's to send. A client acting as a proxy
 /// adds no `Accept-Encoding` and hands back a coded response as it came; one
-/// acting as a user agent does both.
+/// acting as a user agent does both when the codec is available.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_acting_as_a_proxy_neither_asks_for_nor_decodes_a_coding() {
-    for version in VERSIONS {
+    for &version in VERSIONS {
         for role in [Role::Proxy, Role::UserAgent] {
             let coded = Coded::default();
             let (handle, client, base) = serve(version, coded.clone(), ClientConfig { role, ..ClientConfig::default() }).await;
@@ -457,7 +464,12 @@ async fn a_client_acting_as_a_proxy_neither_asks_for_nor_decodes_a_coding() {
                 Role::Proxy => {
                     assert_eq!(accepted, None, "{version}: a proxy adds no Accept-Encoding");
                     assert_eq!(response.headers.get("content-encoding"), Some("gzip"), "{version}: the coding is left as it came");
-                    assert_eq!(Compression::Gzip.decode(&body, 1024).expect("not gzip").as_ref(), b"plain text", "{version}");
+                    assert_eq!(body, GZIP, "{version}");
+                }
+                _ if !cfg!(feature = "gzip") => {
+                    assert!(!accepted.is_some_and(|value| value.contains("gzip")), "{version}: gzip is unavailable");
+                    assert_eq!(response.headers.get("content-encoding"), Some("gzip"), "{version}");
+                    assert_eq!(body, GZIP, "{version}");
                 }
                 _ => {
                     assert!(accepted.is_some_and(|value| value.contains("gzip")), "{version}: a user agent names the codings it reads");

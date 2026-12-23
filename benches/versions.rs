@@ -484,7 +484,9 @@ fn http2_cycle(group: &mut Group) {
                 // client's finalizer adds as it would for a connection it
                 // dialled; without it the server refuses the request.
                 H2Connection::new(client_io, Role::UserAgent, id(), Limits::default()).with_request_finalizer(RequestFinalizer::new(Some("www.example.com"))),
-                H2Connection::new(server_io, Role::Origin, id(), Limits::default()),
+                // Warmup plus sampling can exceed the default connection
+                // lifetime. Keep just this in-memory benchmark pair open.
+                H2Connection::new(server_io, Role::Origin, id(), Limits { max_requests_per_connection: 0, ..Limits::default() }),
             )
         });
 
@@ -698,7 +700,62 @@ fn holding(streams: usize) -> H3Session {
     session
 }
 
+/// Limit each delivery independently of how much space the receiver offers.
+struct Fragments<'a> {
+    data: &'a [u8],
+    size: usize,
+}
+
+impl tokio::io::AsyncRead for Fragments<'_> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, out: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let count = self.size.min(self.data.len()).min(out.remaining());
+        out.put_slice(&self.data[..count]);
+        self.data = &self.data[count..];
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A read that delivers only a prefix must not make the next one
+/// search the same chunks or the same field value all over again.
+fn incremental_reads() {
+    let runtime = runtime();
+    let mut group = Group::new("incremental reads");
+    let mut chunks = b"1\r\nx\r\n".repeat(2048);
+    chunks.extend_from_slice(b"0\r\n\r\n");
+    let mut fields = b"x-field: ".to_vec();
+    fields.extend_from_slice(&[b'x'; 16_384]);
+    fields.extend_from_slice(b"\r\n\r\n");
+
+    for size in [16, 256, 16_384] {
+        group.time(&format!("HTTP/1 chunks, {size} B reads"), || {
+            let mut input = h1::H1Input { reader: Fragments { data: &chunks, size }, buffer: Buffer::new() };
+            assert!(runtime.block_on(input.arrived_whole(chunks.len() as u64)));
+        });
+        group.time(&format!("HTTP/1 field, {size} B reads"), || {
+            let mut searched = 0;
+            for end in (size..fields.len()).step_by(size) {
+                assert!(h1::Field::block_end(&fields[..end], &mut searched).is_none());
+            }
+            h1::Field::block_end(&fields, &mut searched).expect("no field terminator")
+        });
+    }
+}
+
+fn gather_bodies() {
+    let runtime = runtime();
+    let mut group = Group::new("gather bodies");
+    for (source, incoming) in [("channel", false), ("incoming", true)] {
+        for count in [1, 4, 1024] {
+            let piece = Payload::of(65_536 / count);
+            let name = format!("{source}, {count} x {} B", piece.len());
+            group.throughput(&name, 65_536, || runtime.block_on(support::fixtures::gathered(&piece, count, incoming)));
+        }
+    }
+}
+
 fn main() {
+    incremental_reads();
+    gather_bodies();
     http1_wire();
     shared_pieces();
     http2_frames();

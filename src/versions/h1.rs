@@ -131,6 +131,12 @@ impl From<Limits> for H1Limits {
 pub struct Line;
 
 impl Line {
+    // A trailing CR might belong to the terminator. Once LF arrives the
+    // complete line is checked without either octet of the CRLF.
+    fn partial_len(data: &[u8]) -> usize {
+        data.len() - usize::from(data.last() == Some(&b'\r'))
+    }
+
     /// Reads until a CRLF-terminated line is buffered, and returns its length
     /// without the terminator.
     ///
@@ -164,7 +170,7 @@ impl Line {
             }
 
             searched = buffer.len();
-            if searched > max {
+            if Self::partial_len(buffer.as_slice()) > max {
                 return Err(Error::Limit(format!("line exceeds {max} octets")));
             }
 
@@ -1239,13 +1245,14 @@ impl Field {
             return Some((0, 2));
         }
 
-        let mut at = *searched;
+        let mut at = if *searched <= data.len() { *searched } else { 0 };
 
         while let Some(offset) = Scan::find(&data[at..], b'\n') {
             let line_end = at + offset;
 
             if data.len() < line_end + 3 {
-                break;
+                *searched = line_end;
+                return None;
             }
 
             if data[line_end + 1] == b'\r' && data[line_end + 2] == b'\n' {
@@ -1255,8 +1262,44 @@ impl Field {
             at = line_end + 1;
         }
 
-        *searched = at;
+        *searched = data.len();
         None
+    }
+}
+
+/// Look ahead without consuming any bytes. A completed size line tells us
+/// where the next one starts, even when its chunk has yet to arrive.
+#[derive(Default)]
+struct ChunkScan {
+    at: usize,
+    searched: usize,
+    trailers: bool,
+}
+
+impl ChunkScan {
+    // None means the lookahead cannot continue. The actual parser will
+    // report the error, including any size limit that was crossed first.
+    fn complete(&mut self, data: &[u8]) -> Option<bool> {
+        while let Some(rest) = data.get(self.at..) {
+            if self.trailers {
+                return Some(Field::block_end(rest, &mut self.searched).is_some());
+            }
+            let Some(offset) = Scan::find(&rest[self.searched..], b'\n') else {
+                self.searched = rest.len();
+                break;
+            };
+            let end = self.searched + offset;
+            let line = rest[..end].strip_suffix(b"\r")?;
+            let size = Chunk::parse_line(line).ok()?;
+            self.searched = 0;
+            self.at += end + 1;
+            if size == 0 {
+                self.trailers = true;
+            } else {
+                self.at = self.at.checked_add(size)?.checked_add(2)?;
+            }
+        }
+        Some(false)
     }
 }
 
@@ -1272,28 +1315,7 @@ impl Chunk {
     /// its head can be read at once rather than a piece at a time. Anything
     /// that does not parse is left for the reader to refuse.
     pub fn buffered_whole(octets: &[u8]) -> bool {
-        let mut at = 0usize;
-
-        loop {
-            let Ok(Some((start, size))) = Self::parse_size(&octets[at..]) else {
-                return false;
-            };
-
-            if size == 0 {
-                let mut searched = 0;
-                return Field::block_end(&octets[at + start..], &mut searched).is_some();
-            }
-
-            let Some(next) = at.checked_add(start).and_then(|end| end.checked_add(size)).and_then(|end| end.checked_add(2)) else {
-                return false;
-            };
-
-            if next > octets.len() {
-                return false;
-            }
-
-            at = next;
-        }
+        ChunkScan::default().complete(octets).unwrap_or(false)
     }
 
     /// Appends one chunk: its size line, the data, and a CRLF.
@@ -1422,7 +1444,10 @@ impl Chunk {
             return Err(Error::Protocol("chunk size line is not terminated by CRLF".into()));
         }
 
-        let line = &data[..end - 1];
+        Ok(Some((end + 1, Self::parse_line(&data[..end - 1])?)))
+    }
+
+    fn parse_line(line: &[u8]) -> Result<usize, Error> {
         let digits = line.iter().position(|octet| !octet.is_ascii_hexdigit()).unwrap_or(line.len());
         let size = Self::size(&line[..digits])?;
 
@@ -1430,7 +1455,7 @@ impl Chunk {
             return Err(Error::Protocol("chunk extension is malformed".into()));
         }
 
-        Ok(Some((end + 1, size)))
+        Ok(size)
     }
 
     /// Reads one whole chunk.
@@ -1775,7 +1800,7 @@ where
                 break found;
             }
 
-            if self.buffer.len() as u64 > max {
+            if Line::partial_len(self.buffer.as_slice()) as u64 > max {
                 return Err(Error::Limit(format!("header block exceeds {max} octets")));
             }
 
@@ -1870,20 +1895,9 @@ where
                 Framing::Chunked(None) => {
                     let line = limits.max_chunk_header_size as usize;
 
-                    let Some((start, size)) = Chunk::parse_size(self.buffer.as_slice())? else {
-                        if self.buffer.len() > line {
-                            return Err(Error::Limit(format!("chunk size line exceeds {line} octets")));
-                        }
-
-                        if !self.buffer.fill(&mut self.reader, limits.read_timeout).await? {
-                            return Err(Error::Closed);
-                        }
-                        continue;
-                    };
-
-                    if start - 2 > line {
-                        return Err(Error::Limit(format!("chunk size line exceeds {line} octets")));
-                    }
+                    let end = Line::end(&mut self.buffer, &mut self.reader, line, limits.read_timeout).await?;
+                    let size = Chunk::parse_line(&self.buffer.as_slice()[..end])?;
+                    let start = end + 2;
 
                     if received.saturating_add(size as u64) > limit {
                         return Err(Error::Limit(format!("chunked body exceeds {limit} octets")));
@@ -1944,22 +1958,21 @@ where
     /// reads that need no waiting. Reading those first lets it be taken whole
     /// — and refused whole, before anyone is handed it, if it breaks a rule —
     /// while a body that is large, or slow to arrive, is read a piece at a
-    /// time. No more than `bound` octets are taken in this way.
+    /// time. Once `bound` octets are buffered no further read is attempted.
     pub async fn arrived_whole(&mut self, bound: u64) -> bool {
+        let mut scan = ChunkScan::default();
         loop {
-            if Chunk::buffered_whole(self.buffer.as_slice()) {
-                return true;
+            match scan.complete(self.buffer.as_slice()) {
+                Some(false) if (self.buffer.len() as u64) < bound => {}
+                complete => return complete.unwrap_or(false),
             }
 
-            if self.buffer.len() as u64 > bound {
+            // Poll only once. A pending transport means the rest belongs
+            // to the streaming reader, with no timer to allocate or await.
+            let mut read = std::pin::pin!(self.buffer.fill(&mut self.reader, 0.0));
+            let result = std::future::poll_fn(|context| std::task::Poll::Ready(read.as_mut().poll(context))).await;
+            if !matches!(result, std::task::Poll::Ready(Ok(true))) {
                 return false;
-            }
-
-            // A deadline already passed still polls the read once, so this
-            // takes what is ready and never waits.
-            match tokio::time::timeout(std::time::Duration::ZERO, self.buffer.fill(&mut self.reader, 0.0)).await {
-                Ok(Ok(true)) => {}
-                _ => return Chunk::buffered_whole(self.buffer.as_slice()),
             }
         }
     }
@@ -2112,7 +2125,10 @@ where
         }
 
         let trailers = match length {
-            BodyLength::Chunked => self.trailers(&mut budget, &limits).await?,
+            BodyLength::Chunked => tokio::select! {
+                trailers = self.trailers(&mut budget, &limits) => trailers?,
+                () = Self::cut_off(feed, &signal) => return Ok(false),
+            },
             _ => None,
         };
 
@@ -2354,7 +2370,7 @@ where
             writer,
             input: Some(H1Input { reader, buffer }),
             lent: Lent::new(),
-            signal: BodySignal::new(),
+            signal: BodySignal::single(),
             role,
             version: Version::V1_1,
             id,

@@ -4310,3 +4310,23 @@ async fn nothing_is_sent_on_a_stream_after_this_end_ended_it() {
     session.send_queued();
     assert_eq!(session.output().len(), before, "octets went out after END_STREAM");
 }
+
+/// RFC 9113 §8.1.1 applies even if the reader already has the request
+/// and the stream ends with HEADERS instead of DATA.
+#[tokio::test]
+async fn trailers_do_not_complete_a_short_streamed_body() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+    let mut fields = POST.to_vec();
+    fields.push(("content-length", "4"));
+    let head = raw.headers(1, &fields, false);
+    raw.send(&[head, data(1, b"abc", false)]).await;
+    let mut request = server.receive_message().await.unwrap();
+
+    let trailers = raw.headers(1, &[("x-end", "yes")], true);
+    let next = raw.headers(3, &GET, true);
+    raw.send(&[trailers, next]).await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), request.collect_body(4)).await.unwrap();
+    assert!(matches!(result, Err(Error::Stream { id: StreamID(1), code, .. }) if code == u64::from(h2::Code::PROTOCOL_ERROR)), "{result:?}");
+    assert!(request.trailers.is_none());
+    assert_eq!(server.receive_message().await.unwrap().stream_id, Some(StreamID(3)));
+}
