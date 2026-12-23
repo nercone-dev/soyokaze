@@ -1094,7 +1094,12 @@ mod alt_svc {
             Both { handle, tcp, quic: udp, versions, alt_used, root: issued.der }
         }
 
-        fn client(root: &[u8]) -> Client {
+        // Allow the whole request budget for a working alternative. Under
+        // emulation even loopback QUIC can take longer than the default
+        // 250 ms before TCP joins the race. Fallback tests keep that race.
+        const WAIT_FOR_QUIC: f64 = 10.0;
+
+        fn client(root: &[u8], connection_attempt_delay: f64) -> Client {
             let (resolver, _) = Pinned::new(&["localhost"]);
             Client::new(ClientConfig {
                 roots: Some(vec![root.to_vec()]),
@@ -1102,6 +1107,7 @@ mod alt_svc {
                 // Every request dials, so each is a fresh choice between the
                 // origin and its alternative.
                 pool: PoolLimits { per_origin: 0, ..PoolLimits::default() },
+                connection_attempt_delay,
                 request_timeout: 10.0,
                 ..ClientConfig::default()
             })
@@ -1110,7 +1116,7 @@ mod alt_svc {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_learned_h3_alternative_carries_the_next_request() {
             let server = both(|quic, _| Some(format!("h3=\":{quic}\"; ma=60"))).await;
-            let client = client(&server.root);
+            let client = client(&server.root, WAIT_FOR_QUIC);
             let url = format!("https://localhost:{}/", server.tcp);
 
             fetch(&client, Request::new(Method::GET, url.clone())).await;
@@ -1133,7 +1139,7 @@ mod alt_svc {
         #[tokio::test(flavor = "multi_thread")]
         async fn requests_over_the_alternative_name_it_in_alt_used() {
             let server = both(|quic, _| Some(format!("h3=\":{quic}\"; ma=60"))).await;
-            let client = client(&server.root);
+            let client = client(&server.root, WAIT_FOR_QUIC);
             let url = format!("https://localhost:{}/", server.tcp);
 
             fetch(&client, Request::new(Method::GET, url.clone())).await;
@@ -1158,7 +1164,7 @@ mod alt_svc {
                 _ => Some(format!("h3=\":{quic}\"; ma=60")),
             })
             .await;
-            let client = client(&server.root);
+            let client = client(&server.root, WAIT_FOR_QUIC);
             let url = format!("https://localhost:{}/", server.tcp);
             let parsed = URL::parse(&url).expect("no URL");
 
@@ -1201,7 +1207,7 @@ mod alt_svc {
                 _ => None,
             })
             .await;
-            let client = client(&server.root);
+            let client = client(&server.root, ClientConfig::CONNECTION_ATTEMPT_DELAY);
             let url = format!("https://localhost:{}/", server.tcp);
             let parsed = URL::parse(&url).expect("no URL");
 
