@@ -519,7 +519,11 @@ async fn reply(socket: &tokio::net::UdpSocket) -> Option<Vec<u8>> {
 }
 
 /// An application that does nothing, for driving a bare handshake.
-struct Idle;
+#[derive(Default)]
+struct Idle {
+    /// The driver holds this receiver until it drops the application.
+    _lifetime: Option<tokio::sync::oneshot::Receiver<()>>,
+}
 
 impl QUICApplication for Idle {
     fn on_conn_established(&mut self, _qconn: &mut QUICConnection, _handshake: &QUICHandshake) -> QUICOutcome<()> {
@@ -677,7 +681,7 @@ fn address_validation_answers_with_a_retry_first() {
 
         client.send(&second).await.expect("the second Initial did not go out");
         let arrived = tokio::time::timeout(std::time::Duration::from_secs(2), incoming.recv()).await.expect("no connection arrived");
-        arrived.expect("the listener closed").start(Idle);
+        arrived.expect("the listener closed").start(Idle::default());
 
         let answer = reply(&client).await.expect("a validated Initial must be answered once its connection starts");
         assert_eq!(long_type(&answer), 0, "the handshake must begin with the server's Initial");
@@ -718,7 +722,7 @@ fn a_dial_that_hears_nothing_times_out_at_its_handshake_deadline() {
         let config = QUICConfig { handshake_timeout: 0.3, ..QUICConfig::default() };
 
         let started = std::time::Instant::now();
-        let dialled = tokio::time::timeout(std::time::Duration::from_secs(5), QUICDialer::connect(Some("localhost"), udp, &config, &tls, Idle)).await.expect("the dial outlived its deadline");
+        let dialled = tokio::time::timeout(std::time::Duration::from_secs(5), QUICDialer::connect(Some("localhost"), udp, &config, &tls, Idle::default())).await.expect("the dial outlived its deadline");
 
         assert!(matches!(dialled, Err(soyokaze::Error::Timeout(_))), "a silent peer must time the dial out, got {dialled:?}");
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "the deadline must be kept, took {:?}", started.elapsed());
@@ -930,7 +934,7 @@ mod stateless_resets {
     }
 
     /// A client connected to `origin`, whose connection was accepted there.
-    async fn connected(origin: std::net::SocketAddr, mut incoming: soyokaze::versions::quic::QUICIncomingStream) -> (quiche::Connection, tokio::net::UdpSocket, soyokaze::versions::quic::QUICIncomingStream) {
+    async fn connected(origin: std::net::SocketAddr, mut incoming: soyokaze::versions::quic::QUICIncomingStream, idle: Idle) -> (quiche::Connection, tokio::net::UdpSocket, soyokaze::versions::quic::QUICIncomingStream) {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
         let local = socket.local_addr().unwrap();
         let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("no client config");
@@ -941,7 +945,7 @@ mod stateless_resets {
 
         let accept = tokio::spawn(async move {
             let arrived = incoming.recv().await.expect("no connection arrived");
-            arrived.start(Idle);
+            arrived.start(idle);
             incoming
         });
         handshake(&mut conn, &socket).await;
@@ -983,7 +987,7 @@ mod stateless_resets {
         runtime.block_on(async {
             let (origin, incoming) = listener(None, 30.0);
             let (sibling, _sibling_incoming) = listener(None, 30.0);
-            let (mut conn, socket, _incoming) = connected(origin, incoming).await;
+            let (mut conn, socket, _incoming) = connected(origin, incoming, Idle::default()).await;
 
             let packet = ping(&mut conn);
             socket.send_to(&packet, sibling).await.expect("the packet did not go out");
@@ -1001,7 +1005,7 @@ mod stateless_resets {
             let shared = Arc::new(StatelessResets::with_key([9u8; StatelessResets::KEY_LEN]));
             let (origin, incoming) = listener(Some(shared.clone()), 30.0);
             let (sibling, _sibling_incoming) = listener(Some(shared), 30.0);
-            let (mut conn, socket, _incoming) = connected(origin, incoming).await;
+            let (mut conn, socket, _incoming) = connected(origin, incoming, Idle::default()).await;
             let local = socket.local_addr().unwrap();
 
             let packet = ping(&mut conn);
@@ -1024,21 +1028,21 @@ mod stateless_resets {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
         runtime.block_on(async {
             let (origin, incoming) = listener(None, 0.2);
-            let (mut conn, socket, _incoming) = connected(origin, incoming).await;
+            let (mut lifetime, guard) = tokio::sync::oneshot::channel();
+            let (mut conn, socket, _incoming) = connected(origin, incoming, Idle { _lifetime: Some(guard) }).await;
             let local = socket.local_addr().unwrap();
 
-            // `quiche` stretches an idle timeout to three probe timeouts, so
-            // the client keeps asking until the server has let go.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-            while !conn.is_closed() {
-                assert!(tokio::time::Instant::now() < deadline, "no reset closed the connection");
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            // quiche can extend the idle timeout to three probe timeouts.
+            // Repeated PINGs would restart that timer and keep the very
+            // connection we want the listener to forget alive.
+            tokio::time::timeout(std::time::Duration::from_secs(8), lifetime.closed()).await.expect("the server never went idle");
 
-                let packet = ping(&mut conn);
-                socket.send_to(&packet, origin).await.expect("the packet did not go out");
-                if let Some(mut answer) = answer_within(&mut conn, &socket, origin).await {
-                    let _ = conn.recv(&mut answer, quiche::RecvInfo { from: origin, to: local });
-                }
+            let packet = ping(&mut conn);
+            socket.send_to(&packet, origin).await.expect("the packet did not go out");
+            // Handshake datagrams can still be queued ahead of the reset.
+            while !conn.is_closed() {
+                let mut answer = answer_from(&mut conn, &socket, origin).await;
+                let _ = conn.recv(&mut answer, quiche::RecvInfo { from: origin, to: local });
             }
             assert!(conn.peer_error().is_none() && !conn.is_timed_out(), "closed by a reset, not by a CONNECTION_CLOSE or the client's own timeout");
         });
@@ -2219,7 +2223,7 @@ fn a_short_initial_for_a_connection_in_progress_is_discarded() {
         let (_conn, initial) = client_initial(address, client.local_addr().unwrap());
         let header = soyokaze::versions::quic::InitialHeader::parse(&initial).expect("not an Initial");
         client.send(&initial).await.expect("the Initial did not go out");
-        incoming.recv().await.expect("the connection was not accepted").start(Idle);
+        incoming.recv().await.expect("the connection was not accepted").start(Idle::default());
 
         let flight = drain(&client).await;
         assert!(!flight.is_empty(), "the server did not answer the first Initial");
