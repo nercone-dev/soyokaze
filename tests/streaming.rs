@@ -157,13 +157,31 @@ async fn a_file_larger_than_any_piece_arrives_whole_with_its_length() {
     for version in VERSIONS {
         let (handle, client, base) = serve(version, Streamer { file: Arc::clone(&file) }).await;
 
-        let response = fetch(&client, get(format!("{base}/file"))).await.unwrap_or_else(|error| panic!("{version}: {error}"));
+        // Bound stalls, including a missing end of stream. A large QUIC
+        // transfer can make steady progress for longer than this on QEMU.
+        let stall = std::time::Duration::from_secs(20);
+        let mut response = tokio::time::timeout(stall, client.send(get(format!("{base}/file"))))
+            .await
+            .unwrap_or_else(|_| panic!("{version}: no response head"))
+            .unwrap_or_else(|error| panic!("{version}: {error}"));
 
         assert_eq!(response.status_code, 200, "{version}");
         // RFC 9110 §8.6: a sender that knows the length ahead of time should
         // send Content-Length, and it must be the length of the content.
         assert_eq!(response.headers.get("content-length"), Some(file.content.len().to_string().as_str()), "{version}");
-        assert!(inline(&response)[..] == file.content[..], "{version}: the file arrived altered");
+
+        let mut received = 0;
+        while let Some(piece) = tokio::time::timeout(stall, response.chunk())
+            .await
+            .unwrap_or_else(|_| panic!("{version}: stalled after {received} octets"))
+            .unwrap_or_else(|error| panic!("{version}: {error}"))
+        {
+            let end = received + piece.len();
+            assert!(!piece.is_empty(), "{version}: empty piece at {received}");
+            assert!(file.content.get(received..end) == Some(&piece[..]), "{version}: file differs at or after {received}");
+            received = end;
+        }
+        assert_eq!(received, file.content.len(), "{version}: the file ended short");
 
         handle.close(Some(2.0)).await;
     }
