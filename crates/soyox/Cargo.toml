@@ -1,6 +1,6 @@
 [package]
 name = "soyox"
-version = "1.1.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "An nginx-like HTTP server, reverse proxy and gateway built on Soyokaze"
@@ -17,7 +17,7 @@ name = "soyox"
 path = "src/lib.rs"
 
 [dependencies]
-soyokaze = { path = "../..", version = "1.1.0", default-features = false, features = ["full"] }
+soyokaze = { path = "../..", version = "2.0.0", default-features = false, features = ["full"] }
 # The same BoringSSL the library is built on, pinned to the same version for
 # the same reason (see the root Cargo.toml): upstream connections are dialled
 # as a proxy, which the library's Client does not offer, so the TLS handshake
