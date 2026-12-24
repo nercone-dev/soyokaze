@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use soyokaze::{Client, ClientConfig, Method, Request};
 use support::Harness;
@@ -38,9 +38,15 @@ fn reload_swaps_a_valid_configuration_and_keeps_the_old_on_an_invalid_one() {
 #[test]
 fn shutdown_lets_requests_in_flight_finish() {
     Harness::run(async {
-        let origin = Harness::origin(|_request: Request| async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            soyokaze::PlainTextResponse::new("late")
+        let (arrived, mut requests) = tokio::sync::mpsc::channel(1);
+        let origin = Harness::origin(move |_request: Request| {
+            let arrived = arrived.clone();
+            async move {
+                let (release, wait) = tokio::sync::oneshot::channel();
+                arrived.send(release).await.expect("the test is waiting for the request");
+                wait.await.expect("the test releases the response");
+                soyokaze::PlainTextResponse::new("late")
+            }
         })
         .await;
         let text = format!(
@@ -50,11 +56,30 @@ fn shutdown_lets_requests_in_flight_finish() {
         let soyox = Harness::start(&text).await;
         let url = Harness::url(&soyox, "web", "/");
         let in_flight = tokio::spawn(async move { Harness::text(Harness::client().get(&url).await.expect("the request finishes")).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let started = Instant::now();
-        soyox.shutdown(Some(5.0)).await;
-        assert_eq!(in_flight.await.expect("joined"), "late");
-        assert!(started.elapsed() < Duration::from_secs(4), "the drain ends when the last request does");
+
+        // Wait until the request has reached the origin, then hold its
+        // response until the listener has stopped accepting connections.
+        let release = tokio::time::timeout(Duration::from_secs(10), requests.recv()).await.expect("no request reached the origin").expect("origin closed");
+        let address = soyox.addresses("web")[0];
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let closing = tokio::spawn(soyox.shutdown(Some(5.0)));
+            loop {
+                match tokio::net::TcpStream::connect(address).await {
+                    Ok(_) => {}
+                    // A probe already in the accept queue may be reset as the listener closes.
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                    Err(error) => panic!("checking the listener: {error}"),
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(!closing.is_finished(), "shutdown finished with a request still in flight");
+            release.send(()).expect("the origin was still serving");
+            closing.await.expect("shutdown completed");
+            assert_eq!(in_flight.await.expect("joined"), "late");
+        })
+        .await
+        .expect("the drain ends when the last request does");
         origin.close(Some(1.0)).await;
     });
 }
