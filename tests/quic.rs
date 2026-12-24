@@ -5,7 +5,7 @@ use soyokaze::versions::connection::Connection;
 use soyokaze::types::Limits;
 use soyokaze::websocket::{CloseCode, Opcode};
 use soyokaze::{Client, ClientConfig, Compression, Handler, Identity, Request, Response, Server, ServerConfig};
-use soyokaze::versions::quic::{AddressTokens, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICDialer, QUICHandshake, QUICListener, QUICOutcome, QUICServerTLS};
+use soyokaze::versions::quic::{AddressTokens, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICDialer, QUICDriver, QUICHandshake, QUICListener, QUICOutcome, QUICServerTLS};
 
 #[derive(Clone)]
 struct Echo;
@@ -371,12 +371,40 @@ fn a_quic_dial_to_an_address_refuses_a_certificate_for_another_name() {
     runtime.block_on(async move {
         let client = quic_client(der);
         let id = ConnectionID(Bytes::from_static(b"test"));
-        let started = std::time::Instant::now();
         let connection = client.connect_quic("127.0.0.1", port, id, "127.0.0.1").await;
         assert!(matches!(connection, Err(soyokaze::Error::TLS(_))), "a certificate that does not name the address dialled must be refused");
-        // The refusal is reported once it is sent, not after the closing
-        // period of three probe timeouts that follows it.
-        assert!(started.elapsed() < std::time::Duration::from_secs(1), "the refusal took {:?}", started.elapsed());
+    });
+
+    cluster.close(Some(1.0));
+}
+
+/// A refused dial must learn of the failure while the driver is still
+/// closing. The time spent getting the certificate depends on the host.
+#[test]
+fn a_quic_refusal_is_reported_before_the_closing_period_ends() {
+    let (cluster, port, der) = loopback_quic_server(&["localhost"]);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+    runtime.block_on(async move {
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
+        socket.connect(peer).await.expect("no route");
+
+        let store = quic_client(der).trust_store().expect("no store").clone();
+        let tls = QUICClientTLS { store, tls: soyokaze::tls::TLSConfig::default(), ip: Some(peer.ip()), identity: None, session: None, sessions: None };
+        let mut config = QUICConfig::default().quiche(tls.context().expect("no TLS context")).expect("no client config");
+        let id = quiche::ConnectionId::from_ref(&[0x5c; 16]);
+        let conn = quiche::connect(None, &id, socket.local_addr().unwrap(), peer, &mut config).expect("no client connection");
+        let (established, outcome) = tokio::sync::oneshot::channel();
+        let driver = QUICDriver::client(conn, std::sync::Arc::new(socket), std::time::Instant::now(), None, established).expect("no driver");
+
+        // Poll the driver first so a notification sent only on exit fails
+        // even when both futures become ready in the same pass.
+        tokio::select! {
+            biased;
+            () = driver.run(Idle::default()) => panic!("the driver finished closing before reporting the refusal"),
+            result = outcome => assert!(matches!(result, Ok(Err(soyokaze::Error::TLS(_)))), "expected a TLS refusal, got {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("no handshake result"),
+        }
     });
 
     cluster.close(Some(1.0));
