@@ -1844,6 +1844,41 @@ async fn both_ends_agree_on_the_subprotocol_the_server_selected() {
     assert_eq!(accepted.expect("the server did not accept").subprotocol(), Some("superchat"));
 }
 
+/// Opening a WebSocket or a tunnel can be handed to `tokio::spawn`, whichever
+/// version carries it: every future a client awaits to open one is `Send`.
+#[tokio::test]
+async fn opening_can_run_on_a_task_of_its_own() {
+    use soyokaze::versions::connection::{AnyConnection, Connection, Transport};
+    use soyokaze::versions::h1::H1Connection;
+    use soyokaze::versions::h2::H2Connection;
+
+    fn sendable<T: Send>(future: T) -> T {
+        future
+    }
+
+    for version in [Version::V1_1, Version::V2_0] {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let open = |pipe: tokio::io::DuplexStream, role| match version {
+            Version::V2_0 => AnyConnection::H2(H2Connection::new(pipe, role, id(), limits())),
+            _ => AnyConnection::H1(H1Connection::new(Box::new(pipe) as Box<dyn Transport>, role, id(), limits())),
+        };
+        let client = open(near, Role::UserAgent);
+        let mut server = open(far, Role::Origin);
+
+        let opening = tokio::spawn(async move { client.open_websocket_with("example.test", "/chat", limits(), &Default::default()).await });
+        let mut request = server.receive().await.expect("the handshake did not arrive");
+        server.accept_websocket(&mut request, limits()).await.expect("the server did not accept");
+        opening.await.expect("the task failed").expect("the client did not open");
+    }
+
+    let client = soyokaze::Client::default();
+    drop(sendable(client.websocket("ws://example.test/")));
+
+    let (near, _far) = tokio::io::duplex(1024);
+    let connection = AnyConnection::H2(H2Connection::new(near, Role::UserAgent, id(), limits()));
+    drop(sendable(connection.open_tunnel(Message::request(Method::CONNECT, "/", Version::V2_0), 1.0)));
+}
+
 // ------------------------------------------------ closing after the handler
 
 struct Silent;

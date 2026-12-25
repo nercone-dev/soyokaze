@@ -369,25 +369,29 @@ impl AnyConnection {
     /// Both versions publish the peer's SETTINGS as they arrive, so the wait
     /// ends the moment they do.
     ///
+    /// The future holds the HTTP/2 or HTTP/3 connection rather than this
+    /// enum, which is not `Sync` because an HTTP/1.x transport need not be,
+    /// so that it is `Send` and can be awaited on a task of its own.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when the server's SETTINGS do not allow
     /// extended `CONNECT`, [`Error::Timeout`] when they have not arrived
     /// within `within` seconds, [`Error::Version`] for HTTP/1.x, which has no
     /// extended `CONNECT`, and [`Error::Closed`] when the connection has gone.
-    pub async fn extended_connect(&self, within: f64) -> Result<(), Error> {
-        let refused = || Error::Protocol("the server has not allowed extended CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL)".into());
-
-        match self {
-            Self::H1(_) => Err(Error::Version("HTTP/1.x has no extended CONNECT".into())),
-            Self::H2(connection) => {
-                let settings = crate::helpers::sync::Timeout::within(within, connection.settings_remote()).await??;
-                if settings.enable_connect_protocol { Ok(()) } else { Err(refused()) }
-            }
+    pub fn extended_connect(&self, within: f64) -> impl Future<Output = Result<(), Error>> + Send {
+        let allowed: std::pin::Pin<Box<dyn Future<Output = Result<bool, Error>> + Send + '_>> = match self {
+            Self::H1(_) => Box::pin(std::future::ready(Err(Error::Version("HTTP/1.x has no extended CONNECT".into())))),
+            Self::H2(connection) => Box::pin(async move { Ok(connection.settings_remote().await?.enable_connect_protocol) }),
             #[cfg(feature = "http3")]
-            Self::H3(connection) => {
-                let settings = crate::helpers::sync::Timeout::within(within, connection.settings_remote()).await??;
-                if settings.enable_connect_protocol { Ok(()) } else { Err(refused()) }
+            Self::H3(connection) => Box::pin(async move { Ok(connection.settings_remote().await?.enable_connect_protocol) }),
+        };
+
+        async move {
+            if crate::helpers::sync::Timeout::within(within, allowed).await?? {
+                Ok(())
+            } else {
+                Err(Error::Protocol("the server has not allowed extended CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL)".into()))
             }
         }
     }
