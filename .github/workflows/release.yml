@@ -1,8 +1,8 @@
 name: Release
 
-# Runs for a vX.Y.Z tag that is pushed or a release that is published: the
-# tests of test.yml in the release profile, then nercone-dev/workflows'
-# release (version, build, package, publish, bench). See .docs/ci.md.
+# Runs for a vX.Y.Z tag that is pushed or a release that is published: the Build, the tests of
+# test.yml in the release profile, nercone-dev/workflows' release, then the benchmarks of
+# bench.yml. See .docs/ci.md.
 
 on:
   push:
@@ -18,53 +18,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Before the tests: a run that another run handles (the push of a tag whose
-  # release is published) or a prerelease skips the tests and the release.
-  plan:
-    name: Plan
-    runs-on: ubuntu-latest
-    outputs:
-      skip: ${{ steps.release.outputs.skip }}
-    steps:
-      - id: release
-        uses: nercone-dev/workflows/actions/release@main
-
-  # Every platform and architecture the tests, the release and the benchmarks build for,
-  # built once; they unpack it (nercone-dev/workflows, docs/build.md). It is the
-  # tests' Build too, so the inputs that say what the tests use are those of test.yml.
+  # Everything this run tests and releases, with the version of the tag written into it
+  # (nercone-dev/workflows, docs/build.md). Its output skip is "true" when another run handles
+  # the release (the push of a tag whose release is published), or it is a prerelease.
   build:
     name: Build
-    needs: plan
-    if: needs.plan.outputs.skip != 'true'
     uses: nercone-dev/workflows/.github/workflows/build.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 linux-riscv64 macos-x86_64 macos-aarch64
+      version-files: Cargo.toml crates/soyocurl/Cargo.toml crates/soyox/Cargo.toml ports/python/pyproject.toml
+      platforms: x86_64-linux aarch64-linux riscv64-linux x86_64-macos aarch64-macos
+      # BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
       apt-packages: cmake clang libclang-dev golang-go perl
-      dnf-packages: cmake clang clang-devel golang perl
       brew-packages: cmake go
-      rust-feature-sets: |
-        --no-default-features
-        --no-default-features --features tls
-        --no-default-features --features http3
-        --no-default-features --features gzip
-        --no-default-features --features deflate
-        --no-default-features --features brotli
-        --no-default-features --features zstd
-        --no-default-features --features full
-      python-directory: ports/python
-      python-platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      dnf-packages: cmake clang clang-devel golang perl
+
       build-rust: true
-      # The release profile is the tests' here, and the release's.
-      rust-profiles: release
-      rust-docs: true
-      # The wheels carry the library, built in the manylinux containers.
-      rust-wheels: true
+      # The tests run in the profile that is released.
+      rust-profile: release
+      rust-build-args: --release --all-features --lib
+      rust-artifacts: >-
+        target/release/libsoyokaze.@(so|dylib)
+        target/release/libsoyokaze.a
+        target/release/libsoyokaze.rlib
+      build-rust-docs: true
+      # The library and the tools built on it (soyocurl, soyox), dependencies first.
+      build-rust-crates: true
+      rust-publish-args: --workspace
+
       build-python: true
+      python-directory: ports/python
+      python-native-library: target/release/libsoyokaze.@(so|dylib)
+      python-native-destination: src/soyokaze
 
   test:
     name: Test
-    needs: [plan, build]
-    if: needs.plan.outputs.skip != 'true'
+    needs: build
+    if: needs.build.outputs.skip != 'true'
     # What test.yml's test job asks for (security-events: write is for CodeQL).
     permissions:
       contents: read
@@ -72,8 +61,6 @@ jobs:
     uses: ./.github/workflows/test.yml
     with:
       profile: release
-      # The Build above is the tests' too.
-      build: false
 
   release:
     name: Release
@@ -82,32 +69,13 @@ jobs:
       contents: write
     uses: nercone-dev/workflows/.github/workflows/release.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 linux-riscv64 macos-x86_64 macos-aarch64
-      apt-packages: cmake clang libclang-dev golang-go perl
-      dnf-packages: cmake clang clang-devel golang perl
-      brew-packages: cmake go
-
       version: true
-      version-files: Cargo.toml crates/soyocurl/Cargo.toml crates/soyox/Cargo.toml ports/python/pyproject.toml
-
-      build-rust: true
-      rust-build-args: --lib
-      rust-artifacts: >-
-        target/release/libsoyokaze.@(so|dylib)
-        target/release/libsoyokaze.a
-        target/release/libsoyokaze.rlib
-      build-rust-docs: true
-      # The library and the tools built on it (soyocurl, soyox), dependencies first.
       publish-rust: true
       rust-publish-args: --workspace
-
-      build-python: true
-      python-directory: ports/python
-      python-native-library: target/release/libsoyokaze.@(so|dylib)
-      python-native-destination: src/soyokaze
       publish-python: true
 
       package: true
+      package-rust-docs: true
       package-layout: |
         lib/ rust/libsoyokaze.@(so|dylib)
         lib/ rust/libsoyokaze.a
@@ -116,15 +84,11 @@ jobs:
         wheel/ ?python/*.whl
         README.md repo/README.md
         LICENSE.md repo/LICENSE
-
-      bench: true
-      bench-rust: true
-      bench-env: |
-        SOYOKAZE_BENCH_FORMAT=json
-        SOYOKAZE_BENCH_TIME=0.2
-        SOYOKAZE_LOAD_TIME=1
-        LOAD_TIME=5
-      bench-script: .github/scripts/bench.sh
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
       PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+
+  bench:
+    name: Bench
+    needs: release
+    uses: ./.github/workflows/bench.yml

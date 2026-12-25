@@ -1,7 +1,7 @@
 # CI and releases
 
 The workflows in `.github/workflows/` are thin callers of the shared workflows of
-[nercone-dev/workflows](https://github.com/nercone-dev/workflows) (`test.yml`,
+[nercone-dev/workflows](https://github.com/nercone-dev/workflows) (`build.yml`, `test.yml`,
 `release.yml`, `bench.yml`, `fuzz.yml`, always the latest `main`), plus `conformance.yml`, which is
 particular to this crate. The helper scripts are in `.github/scripts/`. What each shared
 job does, and every input, is in that repository's `docs/`; this file records how this
@@ -9,18 +9,18 @@ crate uses them.
 
 | Workflow | Runs on | Purpose |
 |---|---|---|
-| `test.yml` | push to `main`, pull requests, manual, and called from `release.yml` | Shared `test.yml` (Rust, feature sets, rustdoc, FFI, Python, OSV-Scanner, cargo-deny), and `conformance.yml` |
+| `test.yml` | push to `main`, pull requests, manual, and called from `release.yml` | Shared `build.yml` and `test.yml` (Rust, feature sets, rustdoc, FFI, Python, OSV-Scanner, cargo-deny), and `conformance.yml` |
 | `fuzz.yml` | weekly (Monday 03:17 UTC), manual | Shared `fuzz.yml`: a short cargo-fuzz run of every target |
 | `conformance.yml` | called from `test.yml`; manual | h2spec, Autobahn, curl and nginx interoperability |
-| `bench.yml` | manual | Shared `bench.yml`: `cargo bench`, then `.github/scripts/bench.sh` |
-| `release.yml` | a pushed `vX.Y.Z` tag, or a published GitHub release | Its own Build, `test.yml` in the release profile, then the shared `release.yml` |
+| `bench.yml` | manual, and called from `release.yml` | Shared `build.yml` and `bench.yml`: `cargo bench`, then `.github/scripts/bench.sh` |
+| `release.yml` | a pushed `vX.Y.Z` tag, or a published GitHub release | Shared `build.yml`, `test.yml` in the release profile, the shared `release.yml`, then `bench.yml` |
 
 Each of `test.yml`, `release.yml` and `bench.yml` starts with a job `build` that calls the shared
-`build.yml` for every platform the later jobs run on, and the jobs after it unpack what it built
-(and fail without it; there is no second way to prepare them). The inputs that say what is built
-must agree with those of the jobs that use it. `test.yml` takes a `profile` input (`dev` or
-`release`) and a `build` input (`false` when the caller has built). `release.yml` calls it with
-`release` and `build: false`, so **the release gate runs exactly the same checks, in the profile that is
+`build.yml`, the only one that builds, and the jobs after it work on what it built (and fail without
+it). The inputs that say what is built must agree with those of the jobs that use it. When
+`release.yml` calls `test.yml` and `bench.yml`, their own `build` is skipped (`prebuilt`, `true` by
+default under `workflow_call`): the Build of the release serves them. `release.yml` calls `test.yml`
+with `profile: release`, so **the release gate runs exactly the same checks, in the profile that is
 shipped**.
 
 ## `test.yml`
@@ -30,9 +30,9 @@ All jobs run on linux x86_64/aarch64 and macOS x86_64/aarch64 unless noted.
 | Shared job | What it does here |
 |---|---|
 | `test-rust` | `cargo clippy --workspace --all-targets --locked --all-features -- -D warnings` and `cargo test --workspace --locked --all-features`. `cargo fmt --check` is off (`rust-fmt: false`): the sources are not formatted with `cargo fmt` yet. |
-| `test-rust-docs` | `cargo doc --workspace --no-deps --all-features` with `RUSTDOCFLAGS=-D warnings` (Linux x86_64) |
+| `build-rust-docs` (of the Build) | `cargo doc --workspace --no-deps --all-features` with `RUSTDOCFLAGS=-D warnings` (Linux x86_64) |
 | `test-ffi` | Builds the library, compiles `tests/ffi.c` with `-std=c11 -Wall -Wextra` and runs it against the **shared** library, then against the **static** library (native libs found with `cargo rustc --crate-type staticlib -- --print native-static-libs`; the job fails if rustc reports none, since the link would fail obscurely) |
-| `test-python` | Builds the library (`python-native: true`), then in `ports/python/`: `uv lock --check`, `uv build`, `uv run pytest` (Python 3.14) |
+| `test-python` | Builds the library (`python-native: true`), then in `ports/python/`: `uv lock --check`, `uv run pytest` (Python 3.14). The wheel is built by the Build of a release only |
 | `test-osv` | OSV-Scanner over the repository |
 
 | `test-rust-features` | For each of no feature, `tls`, `http3`, `gzip`, `deflate`, `brotli`, `zstd` and `full` alone (`rust-feature-sets`, Linux x86_64, one after another): `cargo check --lib --no-default-features --features F`, then `cargo clippy --all-targets ... -- -D warnings` and `cargo test` with the same features |
@@ -73,8 +73,8 @@ caller's name under `workflow_call`).
 
 ### Linux RISC-V 64
 
-`linux-riscv64` is in the Build and `test-rust` of `test.yml`, and in the Build and
-`build-rust` of `release.yml`. The shared workflows cross-compile it on an x86_64
+`riscv64-linux` is in the Build and `test-rust` of `test.yml`, and in the Build of
+`release.yml`. The shared workflows cross-compile it on an x86_64
 runner and run the tests under QEMU user-mode emulation (nercone-dev/workflows,
 `docs/platforms.md`), so a timing failure that appears only there may come from the
 emulator. They offer no Python, C ABI tests, Docker or benchmarks for a cross-built
@@ -171,35 +171,34 @@ into the `fuzz/` entry, which would open a second pull request for the same chan
 ## Release
 
 A release starts when a `vX.Y.Z` tag is pushed or a GitHub release with such a tag is
-published. Publishing a release with a new tag sends both events; `plan` runs first and
-skips the tests and the release for the push (the release is already published) and for a
-prerelease, so only one run does the work. `release.yml`:
+published. Publishing a release with a new tag sends both events; the Build of the run for the push
+sees that the release is already published and builds nothing, and the tests and the release are
+skipped with it. The same happens for a prerelease. `release.yml`:
 
-0. **build**: every platform, the `release` profile
-   as the tests' and the release's, the feature sets, rustdoc, the manylinux builds of the library
-   for the wheels, and the Python environments.
-1. **test**: the full `test.yml` in the `release` profile, without its own Build (a failure stops everything).
-2. **version**: sets the version from the tag in `Cargo.toml`, the `Cargo.toml` of `soyocurl` and
+1. **build**: writes the version of the tag into `Cargo.toml`, the `Cargo.toml` of `soyocurl` and
    `soyox` (and their `version` of the path dependency on `soyokaze`) and
-   `ports/python/pyproject.toml`, refreshes `Cargo.lock` and `uv.lock`, commits
-   "Release vX.Y.Z" to `main` when anything changed and moves the tag onto that commit.
-   The tag must be at the tip of `main`. The version in the repository is therefore
+   `ports/python/pyproject.toml`, and refreshes `Cargo.lock` and `uv.lock`, without committing
+   anything; then builds, from these sources:
+   - the workspace and its tests in the `release` profile, on every platform;
+   - the libraries (`cargo build --release --all-features --lib`) per platform; each of the shared
+     (`.so`/`.dylib`), static (`.a`) and `rlib` libraries must exist;
+   - a wheel per native platform with the shared library in it. Linux libraries are compiled in
+     `manylinux_2_28` containers; macOS targets deployment 10.12 (x86_64) and 11.0 (arm64). The wheel
+     is retagged with `wheel tags --platform-tag` for the platform;
+   - the documentation, and the crates from their packages (`cargo publish --dry-run --workspace`).
+2. **test**: the full `test.yml` in the `release` profile, on that Build (a failure stops everything).
+3. **version**: commits "Release vX.Y.Z" to `main` when anything changed and moves the tag onto that
+   commit. The tag must be at the tip of `main`. The version in the repository is therefore
    *whatever the last release said*, not a number maintained by hand.
-3. **build-rust**: `cargo build --release --lib --all-features` per platform; each of the
-   shared (`.so`/`.dylib`), static (`.a`) and `rlib` libraries must exist.
-4. **build-rust-docs**: `cargo doc`, attached as `soyokaze-<version>-rustdoc` archives.
-5. **build-python**: builds the shared library into the package and a wheel per
-   platform. Linux builds run in `manylinux_2_28` containers; macOS targets
-   deployment 10.12 (x86_64) and 11.0 (arm64). The wheel is retagged with
-   `wheel tags --platform-tag` for the platform.
-6. **package**: assembles `soyokaze-<version>-<arch>-<os>/` with `lib/`, `include/`,
-   `wheel/`, the README and the licence, and attaches `.tar.gz`, `.tar.xz`, `.zip`
-   and `.7z` and `SHA256SUMS` to the release (created when the run is for a pushed tag).
-7. **publish-rust** and **publish-python**: `cargo publish --workspace` to crates.io (`soyokaze`,
-   then `soyocurl` and `soyox`, which depend on it, each with a `version` next to its `path`) and the wheels
-   to PyPI with API tokens. A version that is already published is skipped, so a
+4. **publish-rust** and **publish-python**: `cargo publish --workspace` to crates.io (`soyokaze`,
+   then `soyocurl` and `soyox`, which depend on it, each with a `version` next to its `path`) and the
+   wheels to PyPI with API tokens. A version that is already published is skipped, so a
    second run for the same release does no harm.
-8. **bench**: `bench.yml`'s jobs, for the record.
+5. **package**: assembles `soyokaze-<version>-<arch>-<os>/` with `lib/`, `include/`,
+   `wheel/`, the README and the licence, and attaches `.tar.gz`, `.tar.xz`, `.zip`
+   and `.7z`, the documentation as `soyokaze-<version>-rustdoc` archives, and `SHA256SUMS` to the
+   release (created when the run is for a pushed tag).
+6. **bench**: `bench.yml`, for the record.
 
 Secrets: `CRATES_IO_API_TOKEN` (crates.io) and `PYPI_API_TOKEN` (PyPI). PyPI's trusted
 publishing does not support publishing from a reusable workflow, so both registries are
@@ -207,7 +206,7 @@ published to with API tokens.
 
 ## Things that bite
 
-- The first build compiles BoringSSL; the Build does it once per platform and unit, and
+- The first build compiles BoringSSL; the Build does it once per platform, and
   `Swatinem/rust-cache` keeps it warm for the next run's Build. `conformance.yml` and `fuzz.yml` are
   not part of the Build.
 - rustdoc runs on Linux, so an intra-doc link to an item that exists on macOS only

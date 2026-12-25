@@ -1,10 +1,9 @@
 name: Test
 
-# The Build, then tests, every Cargo feature on its own, FFI, Python, docs, OSV-Scanner,
-# cargo-deny and CodeQL through nercone-dev/workflows, and conformance.yml. Runs on
-# pushes to main and on pull requests, and is called
-# from release.yml with profile: release, so the release gate runs exactly the
-# same checks. See .docs/ci.md.
+# Tests, every Cargo feature on its own, FFI, Python, docs, OSV-Scanner, cargo-deny and CodeQL
+# through nercone-dev/workflows, and conformance.yml. Runs on pushes to main and on pull
+# requests, and is called from release.yml with profile: release, so the release gate runs
+# exactly the same checks. See .docs/ci.md.
 
 on:
   push:
@@ -14,62 +13,50 @@ on:
   workflow_call:
     inputs:
       profile:
-        description: Cargo profile to build and test with (dev or release)
+        description: Cargo profile to build and test with (dev or release).
         type: string
         default: dev
-      build:
-        description: Build here (false when the calling workflow has built, as release.yml does)
+      prebuilt:
+        description: The calling workflow has run the Build, as release.yml does.
         type: boolean
         default: true
 
 permissions:
   contents: read
 
-# github.workflow is the caller's name when this runs from workflow_call;
-# "-test-" keeps this group apart from the caller's and from bench.yml's.
+# github.workflow is the caller's name when this runs from workflow_call; "-test-" keeps
+# this group apart from the caller's.
 concurrency:
   group: ${{ github.workflow }}-test-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # What the tests use, built once for every platform they run on; the tests unpack it
-  # (nercone-dev/workflows, docs/build.md). A release has its own Build, which serves
-  # the tests it calls this workflow for (build: false).
+  # What the tests work on (nercone-dev/workflows, docs/build.md). In a run for a release,
+  # release.yml has built it.
   build:
     name: Build
-    if: ${{ format('{0}', inputs.build) != 'false' }}
+    if: ${{ !inputs.prebuilt }}
     uses: nercone-dev/workflows/.github/workflows/build.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 linux-riscv64 macos-x86_64 macos-aarch64
+      platforms: x86_64-linux aarch64-linux riscv64-linux x86_64-macos aarch64-macos
+      # BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
       apt-packages: cmake clang libclang-dev golang-go perl
       brew-packages: cmake go
-      rust-feature-sets: |
-        --no-default-features
-        --no-default-features --features tls
-        --no-default-features --features http3
-        --no-default-features --features gzip
-        --no-default-features --features deflate
-        --no-default-features --features brotli
-        --no-default-features --features zstd
-        --no-default-features --features full
-      python-directory: ports/python
       build-rust: true
-      rust-profiles: ${{ inputs.profile || 'dev' }}
-      rust-docs: true
-      build-python: true
+      rust-profile: ${{ inputs.profile || 'dev' }}
+      build-rust-docs: true
 
   test:
     name: Test
     needs: build
-    # Not run after a failed Build; a skipped one is the release's, which the caller waits for.
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     # security-events: write is for test-codeql, which uploads to code scanning.
     permissions:
       contents: read
       security-events: write
     uses: nercone-dev/workflows/.github/workflows/test.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 linux-riscv64 macos-x86_64 macos-aarch64
+      platforms: x86_64-linux aarch64-linux riscv64-linux x86_64-macos aarch64-macos
       # BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
       apt-packages: cmake clang libclang-dev golang-go perl
       brew-packages: cmake go
@@ -77,7 +64,6 @@ jobs:
       test-rust: true
       # The sources are not formatted with cargo fmt yet.
       rust-fmt: false
-      test-rust-docs: true
       test-ffi: true
       ffi-library: soyokaze
       test-python: true

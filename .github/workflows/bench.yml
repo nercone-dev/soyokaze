@@ -15,6 +15,18 @@ on:
       load_time:
         description: Seconds each load run lasts
         default: "5"
+  workflow_call:
+    inputs:
+      bench_time:
+        type: string
+        default: "0.2"
+      load_time:
+        type: string
+        default: "5"
+      prebuilt:
+        description: The calling workflow has run the Build, as release.yml does.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -24,23 +36,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # What the benchmarks build, once per platform; they unpack it (nercone-dev/workflows, docs/build.md).
+  # What the benchmarks build, once per platform (nercone-dev/workflows, docs/build.md). In a
+  # run for a release, release.yml has built it.
   build:
     name: Build
+    if: ${{ !inputs.prebuilt }}
     uses: nercone-dev/workflows/.github/workflows/build.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      platforms: x86_64-linux aarch64-linux x86_64-macos aarch64-macos
+      # BoringSSL needs CMake, Go and Perl; bindgen needs libclang.
       apt-packages: cmake clang libclang-dev golang-go perl
       brew-packages: cmake go
       build-rust: true
-      rust-profiles: release
+      rust-profile: release
 
   bench:
     name: Bench
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     uses: nercone-dev/workflows/.github/workflows/bench.yml@main
     with:
-      platforms: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+      platforms: x86_64-linux aarch64-linux x86_64-macos aarch64-macos
       # What BoringSSL's build needs. bench.sh installs the load tools.
       apt-packages: cmake clang libclang-dev golang-go perl
       brew-packages: cmake go
