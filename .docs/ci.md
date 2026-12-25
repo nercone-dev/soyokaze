@@ -15,11 +15,12 @@ crate uses them.
 | `bench.yml` | manual, and called from `release.yml` | Shared `build.yml` and `bench.yml`: `cargo bench`, then `.github/scripts/bench.sh` |
 | `release.yml` | a pushed `vX.Y.Z` tag, or a published GitHub release | Shared `build.yml`, `test.yml` in the release profile, the shared `release.yml`, then `bench.yml` |
 
-Each of `test.yml`, `release.yml` and `bench.yml` starts with a job `build` that calls the shared
+Each of `test.yml`, `release.yml`, `bench.yml` and `conformance.yml` starts with a job `build` that calls the shared
 `build.yml`, the only one that builds, and the jobs after it work on what it built (and fail without
 it). The inputs that say what is built must agree with those of the jobs that use it. When
-`release.yml` calls `test.yml` and `bench.yml`, their own `build` is skipped (`prebuilt`, `true` by
-default under `workflow_call`): the Build of the release serves them. `release.yml` calls `test.yml`
+`release.yml` calls `test.yml` and `bench.yml`, or `test.yml` calls `conformance.yml`, the called
+workflow's own `build` is skipped (`prebuilt`, `true` by default under `workflow_call`): the
+caller's Build serves it. `release.yml` calls `test.yml`
 with `profile: release`, so **the release gate runs exactly the same checks, in the profile that is
 shipped**.
 
@@ -85,6 +86,13 @@ platform: there is no riscv64 wheel, and its release archive has no `wheel/` (th
 all three.
 
 ## `conformance.yml`
+
+It builds nothing itself: each job unpacks the `build-rust-PLATFORM` artifact of the Build and
+runs the example binaries in it, so it checks what the other test jobs check, in the same profile:
+`dev` on pushes, pull requests and manual runs, `release` under `release.yml`. A manual run makes
+its own Build, on the two platforms used here. Considered and rejected: building the examples in
+`release` in each job regardless, as before, which compiled BoringSSL again in every job and
+checked a build other than the one under test.
 
 - **h2spec** (pinned to the commit tagged v2.6.0, installed with `go install` because its
   `go.mod` declares no `/v2` suffix) against `examples/bench_server` over TLS (port
@@ -207,8 +215,8 @@ published to with API tokens.
 ## Things that bite
 
 - The first build compiles BoringSSL; the Build does it once per platform, and
-  `Swatinem/rust-cache` keeps it warm for the next run's Build. `conformance.yml` and `fuzz.yml` are
-  not part of the Build.
+  `Swatinem/rust-cache` keeps it warm for the next run's Build. `fuzz.yml` is not part of the
+  Build.
 - rustdoc runs on Linux, so an intra-doc link to an item that exists on macOS only
   (`PlatformRoots::keychain`) is broken there even when a macOS `cargo doc` passes.
 - `cargo doc` and `cargo clippy` run with warnings denied, so a broken intra-doc link

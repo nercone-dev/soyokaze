@@ -98,4 +98,8 @@ jobs:
 
   conformance:
     name: Conformance
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     uses: ./.github/workflows/conformance.yml
+    with:
+      profile: ${{ inputs.profile || 'dev' }}
