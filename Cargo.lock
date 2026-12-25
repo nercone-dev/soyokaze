@@ -866,7 +866,9 @@ name = "soyocurl"
 version = "2.0.0"
 dependencies = [
  "boring",
+ "bytes",
  "libc",
+ "rcgen",
  "socket2",
  "soyokaze",
  "tokio",

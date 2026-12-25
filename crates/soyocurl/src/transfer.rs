@@ -791,6 +791,9 @@ impl Transfer {
             address.target.clone()
         };
         let mut message = Message::request(method, target.as_str(), version);
+        // HTTP/2 and HTTP/3 send it as ":scheme" (RFC 9113 §8.3.1, RFC 9114
+        // §4.3.1); `Client::exchange` sets it, but a connection does not.
+        message.security.secure = matches!(address.scheme.as_str(), "https" | "wss");
         let authority = match address.port {
             Some(port) if port != soyokaze::URL::default_port(&address.scheme) => format!("{}:{}", address.host_literal(), port),
             _ => address.host_literal(),

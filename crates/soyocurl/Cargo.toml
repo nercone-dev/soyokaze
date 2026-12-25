@@ -25,3 +25,7 @@ boring = "=5.7.2"
 socket2 = { version = "0.6.5", features = ["all"] }
 tokio = { version = "1.53.1", features = ["fs", "io-util", "io-std", "macros", "rt", "rt-multi-thread", "sync", "time", "signal"] }
 libc = "0.2"
+
+[dev-dependencies]
+bytes = "1.12.1"
+rcgen = "0.14.5"
