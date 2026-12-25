@@ -816,7 +816,8 @@ impl Frame {
 /// The parameters one end of a connection has announced.
 ///
 /// Each connection keeps two: what this end advertised, which starts at
-/// [`Settings::default`], and what the peer did, which starts at
+/// [`Settings::default`] (with extended CONNECT off for a client, which has
+/// nothing to allow), and what the peer did, which starts at
 /// [`Settings::peer`] until its SETTINGS arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {

@@ -777,7 +777,11 @@ Four modules, each usable on its own:
   stream as a `Transport`. WebSocket keeps its own handshake, which adds a
   nonce, but rides the same extended-CONNECT plumbing, so
   `SETTINGS_ENABLE_CONNECT_PROTOCOL` now means "any protocol" and is not
-  checked against WebSocket.
+  checked against WebSocket. An HTTP/2 client does not send the setting,
+  since a server makes nothing of it (RFC 8441 §3), and either end leaves
+  out of its opening SETTINGS what is at its initial value: Apache Traffic
+  Server up to 10.1 answers more than seven parameters with
+  `ENHANCE_YOUR_CALM`. HTTP/3 has shown no such limit and is left as it was.
 - `capsule` is the Capsule Protocol (RFC 9297 §3): `Capsule`, a
   `CapsuleReader` that holds at most one capsule (`max_capsule_size`), and
   the `Capsule-Protocol` field.

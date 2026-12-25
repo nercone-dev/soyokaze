@@ -243,7 +243,7 @@ class Settings:
 
     @classmethod
     def default(cls) -> "Settings":
-        """The settings this library advertises unless told otherwise: the crate's ``Settings::default()``."""
+        """The settings this library advertises unless told otherwise: the crate's ``Settings::default()``. A client leaves extended CONNECT off."""
         return cls.taken(library.soyokaze_h2_settings_default())
 
     @classmethod

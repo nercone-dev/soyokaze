@@ -3289,6 +3289,52 @@ async fn a_server_says_in_its_first_settings_that_it_ignores_rfc7540_priorities(
     assert!(params.contains(&(h2::Settings::NO_RFC7540_PRIORITIES, 1)), "{params:?}");
 }
 
+/// The parameters of the first SETTINGS `role` sends under `limits`.
+async fn opening_settings(role: Role, limits: Limits) -> Vec<(u16, u32)> {
+    let (mut raw, _connection) = facing(role, limits, Vec::new()).await;
+
+    let frames = raw.until(|frame| matches!(frame, Frame::Settings { ack: false, .. })).await;
+    let first = frames.into_iter().find_map(|frame| match frame {
+        Frame::Settings { ack: false, params } => Some(params),
+        _ => None,
+    });
+    first.expect("no SETTINGS was sent")
+}
+
+/// RFC 9113 §6.5.2 and RFC 8441 §9.1 give every setting an initial value that
+/// holds until a SETTINGS replaces it (§6.5), so sending one at that value
+/// says nothing. Apache Traffic Server up to 10.1 closes a connection whose
+/// SETTINGS carries more than seven parameters with ENHANCE_YOUR_CALM.
+#[tokio::test]
+async fn the_first_settings_leave_out_what_is_at_its_initial_value() {
+    // RFC 9113 §6.5.2, RFC 8441 §9.1 and RFC 9218 §2.1.
+    let initial = [(0x1, 4096), (0x2, 1), (0x4, 65_535), (0x5, 16_384), (0x8, 0), (0x9, 0)];
+
+    for role in [Role::UserAgent, Role::Origin] {
+        for window in [65_535, 1 << 20] {
+            let params = opening_settings(role, Limits { h2_initial_window_size: window, ..limits() }).await;
+
+            assert!(params.iter().all(|param| !initial.contains(param)), "{role:?}: {params:?}");
+            assert!(params.len() <= 7, "{role:?}: {params:?}");
+            assert_eq!(params.contains(&(0x4, window)), window != 65_535, "{role:?}: {params:?}");
+        }
+    }
+}
+
+/// RFC 9113 §6.5.2: ENABLE_PUSH starts at 1, so a client that takes no pushed
+/// response has to send 0. RFC 8441 §3: a server allows extended CONNECT by
+/// sending 1, while receipt of the setting by a server has no impact, so a
+/// client has nothing to say with it.
+#[tokio::test]
+async fn the_first_settings_say_what_each_role_has_to() {
+    let client = opening_settings(Role::UserAgent, limits()).await;
+    assert!(client.contains(&(0x2, 0)), "{client:?}");
+    assert!(client.iter().all(|(id, _)| *id != 0x8), "{client:?}");
+
+    let server = opening_settings(Role::Origin, limits()).await;
+    assert!(server.contains(&(0x8, 1)), "{server:?}");
+}
+
 /// RFC 9218 §2: a receiver that detects a change after the first SETTINGS
 /// may treat it as a connection error of type PROTOCOL_ERROR.
 #[tokio::test]
@@ -4187,17 +4233,14 @@ async fn streams_served_in_full_give_back_the_reset_budget() {
 // ------------------------------------------------------ flow control windows
 
 /// RFC 9113 §6.5.2: SETTINGS_INITIAL_WINDOW_SIZE carries the window this
-/// end gives each stream, and it is what the configuration asked for.
+/// end gives each stream, and it is what the configuration asked for. A
+/// SETTINGS that does not carry it leaves the initial 65,535 octets.
 #[tokio::test]
 async fn the_initial_window_advertised_is_the_one_configured() {
     for size in [65_535u32, 1 << 20, 4 << 20] {
-        let (mut raw, _server) = facing(Role::Origin, Limits { h2_initial_window_size: size, ..limits() }, Vec::new()).await;
-        let frames = raw.frames().await;
-        let advertised = frames.iter().find_map(|frame| match frame {
-            Frame::Settings { ack: false, params } => params.iter().find(|(id, _)| *id == h2::Settings::INITIAL_WINDOW_SIZE).map(|(_, value)| *value),
-            _ => None,
-        });
-        assert_eq!(advertised, Some(size));
+        let params = opening_settings(Role::Origin, Limits { h2_initial_window_size: size, ..limits() }).await;
+        let advertised = params.iter().find(|(id, _)| *id == h2::Settings::INITIAL_WINDOW_SIZE).map_or(65_535, |(_, value)| *value);
+        assert_eq!(advertised, size, "{params:?}");
     }
 }
 

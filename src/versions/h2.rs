@@ -667,12 +667,20 @@ impl H2Session {
     /// [`H2Limits::initial_window_size`], held to 1 and
     /// [`Settings::MAXIMUM_WINDOW_SIZE`]: a window of zero would stall every
     /// body until a WINDOW_UPDATE nothing would send.
+    ///
+    /// The opening SETTINGS leaves out what is at its initial value, which
+    /// the peer assumes already ([`Settings::peer`]), and a client does not
+    /// send `SETTINGS_ENABLE_CONNECT_PROTOCOL`, whose receipt by a server
+    /// has no impact (RFC 8441 §3). Apache Traffic Server up to 10.1
+    /// disconnects a client whose SETTINGS carries more than seven parameters
+    /// (`proxy.config.http2.max_settings_per_frame`).
     pub fn new(role: Role, limits: impl Into<H2Limits>, buffer: Buffer, signal: Arc<BodySignal>) -> Self {
         let limits = limits.into();
         let settings_local = Settings {
             max_concurrent_streams: Some(limits.max_concurrent_streams),
             initial_window_size: limits.initial_window_size.clamp(1, Settings::MAXIMUM_WINDOW_SIZE),
             max_header_list_size: Some(limits.max_headers_size.min(u32::MAX as u64) as u32),
+            enable_connect_protocol: !role.is_client(),
             ..Settings::default()
         };
 
@@ -736,8 +744,10 @@ impl H2Session {
             session.out.extend_from_slice(PREFACE);
         }
 
-        let settings = Frame::Settings { ack: false, params: session.settings_local.parameters() };
-        session.queue(&settings);
+        let initial = Settings::peer().parameters();
+        let mut params = session.settings_local.parameters();
+        params.retain(|param| !initial.contains(param));
+        session.queue(&Frame::Settings { ack: false, params });
         // RFC 9113 §6.9.2 starts the connection window at 65,535 octets; it
         // is raised to the full ceiling at once, rather than waiting for
         // half a window to be owed the way later credit does.
