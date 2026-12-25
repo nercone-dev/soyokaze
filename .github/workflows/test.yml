@@ -68,16 +68,21 @@ jobs:
       ffi-library: soyokaze
       test-python: true
       python-directory: ports/python
+      python-versions: "3.10 3.11 3.12 3.13 3.14 3.15"
       python-native: true
       test-osv: true
       # Advisories, licenses, bans and sources, as deny.toml sets them.
       test-rust-deny: true
+      # The C interface of the fields. Miri is slow, and cannot call into BoringSSL or
+      # the operating system, which most other tests need.
+      test-rust-miri: true
+      rust-miri-args: -p soyokaze --test fields --locked
       # Instead of GitHub's default setup, which cannot leave out tests/: its
       # public test vectors and dummy credentials raised alerts there.
       test-codeql: true
       codeql-languages: actions,c-cpp,python,rust
       codeql-paths-ignore: |
-        tests
+        **/tests
         ports/python/tests
       # The shared test-rust builds with --all-features only. Each optional
       # feature is also built on its own, and with none at all, so a feature

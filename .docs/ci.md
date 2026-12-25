@@ -33,12 +33,13 @@ All jobs run on linux x86_64/aarch64 and macOS x86_64/aarch64 unless noted.
 | `test-rust` | `cargo clippy --workspace --all-targets --locked --all-features -- -D warnings` and `cargo test --workspace --locked --all-features`. `cargo fmt --check` is off (`rust-fmt: false`): the sources are not formatted with `cargo fmt` yet. |
 | `build-rust-docs` (of the Build) | `cargo doc --workspace --no-deps --all-features` with `RUSTDOCFLAGS=-D warnings` (Linux x86_64) |
 | `test-ffi` | Builds the library, compiles `tests/ffi.c` with `-std=c11 -Wall -Wextra` and runs it against the **shared** library, then against the **static** library (native libs found with `cargo rustc --crate-type staticlib -- --print native-static-libs`; the job fails if rustc reports none, since the link would fail obscurely) |
-| `test-python` | Builds the library (`python-native: true`), then in `ports/python/`: `uv lock --check`, `uv run pytest` (Python 3.14). The wheel is built by the Build of a release only |
+| `test-python` | Builds the library (`python-native: true`), then in `ports/python/`: `uv lock --check`, `uv run pytest` (Python 3.10 to 3.15). The wheel is built by the Build of a release only |
 | `test-osv` | OSV-Scanner over the repository |
 
 | `test-rust-features` | For each of no feature, `tls`, `http3`, `gzip`, `deflate`, `brotli`, `zstd` and `full` alone (`rust-feature-sets`, Linux x86_64, one after another): `cargo check --lib --no-default-features --features F`, then `cargo clippy --all-targets ... -- -D warnings` and `cargo test` with the same features |
 | `test-codeql` | CodeQL for `actions`, `c-cpp`, `python` and `rust` (build mode `none`), with `tests` and `ports/python/tests` left out. It replaces GitHub's default setup, which has to stay off while this runs, because the default setup cannot exclude paths and the public test vectors and dummy credentials in `tests/` raised alerts that came back with every new test |
 | `test-rust-deny` | `cargo deny --all-features --locked check` through `EmbarkStudios/cargo-deny-action@v2`, configured by `deny.toml`: RustSec advisories (vulnerable, unsound and unmaintained crates), licenses (an allow-list of those the graph uses today, all compatible with MIT), bans (wildcard requirements denied; duplicate versions only warned), and sources (crates.io only) |
+| `test-rust-miri` | `cargo miri test -p soyokaze --test fields` on the nightly toolchain: the C interface of the fields under Miri. Most other tests call into BoringSSL or the operating system, which Miri cannot run |
 
 The feature sets are checked because the other jobs build with `--all-features`, where a
 `#[cfg]` that is wrong for a smaller build never shows. `cargo check --lib` comes
