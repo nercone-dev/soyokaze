@@ -102,7 +102,8 @@ close through a writer of its own.
 `close(code, reason)` runs the closing handshake: it sends a close frame unless
 one has gone out, then waits up to `websocket_linger_timeout` (10 s) for the
 peer's, so both ends agree the exchange ended instead of the transport
-vanishing. The reason is cut to what fits. The transport is shut down either way
+vanishing. The reason is cut to what fits. The transport is shut down either way,
+within `write_timeout`,
 and failures are swallowed. Calling it again does nothing.
 
 Close codes: `Normal` (1000), `GoingAway`, `ProtocolError`, `UnsupportedData`,
@@ -191,7 +192,9 @@ let limits = Limits { websocket_deflate: true, ..Limits::default() };
   one by one with `send` (fragments, control frames) are never compressed.
 - A compressed message is inflated as it is read, and its inflated size is held
   to `max_message_size`: a message that inflates past it fails the connection
-  with `1009 Message Too Big`, however small it was on the wire.
+  with `1009 Message Too Big`, however small it was on the wire. One that ends
+  far more DEFLATE streams (`BFINAL` blocks) than its size accounts for is
+  refused the same way, since each costs work.
 - `deflate_level` (0–9, 6 by default) sets how hard this end compresses.
 - `websocket_deflate_no_context_takeover` makes each message compress on its
   own, without the window of the ones before. That costs ratio but releases the

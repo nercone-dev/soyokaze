@@ -2633,3 +2633,560 @@ mod methods_and_codings {
         check(Port::QUIC(0), vec![Version::V3_0]).await;
     }
 }
+
+// ------------------------------------------------------------ dead peers
+
+mod unanswered {
+    //! A connection whose peer has stopped answering: requests on it end in
+    //! time, and it is not lent again and again.
+
+    use super::informational::{answer, h2_client};
+    use super::*;
+    use bytes::BytesMut;
+    use soyokaze::codecs::hpack::Encoder;
+    use soyokaze::versions::h2::{Frame, PREFACE, Settings};
+
+    /// What a [`fading`] server saw: connections taken, and connections the
+    /// client closed.
+    #[derive(Default)]
+    struct Seen {
+        accepted: AtomicUsize,
+        closed: AtomicUsize,
+    }
+
+    /// An HTTP/2 server, cleartext, whose every connection answers its first
+    /// `answered` requests and no other, as one whose host has gone or hangs
+    /// does. It goes on acknowledging what HTTP/2 itself asks for.
+    async fn fading(answered: usize) -> (u16, Arc<Seen>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("no listener");
+        let port = listener.local_addr().expect("no address").port();
+        let seen = Arc::new(Seen::default());
+        let log = seen.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                log.accepted.fetch_add(1, Ordering::SeqCst);
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buffer = BytesMut::new();
+                    let mut encoder = Encoder::new();
+                    let mut out = BytesMut::new();
+                    let (mut greeted, mut requests) = (false, 0);
+                    // SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441 §3).
+                    Frame::Settings { ack: false, params: vec![(0x08, 1)] }.encode_into(&mut out);
+
+                    loop {
+                        if !out.is_empty() && stream.write_all(&out.split()).await.is_err() {
+                            return;
+                        }
+                        if stream.read_buf(&mut buffer).await.unwrap_or(0) == 0 {
+                            log.closed.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                        if !greeted && buffer.len() >= PREFACE.len() {
+                            greeted = true;
+                            let _ = buffer.split_to(PREFACE.len());
+                        }
+                        while greeted && let Ok(Some((frame, _))) = Frame::take(&mut buffer, Settings::MAXIMUM_FRAME_SIZE) {
+                            match frame {
+                                Ok(Frame::Settings { ack: false, .. }) => Frame::Settings { ack: true, params: Vec::new() }.encode_into(&mut out),
+                                Ok(Frame::Headers { stream_id, .. }) => {
+                                    requests += 1;
+                                    if requests <= answered {
+                                        answer(&mut encoder, stream_id.0, "ok").iter().for_each(|frame| frame.encode_into(&mut out));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        (port, seen)
+    }
+
+    /// RFC 9113 §9.1 leaves a client free to open another connection to an
+    /// origin; one whose peer let a request time out may never answer again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_a_request_timed_out_on_is_not_lent_again() {
+        let (port, seen) = fading(1).await;
+        let client = h2_client();
+        let url = format!("http://127.0.0.1:{port}/");
+
+        fetch(&client, Request::new(Method::GET, url.clone())).await;
+        let late = within(client.get(&url).timeout(0.2).send()).await;
+        assert!(matches!(late, Err(Error::Timeout(_))), "{late:?}");
+
+        assert_eq!(fetch(&client, Request::new(Method::GET, url)).await.0, 200, "the next request must not wait on the silent connection");
+        assert_eq!(seen.accepted.load(Ordering::SeqCst), 2);
+    }
+
+    /// The same, where the caller gave up by dropping the request: nobody
+    /// tells the client why, but the connection has answered nothing for the
+    /// idle timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_that_answers_nothing_for_the_idle_timeout_is_not_lent() {
+        let (port, seen) = fading(1).await;
+        let client = Client::new(ClientConfig { versions: vec![Version::V2_0], secure: false, pool: PoolLimits { idle_timeout: 1.0, ..PoolLimits::default() }, ..ClientConfig::default() });
+        let url = format!("http://127.0.0.1:{port}/");
+
+        fetch(&client, Request::new(Method::GET, url.clone())).await;
+        for _ in 0..6 {
+            if tokio::time::timeout(Duration::from_millis(300), client.get(&url).send()).await.is_ok() {
+                break;
+            }
+        }
+        assert_eq!(seen.accepted.load(Ordering::SeqCst), 2, "requests given up on must not keep a silent connection in use");
+    }
+
+    /// Dropping a request leaves nothing behind: the connection is idle
+    /// again, and is closed once it has been for the idle timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_request_does_not_keep_its_connection_open() {
+        let (port, seen) = fading(1).await;
+        let client = Client::new(ClientConfig { versions: vec![Version::V2_0], secure: false, pool: PoolLimits { idle_timeout: 0.3, ..PoolLimits::default() }, ..ClientConfig::default() });
+        let url = format!("http://127.0.0.1:{port}/");
+        let origin = URL::parse(&url).expect("no URL").origin();
+
+        fetch(&client, Request::new(Method::GET, url.clone())).await;
+        for _ in 0..2 {
+            assert!(within(client.get(&url).total_timeout(0.05).send()).await.is_err());
+        }
+
+        within(async {
+            while seen.closed.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert_eq!((client.pool.idle(), client.pool.lent(&origin)), (0, 0));
+    }
+
+    /// Requests in flight outlast a connection's retirement (RFC 9113 §6.8:
+    /// an orderly end lets the streams it has complete).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retired_connection_finishes_what_it_carries() {
+        #[derive(Clone)]
+        struct Paced;
+        impl Handler for Paced {
+            async fn on_request(&self, request: Request) -> Response {
+                let wait = if request.target.as_str() == "/slow" { 1500 } else { 0 };
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                Response::new(200).with_body("done")
+            }
+        }
+        let server = Server::new(ServerConfig { versions: vec![Version::V2_0], ..ServerConfig::default() });
+        let handle = server.serve(Paced, &[Port::TCP(0)]).await.expect("no port");
+        let client = Arc::new(h2_client());
+        let url = format!("http://127.0.0.1:{}", handle.address().expect("no address").port());
+
+        fetch(&client, Request::new(Method::GET, format!("{url}/"))).await;
+        let slow = tokio::spawn({
+            let (client, url) = (client.clone(), format!("{url}/slow"));
+            async move { fetch(&client, Request::new(Method::GET, url)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let late = within(client.get(&format!("{url}/slow")).timeout(0.2).send()).await;
+        assert!(matches!(late, Err(Error::Timeout(_))), "{late:?}");
+
+        assert_eq!(within(slow).await.expect("the request panicked"), (200, "done".to_owned()));
+        handle.close(Some(1.0)).await;
+    }
+
+    /// On another network, a pooled connection's path may be gone with no
+    /// word to either end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_network_leaves_no_connection_to_reuse() {
+        for version in [Version::V1_1, Version::V2_0] {
+            let server = Server::new(ServerConfig { versions: vec![version], ..ServerConfig::default() });
+            let peers = Arc::new(Mutex::new(std::collections::HashSet::new()));
+            let log = peers.clone();
+            let handle = server
+                .serve(
+                    Answer::new(move |request| {
+                        log.lock().expect("poisoned").insert(request.client);
+                        Response::new(200)
+                    }),
+                    &[Port::TCP(0)],
+                )
+                .await
+                .expect("no port");
+            let client = Client::new(ClientConfig { versions: vec![version], secure: false, ..ClientConfig::default() });
+            let url = format!("http://127.0.0.1:{}/", handle.address().expect("no address").port());
+
+            fetch(&client, Request::new(Method::GET, url.clone())).await;
+            client.network_changed();
+            fetch(&client, Request::new(Method::GET, url)).await;
+            assert_eq!(peers.lock().expect("poisoned").len(), 2, "{version}: the second request must dial");
+            handle.close(Some(1.0)).await;
+        }
+    }
+
+    /// RFC 8441 §4 and RFC 9298 §3.4 open both with an extended CONNECT; a
+    /// server may allow it and never answer one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handshake_nobody_answers_is_held_to_the_clients_timeouts() {
+        let (port, _seen) = fading(0).await;
+        for (request_timeout, total_timeout) in [(0.3, 0.0), (0.0, 0.3)] {
+            let client = Client::new(ClientConfig { versions: vec![Version::V2_0], secure: false, request_timeout, total_timeout, ..ClientConfig::default() });
+
+            let socket = within(client.websocket(&format!("ws://127.0.0.1:{port}/"))).await;
+            assert!(matches!(socket, Err(Error::Timeout(_))), "{:?}", socket.err());
+            let session = within(client.udp_proxy(&format!("http://127.0.0.1:{port}/{{target_host}}/{{target_port}}/"), "192.0.2.1", 53)).await;
+            assert!(matches!(session, Err(Error::Timeout(_))), "{:?}", session.err());
+        }
+    }
+
+    /// A client may be used from one runtime after another; the pool closes
+    /// idle connections on each.
+    #[test]
+    fn idle_connections_are_closed_on_a_second_runtime_too() {
+        let build = || tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+        let servers = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("no runtime");
+        let origin = servers.block_on(Origin::start(Arc::new(|_, _| (ok("x"), false))));
+        let client = plain(ClientConfig { pool: PoolLimits { idle_timeout: 0.2, ..PoolLimits::default() }, ..ClientConfig::default() });
+
+        build().block_on(fetch(&client, Request::new(Method::GET, origin.url("/"))));
+        build().block_on(async {
+            fetch(&client, Request::new(Method::GET, origin.url("/"))).await;
+            within(async {
+                while client.pool.idle() > 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+        });
+    }
+}
+
+// ------------------------------------------------------------ challenges
+
+mod refused_credentials {
+    //! RFC 9110 §15.5.2: when a 401 "contains the same challenge as the prior
+    //! response, and the user agent has already attempted authentication at
+    //! least once", the response is shown to the user.
+
+    use super::*;
+    use soyokaze::auth::Credentials;
+    use soyokaze::helpers::md5::MD5;
+
+    fn offered(origin: &Origin) -> Vec<Option<String>> {
+        origin.seen().iter().map(|head| head.header("authorization").map(str::to_owned)).collect()
+    }
+
+    fn client(origin: &Origin) -> Client {
+        plain(ClientConfig { credentials: HashMap::from([(origin.url("/"), Credentials::new("user", "pass"))]), basic_over_plaintext: true, ..ClientConfig::default() })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn basic_credentials_already_refused_are_not_sent_twice() {
+        let origin = Origin::start(Arc::new(|_, _| (status(401, "www-authenticate: Basic realm=\"x\"\r\n"), false))).await;
+        let client = client(&origin);
+
+        assert_eq!(fetch(&client, Request::new(Method::GET, origin.url("/"))).await.0, 401);
+        assert_eq!(offered(&origin).len(), 2, "the first challenge is answered");
+        assert_eq!(fetch(&client, Request::new(Method::GET, origin.url("/"))).await.0, 401);
+        assert_eq!(offered(&origin).len(), 3, "what was sent unprompted and refused is not sent again");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_callers_own_authorization_is_left_alone() {
+        let origin = Origin::start(Arc::new(|_, _| (status(401, "www-authenticate: Basic realm=\"x\"\r\n"), false))).await;
+
+        assert_eq!(fetch(&client(&origin), Request::new(Method::POST, origin.url("/")).with_header("authorization", "Bearer mine").with_body("x")).await.0, 401);
+        assert_eq!(offered(&origin), vec![Some("Bearer mine".to_owned())]);
+    }
+
+    /// RFC 7616 §3.3: with `stale=true` "the client may wish to simply retry
+    /// the request with a new encrypted response".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_nonce_gone_stale_is_answered_with_the_new_one() {
+        let origin = Origin::start(Arc::new(|head: &Head, _| match head.header("authorization") {
+            Some(value) if value.contains("nonce=\"new\"") || !head.target.contains("later") => (ok("in"), false),
+            Some(_) => (status(401, "www-authenticate: Digest realm=\"x\", qop=\"auth\", nonce=\"new\", stale=true\r\n"), false),
+            None => (status(401, "www-authenticate: Digest realm=\"x\", qop=\"auth\", nonce=\"old\"\r\n"), false),
+        }))
+        .await;
+        let client = client(&origin);
+
+        assert_eq!(fetch(&client, Request::new(Method::GET, origin.url("/"))).await.0, 200);
+        assert_eq!(fetch(&client, Request::new(Method::GET, origin.url("/later"))).await.0, 200);
+        assert_eq!(origin.seen().len(), 4);
+    }
+
+    fn parameter(value: &str, name: &str) -> String {
+        let value = value.split_once(&format!("{name}=")).unwrap_or_else(|| panic!("no {name} in {value}")).1;
+        value.trim_start_matches('"').split(['"', ',']).next().unwrap_or_default().to_owned()
+    }
+
+    fn md5(text: String) -> String {
+        hex(&MD5::digest(text.as_bytes()))
+    }
+
+    /// RFC 7616 §3.4.2: with a `-sess` algorithm A1 "is calculated using the
+    /// nonce value provided in the challenge from the server, and cnonce
+    /// value from the request by the client following receipt of a
+    /// WWW-Authenticate challenge", and is the "session key" of subsequent
+    /// requests.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_digest_session_keeps_its_first_client_nonce() {
+        let origin = Origin::start(Arc::new(|head: &Head, _| match head.header("authorization") {
+            Some(_) => (ok("in"), false),
+            None => (status(401, "www-authenticate: Digest realm=\"x\", qop=\"auth\", algorithm=MD5-sess, nonce=\"n\"\r\n"), false),
+        }))
+        .await;
+        let client = client(&origin);
+        for path in ["/a", "/b", "/c"] {
+            assert_eq!(fetch(&client, Request::new(Method::GET, origin.url(path))).await.0, 200);
+        }
+
+        let answers: Vec<String> = offered(&origin).into_iter().flatten().collect();
+        assert_eq!(answers.len(), 3);
+        let session = md5(format!("{}:n:{}", md5("user:x:pass".to_owned()), parameter(&answers[0], "cnonce")));
+        for (answer, path) in answers.iter().zip(["/a", "/b", "/c"]) {
+            let expected = md5(format!("{session}:n:{}:{}:auth:{}", parameter(answer, "nc"), parameter(answer, "cnonce"), md5(format!("GET:{path}"))));
+            assert_eq!(parameter(answer, " response"), expected, "{answer}");
+        }
+    }
+
+    /// RFC 7616 §3.4.3 hashes the request's method, and RFC 8441 §4 makes
+    /// that CONNECT for a WebSocket over HTTP/2.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_websocket_over_http_2_is_authorized_as_a_connect() {
+        let seen: Arc<Mutex<Vec<(Method, String)>>> = Arc::default();
+        let log = seen.clone();
+        let server = Server::new(ServerConfig { versions: vec![Version::V2_0], ..ServerConfig::default() });
+        let answer = Answer::new(move |request| {
+            log.lock().expect("poisoned").push((request.method, request.headers.get("authorization").unwrap_or_default().to_owned()));
+            Response::new(403)
+        });
+        let handle = server.serve(answer, &[Port::TCP(0)]).await.expect("no port");
+        let port = handle.address().expect("no address").port();
+        let client = Client::new(ClientConfig { versions: vec![Version::V2_0], secure: false, credentials: HashMap::from([(format!("http://127.0.0.1:{port}/"), Credentials::new("user", "pass"))]), ..ClientConfig::default() });
+
+        let url = format!("ws://127.0.0.1:{port}/room");
+        let challenge: soyokaze::Message = Response::new(401).with_header("www-authenticate", "Digest realm=\"x\", qop=\"auth\", nonce=\"n\"").into();
+        assert!(client.challenged(&URL::parse(&url).expect("no URL"), &challenge).expect("the challenge failed"));
+        assert!(within(client.websocket(&url)).await.is_err(), "the server refuses it");
+
+        let (method, value) = seen.lock().expect("poisoned").first().cloned().expect("no handshake arrived");
+        assert_eq!(method, Method::CONNECT);
+        let expected = md5(format!("{}:n:{}:{}:auth:{}", md5("user:x:pass".to_owned()), parameter(&value, "nc"), parameter(&value, "cnonce"), md5("CONNECT:/room".to_owned())));
+        assert_eq!(parameter(&value, " response"), expected, "{value}");
+        handle.close(Some(1.0)).await;
+    }
+}
+
+// ------------------------------------------------------------ dialling
+
+mod dialling {
+    //! Where a dial goes and what it trusts.
+
+    use super::*;
+    use soyokaze::proxy::Proxy;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_connection_goes_through_the_proxy_too() {
+        let origin = Origin::start(Arc::new(|_, _| (ok("x"), false))).await;
+        let proxy = super::proxies::ScriptedProxy::http("HTTP/1.1 200 OK\r\n\r\n").await;
+        let client = plain(ClientConfig { proxy: Some(Proxy::parse(&format!("http://127.0.0.1:{}", proxy.port)).expect("not a URL")), ..ClientConfig::default() });
+
+        let mut connection = within(client.connect("origin.test", Port::TCP(origin.port))).await.expect("no connection");
+        let response = within(client.request(&mut connection, soyokaze::Message::request(Method::GET, "/", Version::V1_1))).await.expect("the request failed");
+        assert_eq!(response.status_code, Some(200));
+        assert_eq!(proxy.tunnels.lock().expect("poisoned").len(), 1, "the proxy must carry it");
+
+        let around = within(client.connect("127.0.0.1", Port::QUIC(origin.port))).await;
+        assert!(matches!(around, Err(Error::Invalid(_))), "QUIC could only go around the proxy: {:?}", around.err());
+    }
+
+    /// RFC 1928 §6: the reply says whether the proxy could reach the address
+    /// it was given; a name with several has others to try.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_socks5_proxy_is_given_the_next_address_when_it_cannot_reach_one() {
+        struct Dual;
+        impl Resolver for Dual {
+            fn resolve<'a>(&'a self, _host: &'a str, port: u16) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<SocketAddr>, Error>> + Send + 'a>> {
+                Box::pin(async move { Ok(vec![SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)), SocketAddr::from(([127, 0, 0, 1], port))]) })
+            }
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("no listener");
+        let port = listener.local_addr().expect("no address").port();
+        let asked: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let log = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut greeting = [0u8; 3];
+                stream.read_exact(&mut greeting).await.expect("no greeting");
+                stream.write_all(&[5, 0]).await.expect("no choice");
+                let mut request = [0u8; 4];
+                stream.read_exact(&mut request).await.expect("no request");
+                let mut rest = vec![0u8; if request[3] == 4 { 18 } else { 6 }];
+                stream.read_exact(&mut rest).await.expect("no address");
+                log.lock().expect("poisoned").push(request[3]);
+
+                // 0x03, network unreachable, for the IPv6 address.
+                let code = if request[3] == 4 { 3 } else { 0 };
+                stream.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await.expect("no reply");
+                if code == 0 {
+                    let _ = read_head(&mut stream, &mut Vec::new()).await;
+                    stream.write_all(&ok("through")).await.expect("no response");
+                }
+            }
+        });
+
+        let client = plain(ClientConfig { resolver: Arc::new(Dual), proxy: Some(Proxy::parse(&format!("socks5://127.0.0.1:{port}")).expect("not a URL")), ..ClientConfig::default() });
+        assert_eq!(fetch(&client, Request::new(Method::GET, "http://dual.test/")).await, (200, "through".to_owned()));
+        assert_eq!(*asked.lock().expect("poisoned"), vec![4, 1], "ATYP 4 is IPv6 and 1 is IPv4 (RFC 1928 §5)");
+    }
+
+    /// `roots` names exactly what is trusted, so an empty list is nothing,
+    /// not every public authority.
+    #[cfg(feature = "http3")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_list_of_roots_is_refused() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("no listener");
+        let port = listener.local_addr().expect("no address").port();
+        for versions in [vec![Version::V1_1], vec![Version::V3_0]] {
+            let client = Client::new(ClientConfig { roots: Some(Vec::new()), versions, ..ClientConfig::default() });
+            let refused = within(client.send(Request::new(Method::GET, format!("https://127.0.0.1:{port}/")))).await;
+            assert!(matches!(&refused, Err(Error::TLS(reason)) if reason.contains("empty")), "{refused:?}");
+        }
+    }
+
+    /// RFC 6066 §3: a HostName is sent "without a trailing dot", and a
+    /// certificate names the host without one.
+    #[cfg(feature = "http3")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fully_qualified_host_is_verified_without_its_root_dot() {
+        let issued = super::mutual_tls::issue("localhost");
+        for (version, port) in [(Version::V1_1, Port::TCP(0)), (Version::V3_0, Port::QUIC(0))] {
+            let server = Server::new(ServerConfig { versions: vec![version], identity: Some(soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone())), ..ServerConfig::default() });
+            let handle = server.serve(Answer::new(|_| Response::new(200)), &[port]).await.expect("no port");
+            let (resolver, _) = Pinned::new(&["localhost."]);
+            let client = Client::new(ClientConfig { roots: Some(vec![issued.der.clone()]), resolver, versions: vec![version], ..ClientConfig::default() });
+            let url = format!("https://localhost.:{}/", handle.address().expect("no address").port());
+            assert_eq!(fetch(&client, Request::new(Method::GET, url)).await.0, 200, "{version}");
+            handle.close(Some(1.0)).await;
+        }
+    }
+
+    /// RFC 7838 §6: a client that receives 421 from an alternative "MUST
+    /// remove the corresponding entry", "MAY retry the request ... at the
+    /// origin" whatever its method, and MUST ignore the 421's own `Alt-Svc`.
+    #[cfg(feature = "http3")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_misdirected_alternative_is_forgotten_and_the_origin_asked() {
+        let issued = super::mutual_tls::issue("localhost");
+        let server = Server::new(ServerConfig { versions: vec![Version::V3_0, Version::V1_1], identity: Some(soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone())), ..ServerConfig::default() });
+        let quic = Arc::new(AtomicUsize::new(0));
+        let seen: Arc<Mutex<Vec<Version>>> = Arc::default();
+        let (port, log) = (quic.clone(), seen.clone());
+        let answer = Answer::new(move |request| {
+            let mut log = log.lock().expect("poisoned");
+            log.push(request.version);
+            // Advertised by the origin's first response, and by the 421.
+            let advertised = log.len() == 1 || request.version == Version::V3_0;
+            let response = Response::new(if request.version == Version::V3_0 { 421 } else { 200 });
+            match advertised {
+                true => response.with_header("alt-svc", format!("h3=\":{}\"; ma=60", port.load(Ordering::SeqCst))),
+                false => response,
+            }
+        });
+        let handle = server.serve(answer, &[Port::TCP(0), Port::QUIC(0)]).await.expect("no ports");
+        quic.store(usize::from(handle.addresses()[1].port()), Ordering::SeqCst);
+
+        let (resolver, _) = Pinned::new(&["localhost"]);
+        let client = Client::new(ClientConfig {
+            roots: Some(vec![issued.der.clone()]),
+            resolver,
+            versions: vec![Version::V3_0, Version::V1_1],
+            connection_attempt_delay: 10.0,
+            ..ClientConfig::default()
+        });
+        let url = format!("https://localhost:{}/", handle.addresses()[0].port());
+        let parsed = URL::parse(&url).expect("no URL");
+
+        assert_eq!(fetch(&client, Request::new(Method::GET, url.clone())).await.0, 200);
+        assert!(client.alternative(&parsed).is_some());
+        // The connection to the origin is let go of, so the next request
+        // dials the alternative.
+        client.pool.clear();
+
+        assert_eq!(fetch(&client, Request::new(Method::POST, url).with_body("x")).await.0, 200, "the origin answers what the alternative would not");
+        assert_eq!(*seen.lock().expect("poisoned"), vec![Version::V1_1, Version::V3_0, Version::V1_1]);
+        assert!(client.alternative(&parsed).is_none());
+        handle.close(Some(1.0)).await;
+    }
+}
+
+// ------------------------------------------------------------ TLS closure
+
+#[cfg(feature = "tls")]
+mod tls_closure {
+    //! RFC 9112 §9.8, on a TLS connection that ends without a closure alert.
+
+    use super::*;
+
+    /// A TLS server that answers one request per connection with `answer`
+    /// and closes, after a closure alert when `alert` says so.
+    async fn closing(answer: &'static [u8], alert: bool) -> (Client, String) {
+        let issued = super::mutual_tls::issue("localhost");
+        let acceptor = soyokaze::tls::TLSConfig::default().server(&soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone()), &[Version::V1_1], None, None, None).expect("no context");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("no listener");
+        let port = listener.local_addr().expect("no address").port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = tokio_boring::accept(&acceptor, stream).await.expect("the handshake failed");
+                let _ = read_head(&mut stream, &mut Vec::new()).await;
+                stream.write_all(answer).await.expect("no response");
+                match alert {
+                    true => stream.shutdown().await.expect("no alert"),
+                    false => stream.get_mut().shutdown().await.expect("no end"),
+                }
+                // Closed with anything unread, the socket would reset instead.
+                let _ = stream.get_mut().read_to_end(&mut Vec::new()).await;
+            }
+        });
+
+        let (resolver, _) = Pinned::new(&["localhost"]);
+        let client = Client::new(ClientConfig { roots: Some(vec![issued.der]), resolver, versions: vec![Version::V1_1], ..ClientConfig::default() });
+        (client, format!("https://localhost:{port}/"))
+    }
+
+    /// "A response that has neither chunked transfer coding nor
+    /// Content-Length is complete only if a valid closure alert has been
+    /// received."
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_response_ended_by_the_close_needs_the_alert() {
+        const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\n\r\npart of it";
+
+        let (client, url) = closing(ANSWER, true).await;
+        assert_eq!(fetch(&client, Request::new(Method::GET, url)).await, (200, "part of it".to_owned()));
+
+        let (client, url) = closing(ANSWER, false).await;
+        let outcome = within(async {
+            let mut response = client.get(&url).send().await?;
+            response.text().await
+        })
+        .await;
+        assert!(outcome.is_err(), "a cut-off response was taken as whole: {outcome:?}");
+    }
+
+    /// "A client SHOULD treat as completed all requests for which it has
+    /// received either as much data as specified in the Content-Length
+    /// header field or the terminal zero-length chunk"; and an idle
+    /// connection that ends so is only dialled again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_response_with_its_own_end_does_not() {
+        for answer in [&b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nwhole"[..], b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nwhole\r\n0\r\n\r\n"] {
+            let (client, url) = closing(answer, false).await;
+            for _ in 0..3 {
+                assert_eq!(fetch(&client, Request::new(Method::GET, url.clone())).await, (200, "whole".to_owned()));
+            }
+        }
+    }
+}

@@ -11,20 +11,32 @@ in freed memory.
 
 import asyncio
 import gc
+import pathlib
 import socket
+import subprocess
+import sys
 import threading
+import time
+import weakref
 
-from typing import List, Tuple
+from typing import Callable, List, Tuple
 
 import pytest
 
 import soyokaze
 from soyokaze import Client, ClientConfig, InvalidError, Limits, Message, Method, PlainTextResponse, Port, Request, Response, Server, Version
 from soyokaze.api.cluster import Callbacks
-from soyokaze.codecs import qpack
+from soyokaze.codecs import hpack, qpack
 from soyokaze.helpers.text import Text
 from soyokaze.types import Headers
 from soyokaze.versions import h2, h3, quic
+
+def run_python(program: str) -> str:
+    """What ``program`` prints in an interpreter of its own, for what would
+    otherwise hang or crash this one, or change what the whole process shares."""
+    finished = subprocess.run([sys.executable, "-c", program], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, text=True)
+    assert finished.returncode == 0, finished.stderr
+    return finished.stdout
 
 class Silent:
     """A TCP peer that accepts one connection and says nothing until told to."""
@@ -476,3 +488,306 @@ def test_a_default_server_and_client_are_bounded():
     assert 0 < limits.max_connections_per_ip < limits.max_connections, "one address must leave room for others"
 
     assert ClientConfig().build().request_timeout > 0, "a default client must not wait on one request forever"
+
+# ---------------------------------------------------------- closing a server
+
+class Told(soyokaze.Handler):
+    """Answers at once, noting each request it was called for."""
+
+    def __init__(self) -> None:
+        self.called: List[float] = []
+
+    def on_request(self, request: Request) -> Response:
+        self.called.append(time.monotonic())
+        return PlainTextResponse("ok")
+
+async def test_a_close_given_up_on_while_every_worker_waits_still_closes_the_server():
+    program = """
+import asyncio, socket
+import soyokaze
+from soyokaze import Client, ClientConfig, PlainTextResponse, Port, Server, Version
+from soyokaze.api.cluster import Callbacks
+from soyokaze.runtime import Threads
+
+async def main():
+    Threads.configure(1)
+    server = await Server().serve(lambda request: PlainTextResponse("ok"), [Port.TCP(0)])
+    port = server.port
+    silent = socket.socket(); silent.bind(("127.0.0.1", 0)); silent.listen()
+    client = Client(ClientConfig(versions=[Version.V1_1], secure=False))
+    connection = await client.connect("127.0.0.1", Port.TCP(silent.getsockname()[1]))
+    waiting = asyncio.ensure_future(connection.receive())
+    await asyncio.sleep(0.1)
+    closing = asyncio.ensure_future(server.close(1.0))
+    await asyncio.sleep(0)
+    closing.cancel()
+    await asyncio.sleep(1.5)
+    waiting.cancel()
+    assert Callbacks.held() == 0, "the callbacks of a closed server are let go"
+    try:
+        socket.create_connection(("127.0.0.1", port), 1).close()
+    except OSError:
+        print("closed")
+
+asyncio.run(asyncio.wait_for(main(), 15))
+"""
+    assert run_python(program).strip() == "closed"
+
+@pytest.mark.parametrize("version", [Version.V1_1, Version.V2_0])
+async def test_nothing_is_called_once_a_close_has_returned(version: Version):
+    # The observer holds the connection's step up past the deadline, so the
+    # close returns with a request about to be handed to the handler.
+    entered, leave = threading.Event(), threading.Event()
+    events: List[float] = []
+
+    def observer(event: soyokaze.ServerEvent) -> None:
+        events.append(time.monotonic())
+        if event.kind == soyokaze.EventKind.REQUEST_STARTED:
+            entered.set()
+            leave.wait(10)
+
+    handler = Told()
+    held = Callbacks.held()
+    server = await Server(soyokaze.ServerConfig(observer=observer)).serve(handler, [Port.TCP(0)])
+    client = Client(ClientConfig(versions=[version], secure=False))
+    asking = asyncio.ensure_future(client.get(f"http://127.0.0.1:{server.port}/"))
+    assert await soyokaze.Threads.offload(entered.wait, 5)
+
+    began = time.monotonic()
+    await server.close(0.1)
+    closed = time.monotonic()
+    assert closed - began < 5, "a callback that does not return must not hold the close past its deadline"
+    assert Callbacks.held() == held + 1, "the observer is still being called, and its code must be kept"
+
+    leave.set()
+    await asyncio.sleep(0.3)
+    assert not [at for at in handler.called + events if at > closed], "called after the close returned"
+    try:
+        assert (await asking).status_code == 500, "no handler answered"
+    except soyokaze.Error:
+        pass
+
+    for _ in range(100):
+        Callbacks.prune()
+        if Callbacks.held() == held:
+            break
+        await asyncio.sleep(0.05)
+    assert Callbacks.held() == held
+
+async def test_a_clusters_close_keeps_its_deadline_while_a_handler_is_stuck():
+    leave = threading.Event()
+    entered = threading.Event()
+    held = Callbacks.held()
+
+    def stuck(request: Request) -> Response:
+        entered.set()
+        leave.wait(20)
+        return PlainTextResponse("late")
+
+    cluster = await Server().run(stuck, [Port.TCP(0)], 2)
+    asking = asyncio.ensure_future(Client(ClientConfig(versions=[Version.V1_1], secure=False)).get(f"http://127.0.0.1:{cluster.port}/"))
+    assert await soyokaze.Threads.offload(entered.wait, 5)
+
+    began = time.monotonic()
+    await cluster.close(0.2)
+    assert time.monotonic() - began < 5
+    assert Callbacks.held() == held + 1, "the handler still runs, so its code must be kept"
+    leave.set()
+    with pytest.raises(soyokaze.Error):
+        await asking
+
+async def test_handlers_waiting_for_a_thread_leave_some_for_files(tmp_path: pathlib.Path):
+    page = tmp_path / "page.txt"
+    page.write_text("from a file")
+    leave = asyncio.Event()
+    busy = 0
+
+    async def handler(request: Request) -> Response:
+        nonlocal busy
+        if request.path() == "/file":
+            return soyokaze.FileResponse(page)
+        busy += 1
+        await leave.wait()
+        return PlainTextResponse("ok")
+
+    # Four threads: one kept back, so three calls at once.
+    runtime = soyokaze.Runtime(2, blocking_threads=4)
+    server = await Server().serve(handler, [Port.TCP(0)], runtime)
+    client = Client(ClientConfig(versions=[Version.V2_0], secure=False))
+    base = f"http://127.0.0.1:{server.port}"
+    first = await client.get(f"{base}/file")
+    assert await first.text() == "from a file"
+
+    asking = [asyncio.ensure_future(client.get(f"{base}/{index}")) for index in range(5)]
+    for _ in range(100):
+        if busy == 3:
+            break
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(0.1)
+    assert busy == 3
+
+    message = Message.from_response(soyokaze.FileResponse(page))
+    assert await asyncio.wait_for(message.body(runtime), 5) == b"from a file", "a file is read while every slot is taken"
+
+    leave.set()
+    assert [response.status_code for response in await asyncio.gather(*asking)] == [200] * 5, "the rest waited their turn"
+    await server.close(5)
+
+# --------------------------------------------------------- giving up, sharing
+
+async def test_a_cancelled_handshake_gives_up():
+    peer = Silent()
+    try:
+        client, connection = await connected(peer)
+        opening = asyncio.ensure_future(connection.open_websocket("x", "/", Limits(read_timeout=30.0, receive_timeout=30.0)))
+        await asyncio.sleep(0.2)
+        assert peer.accepted[0].recv(4096).startswith(b"GET / HTTP/1.1")
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        # The peer sees the connection go, long before any timeout.
+        peer.accepted[0].settimeout(5)
+        assert await soyokaze.Threads.offload(peer.accepted[0].recv, 1) == b""
+    finally:
+        peer.close()
+
+def test_a_view_of_a_table_keeps_what_it_is_part_of():
+    for codec in (hpack, qpack):
+        for owner in (codec.Encoder, codec.Decoder):
+            made = owner()
+            gone = weakref.ref(made)
+            table = made.dynamic_table()
+            del made
+            gc.collect()
+            assert gone() is not None and table.len() == 0
+            del table
+            gc.collect()
+            assert gone() is None
+
+def test_objects_shared_between_threads_are_used_by_one_at_a_time():
+    program = """
+import threading
+from soyokaze.codecs import hpack
+from soyokaze.codecs.fields import HeaderField
+from soyokaze.helpers.sha256 import SHA256
+from soyokaze.versions.common import Buffer
+
+encoder, digest, buffer = hpack.Encoder(), SHA256(), Buffer()
+fields = [HeaderField(f"x-{index}", "v" * 50) for index in range(40)]
+
+def use():
+    for _ in range(600):
+        encoder.encode(fields)
+        digest.update(b"x" * 1000)
+        buffer.extend(b"y" * 100)
+        buffer.take(100)
+
+threads = [threading.Thread(target=use) for _ in range(4)]
+[thread.start() for thread in threads]
+[thread.join() for thread in threads]
+assert digest.finish() == SHA256.digest(b"x" * 1000 * 600 * 4)
+print("whole", len(buffer))
+"""
+    assert run_python(program).strip() == "whole 0"
+
+def test_a_hook_that_holds_another_request_can_be_let_go():
+    program = """
+from soyokaze import Message, Method, Request
+from soyokaze.types import InterimHooks
+
+def nested():
+    first = Request(Method.GET, "http://a/")
+    first.interim = lambda response: None
+    Message.from_request(first)
+    second = Request(Method.GET, "http://b/")
+    second.interim = (lambda held: lambda response: held)(first)
+    Message.from_request(second)
+    second.interim = None
+    return second
+
+second = nested()
+del second
+print(len(InterimHooks.hooks))
+"""
+    assert run_python(program).strip() == "0"
+
+def test_a_forked_child_starts_over_and_refuses_what_it_inherited():
+    program = """
+import asyncio, os, warnings
+import soyokaze
+from soyokaze import Client, ClientConfig, InvalidError, PlainTextResponse, Port, Server, Version
+
+warnings.simplefilter("ignore")
+config = ClientConfig(versions=[Version.V1_1], secure=False)
+
+async def exchange():
+    server = await Server().serve(lambda request: PlainTextResponse("ok"), [Port.TCP(0)])
+    response = await Client(config).get(f"http://127.0.0.1:{server.port}/")
+    await server.close(1)
+    return response.status_code
+
+async def refused(call):
+    try:
+        await call
+    except InvalidError as failure:
+        assert "forked" in str(failure), failure
+        return True
+    return False
+
+async def child():
+    assert await refused(client.get("http://127.0.0.1:1/")), "an inherited client"
+    assert await refused(server.close(1)), "an inherited server"
+    return await exchange()
+
+async def parent():
+    global client, server
+    client = Client(config)
+    server = await Server().serve(lambda request: PlainTextResponse("ok"), [Port.TCP(0)])
+    return await exchange()
+
+assert asyncio.run(parent()) == 200
+process = os.fork()
+if process == 0:
+    status = 1
+    try:
+        status = 0 if asyncio.run(asyncio.wait_for(child(), 10)) == 200 else 2
+        client = server = None
+    finally:
+        os._exit(status)
+print(os.waitstatus_to_exitcode(os.waitpid(process, 0)[1]))
+asyncio.run(server.close(1))
+"""
+    assert run_python(program).strip() == "0"
+
+# ------------------------------------------------------ integers out of range
+
+@pytest.mark.parametrize("build", [
+    lambda: soyokaze.ServerLimits(max_connections=2**32).build(),
+    lambda: soyokaze.ServerLimits(max_connections_per_ip=-1).build(),
+    lambda: soyokaze.ServerLimits(backlog=-1).build(),
+    lambda: soyokaze.ServerLimits(max_connection_rate=[(1.0, 2**32)]).build(),
+    lambda: soyokaze.ServerConfig(uds_mode=2**32).build(),
+    lambda: ClientConfig(max_redirects=2**32).build(),
+    lambda: ClientConfig(pool_idle_total=2**32).build(),
+    lambda: ClientConfig(retry=soyokaze.RetryPolicy(statuses=[65736])).build(),
+    lambda: soyokaze.Gate(2**32, 0, [], 0),
+    lambda: soyokaze.Gate(0, 0, [], -1),
+    lambda: soyokaze.UDPTemplate(soyokaze.UDPTemplate.default().as_str()).expand("example.com", 70000),
+    lambda: Message.from_response(Response(65736)),
+    lambda: hpack.Encoder().set_capacity_limit(-1),
+    lambda: h2.Frame.WindowUpdate(1, 2**32),
+], ids=str)
+def test_an_integer_its_c_type_cannot_hold_is_refused(build: Callable[[], object]):
+    # Taken modulo the type's width, 2**32 connections would be none at all,
+    # which means no limit, and status 65736 would be 200.
+    with pytest.raises(InvalidError, match="out of range"):
+        build()
+
+async def test_a_close_refused_for_its_timeout_leaves_the_server_to_be_closed():
+    for start in (lambda: Server().serve(lambda request: PlainTextResponse("ok"), [Port.TCP(0)]), lambda: Server().run(lambda request: PlainTextResponse("ok"), [Port.TCP(0)], workers=1)):
+        server = await start()
+        with pytest.raises(TypeError):
+            await server.close("soon")
+        assert server.handle is not None
+        await server.close(1.0)
+        assert server.handle is None

@@ -103,6 +103,10 @@ pub struct EventStream {
     data: String,
     event: String,
     id: String,
+    /// Whether the ID buffer has changed since the last dispatch. The peer can
+    /// set a long ID once and then send only blank lines, so it is not copied
+    /// for each of them.
+    id_changed: bool,
     /// The last event ID string: the ID buffer as of the last dispatch.
     last_event_id: String,
     /// The reconnection time, in milliseconds.
@@ -127,6 +131,7 @@ impl EventStream {
             data: String::new(),
             event: String::new(),
             id: String::new(),
+            id_changed: false,
             last_event_id: String::new(),
             retry: None,
         }
@@ -321,7 +326,10 @@ impl EventStream {
                 self.data.push_str(value);
                 self.data.push('\n');
             }
-            "id" if !value.contains('\0') => value.clone_into(&mut self.id),
+            "id" if !value.contains('\0') => {
+                value.clone_into(&mut self.id);
+                self.id_changed = true;
+            }
             "retry" if !value.is_empty() && value.bytes().all(|octet| octet.is_ascii_digit()) => {
                 let time = value.bytes().try_fold(0u64, |time, digit| time.checked_mul(10)?.checked_add(u64::from(digit - b'0')));
                 self.retry = Some(time.unwrap_or(u64::MAX));
@@ -333,7 +341,9 @@ impl EventStream {
 
     /// Dispatches the event gathered so far, if it has data (HTML §9.2.6).
     fn dispatch(&mut self) -> Option<Event> {
-        self.id.clone_into(&mut self.last_event_id);
+        if mem::take(&mut self.id_changed) {
+            self.id.clone_into(&mut self.last_event_id);
+        }
 
         if self.data.is_empty() {
             self.event.clear();

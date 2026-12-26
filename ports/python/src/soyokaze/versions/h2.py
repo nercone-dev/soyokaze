@@ -137,6 +137,7 @@ class FrameType(enum.IntEnum):
     GOAWAY = 0x7
     WINDOW_UPDATE = 0x8
     CONTINUATION = 0x9
+    PRIORITY_UPDATE = 0x10
 
     def code(self) -> int:
         """The wire number of this frame type."""
@@ -213,6 +214,7 @@ class Settings:
     MAX_FRAME_SIZE: ClassVar[int] = library.soyokaze_h2_setting_max_frame_size()
     MAX_HEADER_LIST_SIZE: ClassVar[int] = library.soyokaze_h2_setting_max_header_list_size()
     ENABLE_CONNECT_PROTOCOL: ClassVar[int] = library.soyokaze_h2_setting_enable_connect_protocol()
+    NO_RFC7540_PRIORITIES: ClassVar[int] = library.soyokaze_h2_setting_no_rfc7540_priorities()
 
     DEFAULT_INITIAL_WINDOW_SIZE: ClassVar[int] = library.soyokaze_h2_default_initial_window_size()
     DEFAULT_MAX_FRAME_SIZE: ClassVar[int] = library.soyokaze_h2_default_max_frame_size()
@@ -226,8 +228,9 @@ class Settings:
     max_frame_size: int
     max_header_list_size: Optional[int]
     enable_connect_protocol: bool
+    no_rfc7540_priorities: bool
 
-    def __init__(self, header_table_size: int, enable_push: bool, max_concurrent_streams: Optional[int], initial_window_size: int, max_frame_size: int, max_header_list_size: Optional[int], enable_connect_protocol: bool) -> None:
+    def __init__(self, header_table_size: int, enable_push: bool, max_concurrent_streams: Optional[int], initial_window_size: int, max_frame_size: int, max_header_list_size: Optional[int], enable_connect_protocol: bool, no_rfc7540_priorities: bool = False) -> None:
         """Settings holding exactly these values, as the crate's struct literal.
 
         :meth:`default` is the crate's ``Settings::default()``; start from it
@@ -240,6 +243,7 @@ class Settings:
         self.max_frame_size = max_frame_size
         self.max_header_list_size = max_header_list_size
         self.enable_connect_protocol = enable_connect_protocol
+        self.no_rfc7540_priorities = no_rfc7540_priorities
 
     @classmethod
     def default(cls) -> "Settings":
@@ -257,6 +261,7 @@ class Settings:
             struct.max_frame_size,
             None if struct.max_header_list_size < 0 else struct.max_header_list_size,
             struct.enable_connect_protocol,
+            struct.no_rfc7540_priorities,
         )
 
     @classmethod
@@ -274,6 +279,7 @@ class Settings:
             self.max_frame_size,
             -1 if self.max_header_list_size is None else self.max_header_list_size,
             self.enable_connect_protocol,
+            self.no_rfc7540_priorities,
         )
 
     def parameters(self) -> List[Tuple[int, int]]:
@@ -301,7 +307,7 @@ class Settings:
         Error.raise_for(library.soyokaze_h2_settings_apply(ctypes.byref(struct), id, value, ctypes.byref(delta), ctypes.byref(error)), error)
 
         applied = self.taken(struct)
-        for name in ("header_table_size", "enable_push", "max_concurrent_streams", "initial_window_size", "max_frame_size", "max_header_list_size", "enable_connect_protocol"):
+        for name in ("header_table_size", "enable_push", "max_concurrent_streams", "initial_window_size", "max_frame_size", "max_header_list_size", "enable_connect_protocol", "no_rfc7540_priorities"):
             setattr(self, name, getattr(applied, name))
 
         return delta.value
@@ -358,6 +364,12 @@ class Frame:
     def Priority(cls, stream_id: int, dependency: int, exclusive: bool, weight: int) -> "Frame":
         """A priority hint, which this implementation reads and ignores."""
         return cls.built(library.soyokaze_h2_frame_priority(stream_id, dependency, exclusive, weight))
+
+    @classmethod
+    def PriorityUpdate(cls, prioritized: int, value: Union[str, bytes]) -> "Frame":
+        """A stream's new priority (RFC 9218 §7.1), ``value`` as the ``Priority`` field writes it."""
+        value = ffi.Library.encoded(value)
+        return cls.built(library.soyokaze_h2_frame_priority_update(prioritized, value, len(value)))
 
     @classmethod
     def RstStream(cls, stream_id: int, error_code: int) -> "Frame":

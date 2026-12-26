@@ -11,7 +11,7 @@ use bytes::Bytes;
 
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::{Buffer, Slice};
-use crate::versions::h3::frames::{Code, Frame, FrameType, Settings, StreamKind};
+use crate::versions::h3::frames::{Code, Frame, FrameHeader, FrameType, Settings, StreamKind};
 
 /// What one HTTP/3 connection may spend on the peer's behalf.
 ///
@@ -567,6 +567,20 @@ pub extern "C" fn soyokaze_h3_frame_payload(frame: Option<&Frame>) -> Buffer {
     })
 }
 
+impl FrameHeader {
+    /// How many octets of `data` decoding its first frame takes: the whole
+    /// frame when it is there, and otherwise only the header, which is
+    /// enough to refuse the frame or to ask for more.
+    pub fn span(data: &[u8]) -> usize {
+        let Some(header) = Self::parse(data) else {
+            return data.len();
+        };
+
+        let whole = usize::try_from(header.length).ok().and_then(|length| header.size.checked_add(length));
+        whole.filter(|whole| *whole <= data.len()).unwrap_or(header.size)
+    }
+}
+
 /// Decodes one frame off a stream of octets.
 ///
 /// As [`soyokaze_h2_frame_decode`], for HTTP/3. A frame of a type this library
@@ -589,13 +603,27 @@ pub unsafe extern "C" fn soyokaze_h3_frame_decode(data: *const u8, data_len: usi
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
-        let mut buffer = bytes::BytesMut::from(data);
-        let before = buffer.len();
+        // One frame is copied at a time, not everything after it, so that
+        // walking a run of frames costs what the run is long.
+        let mut taken = 0;
+        let outcome = loop {
+            let rest = &data[taken..];
+            let mut buffer = bytes::BytesMut::from(&rest[..FrameHeader::span(rest)]);
+            let before = buffer.len();
 
-        let outcome = Frame::parse(&mut buffer);
+            let outcome = Frame::parse(&mut buffer);
+            let step = before - buffer.len();
+            taken += step;
+
+            // A frame taken with nothing to show for it was of an unknown
+            // type, and the next one may be here too.
+            if step == 0 || !matches!(outcome, Ok(None)) {
+                break outcome;
+            }
+        };
 
         if let Some(read) = read {
-            read.write(before - buffer.len());
+            read.write(taken);
         }
 
         match outcome {
@@ -606,7 +634,7 @@ pub unsafe extern "C" fn soyokaze_h3_frame_decode(data: *const u8, data_len: usi
 
                 Status::Ok
             }
-            Ok(None) => Status::Closed,
+            Ok(None) => ErrorHandle::incomplete(error),
             Err(failure) => ErrorHandle::fail(error, &failure),
         }
     })

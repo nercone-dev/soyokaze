@@ -102,6 +102,7 @@ class Code(enum.IntEnum):
     MESSAGE_ERROR = 0x010E
     CONNECT_ERROR = 0x010F
     VERSION_FALLBACK = 0x0110
+    DATAGRAM_ERROR = 0x33
     QPACK_DECOMPRESSION_FAILED = 0x0200
     QPACK_ENCODER_STREAM_ERROR = 0x0201
     QPACK_DECODER_STREAM_ERROR = 0x0202
@@ -144,6 +145,8 @@ class FrameType(enum.IntEnum):
     PUSH_PROMISE = 0x05
     GOAWAY = 0x07
     MAX_PUSH_ID = 0x0D
+    PRIORITY_UPDATE_REQUEST = 0xF0700
+    PRIORITY_UPDATE_PUSH = 0xF0701
 
     RESERVED: ClassVar[Tuple[int, ...]]
 
@@ -172,6 +175,7 @@ class Settings:
     MAX_FIELD_SECTION_SIZE: ClassVar[int] = library.soyokaze_h3_setting_max_field_section_size()
     QPACK_BLOCKED_STREAMS: ClassVar[int] = library.soyokaze_h3_setting_qpack_blocked_streams()
     ENABLE_CONNECT_PROTOCOL: ClassVar[int] = library.soyokaze_h3_setting_enable_connect_protocol()
+    H3_DATAGRAM: ClassVar[int] = library.soyokaze_h3_setting_h3_datagram()
 
     RESERVED: ClassVar[Tuple[int, ...]] = tuple(
         library.soyokaze_h3_reserved_setting(index)
@@ -183,8 +187,9 @@ class Settings:
     qpack_blocked_streams: int
     max_field_section_size: Optional[int]
     enable_connect_protocol: bool
+    h3_datagram: bool
 
-    def __init__(self, qpack_max_table_capacity: int, qpack_blocked_streams: int, max_field_section_size: Optional[int], enable_connect_protocol: bool) -> None:
+    def __init__(self, qpack_max_table_capacity: int, qpack_blocked_streams: int, max_field_section_size: Optional[int], enable_connect_protocol: bool, h3_datagram: bool = False) -> None:
         """Settings holding exactly these values, as the crate's struct literal.
 
         :meth:`default` is the crate's ``Settings::default()``; start from it
@@ -194,6 +199,7 @@ class Settings:
         self.qpack_blocked_streams = qpack_blocked_streams
         self.max_field_section_size = max_field_section_size
         self.enable_connect_protocol = enable_connect_protocol
+        self.h3_datagram = h3_datagram
 
     @classmethod
     def default(cls) -> "Settings":
@@ -208,6 +214,7 @@ class Settings:
             struct.qpack_blocked_streams,
             None if struct.max_field_section_size < 0 else struct.max_field_section_size,
             struct.enable_connect_protocol,
+            struct.h3_datagram,
         )
 
     @classmethod
@@ -222,6 +229,7 @@ class Settings:
             self.qpack_blocked_streams,
             -1 if self.max_field_section_size is None else self.max_field_section_size,
             self.enable_connect_protocol,
+            self.h3_datagram,
         )
 
     def parameters(self) -> List[Tuple[int, int]]:
@@ -248,7 +256,7 @@ class Settings:
         Error.raise_for(library.soyokaze_h3_settings_apply(ctypes.byref(struct), id, value, ctypes.byref(error)), error)
 
         applied = self.taken(struct)
-        for name in ("qpack_max_table_capacity", "qpack_blocked_streams", "max_field_section_size", "enable_connect_protocol"):
+        for name in ("qpack_max_table_capacity", "qpack_blocked_streams", "max_field_section_size", "enable_connect_protocol", "h3_datagram"):
             setattr(self, name, getattr(applied, name))
 
     def __repr__(self) -> str:
@@ -320,6 +328,12 @@ class Frame:
     def MaxPushID(cls, push_id: int) -> "Frame":
         """How far push identifiers may go."""
         return cls.built(library.soyokaze_h3_frame_max_push_id(push_id))
+
+    @classmethod
+    def PriorityUpdate(cls, push: bool, id: int, value: Union[str, bytes]) -> "Frame":
+        """The new priority of the request stream, or with ``push`` the push, named ``id`` (RFC 9218 §7.2)."""
+        value = ffi.Library.encoded(value)
+        return cls.built(library.soyokaze_h3_frame_priority_update(push, id, value, len(value)))
 
     @classmethod
     def parse(cls, buffer: Union[str, bytes]) -> Tuple[int, Optional["Frame"]]:

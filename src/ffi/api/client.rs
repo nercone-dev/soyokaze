@@ -5,6 +5,7 @@
 //! instead, so several messages may go over one.
 
 use std::mem::MaybeUninit;
+use std::sync::Arc;
 
 use crate::api::client::Client;
 use crate::ffi::types::Limits;
@@ -26,16 +27,18 @@ use crate::versions::connection::{AnyConnection, Connection};
 /// another thread at the same time, which is sound only because the two never
 /// overlap.
 pub struct ConnectionHandle {
-    /// The connection itself.
-    pub connection: AnyConnection,
-    /// What makes a call waiting on it give up.
-    pub interrupt: Interrupt,
+    /// The connection itself; `None` only while a call that consumes the
+    /// handle is working on it.
+    pub connection: Option<AnyConnection>,
+    /// What makes a call waiting on it give up. Shared with every
+    /// [`Interrupter`] made from the handle.
+    pub interrupt: Arc<Interrupt>,
 }
 
 impl ConnectionHandle {
     /// A handle for `connection`, owned by the caller.
     pub fn into_raw(connection: AnyConnection) -> *mut ConnectionHandle {
-        Box::into_raw(Box::new(ConnectionHandle { connection, interrupt: Interrupt::new() }))
+        Box::into_raw(Box::new(ConnectionHandle { connection: Some(connection), interrupt: Arc::new(Interrupt::new()) }))
     }
 
     /// The connection, to read, or `None` for a null handle.
@@ -52,7 +55,7 @@ impl ConnectionHandle {
         // SAFETY: `handle` is not null, and the caller promises it is a live
         // handle no call is changing, so the field may be read through it for
         // as long as the borrow lasts.
-        Some(unsafe { &(*handle).connection })
+        unsafe { &(*handle).connection }.as_ref()
     }
 
     /// The connection, to change, and the flag beside it, or `None` for a
@@ -71,7 +74,24 @@ impl ConnectionHandle {
         // handle nothing else but an interrupt is using. The two references are
         // to different fields, so the `&mut` to the connection never overlaps
         // the `&` to the flag another thread may hold.
-        Some(unsafe { (&mut (*handle).connection, &(*handle).interrupt) })
+        let (connection, interrupt) = unsafe { (&mut (*handle).connection, &(*handle).interrupt) };
+        Some((connection.as_mut()?, interrupt))
+    }
+
+    /// The connection, taken out of its handle, and the flag, which stays in
+    /// it; `None` for a null handle.
+    ///
+    /// # Safety
+    ///
+    /// As [`ConnectionHandle::parts`].
+    pub unsafe fn take<'a>(handle: *mut ConnectionHandle) -> Option<(AnyConnection, &'a Interrupt)> {
+        if handle.is_null() {
+            return None;
+        }
+
+        // SAFETY: as in `parts`: the two references are to different fields.
+        let (connection, interrupt) = unsafe { (&mut (*handle).connection, &(*handle).interrupt) };
+        Some((connection.take()?, interrupt))
     }
 
     /// The flag alone, or `None` for a null handle.
@@ -90,6 +110,14 @@ impl ConnectionHandle {
         Some(unsafe { &(*handle).interrupt })
     }
 }
+
+/// What makes the calls waiting on one connection give up, apart from the
+/// connection's own handle.
+///
+/// A call that consumes the handle frees it as it returns, and a thread that
+/// means to interrupt the call cannot know that it has not. This stays valid
+/// whatever became of the handle.
+pub struct Interrupter(pub Arc<Interrupt>);
 
 /// The limits a client applies on top of the per-message [`Limits`].
 ///
@@ -1205,6 +1233,10 @@ pub unsafe extern "C" fn soyokaze_connection_receive(runtime: Option<&Runtime>, 
 /// or use it again. The socket carries its runtime with it, but `runtime`
 /// must outlive the socket.
 ///
+/// [`soyokaze_connection_interrupt`] may be made on the handle while the
+/// handshake waits, but not once this has returned; a thread that cannot
+/// tell uses a [`soyokaze_connection_interrupter`].
+///
 /// # Safety
 ///
 /// `runtime` must be a handle that has not been freed, `connection` must be
@@ -1214,14 +1246,17 @@ pub unsafe extern "C" fn soyokaze_connection_receive(runtime: Option<&Runtime>, 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_connection_open_websocket(runtime: Option<&Runtime>, connection: *mut ConnectionHandle, authority: *const u8, authority_len: usize, target: *const u8, target_len: usize, limits: Option<&crate::ffi::types::Limits>, out: Option<&mut MaybeUninit<*mut WebSocket>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
     crate::ffi::Guard::status(error, move |error| {
-        if connection.is_null() {
-            return ErrorHandle::refuse(error, Status::Invalid);
-        }
+        // Freed as this returns, and not before: an interrupt may read the
+        // flag in the handle for as long as the handshake waits.
+        // SAFETY: the caller promises `connection` is null or a live handle from
+        // `Box::into_raw` with no call running on it, which it hands over here.
+        let _handle = unsafe { Owned::from_raw(connection) };
 
-        // SAFETY: `connection` is not null, and the caller promises it is a live
-        // handle from `Box::into_raw` with no call running on it, which it hands
-        // over here.
-        let ConnectionHandle { connection, interrupt } = *unsafe { Box::from_raw(connection) };
+        // SAFETY: `connection` is null or the live handle `_handle` keeps, with
+        // no other call but an interrupt running on it.
+        let Some((connection, interrupt)) = (unsafe { ConnectionHandle::take(connection) }) else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
 
         let (Some(runtime), Some(authority), Some(target)) = (
             runtime,
@@ -1305,6 +1340,61 @@ pub unsafe extern "C" fn soyokaze_connection_interrupt(connection: *const Connec
     })
 }
 
+/// An [`Interrupter`] for `connection`, freed with
+/// [`soyokaze_interrupter_free`]; null for a null connection.
+///
+/// [`soyokaze_connection_interrupt`] reaches through the connection's handle,
+/// which [`soyokaze_connection_open_websocket`] frees as it returns. A thread
+/// that cannot be sure the call has not returned takes one of these before
+/// the call and raises it instead.
+///
+/// # Safety
+///
+/// `connection` must either be null or be a handle that has not been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_connection_interrupter(connection: *const ConnectionHandle) -> *mut Interrupter {
+    crate::ffi::Guard::run(move || {
+        if connection.is_null() {
+            return std::ptr::null_mut();
+        }
+
+        // SAFETY: `connection` is not null, and the caller promises it is a
+        // live handle. Only the flag is borrowed, never the whole struct, so
+        // this does not overlap the `&mut` a waiting call holds.
+        let interrupt = Arc::clone(unsafe { &(*connection).interrupt });
+        Box::into_raw(Box::new(Interrupter(interrupt)))
+    })
+}
+
+/// Makes a call waiting on the connection `interrupter` came from give up, as
+/// [`soyokaze_connection_interrupt`] does. May be made at any time, from any
+/// thread, whether or not the connection's handle still exists; once the
+/// handshake that consumed it has succeeded there is nothing left to
+/// interrupt, and this does nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_interrupter_raise(interrupter: Option<&Interrupter>) {
+    crate::ffi::Guard::run(move || {
+        if let Some(interrupter) = interrupter {
+            interrupter.0.raise();
+        }
+    })
+}
+
+/// Releases an [`Interrupter`].
+///
+/// # Safety
+///
+/// `interrupter` must come from [`soyokaze_connection_interrupter`] and not
+/// have been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_interrupter_free(interrupter: *mut Interrupter) {
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `interrupter` is null or a live handle
+        // from `Box::into_raw` that nobody else owns.
+        unsafe { Owned::free(interrupter) }
+    })
+}
+
 /// Releases a connection.
 ///
 /// Does not close it; call [`soyokaze_connection_close`] first to shut it down
@@ -1367,13 +1457,13 @@ pub unsafe extern "C" fn soyokaze_connection_tunnel(connection: *mut ConnectionH
         };
 
         let connection = match shared {
-            Some(shared) => shared,
+            Some(shared) => Some(shared),
             // SAFETY: as above; HTTP/1.x gives the connection up, so the
             // handle is taken back here and is the caller's no longer.
             None => unsafe { Box::from_raw(connection) }.connection,
         };
 
-        let (Some(message), Some(out)) = (message, out) else {
+        let (Some(connection), Some(message), Some(out)) = (connection, message, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 

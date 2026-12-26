@@ -128,14 +128,13 @@ The cost and the risk below are why it is opt-in.
 
 ### Decisions in the implementation
 
-- **The window is always 15 bits.** flate2 is built with the miniz_oxide
-  backend, which cannot use a smaller window. So the client never offers
+- **The window is always 15 bits.** flate2's default API sets no other, and a
+  smaller one is worth little (below). So the client never offers
   `client_max_window_bits` (offering it would let the server ask for fewer
   bits), and the server declines an offer whose `server_max_window_bits` is
   below 15 and goes on without the extension (§7.1.2.1 lets it decline). The
-  zlib backend would allow smaller windows but brings C code and a second
-  DEFLATE implementation into the build; it was not worth it for a memory
-  saving `no_context_takeover` mostly gives already.
+  zlib-rs backend flate2 is built with could take smaller windows; the memory
+  they save `no_context_takeover` mostly gives already.
 - **Negotiation is strict.** An offer with an unknown, repeated or invalid
   parameter is declined (§7.1); a response that names an extension not
   offered, has more than one `Sec-WebSocket-Extensions` field or element,
@@ -157,6 +156,13 @@ The cost and the risk below are why it is opt-in.
   the connection with 1009 before the excess is held. A compressed stream that
   stalls (no progress on input it has) is a 1002, and text that inflates to
   invalid UTF-8 is a 1007.
+- **Ended streams are bounded apart from the size.** A peer can end a DEFLATE
+  stream in two octets, and restarting replays up to 32 KiB of window, so a
+  message may end 16 (`MessageInflater::RESTARTS`) and one more for each KiB it
+  takes in and produces (`RESTART_COST`), counted over all its frames; past
+  that it is a 1009. Charging each restart 32 KiB of `max_message_size` was the
+  first design; it refused legal messages, every one with a `BFINAL` block when
+  the limit was under 32 KiB and those near the limit otherwise.
 - **Each message ends with a sync flush** whose `00 00 ff ff` is stripped
   (§7.2.1); an empty message is sent as one `00` octet. The receiver appends
   the four octets back (§7.2.2). A block with BFINAL set ends the DEFLATE
@@ -167,9 +173,9 @@ The cost and the risk below are why it is opt-in.
   DEFLATE back-reference reaches, RFC 1951 §2) and primes the restarted
   stream with them as one non-final stored block whose output is thrown
   away. `flate2::Decompress::set_dictionary` would be the direct route, but
-  it exists only with a C zlib or zlib-rs backend, and switching backends for
-  a rare case was rejected; a stored block is plain RFC 1951 that any
-  decoder must handle the same way. Without context takeover the kept
+  it exists only with some of flate2's backends, and the choice of backend
+  should stay free (see [Content-coding settings](../architecture.md#content-coding-settings));
+  a stored block is plain RFC 1951 that any decoder must handle the same way. Without context takeover the kept
   octets are dropped with the message.
 
 Rejected alternatives: always on (memory and the oracle above, without the

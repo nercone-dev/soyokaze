@@ -47,7 +47,6 @@ impl Gathered {
         }
     }
 
-    #[cfg(feature = "http3")]
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
@@ -641,8 +640,12 @@ impl IncomingBody {
     /// Collects the remaining body. A complete, uncoded queue can be
     /// detached under one lock and joined at its exact size. Only use
     /// bytes already received for that allocation, never Content-Length.
-    pub(crate) async fn gather(mut self, max: u64) -> Result<(Bytes, Option<Headers>), Error> {
-        if !self.over && self.decoding.is_none() && self.deadline.is_none()
+    ///
+    /// The octets are put in `collected`, after what it already holds, so a
+    /// caller that is cancelled still has them and can call again. Once this
+    /// has returned, the reader is to be dropped.
+    pub(crate) async fn gather(&mut self, collected: &mut Gathered, max: u64) -> Result<Option<Headers>, Error> {
+        if collected.is_empty() && !self.over && self.decoding.is_none() && self.deadline.is_none()
             && let Some((mut pieces, length)) = self.finished_queue()
         {
             if length > max {
@@ -660,10 +663,15 @@ impl IncomingBody {
                 }
                 joined.freeze()
             };
-            return Ok((data, self.trailers()));
+            collected.push(data);
+            return Ok(self.trailers());
         }
 
-        let mut collected = Gathered::default();
+        // A cancelled call may have been allowed more than this one is.
+        if collected.len() as u64 > max {
+            return Err(Error::Limit(format!("body exceeds {max} octets")));
+        }
+
         while let Some(piece) = self.next().await {
             let piece = piece?;
             if piece.len() as u64 > max.saturating_sub(collected.len() as u64) {
@@ -671,10 +679,10 @@ impl IncomingBody {
             }
             collected.push(piece);
         }
-        Ok((collected.finish(), self.trailers()))
+        Ok(self.trailers())
     }
 
-    // The consuming gather drops the reader on every exit. Its usual
+    // The caller of gather drops the reader once it has returned. Its usual
     // let_go path returns credit for the entire detached queue once.
     fn finished_queue(&mut self) -> Option<(VecDeque<Queued>, u64)> {
         let mut state = Lock::on(&self.shared.state);

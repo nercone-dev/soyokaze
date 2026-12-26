@@ -16,12 +16,14 @@ library holds and Python does not, such as the opened file a
 
 import ctypes
 import enum
+import os
 import pathlib
 
 import asyncio
 import builtins
 import json
 import itertools
+import struct
 import threading
 import traceback
 import weakref
@@ -623,7 +625,9 @@ class Headers:
 
     def copy(self) -> "Headers":
         """A section holding the same fields, which changes independently."""
-        return Headers(self.fields)
+        copied = Headers()
+        copied.fields = list(self.fields)
+        return copied
 
     def build(self) -> Handle:
         """The native section these fields make, for a call into the library.
@@ -657,6 +661,29 @@ class Headers:
         if pointer:
             count = library.soyokaze_headers_len(pointer)
             headers.fields = [(library.soyokaze_headers_name(pointer, index).text() or "", library.soyokaze_headers_value(pointer, index).bytes() or b"") for index in range(count)]
+        return headers
+
+    CAPACITY: ClassVar[int] = 32
+    """How many fields :meth:`listed` makes room for before it asks how many there are."""
+
+    @classmethod
+    def listed(cls, message: int, trailers: bool = False) -> "Headers":
+        """The fields of a native message, or its trailer fields, copied out of
+        it in one call, values exactly as held. ``message`` is borrowed."""
+        capacity = cls.CAPACITY
+        while True:
+            entries = (ffi.Field * capacity)()
+            count = library.soyokaze_message_fields(message, trailers, entries, capacity)
+            if count <= capacity:
+                break
+            capacity = count
+
+        # Read as the pointers and sizes an entry is made of, a name's and
+        # then a value's: a quarter of the cost of going through the structs.
+        words = iter(struct.unpack_from("PN" * (2 * count), entries))
+        texts = [ctypes.string_at(pointer, size) for pointer, size in zip(words, words)]
+        headers = cls()
+        headers.fields = [(name.decode(), value) for name, value in zip(texts[::2], texts[1::2])]
         return headers
 
     def __iter__(self) -> Iterator[Tuple[str, str]]:
@@ -1024,7 +1051,7 @@ class Message:
         :meth:`append_header`, :meth:`set_header` and :meth:`remove_header`,
         to change the message itself.
         """
-        return Headers.read(library.soyokaze_message_headers(self.handle))
+        return Headers.listed(self.handle)
 
     @headers.setter
     def headers(self, headers: Headers) -> None:
@@ -1070,9 +1097,7 @@ class Message:
 
         As :attr:`headers`, for the fields that follow the body.
         """
-        if library.soyokaze_message_trailer_count(self.handle) == 0:
-            return None
-        return Headers.read(library.soyokaze_message_trailers(self.handle))
+        return Headers.listed(self.handle, True) or None
 
     @trailers.setter
     def trailers(self, trailers: Optional[Headers]) -> None:
@@ -1199,19 +1224,9 @@ class Message:
 
     def read_security(self) -> "Security":
         """What the transport the message crossed turned out to be, as a :class:`Security <tls.Security>`."""
-        from .tls import Security, TLSCipher, TLSGroup, TLSVersion
+        from .tls import Security
 
-        return Security(
-            secure=self.secure,
-            early_data=self.early_data,
-            tls=self.tls,
-            tls_version=None if self.tls_version is None else TLSVersion(self.tls_version),
-            tls_group=None if self.tls_group is None else TLSGroup(self.tls_group),
-            tls_cipher=None if self.tls_cipher is None else TLSCipher(self.tls_cipher),
-            quic=self.quic,
-            quic_version=self.quic_version,
-            peer_certificate=self.peer_certificate,
-        )
+        return Security.of(self)
 
     def set_body(self, body: "Union[bytes, str, pathlib.Path, BodyStream, NativeBody]") -> None:
         """Sets the payload from whatever Python value stands for one.
@@ -1964,7 +1979,15 @@ class InterimHooks:
     def forget(cls, key: int) -> None:
         """Lets go of the hook known by ``key``."""
         with cls.lock:
-            cls.hooks.pop(key, None)
+            hook = cls.hooks.pop(key, None)
+        # Outside the lock: a hook may hold the last reference to another
+        # request with a hook of its own, whose end comes back here.
+        del hook
+
+    @classmethod
+    def renew(cls) -> None:
+        """Gives a forked child a lock no thread of its parent holds."""
+        cls.lock = threading.Lock()
 
     @classmethod
     def call(cls, context: Optional[int], pointer: Optional[int]) -> None:
@@ -1986,6 +2009,8 @@ class InterimHooks:
     # never freed, so no native request can call into a freed one; it
     # reaches `call` through the class, which is defined by then.
     TRAMPOLINE: ClassVar[Any] = ffi.INTERIM_CALLBACK(lambda context, pointer: InterimHooks.call(context, pointer))
+
+os.register_at_fork(after_in_child=InterimHooks.renew)
 
 class Request(Payload):
     """An HTTP request, as a handler receives it and a client sends it.

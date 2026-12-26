@@ -42,7 +42,7 @@ pub use endpoint::{QUICDatagram, QUICDialer, QUICDriver, QUICInbound, QUICIncomi
 pub use initial::{InitialHeader, InitialKeys, LongHeader};
 pub use reset::StatelessResets;
 pub use token::AddressTokens;
-pub use udp::{UDPBatching, UDPRun};
+pub use udp::{UDPArrival, UDPBatching, UDPRun};
 
 /// A live QUIC connection, as the driver hands it to an application.
 pub type QUICConnection = quiche::Connection;
@@ -261,6 +261,18 @@ pub trait QUICTransport {
     /// peer stopped is a [`StreamWrite::Stopped`], not an error.
     fn send(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<StreamWrite, Error>;
 
+    /// Whether a stream whose last [`QUICTransport::send`] did not take
+    /// everything would still take nothing.
+    ///
+    /// Trying again has a cost: each try the connection's flow control stops
+    /// has another `DATA_BLOCKED` sent (RFC 9000 §4.1), whose acknowledgement
+    /// is one more occasion to try. `false`, the default, when it cannot be
+    /// told, or when a send would report something else.
+    fn starved(&mut self, stream_id: u64) -> bool {
+        let _ = stream_id;
+        false
+    }
+
     /// Reads octets from a stream into `out`.
     ///
     /// A stream that is gone — read to its end, or abandoned by this end
@@ -326,6 +338,25 @@ pub trait QUICTransport {
     fn stopped(&mut self, stream_id: u64) -> Option<u64> {
         let _ = stream_id;
         None
+    }
+
+    /// Takes the next stream whose peer has asked this end to stop sending
+    /// on it, with the code, or `None` when there is none new. Unlike
+    /// [`QUICTransport::stopped`] this needs no stream to ask about, so it
+    /// also finds the ones nothing is being sent on. A stream may be returned
+    /// more than once. By default there is none, for a transport that cannot
+    /// tell.
+    fn next_stopped(&mut self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Whether everything written to a stream this end has ended — or its
+    /// reset — has been acknowledged by the peer, and closing the connection
+    /// can no longer lose any of it. By default it always has, for a
+    /// transport that cannot tell.
+    fn delivered(&mut self, stream_id: u64) -> bool {
+        let _ = stream_id;
+        true
     }
 
     /// Closes the whole connection with an application error code.
@@ -410,6 +441,10 @@ impl QUICTransport for QUICConnection {
         }
     }
 
+    fn starved(&mut self, stream_id: u64) -> bool {
+        matches!(self.stream_capacity(stream_id), Ok(0))
+    }
+
     fn receive(&mut self, stream_id: u64, out: &mut [u8]) -> Result<StreamRead, Error> {
         let outcome = self.stream_recv(stream_id, out);
         StreamRead::from_quiche(stream_id, self.is_server(), outcome)
@@ -445,6 +480,27 @@ impl QUICTransport for QUICConnection {
             Err(quiche::Error::StreamStopped(code)) => Some(code),
             _ => None,
         }
+    }
+
+    /// `quiche` keeps a stream its peer stopped until the application has
+    /// learnt of it, and grants the peer no stream in its place before that.
+    /// A stream is taken off its list of writable ones here as it is looked
+    /// at, and goes back on when it can take more or is stopped, so every
+    /// call looks only at what has changed.
+    fn next_stopped(&mut self) -> Option<(u64, u64)> {
+        while let Some(stream_id) = self.stream_writable_next() {
+            if let Some(code) = self.stopped(stream_id) {
+                return Some((stream_id, code));
+            }
+        }
+        None
+    }
+
+    /// `quiche` lets go of a stream once both of its sides are complete: the
+    /// sending one when the peer has acknowledged its data and end, or its
+    /// reset.
+    fn delivered(&mut self, stream_id: u64) -> bool {
+        matches!(self.stream_capacity(stream_id), Err(quiche::Error::InvalidStreamState(_) | quiche::Error::StreamStopped(_)))
     }
 
     fn close(&mut self, code: u64, reason: &[u8]) -> Result<(), Error> {
@@ -489,8 +545,13 @@ impl QUICTransport for QUICConnection {
         }
     }
 
+    /// `quiche` answers for the packet size it is probing the path for, which
+    /// packets do not reach unless the probe is acknowledged. A datagram
+    /// between the two sizes would never fit, and would hold up every one
+    /// queued behind it.
     fn datagram_room(&self) -> Option<usize> {
-        self.dgram_max_writable_len()
+        let unproven = self.max_send_udp_payload_size().saturating_sub(self.pmtu().unwrap_or(QUICConfig::MIN_UDP_PAYLOAD));
+        self.dgram_max_writable_len()?.checked_sub(unproven)
     }
 
     /// `quiche` exposes no accessor for the negotiated wire version, and the
@@ -654,7 +715,8 @@ pub struct QUICConfig {
     /// [`QUICConfig::MAX_STREAM_WINDOW`] by default.
     pub max_stream_window: u64,
     /// In octets, the largest UDP payload sent or accepted
-    /// (`max_udp_payload_size`, RFC 9000 §18.2).
+    /// (`max_udp_payload_size`, RFC 9000 §18.2). Packets are sent at 1200
+    /// until the path is known to carry more ([`QUICConfig::quiche`]).
     /// [`QUICConfig::MAX_UDP_PAYLOAD`] by default; held between the 1200
     /// octets every QUIC path carries (RFC 9000 §14) and
     /// [`QUICConfig::MAX_UDP_PAYLOAD_CEILING`].
@@ -735,10 +797,9 @@ impl QUICConfig {
     /// two-octet integer carries, the parameters fit for every client; a larger
     /// number would spend octets the budget does not have.
     pub const MAX_STREAMS_INITIAL: u64 = 16383;
-    /// The default for [`QUICConfig::max_udp_payload`].
-    ///
-    /// Below every common path MTU once IP and UDP headers are added, so no
-    /// path MTU discovery is needed for packets to arrive whole.
+    /// The default for [`QUICConfig::max_udp_payload`]: what an Ethernet path
+    /// carries, with room left for a tunnel's headers. A path that carries
+    /// less, as many VPNs do, is found out ([`QUICConfig::quiche`]).
     pub const MAX_UDP_PAYLOAD: usize = 1350;
     /// The least [`QUICConfig::max_udp_payload`] honoured: every QUIC path
     /// carries 1200 octets (RFC 9000 §14), and a smaller
@@ -776,6 +837,12 @@ impl QUICConfig {
     /// The `quiche` configuration this stands for, over the TLS context
     /// `tls`.
     ///
+    /// Packets are at most 1200 octets, what every QUIC path carries, until a
+    /// probe of a larger size, up to [`QUICConfig::max_udp_payload`], has been
+    /// acknowledged (RFC 9000 §14.2, §14.3). The handshake says nothing of
+    /// larger packets, and a path that drops them would drop every full one
+    /// that followed it.
+    ///
     /// Early data is whatever `tls` was built with — accepted by a server
     /// whose [`TLSConfig::early_data`] is on, never offered by a client: see
     /// [`TLSConfig::quic_server`] and [`TLSConfig::quic_client`]. Peer
@@ -800,6 +867,7 @@ impl QUICConfig {
         let stream_data = self.max_stream_data.min(Self::MAX_PARAMETER);
         config.set_max_recv_udp_payload_size(self.udp_payload());
         config.set_max_send_udp_payload_size(self.udp_payload());
+        config.discover_pmtu(true);
         config.set_initial_max_data(self.max_data.min(Self::MAX_PARAMETER));
         config.set_initial_max_stream_data_bidi_local(stream_data);
         config.set_initial_max_stream_data_bidi_remote(stream_data);

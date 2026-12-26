@@ -46,7 +46,7 @@ use crate::helpers::text::Text;
 use crate::types::ALPN;
 use crate::types::{Body, ConnectionID, Headers, Limits, Message, Method, Port, Request, Response, Role, TransportKind, URL, Version};
 #[cfg(feature = "tls")]
-use crate::tls::Security;
+use crate::tls::{Security, TLSStream};
 use crate::versions::connection::{AnyConnection, Connection, Transport};
 use crate::versions::common::Error;
 use crate::versions::h1::H1Connection;
@@ -85,6 +85,8 @@ pub struct ClientConfig {
     /// The certificates to trust instead of the platform store.
     ///
     /// Each entry is DER or PEM, so a whole bundle of roots may be one entry.
+    /// An empty list trusts nothing, and is refused with [`Error::TLS`] when
+    /// a secure connection is dialled rather than read as the platform store.
     pub roots: Option<Vec<Vec<u8>>>,
 
     /// The TLS details every context is built with: cipher suites, groups,
@@ -210,6 +212,7 @@ pub struct ClientConfig {
     /// the proxy relays octets and TLS runs end to end. HTTP/3 is never
     /// used through a proxy, and a client that offers only HTTP/3 fails a
     /// proxied request with [`Error::Invalid`] rather than go around it.
+    /// [`Client::connect`] is held to it as well.
     pub proxy: Option<Proxy>,
 
     /// The hosts [`ClientConfig::proxy`] does not apply to, in the
@@ -634,6 +637,10 @@ pub struct Client {
     /// What [`ClientConfig::credentials`] answered each origin's challenge
     /// with, by origin.
     pub authentication: Mutex<HashMap<String, Authentication>>,
+    /// The client nonce of the first request after each origin's challenge,
+    /// where the challenge named a `-sess` Digest algorithm: RFC 7616 §3.4.2
+    /// makes the session key of every later request from it.
+    session_cnonces: Mutex<HashMap<String, String>>,
     /// [`ClientConfig::credentials`], keyed by each URL's origin.
     pub credentials: HashMap<String, Credentials>,
     /// [`ClientConfig::unix_sockets`], keyed by each URL's origin.
@@ -689,6 +696,7 @@ impl Client {
             quic_sessions: Arc::new(SessionCache::new(config.max_tls_sessions)),
             alternatives,
             authentication: Mutex::new(HashMap::new()),
+            session_cnonces: Mutex::new(HashMap::new()),
             credentials,
             sockets,
             proxies,
@@ -864,7 +872,10 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when the URL will not parse or the server's
-    /// handshake does not check out, and otherwise as [`Client::open`] and
+    /// handshake does not check out, [`Error::Timeout`] when the handshake
+    /// takes longer than [`ClientConfig::request_timeout`], or the dial and
+    /// the handshake together longer than [`ClientConfig::total_timeout`],
+    /// and otherwise as [`Client::open`] and
     /// [`AnyConnection::open_websocket`].
     pub async fn websocket(&self, url: &str) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
         self.websocket_with(url, &WebSocketOptions::default()).await
@@ -886,6 +897,12 @@ impl Client {
     pub async fn websocket_with(&self, url: &str, options: &WebSocketOptions) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
         options.check()?;
 
+        let opening = std::pin::pin!(self.upgrade_websocket(url, options));
+        sync::Timeout::within(self.config.total_timeout, opening).await?
+    }
+
+    /// The dial and the handshake of [`Client::websocket_with`].
+    async fn upgrade_websocket(&self, url: &str, options: &WebSocketOptions) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
         let now = Instant::now();
         let mut url = URL::parse(url)?;
         self.apply_hsts(&mut url, now);
@@ -897,10 +914,20 @@ impl Client {
         {
             options.headers.append("cookie", cookie);
         }
-        self.authorize(&url, Method::GET, &mut options.headers)?;
 
         let connection = self.open(&url).await?;
-        let (socket, response) = connection.open_websocket_with(&url.authority(), &url.target, self.config.limits.message, &options).await?;
+        // The handshake is a GET over HTTP/1.1 (RFC 6455 §4.1) and an
+        // extended CONNECT above it (RFC 8441 §5, RFC 9220 §3), and Digest
+        // hashes the method that is sent.
+        let method = match connection.version() {
+            Version::V1_0 | Version::V1_1 => Method::GET,
+            Version::V2_0 | Version::V3_0 => Method::CONNECT,
+        };
+        self.authorize(&url, method, &mut options.headers)?;
+
+        let authority = url.authority();
+        let handshake = Box::pin(connection.open_websocket_with(&authority, &url.target, self.config.limits.message, &options));
+        let (socket, response) = sync::Timeout::within(self.config.request_timeout, handshake).await??;
 
         if let Some(jar) = &self.jar {
             let set: Vec<&str> = response.headers.get_all("set-cookie").collect();
@@ -925,9 +952,16 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] for a template or target that will not
-    /// do, [`Error::Protocol`] when the proxy refuses, and otherwise as
-    /// [`Client::open`] and [`AnyConnection::open_tunnel`].
+    /// do, [`Error::Protocol`] when the proxy refuses, [`Error::Timeout`]
+    /// as [`Client::websocket`] does, and otherwise as [`Client::open`] and
+    /// [`AnyConnection::open_tunnel`].
     pub async fn udp_proxy(&self, template: &str, host: &str, port: u16) -> Result<crate::connectudp::UDPProxySession, Error> {
+        let opening = std::pin::pin!(self.open_udp_proxy(template, host, port));
+        sync::Timeout::within(self.config.total_timeout, opening).await?
+    }
+
+    /// The dial and the handshake of [`Client::udp_proxy`].
+    async fn open_udp_proxy(&self, template: &str, host: &str, port: u16) -> Result<crate::connectudp::UDPProxySession, Error> {
         use crate::connectudp::{ConnectUDP, UDPProxySession, UDPTarget, UDPTemplate};
 
         let template = UDPTemplate::new(template)?;
@@ -941,7 +975,8 @@ impl Client {
         self.authorize(&url, request.method.unwrap_or(Method::CONNECT), &mut request.headers)?;
 
         let shared = connection.share();
-        let (transport, buffered, response) = connection.open_tunnel(request, self.config.limits.message.read_timeout).await?;
+        let handshake = Box::pin(connection.open_tunnel(request, self.config.limits.message.read_timeout));
+        let (transport, buffered, response) = sync::Timeout::within(self.config.request_timeout, handshake).await??;
         // RFC 9298 §3.3, §3.5: a response that may not start the Capsule
         // Protocol is a failed attempt; dropping the tunnel aborts it.
         ConnectUDP::verify_response(&response)?;
@@ -963,9 +998,14 @@ impl Client {
     /// The whole dial, TLS handshake included, is held to
     /// [`ClientLimits::connection_timeout`].
     ///
+    /// A TCP port is reached through the proxy that applies to it
+    /// ([`Client::proxy_for`]), as [`Client::open`] reaches a URL.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::IO`] when the transport cannot be established,
+    /// Returns [`Error::Invalid`] for a QUIC port a proxy applies to, since
+    /// it could only be dialled around the proxy, [`Error::IO`] when the
+    /// transport cannot be established,
     /// [`Error::TLS`] when the handshake fails, [`Error::Version`] when no
     /// usable version is agreed, and [`Error::Timeout`] when the dial takes too
     /// long.
@@ -974,12 +1014,27 @@ impl Client {
         let authority = self.authority(host, &target);
 
         sync::Timeout::within(self.config.limits.connection_timeout, async move {
+            let proxied = |port| {
+                // QUIC is always secure, whatever `ClientConfig::secure` says.
+                let secure = self.config.secure || matches!(target, Port::QUIC(_));
+                let scheme = if secure { "https" } else { "http" };
+                self.proxy_for(&URL { scheme: scheme.to_owned(), host: host.to_owned(), port, target: "/".to_owned() })
+            };
+
             match target {
-                Port::QUIC(port) => self.connect_quic(host, port, id, &authority).await,
+                Port::QUIC(port) => {
+                    if proxied(port)?.is_some() {
+                        return Err(Error::Invalid("HTTP/3 cannot go through a proxy".into()));
+                    }
+                    self.connect_quic(host, port, id, &authority).await
+                }
 
                 Port::TCP(port) => {
-                    let transport = self.dial_tcp(host, port).await?;
-                    self.connect_stream(host, Box::new(transport), id, &authority).await
+                    let transport: Box<dyn Transport> = match proxied(port)? {
+                        Some(proxy) => self.dial_proxy(proxy, host, port).await?,
+                        None => Box::new(self.dial_tcp(host, port).await?),
+                    };
+                    self.connect_stream(host, transport, id, &authority).await
                 }
 
                 Port::UDS(ref path) => {
@@ -1079,8 +1134,10 @@ impl Client {
     /// Opens a tunnel to `host:port` through `proxy`: a TCP connection to
     /// the proxy, TLS to it for an HTTPS proxy, then the proxy's handshake
     /// ([`ProxyTunnel::open`]). For SOCKS5 the name is resolved here and the
-    /// proxy is handed an address; every other scheme hands the proxy the
-    /// name, so the local resolver never sees it.
+    /// proxy is handed an address, the next one ([`Client::interleave`])
+    /// over a connection of its own when it cannot reach the one before;
+    /// every other scheme hands the proxy the name, so the local resolver
+    /// never sees it.
     ///
     /// The transport handed back carries the target's octets; TLS to the
     /// target, if any, still has to run over it.
@@ -1091,23 +1148,28 @@ impl Client {
     /// does not resolve, [`Error::TLS`] when TLS to an HTTPS proxy fails,
     /// and otherwise as [`ProxyTunnel::open`].
     pub async fn dial_proxy(&self, proxy: &Proxy, host: &str, port: u16) -> Result<Box<dyn Transport>, Error> {
-        let tcp = self.dial_tcp(&proxy.host, proxy.port).await?;
-        let mut transport: Box<dyn Transport> = match proxy.scheme {
-            ProxyScheme::HTTPS => self.proxy_tls(&proxy.host, Box::new(tcp)).await?,
-            ProxyScheme::HTTP | ProxyScheme::SOCKS5 | ProxyScheme::SOCKS5H => Box::new(tcp),
-        };
+        if proxy.scheme.resolves_remotely() {
+            let tcp = self.dial_tcp(&proxy.host, proxy.port).await?;
+            let mut transport: Box<dyn Transport> = match proxy.scheme {
+                ProxyScheme::HTTPS => self.proxy_tls(&proxy.host, Box::new(tcp)).await?,
+                ProxyScheme::HTTP | ProxyScheme::SOCKS5 | ProxyScheme::SOCKS5H => Box::new(tcp),
+            };
 
-        let target = match proxy.scheme.resolves_remotely() {
-            true => host.to_owned(),
-            false => {
-                let addresses = self.resolve(host, port).await?;
-                let address = addresses.first().ok_or_else(|| Error::IO(std::io::Error::other(format!("{host} resolved to no address"))))?;
-                address.ip().to_string()
+            ProxyTunnel::default().open(&mut transport, proxy, host, port).await?;
+            return Ok(transport);
+        }
+
+        let mut failure = Error::IO(std::io::Error::other(format!("{host} resolved to no address")));
+        for address in Self::interleave(&self.resolve(host, port).await?) {
+            let mut transport: Box<dyn Transport> = Box::new(self.dial_tcp(&proxy.host, proxy.port).await?);
+            // Only the proxy's answer about this address moves on to the
+            // next: what stops the handshake before that would stop it again.
+            match ProxyTunnel::default().socks5_connect(&mut transport, &address.ip().to_string(), port, proxy.credentials.as_ref()).await? {
+                0x00 => return Ok(transport),
+                code => failure = ProxyTunnel::refused(code),
             }
-        };
-
-        ProxyTunnel::default().open(&mut transport, proxy, &target, port).await?;
-        Ok(transport)
+        }
+        Err(failure)
     }
 
     /// Runs TLS to an HTTPS proxy over `transport`, offering HTTP/1.1 alone
@@ -1129,21 +1191,24 @@ impl Client {
             let connector = match self.proxy_connector.get() {
                 Some(connector) => connector,
                 None => {
-                    let connector = self.config.tls.client(self.config.roots.as_deref().unwrap_or(&[]), &[Version::V1_1], None)?;
+                    self.load_roots().await?;
+                    let connector = self.config.tls.client(self.roots()?, &[Version::V1_1], None)?;
                     self.proxy_connector.get_or_init(|| connector)
                 }
             };
             let config = connector.configure().map_err(Error::tls)?;
-            let stream = tokio_boring::connect(config, host, transport).await.map_err(Error::tls)?;
-            Ok(Box::new(stream))
+            Ok(Box::new(TLSStream::connect(config, host, transport).await?))
         }
     }
 
     /// Forgets what was learnt on the network the client was on: the
     /// alternatives that are not marked `persist=1` (RFC 7838 §2.2), and
-    /// every TLS session kept to resume with. Call it when the host moves
-    /// to another network.
+    /// every TLS session kept to resume with; and stops reusing the pooled
+    /// connections, whose paths may be gone without either end being told.
+    /// Requests already on one go on. Call it when the host moves to another
+    /// network.
     pub fn network_changed(&self) {
+        self.pool.clear();
         if let Some(cache) = &self.alternatives {
             cache.network_changed();
         }
@@ -1198,14 +1263,17 @@ impl Client {
         let quic = async {
             let host = service.host.as_deref().unwrap_or(&url.host);
             let addresses = self.resolve(host, service.port).await?;
+            // Named for the alternative, not the origin, which is what
+            // tells a response over it apart: see `Client::misdirected`.
+            let id = self.id(host, &Port::QUIC(service.port));
             // The certificate is checked against the origin's host, not the
             // alternative's: RFC 7838 §2.1.
-            let connection = self.connect_quic_to(&url.host, &addresses, id.clone(), authority).await?;
+            let connection = self.connect_quic_to(&url.host, &addresses, id, authority).await?;
             Ok(connection.with_request_finalizer(self.request_finalizer(authority).with_alt_used(service.alt_used(&url.host))))
         };
         let tcp = async {
             let transport = self.dial_tcp(&url.host, url.port).await?;
-            self.connect_stream_tls(&url.host, Box::new(transport), id.clone(), authority).await
+            self.connect_stream_tls(&url.host, Box::new(transport), id, authority).await
         };
         let mut quic = std::pin::pin!(quic);
         let mut tcp = std::pin::pin!(tcp);
@@ -1344,7 +1412,7 @@ impl Client {
             return Err(Error::Version("no configured version runs over a stream transport".into()));
         }
 
-        let mut builder = self.config.tls.client_builder(self.config.roots.as_deref().unwrap_or(&[]), &versions, self.config.identity.as_ref())?;
+        let mut builder = self.config.tls.client_builder(self.roots()?, &versions, self.config.identity.as_ref())?;
 
         if self.resumes() {
             let index = Self::session_index()?;
@@ -1361,6 +1429,40 @@ impl Client {
 
         let connector = builder.build();
         Ok(self.connector.get_or_init(|| connector))
+    }
+
+    /// The certificates [`ClientConfig::roots`] trusts, as
+    /// [`TLSConfig::trust_store`] takes them: none for the platform store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when [`ClientConfig::roots`] is an empty list,
+    /// which trusts nothing and must not come out as every public authority.
+    ///
+    /// [`TLSConfig::trust_store`]: crate::tls::TLSConfig::trust_store
+    #[cfg(feature = "tls")]
+    pub fn roots(&self) -> Result<&[Vec<u8>], Error> {
+        match self.config.roots.as_deref() {
+            None => Ok(&[]),
+            Some([]) => Err(Error::TLS("the configured roots are an empty list, which trusts no certificate".into())),
+            Some(roots) => Ok(roots),
+        }
+    }
+
+    /// Loads the platform's roots, when this client verifies against them,
+    /// without blocking the task; see [`PlatformRoots::ready`].
+    ///
+    /// # Errors
+    ///
+    /// As [`PlatformRoots::ready`].
+    ///
+    /// [`PlatformRoots::ready`]: crate::tls::PlatformRoots::ready
+    #[cfg(feature = "tls")]
+    async fn load_roots(&self) -> Result<(), Error> {
+        match self.config.roots {
+            None => crate::tls::PlatformRoots::ready().await,
+            Some(_) => Ok(()),
+        }
     }
 
     /// Whether TLS sessions are kept and resumed: [`TLSConfig::session_tickets`]
@@ -1410,15 +1512,17 @@ impl Client {
             return Ok(store);
         }
 
-        let store = Arc::new(crate::tls::TLSConfig::trust_store(self.config.roots.as_deref().unwrap_or(&[]))?);
+        let store = Arc::new(crate::tls::TLSConfig::trust_store(self.roots()?)?);
         Ok(self.trusted.get_or_init(|| store))
     }
 
     /// The ECH configuration list to use for a host, if one was configured.
     ///
+    /// A trailing root dot on `host` is ignored where no entry carries it.
     /// Falls back to the `*` entry.
     pub fn ech(&self, host: &str) -> Option<&Vec<u8>> {
-        self.config.ech.get(host).or_else(|| self.config.ech.get("*"))
+        let lists = &self.config.ech;
+        lists.get(host).or_else(|| lists.get(host.strip_suffix('.')?)).or_else(|| lists.get("*"))
     }
 
     /// The identifier given to a connection to this host and port.
@@ -1491,6 +1595,9 @@ impl Client {
 
         #[cfg(feature = "tls")]
         {
+            if self.connector.get().is_none() {
+                self.load_roots().await?;
+            }
             let connector = self.connector()?;
             let mut config = connector.configure().map_err(|err| Error::TLS(err.to_string()))?;
 
@@ -1509,7 +1616,7 @@ impl Client {
                 }
             }
 
-            let stream = tokio_boring::connect(config, host, transport).await.map_err(|err| Error::TLS(err.to_string()))?;
+            let stream = TLSStream::connect(config, host, transport).await?;
             let version = ALPN::negotiated(stream.ssl().selected_alpn_protocol(), &versions)?;
             let security = Security::of(stream.ssl());
 
@@ -1575,6 +1682,10 @@ impl Client {
 
         #[cfg(feature = "http3")]
         {
+            if self.trusted.get().is_none() {
+                self.load_roots().await?;
+            }
+
             let failure = || Error::IO(std::io::Error::other(format!("{host} resolved to no address")));
             let attempt = |address| self.dial_quic(host, address, version, &versions, id.clone(), authority);
 
@@ -1722,8 +1833,9 @@ impl Client {
         let udp = tokio::net::UdpSocket::bind(bind).await?;
         udp.connect(address).await?;
 
-        let literal = host.parse::<std::net::IpAddr>().ok();
-        let server_name = if literal.is_some() { None } else { Some(host) };
+        let name = crate::tls::TLSConfig::server_name(host);
+        let literal = name.parse::<std::net::IpAddr>().ok();
+        let server_name = if literal.is_some() { None } else { Some(name) };
 
         match version {
             Version::V3_0 => {
@@ -1867,14 +1979,17 @@ impl Client {
     ///
     /// Around each exchange it retries as [`ClientConfig::retry`] allows,
     /// answers a `401` once with [`ClientConfig::credentials`]
-    /// ([`Client::challenged`]), and asks [`ClientConfig::redirect_policy`]
-    /// before following a redirect.
+    /// ([`Client::challenged`]), unless the request carried those credentials
+    /// or the caller's own already, sends a request an alternative answered
+    /// `421` once more to the origin (RFC 7838 §6), and asks
+    /// [`ClientConfig::redirect_policy`] before following a redirect.
     pub async fn follow(&self, request: Request, timeout: f64) -> Result<Response, Error> {
         let mut url = URL::parse(&request.target)?;
         let mut request = Message::from(request);
         let mut followed = 0;
         let mut retries = 0;
         let mut answered = false;
+        let mut diverted = false;
 
         loop {
             self.apply_hsts(&mut url, Instant::now());
@@ -1890,6 +2005,7 @@ impl Client {
 
             let mut sending = request;
             self.authorize(&url, method, &mut sending.headers)?;
+            let prompted = !sending.headers.contains("authorization");
             let outcome = self.exchange(&url, sending, timeout).await;
 
             if let Some(delay) = self.config.retry.delay(method, kept.is_some(), retries, &outcome)
@@ -1904,10 +2020,21 @@ impl Client {
 
             let response = outcome?;
 
+            if !diverted
+                && self.misdirected(&url, &response)
+                && let Some(replay) = kept.as_ref().and_then(Message::try_clone)
+            {
+                drop(response);
+                diverted = true;
+                request = replay;
+                continue;
+            }
+
             if !answered
                 && response.status_code == Some(401)
+                && !headers.contains("authorization")
                 && let Some(replay) = kept.as_ref().and_then(Message::try_clone)
-                && self.challenged(&url, &response)?
+                && self.answers(&url, &response, prompted)?
             {
                 drop(response);
                 answered = true;
@@ -1927,6 +2054,7 @@ impl Client {
                     followed += 1;
                     retries = 0;
                     answered = false;
+                    diverted = false;
                 }
                 _ => return Response::try_from(response),
             }
@@ -1975,7 +2103,14 @@ impl Client {
                         return Ok(());
                     };
                     *count = next;
-                    digest.authorization(credentials, method.as_str(), &url.target, next, &Digest::cnonce()?)?
+                    let cnonce = match digest.algorithm.is_session() {
+                        false => Digest::cnonce()?,
+                        true => match Lock::on(&self.session_cnonces).entry(origin) {
+                            std::collections::hash_map::Entry::Occupied(held) => held.get().clone(),
+                            std::collections::hash_map::Entry::Vacant(free) => free.insert(Digest::cnonce()?).clone(),
+                        },
+                    };
+                    digest.authorization(credentials, method.as_str(), &url.target, next, &cnonce)?
                 }
             }
         };
@@ -1994,6 +2129,16 @@ impl Client {
     ///
     /// As [`Credentials::basic`] and [`Digest::from_challenge`].
     pub fn challenged(&self, url: &URL, response: &Message) -> Result<bool, Error> {
+        self.answers(url, response, true)
+    }
+
+    /// [`Client::challenged`], where `prompted` says the request answered
+    /// with `response` carried no authentication. When it did, a challenge
+    /// that has not changed since refuses that authentication, and there is
+    /// nothing new to answer it with: RFC 9110 §15.5.2 has the response shown
+    /// to the user instead. For Digest, a new nonce or `stale=true` (RFC 7616
+    /// §3.3) is a change.
+    fn answers(&self, url: &URL, response: &Message, prompted: bool) -> Result<bool, Error> {
         let origin = url.http_origin();
         let Some(credentials) = self.credentials.get(&origin) else {
             return Ok(false);
@@ -2010,17 +2155,47 @@ impl Client {
             _ => return Ok(false),
         };
 
-        Lock::on(&self.authentication).insert(origin, state);
+        let mut states = Lock::on(&self.authentication);
+        let unchanged = match (states.get(&origin), &state) {
+            (Some(Authentication::Basic(held)), Authentication::Basic(value)) => held == value,
+            (Some(Authentication::Digest { digest: held, .. }), Authentication::Digest { digest, .. }) => !digest.stale && held.nonce == digest.nonce && held.realm == digest.realm,
+            _ => false,
+        };
+        if unchanged && !prompted {
+            return Ok(false);
+        }
+
+        Lock::on(&self.session_cnonces).remove(&origin);
+        states.insert(origin, state);
         Ok(true)
+    }
+
+    /// Whether `response` is a `421 (Misdirected Request)` from an
+    /// alternative service of `url`'s origin rather than from the origin.
+    pub fn misdirected(&self, url: &URL, response: &Message) -> bool {
+        response.status_code == Some(421) && self.alternatives.is_some() && response.connection_id.as_ref().is_some_and(|id| *id != self.id(&url.host, &Port::TCP(url.port)))
     }
 
     /// Learns the `Alt-Svc` of a response from `url` (RFC 7838 §3), when
     /// [`ClientConfig::alt_svc`] is on and the response came over a secure
-    /// connection. A field that does not parse is ignored, as §3 asks.
+    /// connection. A field that does not parse is ignored, as §3 asks, and so
+    /// is one on a `421 (Misdirected Request)`, as §6 requires.
+    ///
+    /// A `421` from an alternative removes it instead (§6), along with the
+    /// pooled connections to the origin, any of which may lead to it.
     pub fn learn_alternatives(&self, url: &URL, response: &Message, now: Instant) {
         let Some(cache) = &self.alternatives else {
             return;
         };
+        if response.status_code == Some(421) {
+            if self.misdirected(url, response) {
+                let origin = url.origin();
+                let id = response.connection_id.as_ref();
+                cache.forget_where(&origin, |service| id == Some(&self.id(service.host.as_deref().unwrap_or(&url.host), &Port::QUIC(service.port))));
+                self.pool.forget(&origin);
+            }
+            return;
+        }
         if !url.is_secure() || !response.headers.contains("alt-svc") {
             return;
         }
@@ -2087,7 +2262,10 @@ impl Client {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.abandon(&origin, connection).await;
+                match error {
+                    Error::Timeout(_) => self.pool.retire(&origin, connection),
+                    _ => self.abandon(&origin, connection).await,
+                }
                 return Err(error);
             }
         };

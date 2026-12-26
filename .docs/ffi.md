@@ -150,7 +150,16 @@ is the request's own, as only a 303 changes an extension method (to `GET`).
 
 **Callbacks that outlive the call that queued them.** A callback queued on a
 blocking thread cannot be cancelled. The server's are counted per server
-(`soyokaze_server_handle_callbacks`); a client's resolver is counted
+(`soyokaze_server_handle_callbacks`), the observer's calls included.
+A close gives up on connections past its deadline, but aborting a tokio task only
+stops it where it next awaits: an HTTP/2 stream's task may be in the observer, on
+another thread, and would go on to call the handler. So every close **seals** the
+count before it returns (`CallbackCount::seal`), and `InFlight::enter`, which every
+callback goes through, refuses once it is sealed. That, and not waiting for every
+task, is the guarantee: a task in a callback that never returns cannot be waited
+for under a deadline. The observer is configured on the server but counted per serve,
+so `CountedObserver::over` serves a copy of the server with its observer wrapped.
+A client's resolver is counted
 process-wide (`soyokaze_client_callbacks_in_flight`), since the client handle
 is the crate's `Client` itself and has nowhere to keep a per-client count.
 Python holds a freed client's ctypes callbacks in `Client.retired` until that
@@ -168,9 +177,46 @@ cancelled before `soyokaze_server_serve` ran lets go of its callbacks, and
 body out of the message, so the message is one).
 
 **Integers are checked before they cross.** ctypes stores an int that does not
-fit its field modulo the field's width. `ffi.Integer.fits` is checked by
-`Limits.build` and `Port.build`, which raise `InvalidError` rather than send a
-port of 70000 as 4464.
+fit its field modulo the field's width, so a port of 70000 would be sent as 4464
+and 2**32 connections would mean no limit. Every struct is an `ffi.Record`, which
+checks its integer fields as they are set, and `Library.declare` wraps each function
+that takes an integer to check its arguments (except a length right after its
+octets). Both raise `InvalidError`. A `from_param` that checks would be the ctypes
+way, but ctypes replaces whatever it raises with its own `ArgumentError`.
+
+**Growth after 2.0.0.** One configuration struct grew at its end:
+`soyokaze_server_limits_t` gained `max_pending_handshakes_per_ip`, so callers that use
+it rebuild against the matching header, as the rule for configuration structs says.
+Everything else is new functions, which cost a caller compiled against 2.0.0 nothing
+and are preferred where they will do, since a struct is read and written through the
+caller's own memory. New functions: `soyokaze_runtime_new_with`,
+`soyokaze_server_run_with`, `soyokaze_connection_interrupter`,
+`soyokaze_interrupter_raise`, `soyokaze_interrupter_free`,
+`soyokaze_message_fields`.
+
+**The blocking threads are shared out (`CallbackSlots`).** Callbacks hold a blocking
+thread each until they return, and tokio reads files and resolves names on the same
+ones, 512 by default. 512 idle WebSockets, or six HTTP/2 connections of a hundred
+slow requests, used to stop both. A callback now takes a slot before it is queued,
+and slots are seven eighths of the threads. A callback past them waits: failing it
+would turn a burst into errors. The slots belong to the runtime, not the server,
+since two servers may share one, and a cluster's are counted per worker. Considered:
+a pool of our own for callbacks (a second pool to size, for the same threads), and
+completing Python coroutines without a thread (the largest gain, but a second way for
+a handler to answer, through a new callback type; left for its own change).
+
+**An interrupt needs something to reach.** `soyokaze_connection_open_websocket`
+consumes the connection's handle, and `soyokaze_connection_interrupt` reads the flag
+in it. The handle is therefore freed as the call returns, not as it starts. A thread
+still cannot know that the call has not just returned, so
+`soyokaze_connection_interrupter` hands out the flag by itself, reference counted.
+Python uses it for every connection.
+
+**Input cut short is not a failure.** The frame decoders answer `SOYOKAZE_CLOSED` for
+want of octets and write NULL through `error` (`ErrorHandle::incomplete`). They used
+to leave it as it was, which a caller with an uninitialised pointer would then free.
+A handle, as `soyokaze_capsule_decode` writes, would leak in callers written against
+2.0.0, which had none to free.
 
 **One rule for every number: zero is the default, negative is the Rust zero
 (`ffi::Double`).** A `double` passed in through a struct (every timeout, delay
@@ -235,6 +281,10 @@ function may return.
   and not taken: blocking threads (`spawn_blocking`, where C callbacks run) carry a
   runtime context yet may call `block_on` legitimately, so the check would refuse
   calls that work.
+- `soyokaze_body_sender_send` goes the same way: it tries to wait and answers
+  `SOYOKAZE_RUNTIME` where it cannot. It used to check `Handle::try_current()`, and so
+  refused callbacks. It is refused before the piece is counted against the body's
+  length.
 - **Freeing a runtime inside a runtime.** Dropping a tokio runtime from async
   context panics. `soyokaze_runtime_free` there calls `shutdown_background`, which
   stops the runtime without waiting for its tasks, rather than refusing the free and
@@ -429,6 +479,20 @@ package a path outside itself.
   freed memory. A server's callbacks, and what they run on, are held from just before
   the server starts until its `CallbackCount` reports none queued or running, which
   is why holding is by *count*, not by *close*.
+- **Closing a server** runs on a thread of its own (`Threads.single`), not on the
+  shared pool: the calls holding the pool may be waiting for that close. The pointer
+  stays in its `Handle` until the native call takes it, so a close cancelled before
+  it began can be asked for again.
+- **`Serialized`** is the base of every object over a native handle whose calls do not
+  wait: encoders and decoders, hashes, `MultipartParser`, `Cookie`. ctypes
+  releases the GIL for each call, so two threads would otherwise hold `&mut` to one
+  handle. `ctypes.PyDLL`, which keeps the GIL, would be cheaper but protects nothing
+  in a free-threaded build. A view into such an object (`dynamic_table()`) holds it
+  and takes its lock.
+- **Fork**: `Handle.generation` is raised in a forked child, and a handle of another
+  generation refuses every call and frees nothing: its threads, and whoever held its
+  locks, are in the parent. The shared runtime, pool and module locks are replaced
+  (`os.register_at_fork`).
 - **Handlers**: the library calls a handler on one of its own threads. A coroutine
   handler is scheduled **on the event loop `serve` was awaited from** and waited for;
   a plain function runs on the library's thread without the loop hearing of it. So the

@@ -56,11 +56,15 @@ pub unsafe extern "C" fn soyokaze_capsule_decode(data: *const u8, data_len: usiz
         // readable octets.
         let data = unsafe { Slice::borrow(data, data_len) }.unwrap_or_default();
 
+        // The type and the length are laid out as an HTTP/3 frame's are (RFC
+        // 9297 §3.2). Only this capsule is copied, not everything after it.
+        let first = &data[..crate::versions::h3::frames::FrameHeader::span(data)];
+
         let mut reader = CapsuleReader::new(max_capsule_size);
-        reader.feed(data);
+        reader.feed(first);
         match reader.next_capsule() {
             Ok(Some(capsule)) => {
-                let taken = data.len() - reader.buffered();
+                let taken = first.len() - reader.buffered();
                 let start = taken - capsule.value.len();
                 kind.write(capsule.kind);
                 value.write(Slice::new(&data[start..taken]));
@@ -249,7 +253,7 @@ pub unsafe extern "C" fn soyokaze_udp_session_receive(session: Option<&UDPSessio
 
         match received {
             Ok(Some(payload)) => {
-                out.write(Buffer::new(payload.to_vec()));
+                out.write(Buffer::of(payload));
                 Status::Ok
             }
             Ok(None) => ErrorHandle::refuse(error, Status::Closed),

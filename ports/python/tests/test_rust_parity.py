@@ -19,7 +19,7 @@ from soyokaze import (
     JSONResponse, Limits, MarkdownResponse, Message, Method, PlainTextResponse, RedirectResponse, Request, Response,
     SetCookie, TextResponse, TLSCipher, TLSConfig, TLSVersion, URL, Version,
 )
-from soyokaze import errors, finalizer, websocket
+from soyokaze import errors, ffi, finalizer, websocket
 from soyokaze.codecs.date import Civil
 from soyokaze.finalizer import DateCache, RequestFinalizer, ResponseFinalizer
 from soyokaze.api.cluster import Cluster
@@ -391,9 +391,6 @@ REQUIRED = [
     (BodyStream.__init__, ["self", "source", "length", "capacity"]),
     (BodySender.send, ["self", "data"]),
     (BodySender.blocking_send, ["self", "data"]),
-    # The structs' fields in declaration order; Settings::default() is `default`.
-    (h2.Settings.__init__, ["self", "header_table_size", "enable_push", "max_concurrent_streams", "initial_window_size", "max_frame_size", "max_header_list_size", "enable_connect_protocol"]),
-    (h3.Settings.__init__, ["self", "qpack_max_table_capacity", "qpack_blocked_streams", "max_field_section_size", "enable_connect_protocol"]),
     (websocket.Frame.__init__, ["self", "opcode", "payload"]),
     (websocket.Frame.take, ["buffer"]),
     (Handshake.same_origin, ["headers", "secure"]),
@@ -444,6 +441,58 @@ def test_what_the_crate_requires_has_no_default_here(function: Callable[..., Any
     assert [parameter.name for parameter in parameters] == names, "the crate's parameter names, in its order"
     for parameter in parameters:
         assert parameter.default is inspect.Parameter.empty, f"{parameter.name} has no default in the crate"
+
+# The structs' fields in declaration order; Settings::default() is `default`.
+# The last of each came to Python after the others, so it may be left out, and
+# then says what a peer that never sends the setting says (RFC 9218 §2.1.1,
+# RFC 9297 §2.1.1: 0 unless sent).
+SETTINGS = [
+    (h2.Settings, ["header_table_size", "enable_push", "max_concurrent_streams", "initial_window_size", "max_frame_size", "max_header_list_size", "enable_connect_protocol", "no_rfc7540_priorities"]),
+    (h3.Settings, ["qpack_max_table_capacity", "qpack_blocked_streams", "max_field_section_size", "enable_connect_protocol", "h3_datagram"]),
+]
+
+@pytest.mark.parametrize("settings, names", SETTINGS, ids=["h2", "h3"])
+def test_settings_hold_every_field_the_crates_do(settings: Any, names: List[str]):
+    parameters = list(inspect.signature(settings.__init__).parameters.values())[1:]
+
+    assert [parameter.name for parameter in parameters] == names
+    assert all(parameter.default is inspect.Parameter.empty for parameter in parameters[:-1])
+    assert parameters[-1].default is False
+
+    struct = ffi.H2Settings if settings is h2.Settings else ffi.H3Settings
+    assert names == [name for name, kind in struct._fields_], "a field the ABI carries is dropped on the way through Python"
+
+    default = settings.default()
+    assert default.parameters() == settings(*[getattr(default, name) for name in names]).parameters()
+
+def test_a_settings_parameter_of_either_kind_is_applied():
+    http2 = h2.Settings.default()
+    for value in (0, 1):
+        http2.apply(h2.Settings.NO_RFC7540_PRIORITIES, value)
+        assert (h2.Settings.NO_RFC7540_PRIORITIES, value) in http2.parameters(), "RFC 9218 §2.1.1"
+
+    http3 = h3.Settings.peer()
+    http3.apply(h3.Settings.H3_DATAGRAM, 1)
+    assert (h3.Settings.H3_DATAGRAM, 1) in http3.parameters(), "RFC 9297 §2.1.1"
+
+def test_every_frame_type_the_library_reads_has_a_name():
+    # RFC 9218 §7.1: type 0x10 on stream 0, the prioritized stream first.
+    wire = b"\x00\x00\x07\x10\x00\x00\x00\x00\x00" + b"\x00\x00\x00\x01u=1"
+    read, frame = h2.Frame.parse(wire, 16384)
+    assert read == len(wire) and frame is not None
+    assert frame.kind() is h2.FrameType.PRIORITY_UPDATE and "PRIORITY_UPDATE" in repr(frame)
+    assert h2.Frame.PriorityUpdate(1, "u=1").encode() == wire
+
+    # RFC 9218 §7.2: 0xF0700 for a request stream, 0xF0701 for a push.
+    for push, code, kind in ((False, b"\x80\x0f\x07\x00", h3.FrameType.PRIORITY_UPDATE_REQUEST), (True, b"\x80\x0f\x07\x01", h3.FrameType.PRIORITY_UPDATE_PUSH)):
+        wire = code + b"\x04\x00u=1"
+        read, frame = h3.Frame.parse(wire)
+        assert read == len(wire) and frame is not None and frame.kind() is kind
+        assert h3.Frame.PriorityUpdate(push, 0, b"u=1").encode() == wire
+
+    for code in range(256):
+        h2.FrameType.from_code(code)
+    assert h3.Code.DATAGRAM_ERROR.name_of() == "H3_DATAGRAM_ERROR"
 
 def test_required_arguments_still_produce_the_specified_values():
     assert h1.Persistence.keep_alive(None, Version.V1_1), "RFC 9112 §9.3: HTTP/1.1 persists by default"
@@ -614,7 +663,7 @@ def test_the_http_2_defaults_are_the_crates() -> None:
     assert settings.initial_window_size == 65_535, "RFC 9113 §6.5.2"
     assert settings.max_frame_size == 16_384, "RFC 9113 §6.5.2"
     assert settings.max_concurrent_streams is None and settings.max_header_list_size is None
-    assert settings.parameters() == h2.Settings(*[getattr(settings, name) for name in ("header_table_size", "enable_push", "max_concurrent_streams", "initial_window_size", "max_frame_size", "max_header_list_size", "enable_connect_protocol")]).parameters()
+    assert settings.no_rfc7540_priorities, "the crate's default: it follows RFC 9218, not RFC 7540's tree"
 
 def test_the_http_3_defaults_leave_the_field_section_unbounded() -> None:
     settings = h3.Settings.default()

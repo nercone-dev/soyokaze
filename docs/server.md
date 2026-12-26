@@ -50,7 +50,7 @@ A Unix socket is created with mode `0o660` (`ServerConfig::uds_mode`): owner and
 group may connect, nobody else. Put a reverse proxy that runs as another user in
 the socket's group. `0o666` lets every local user talk to the server; `0`
 leaves the mode the process umask gave. A stale socket file left by a previous
-run is removed, and a live one is not.
+run is removed, and one a server still holds is not, however busy that server is.
 
 ## Handlers
 
@@ -82,7 +82,9 @@ and stops when the server closes.
 
 - **Multiplexed connections (HTTP/2, HTTP/3)**: each request is answered on a
   task of its own, so a slow handler or a long streamed response holds up only
-  its own stream.
+  its own stream. At most `max_concurrent_streams` are answered at once: a
+  stream the client resets counts until its handler returns, so resetting
+  streams does not buy more work. The next request waits.
 - **HTTP/1.x** carries one exchange at a time, so requests on a connection are
   answered in turn.
 - The response's version is replaced with the request's; you never set it.
@@ -105,6 +107,9 @@ and stops when the server closes.
 - A status code outside 100 to 599 cannot be sent (RFC 9110 §15), and a
   client reads one as a `5xx`, so a response carrying one goes out as
   `500 Internal Server Error`, with its fields and body as they are.
+- A `1xx` returned as the answer would leave the client waiting for the final
+  response (RFC 9110 §15.2), so it goes out as a bare `500`. Interim responses
+  are sent with `request.send_interim`.
 - A `205 Reset Content` goes out with no content whatever the handler gave
   it (RFC 9110 §15.3.6 forbids content in one): HTTP/1.1 says
   `Content-Length: 0`, HTTP/2 and HTTP/3 end the stream with the fields.
@@ -116,6 +121,11 @@ and stops when the server closes.
   connection reads, even if the client pipelined more after it (RFC 9112
   §9.6), and the response to it says `close` beside whatever `Connection`
   options the handler set.
+- Over HTTP/1.x, any answer to a `CONNECT` other than a `2xx` closes the
+  connection and says `close` (RFC 9931 §8). A client that did not wait for
+  the answer has already sent what it meant for the tunnel, which would
+  otherwise be served as its next requests. This includes a `407`, so a client
+  authenticating to a proxy connects again; HTTP/2 and HTTP/3 are not affected.
 
 ### Overriding `on_connection`
 
@@ -151,6 +161,19 @@ impl Handler for Raw {
 }
 ```
 
+A receive given up part way (a `select!`, a timeout around it) may have taken in
+part of a message. Over HTTP/1.x the connection is then fit only to be closed:
+`reusable()` is `false` and the next receive fails with `Error::Closed`. One
+given up before a message began can be repeated. A send that failed or was given
+up part way likewise ends the connection: later sends fail with `Error::Closed`,
+since the peer would read them as the rest of the first message.
+
+Over HTTP/3 `close` returns once the client has acknowledged everything it was
+sent, since nothing more is sent on a QUIC connection once it has closed; it gives
+up on a client that acknowledges nothing for `write_timeout`. While a stream is
+still being answered it returns as soon as the client has been told (`GOAWAY`), as
+over HTTP/2, and the connection closes when the streams are done.
+
 An override that ignores the signal cannot hold a close open: what is still
 running when `shutdown_timeout` passes is aborted.
 
@@ -171,7 +194,8 @@ The default loop has no tunnel to offer, so serving `CONNECT` (RFC 9110
 §9.3.6) means overriding `on_connection`: send the `2xx`, then take the stream
 under the exchange with `connection.into_transport(&mut request)`. That hands
 back the transport and any octets that already arrived past the request,
-which come first. Over HTTP/2 and HTTP/3 only the request's stream is taken
+which come first. A `CONNECT` whose request carried a body has it read or
+dropped first; `connection.finish_request(&mut request)` waits for its end. Over HTTP/2 and HTTP/3 only the request's stream is taken
 (call it on a `connection.share()` handle and keep serving the others);
 over HTTP/1.x the whole connection is.
 
@@ -318,6 +342,10 @@ bind failure surfaces from `run` and not in a thread nobody watches.
   share of the connections.
 - The admission gate is shared, so connection limits apply to the cluster as a
   whole.
+- Each worker's runtime starts at most 512 threads for work that blocks
+  (`spawn_blocking`, files, name lookups). `run_with` takes another number.
+- What a handler left running on those threads is waited for only until the close's
+  timeout. With no timeout the close waits for all of it.
 - Handlers run on the worker's runtime, so every future they nest is polled on
   the worker's stack. `ServerLimits::worker_stack_size` is 8 MiB by default,
   more than the platform's typical thread default.
@@ -372,7 +400,7 @@ Every field of `ServerConfig` has a working default.
 | `server_header` | `true` | adds `Server: Soyokaze` to a response whose handler set no `Server`; `false` leaves the field out (behind a reverse proxy, or to keep the software unnamed). A `Server` the handler sets is sent either way |
 | `reuseport` | `true` | Whether a shared port uses `SO_REUSEPORT` |
 | `uds_mode` | `0o660` | Mode of a Unix socket |
-| `address` | `127.0.0.1` | Address TCP and QUIC bind to. `::` serves every interface over IPv4 and IPv6 (`IPV6_V6ONLY` is cleared), `0.0.0.0` every IPv4 one |
+| `address` | `127.0.0.1` | Address TCP and QUIC bind to. `::` serves every interface over IPv4 and IPv6 (`IPV6_V6ONLY` is cleared), `0.0.0.0` every IPv4 one. QUIC answers from whichever address the client reached |
 | `ipv6_prefix` | 64 | How many bits of an IPv6 address name one peer for per-address limits |
 | `accept_backoff` | 10 ms to 1 s | Pause after an accept fails for want of a resource |
 | `ticket_rotation` | 48 hours | How long one session-ticket key seals new tickets |
@@ -399,6 +427,7 @@ the container's own network namespace, that means `::` or `0.0.0.0`.
 | `max_connection_rate` | none | `[(period in seconds, count)]`; every entry must hold |
 | `max_connection_history` | 1024 | Addresses whose connection history is remembered |
 | `worker_stack_size` | 8 MiB | Stack of a `run` worker thread |
+| `max_pending_handshakes_per_ip` | 0 | Handshakes one address may have under way on one port; see [Admission control](#admission-control). 0 is a quarter of `max_pending_handshakes` (64) while `max_connections_per_ip` is set, and unbounded otherwise |
 
 ### Small memory
 
@@ -455,8 +484,10 @@ Envoy and most load balancers write), or `Forwarded` with
 C `soyokaze_trusted_proxies_set_fields`). A proxy passes every other field
 through as the client wrote it, so reading both would let a client outrank its
 proxy. Only the nearest `max_hops` entries (32) are read; when all of them are
-trusted proxies, or a trusted proxy's fields do not parse, the address is not
-known (`None`) rather than the proxy's. The server never rewrites `request.client` from these fields: what was
+trusted proxies, or the walk reaches an entry that does not parse, the address
+is not known (`None`) rather than the proxy's. An entry nearer than that one is
+read all the same, so nothing a client writes hides the address its proxy
+added after it. The server never rewrites `request.client` from these fields: what was
 forwarded is something a handler asks for, not something it is handed.
 
 ### PROXY protocol
@@ -467,7 +498,9 @@ connection's octets. With `proxy_protocol: Some(ProxyProtocol { sources, .. })`
 every connection to a TCP or Unix socket port must begin with one; the
 client address it carries becomes `request.client` (and the connection's
 address for the per-address limits and the observer), and the connection is
-served as usual after it, TLS included.
+served as usual after it, TLS included. Until the header has been read, only
+`max_connections` counts the connection: the balancer's own address stands for
+every client, so it is held to no per-address limit.
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -477,7 +510,8 @@ served as usual after it, TLS included.
 | `v1`, `v2` | both on | Which forms are taken |
 
 A header that relays nothing (`LOCAL`, `UNKNOWN`) leaves the peer's own
-address. Version 2 records (TLVs) are checked (a `CRC32C` record has to match)
+address, and the rest of it is ignored. The version 2 records (TLVs) of one that
+relays a connection are checked (a `CRC32C` record has to match)
 but not interpreted. QUIC ports do not read one: the protocol is defined over
 streams. `ProxyHeader::parse` and `encode_v1`/`encode_v2` read and write a
 header by hand.
@@ -490,6 +524,14 @@ speaks is counted like any other. IPv6 addresses count as their `/64` network by
 default, the narrowest grouping that still treats one subscriber as one peer;
 IPv4-embedded NAT64 addresses (`64:ff9b::/96`) are grouped by the embedded IPv4
 address.
+
+Handshakes run at most `max_pending_handshakes` at a time, and one address holds
+at most `max_pending_handshakes_per_ip` of them, so one that opens connections and
+never speaks leaves the rest to others. Its connections past that are not refused:
+they wait until one of its own finishes, which a crowd behind one NAT barely
+notices. Where `max_connections_per_ip` is 0 and so does not bound
+them, at most `max_pending_handshakes` wait and more are refused. The default applies only while `max_connections_per_ip` does, so a
+reverse proxy that limit was lifted for is not held to a share either.
 
 ### Plaintext vs TLS
 
@@ -553,10 +595,10 @@ the library itself.
 | `connection_id`, `client`, `version` | The connection, the peer (after any PROXY header), its version |
 | `stream_id` | The stream, for a request over HTTP/2 or HTTP/3 |
 | `method`, `target` | The request, for request events |
-| `status_code` | The final status sent (`RequestFinished`); none for an exchange a WebSocket took over |
-| `request_bytes`, `response_bytes` | Body octets received, and sent as coded (`RequestFinished`) |
+| `status_code` | The final status sent (`RequestFinished`); none for an exchange a WebSocket took over, and one that failed |
+| `request_bytes`, `response_bytes` | Body octets received, and sent (`RequestFinished`): as coded for a streamed body, before any coding for one held in memory |
 | `duration` | Seconds the connection (`ConnectionClosed`) or exchange (`RequestFinished`) lasted |
-| `error` | Why sending the response failed (`RequestFinished`) |
+| `error` | Why the exchange failed (`RequestFinished`): the response could not be sent, or the handler panicked or was aborted |
 
 The observer is called on the connection's own task, in order, so it must
 return quickly: count, or hand the event to a channel, rather than write a
@@ -564,8 +606,9 @@ file. A server without an observer reads no clock and counts nothing for it.
 Request events come from the default connection loop; a handler that
 overrides `on_connection` is still told of its connections. Every
 `ConnectionOpened` is followed by exactly one `ConnectionClosed`, also for a
-connection aborted when a shutdown's grace period runs out, so a gauge of open
-connections kept from the events returns to zero.
+connection aborted when a shutdown's grace period runs out, and every
+`RequestStarted` by one `RequestFinished`, also when the handler panics, so gauges
+kept from the events return to zero.
 
 ## Keepalive
 
@@ -692,7 +735,8 @@ it has a socket (RFC 9298 §3.1). A refusal carries a `Proxy-Status` field
 |---|---|---|
 | `502` | `dns_error` | The name does not resolve |
 | `502` | `destination_ip_prohibited` | The policy permits none of its addresses |
-| `500` | `proxy_internal_error` | No socket opens |
+| `504` | `dns_timeout` | The name takes more than 10 seconds (`UDPForwarder::RESOLVE_TIMEOUT`) to resolve |
+| `500` | `proxy_internal_error` | No socket opens to any permitted address |
 
 Earlier versions answered `403` where the policy forbade the target; RFC
 9209 recommends `502` for `destination_ip_prohibited`, so a client that

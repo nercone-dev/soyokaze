@@ -68,15 +68,32 @@ fn capsules_are_read_however_the_stream_splits_them() {
 }
 
 /// A capsule longer than the reader holds is refused as soon as its length
-/// says so, before its value has been buffered.
+/// says so, before its value has been buffered. RFC 9297 §3.2: an endpoint
+/// skips a capsule it has no use for and reads on, and §3.5 has it do so
+/// without buffering, so the value is dropped as it arrives.
 #[test]
-fn a_capsule_past_the_ceiling_is_refused_from_its_length() {
+fn a_capsule_past_the_ceiling_is_refused_from_its_length_and_skipped() {
     let mut reader = CapsuleReader::new(64);
     let mut head = BytesMut::new();
     Varint::encode(&mut head, 0);
     Varint::encode(&mut head, 1_000_000);
     reader.feed(&head);
     assert!(matches!(reader.next_capsule(), Err(Error::Limit(_))));
+    assert!(matches!(reader.next_capsule(), Ok(None)), "it is reported once");
+
+    for _ in 0..1000 {
+        reader.feed(&[7; 999]);
+        assert!(matches!(reader.next_capsule(), Ok(None)));
+        assert_eq!(reader.buffered(), 0);
+    }
+    assert!(reader.finish().is_err(), "a stream that ends here ends inside a capsule (§3.3)");
+
+    // The last of its value, and the next capsule in the same piece.
+    let mut rest = vec![7; 1000];
+    rest.extend(Capsule::datagram(Bytes::from_static(b"next")).encode().expect("no capsule"));
+    reader.feed(&rest);
+    assert_eq!(reader.next_capsule().expect("the next capsule was refused"), Some(Capsule::datagram(Bytes::from_static(b"next"))));
+    assert!(reader.finish().is_ok());
 }
 
 /// RFC 9297 §3.3: a stream that ends inside a capsule is malformed.
@@ -579,12 +596,58 @@ async fn a_datagram_past_the_limit_is_dropped_and_refused() {
     assert!(matches!(session.send(&[1; 64]).await, Err(Error::Invalid(_))));
 }
 
-/// A capsule past Limits::max_capsule_size fails the tunnel.
+/// RFC 9297 §3.2: a capsule of an unknown type MUST be skipped, however long
+/// it is, and §3.5 has a DATAGRAM too long to use discarded; what follows is
+/// delivered.
 #[tokio::test]
-async fn a_capsule_past_the_limit_fails_the_tunnel() {
+async fn a_capsule_past_the_limit_is_skipped() {
     let (session, mut far) = piped(Limits { max_capsule_size: 32, ..Limits::default() }).await;
-    far.write_all(&datagram(Some(0), &[1; 64])).await.expect("the pipe broke");
-    assert!(matches!(within(session.receive()).await, Err(Error::Limit(_))));
+    let mut wire = Capsule { kind: 0x1234, value: Bytes::from(vec![1; 5000]) }.encode().expect("no capsule");
+    wire.extend(datagram(Some(0), &[1; 64]));
+    wire.extend(datagram(Some(0), b"after"));
+    far.write_all(&wire).await.expect("the pipe broke");
+    assert_eq!(within(session.receive()).await.expect("receive failed").as_deref(), Some(&b"after"[..]));
+}
+
+/// RFC 9297 §3.2: a capsule is whole or the stream is malformed. A send that
+/// is given up part way must not leave the next one inside its capsule.
+#[tokio::test]
+async fn a_send_given_up_part_way_does_not_break_the_stream() {
+    let (near, mut far) = tokio::io::duplex(100);
+    let datagrams = HTTPDatagrams::open(Box::new(near), None, None, None, &Limits::default()).await.expect("no datagrams");
+    let session = UDPProxySession::new(datagrams, UDPTarget::new("192.0.2.1", 53).expect("no target"));
+
+    assert!(tokio::time::timeout(Duration::from_millis(50), session.send(&[1; 500])).await.is_err(), "the pipe took it all");
+    let reading = tokio::spawn(async move {
+        let mut wire = Vec::new();
+        far.read_to_end(&mut wire).await.expect("the pipe broke");
+        wire
+    });
+    within(session.send(b"next")).await.expect("the next send failed");
+    within(session.close()).await.expect("the session did not close");
+
+    let mut expected = datagram(Some(0), &[1; 500]);
+    expected.extend(datagram(Some(0), b"next"));
+    assert_eq!(within(reading).await.expect("the reader panicked"), expected);
+}
+
+/// Aborting is for a peer that broke the rules, one that stopped reading
+/// among them, so it waits for nothing the peer does.
+#[tokio::test]
+async fn an_abort_does_not_wait_for_a_send() {
+    let (near, mut far) = tokio::io::duplex(100);
+    let datagrams = std::sync::Arc::new(HTTPDatagrams::open(Box::new(near), None, None, None, &Limits::default()).await.expect("no datagrams"));
+
+    let stuck = tokio::spawn({
+        let datagrams = std::sync::Arc::clone(&datagrams);
+        async move { datagrams.send(Bytes::from(vec![1; 500])).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    within(datagrams.abort()).await;
+    assert!(matches!(within(stuck).await.expect("the send panicked"), Err(Error::Closed)));
+
+    let mut rest = Vec::new();
+    within(far.read_to_end(&mut rest)).await.expect("the stream was not ended");
 }
 
 /// The tunnel's end reads as None, and an end inside a capsule as malformed
@@ -680,6 +743,63 @@ async fn a_refused_datagram_does_not_end_the_relay() {
 
     far.shutdown().await.expect("the pipe did not close");
     assert!(within(relay).await.expect("the relay panicked").is_ok());
+}
+
+/// UDP has no back pressure from one direction to the other: a client that
+/// writes without reading still reaches its target, however much comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_does_not_read_is_still_relayed() {
+    const SENT: usize = 500;
+
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no UDP socket");
+    let address = target.local_addr().expect("no address");
+    let (near, mut far) = tokio::io::duplex(4096);
+    let datagrams = HTTPDatagrams::open(Box::new(near), None, None, None, &Limits::default()).await.expect("no datagrams");
+    let session = UDPProxySession::new(datagrams, UDPTarget::new("192.0.2.1", 53).expect("no target"));
+    let socket = UDPForwarder::open(address).await.expect("no socket");
+    let forwarder = UDPForwarder { idle_timeout: 1.0, ..UDPForwarder::new(UDPProxyPolicy::default()) };
+    let relay = tokio::spawn(async move { forwarder.forward(&session, &socket).await });
+
+    let mut buffer = [0; 2048];
+    for _ in 0..SENT {
+        within(far.write_all(&datagram(Some(0), &[1; 1000]))).await.expect("the relay ended");
+        let (len, from) = within(target.recv_from(&mut buffer)).await.expect("nothing arrived");
+        target.send_to(&buffer[..len], from).await.expect("no answer went out");
+    }
+
+    // Idle now, part way through a capsule the client never reads.
+    assert!(within(relay).await.expect("the relay panicked").is_ok());
+}
+
+/// RFC 9298 §5 has a proxy discard a payload longer than it can pass on; the
+/// target chooses the length, and must not end the tunnel with it.
+#[tokio::test]
+async fn a_payload_too_long_for_the_tunnel_is_dropped() {
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no UDP socket");
+    let (session, mut far) = piped(Limits { max_datagram_size: 100, ..Limits::default() }).await;
+    let socket = UDPForwarder::open(target.local_addr().expect("no address")).await.expect("no socket");
+    let client = socket.local_addr().expect("no address");
+    let relay = tokio::spawn(async move { UDPForwarder::new(UDPProxyPolicy::default()).forward(&session, &socket).await });
+
+    target.send_to(&[1; 100], client).await.expect("nothing went out");
+    target.send_to(b"short", client).await.expect("nothing went out");
+    let mut wire = vec![0; datagram(Some(0), b"short").len()];
+    within(far.read_exact(&mut wire)).await.expect("the tunnel ended");
+    assert_eq!(wire, datagram(Some(0), b"short"));
+    relay.abort();
+}
+
+/// A name may resolve to an address this host cannot reach; the next one is
+/// tried. Linux does not connect to a link-local address without a scope;
+/// Apple's systems connect a UDP socket to anything.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_address_no_socket_opens_to_is_passed_over() {
+    let unreachable: std::net::SocketAddr = "[fe80::1]:9".parse().expect("an address");
+    let reachable: std::net::SocketAddr = ([127, 0, 0, 1], 9).into();
+    assert!(UDPForwarder::open_any(&[unreachable]).await.is_err());
+    let socket = UDPForwarder::open_any(&[unreachable, reachable]).await.expect("the second address was not tried");
+    assert_eq!(socket.peer_addr().expect("not connected"), reachable);
 }
 
 // ------------------------------------------------------------ end to end
@@ -840,6 +960,33 @@ async fn a_proxy_refuses_a_target_its_policy_does_not_permit() {
     }
 
     echoing.abort();
+}
+
+/// Over HTTP/2 and HTTP/3 a tunnel is one stream of a connection that carries
+/// others (RFC 9113 §8.5, RFC 9114 §4.4), so refusing one ends that stream
+/// alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_leaves_the_connection_open() {
+    for version in [Version::V2_0, Version::V3_0] {
+        let (handle, client, base) = serve(version, Proxy { policy: UDPProxyPolicy::default(), accept: true }).await;
+        let port = handle.address().expect("no address").port();
+        let mut connection = match version {
+            Version::V3_0 => client.connect("localhost", Port::QUIC(port)).await,
+            _ => client.connect("127.0.0.1", Port::TCP(port)).await,
+        }
+        .unwrap_or_else(|error| panic!("{version}: {error}"));
+
+        for _ in 0..2 {
+            let template = UDPTemplate::new(&format!("{base}{}", UDPTemplate::DEFAULT_PATH)).expect("no template");
+            let request = ConnectUDP::request(&template, "localhost", &UDPTarget::new("192.0.2.1", 9).expect("no target"), version).expect("no request");
+            let answer = within(connection.request(request, 5)).await.unwrap_or_else(|error| panic!("{version}: {error}"));
+            assert_eq!(answer.status_code, Some(502), "{version}");
+        }
+        let answer = within(connection.request(Message::request(Method::GET, "/", version), 5)).await.unwrap_or_else(|error| panic!("{version}: {error}"));
+        assert_eq!(answer.status_code, Some(404), "{version}");
+
+        handle.close(Some(1.0)).await;
+    }
 }
 
 /// A request whose path does not fit the template names no target, and is

@@ -170,6 +170,44 @@ impl Forwarded {
         Ok(elements)
     }
 
+    /// Splits the last element off a `Forwarded` field value: what comes
+    /// before its comma, if there is one, and the element, not yet checked.
+    ///
+    /// A list grows at its end, one proxy after another, so an element is
+    /// told apart by what stands to its right, which nearer proxies wrote. A
+    /// value read from the front can be spoilt for every proxy by the
+    /// client's own part, an unclosed quote, say.
+    pub fn split_last(value: &[u8]) -> (Option<&[u8]>, &[u8]) {
+        let mut end = value.len();
+
+        while let Some(at) = value[..end].iter().rposition(|octet| matches!(octet, b',' | b'"')) {
+            if value[at] == b',' {
+                return (Some(&value[..at]), &value[at + 1..]);
+            }
+
+            // A closing quote: its string opens at the nearest quote before
+            // it that is not a quoted-pair, one behind an odd number of
+            // backslashes (RFC 9110 §5.6.4). With none, nothing further left
+            // can be told apart.
+            let mut opening = at;
+            loop {
+                match value[..opening].iter().rposition(|octet| *octet == b'"') {
+                    None => return (None, value),
+                    Some(quote) => {
+                        opening = quote;
+                        let escapes = value[..quote].iter().rev().take_while(|octet| **octet == b'\\').count();
+                        if escapes % 2 == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            end = opening;
+        }
+
+        (None, value)
+    }
+
     fn push(elements: &mut Vec<ForwardedElement>, element: ForwardedElement, max: usize) -> Result<(), Error> {
         if elements.len() >= max {
             return Err(Error::Limit(format!("more than {max} Forwarded elements")));
@@ -428,8 +466,8 @@ impl Default for TrustedProxies {
 pub struct ForwardedClient {
     /// The client's address; `None` when the nearest untrusted hop is not
     /// an address (`unknown`, an obfuscated name, or nothing at all), when
-    /// it lies beyond the hops read, when a trusted proxy's fields do not
-    /// parse, and for a peer on a Unix socket that forwarded nothing.
+    /// it lies beyond the hops read or beyond an entry that does not parse,
+    /// and for a peer on a Unix socket that forwarded nothing.
     pub address: Option<IpAddr>,
     /// The client's port, when a trusted proxy reported one.
     pub port: Option<u16>,
@@ -437,8 +475,8 @@ pub struct ForwardedClient {
     pub proto: Option<String>,
     /// The `Host` the client asked for, when a trusted proxy reported one.
     pub host: Option<String>,
-    /// How many trusted proxies the request passed through; zero when the
-    /// fields were not read.
+    /// How many hops were read; zero when the fields were not, or when the
+    /// nearest does not parse.
     pub hops: usize,
 }
 
@@ -483,9 +521,11 @@ impl TrustedProxies {
     /// known, and the address is `None`.
     ///
     /// A trusted peer that sends none of its fields is the client itself.
-    /// One whose fields do not parse leaves the client unknown: the answer
-    /// has an address of `None` and no hops, rather than the proxy's own
-    /// address, which would pass every such request off as the proxy's.
+    /// An entry that does not parse is no address, so the walk that reaches
+    /// one ends with a client that is not known (`None`), rather than with
+    /// the proxy's own address, which would pass every such request off as
+    /// the proxy's. Entries nearer than it are read all the same: whatever a
+    /// client writes ahead of what a trusted proxy adds changes nothing.
     pub fn resolve(&self, peer: Option<SocketAddr>, headers: &Headers) -> ForwardedClient {
         let direct = ForwardedClient { address: peer.map(|peer| peer.ip()), port: peer.map(|peer| peer.port()), ..ForwardedClient::default() };
 
@@ -498,14 +538,12 @@ impl TrustedProxies {
             ForwardingFields::XForwarded => self.legacy(headers),
         };
 
-        let (hops, truncated) = match read {
-            None => return direct,
-            Some(None) => return ForwardedClient::default(),
-            Some(Some(read)) => read,
+        let Some((hops, truncated)) = read else {
+            return direct;
         };
 
-        let mut client = direct;
-        for (index, element) in hops.iter().enumerate().rev() {
+        let mut client = ForwardedClient::default();
+        for (index, element) in hops.into_iter().enumerate() {
             let node = element.forwarded_for.as_deref().and_then(ForwardedNode::parse);
             let address = node.as_ref().and_then(ForwardedNode::address);
             let port = match node {
@@ -513,108 +551,99 @@ impl TrustedProxies {
                 _ => None,
             };
 
-            client = ForwardedClient { address, port, proto: element.proto.clone(), host: element.host.clone(), hops: hops.len() - index };
+            client = ForwardedClient { address, port, proto: element.proto, host: element.host, hops: index + 1 };
 
-            match address {
-                Some(address) if self.trusts(Some(address)) => {
-                    if index > 0 {
-                        continue;
-                    }
-
-                    // The first entry read is a trusted proxy too, and the
-                    // entries beyond it were not read: whoever sent the
-                    // request is further out than this end looked.
-                    if truncated {
-                        client = ForwardedClient { hops: client.hops, ..ForwardedClient::default() };
-                    }
-                    break;
-                }
-                _ => break,
+            if !address.is_some_and(|address| self.trusts(Some(address))) {
+                return client;
             }
         }
 
-        client
+        // Every entry read is a trusted proxy, so the furthest is the client
+        // only if nothing lies beyond it: an entry left unread, or one that
+        // cannot be read, means whoever sent the request is further out than
+        // this end can tell.
+        match truncated {
+            true => ForwardedClient { hops: client.hops, ..ForwardedClient::default() },
+            false => client,
+        }
     }
 
-    /// The nearest [`TrustedProxies::max_hops`] elements of `Forwarded`, and
-    /// whether any further out were left unread. `None` when the field is
-    /// absent; `Some(None)` when it does not parse.
-    fn forwarded(&self, headers: &Headers) -> Option<Option<(Vec<ForwardedElement>, bool)>> {
-        if !headers.contains("forwarded") {
-            return None;
-        }
-
-        // The whole field is read, since an element is only told apart from
-        // the next by the grammar, but only the nearest `keep` elements are
-        // kept, so a long list costs no more memory than a short one.
+    /// The nearest [`TrustedProxies::max_hops`] elements of `Forwarded`,
+    /// nearest first, and whether anything lies beyond them: further
+    /// elements, or one that does not parse. `None` when the field is absent
+    /// or empty.
+    ///
+    /// Read from the end, as [`Forwarded::split_last`] explains, and no
+    /// further than the first element that does not parse, so what a client
+    /// wrote cannot spoil what the proxies added after it.
+    fn forwarded(&self, headers: &Headers) -> Option<(Vec<ForwardedElement>, bool)> {
         let keep = self.max_hops.max(1);
-        let mut nearest = std::collections::VecDeque::with_capacity(keep.min(Forwarded::MAX_ELEMENTS));
-        let mut unread = false;
+        let lines: Vec<&[u8]> = headers.get_all_bytes("forwarded").collect();
+        let mut nearest = Vec::new();
 
-        for value in headers.get_all_bytes("forwarded") {
-            let Ok(value) = std::str::from_utf8(value) else {
-                return Some(None);
-            };
-            let read = Forwarded::each(value, |element| {
-                if nearest.len() == keep {
-                    nearest.pop_front();
-                    unread = true;
+        for line in lines.into_iter().rev() {
+            let mut rest = Some(line);
+
+            while let Some(value) = rest {
+                let (before, element) = Forwarded::split_last(value);
+                rest = before;
+
+                let element = std::str::from_utf8(element).ok().and_then(|element| Forwarded::parse(element, 1).ok());
+                match element.map(|mut parsed| parsed.pop()) {
+                    None => return Some((nearest, true)),
+                    Some(Some(_)) if nearest.len() == keep => return Some((nearest, true)),
+                    Some(Some(element)) => nearest.push(element),
+                    Some(None) => {}
                 }
-                nearest.push_back(element);
-                Ok(())
-            });
-            if read.is_err() {
-                return Some(None);
             }
         }
 
-        Some(Some((nearest.into(), unread)))
+        (!nearest.is_empty()).then_some((nearest, false))
     }
 
     /// The nearest [`TrustedProxies::max_hops`] entries of `X-Forwarded-For`,
-    /// `X-Forwarded-Proto` and `X-Forwarded-Host` as elements, and whether
-    /// any further out were left unread. `None` when `X-Forwarded-For` is
-    /// absent or empty; `Some(None)` when any of them is malformed.
-    fn legacy(&self, headers: &Headers) -> Option<Option<(Vec<ForwardedElement>, bool)>> {
+    /// `X-Forwarded-Proto` and `X-Forwarded-Host` as elements, nearest first,
+    /// and whether any further out were left unread. `None` when
+    /// `X-Forwarded-For` is absent or empty.
+    ///
+    /// Each entry is read on its own: one that is no address, scheme or host
+    /// says nothing, and takes nothing from the entries beside it, which
+    /// someone else may have written.
+    fn legacy(&self, headers: &Headers) -> Option<(Vec<ForwardedElement>, bool)> {
         let keep = self.max_hops.max(1);
 
         // Every entry is counted, but only the nearest `keep` are kept, so a
         // long list costs no more memory than a short one.
-        let list = |name: &str| -> Option<(Vec<String>, usize)> {
-            let mut nearest = std::collections::VecDeque::with_capacity(keep.min(Forwarded::MAX_ELEMENTS));
+        let list = |name: &'static str| -> (Vec<&[u8]>, usize) {
+            let lines: Vec<&[u8]> = headers.get_all_bytes(name).collect();
+            let mut nearest = Vec::new();
             let mut count = 0usize;
-            for value in headers.get_all_bytes(name) {
-                let value = std::str::from_utf8(value).ok()?;
-                for entry in value.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
+
+            for line in lines.into_iter().rev() {
+                for entry in line.rsplit(|octet| *octet == b',').map(<[u8]>::trim_ascii).filter(|entry| !entry.is_empty()) {
                     count += 1;
-                    if nearest.len() == keep {
-                        nearest.pop_front();
+                    if nearest.len() < keep {
+                        nearest.push(entry);
                     }
-                    nearest.push_back(entry);
                 }
             }
-            Some((nearest.into_iter().map(str::to_string).collect(), count))
+
+            (nearest, count)
         };
 
-        let (addresses, count) = match list("x-forwarded-for") {
-            Some((_, 0)) => return None,
-            Some(read) => read,
-            None => return Some(None),
-        };
-
-        let (Some((protos, protos_count)), Some((hosts, hosts_count))) = (list("x-forwarded-proto"), list("x-forwarded-host")) else {
-            return Some(None);
-        };
-
-        if protos.iter().any(|proto| !Forwarded::is_scheme(proto)) || hosts.iter().any(|host| !Forwarded::is_host(host)) {
-            return Some(None);
+        let (addresses, count) = list("x-forwarded-for");
+        if count == 0 {
+            return None;
         }
+
+        let (protos, protos_count) = list("x-forwarded-proto");
+        let (hosts, hosts_count) = list("x-forwarded-host");
 
         // A list as long as X-Forwarded-For lines up with it entry for entry,
         // and was cut to the same nearest entries; any other gives its last.
-        let pick = |entries: &[String], total: usize, index: usize| match total == count {
-            true => entries.get(index).cloned(),
-            false => entries.last().cloned(),
+        let pick = |entries: &[&[u8]], total: usize, index: usize, valid: fn(&str) -> bool| {
+            let entry = entries.get(if total == count { index } else { 0 })?;
+            std::str::from_utf8(entry).ok().filter(|entry| valid(entry)).map(str::to_string)
         };
 
         let elements = addresses
@@ -624,15 +653,15 @@ impl TrustedProxies {
                 forwarded_by: None,
                 // X-Forwarded-For carries bare IPv6 addresses, which a node
                 // would read as an address and a port; bracket them.
-                forwarded_for: Some(match address.parse::<std::net::Ipv6Addr>() {
+                forwarded_for: std::str::from_utf8(address).ok().map(|address| match address.parse::<std::net::Ipv6Addr>() {
                     Ok(_) => format!("[{address}]"),
-                    Err(_) => address.clone(),
+                    Err(_) => address.to_string(),
                 }),
-                host: pick(&hosts, hosts_count, index),
-                proto: pick(&protos, protos_count, index).map(|proto| proto.to_ascii_lowercase()),
+                host: pick(&hosts, hosts_count, index, Forwarded::is_host),
+                proto: pick(&protos, protos_count, index, Forwarded::is_scheme).map(|proto| proto.to_ascii_lowercase()),
             })
             .collect();
 
-        Some(Some((elements, count > addresses.len())))
+        Some((elements, count > addresses.len()))
     }
 }

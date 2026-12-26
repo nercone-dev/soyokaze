@@ -1165,7 +1165,8 @@ impl AnyConnection {
     ///
     /// Returns [`Error::Protocol`] when the handshake does not check out, its
     /// origin is not permitted, or the request names no stream, and otherwise
-    /// as [`Connection::send`] and [`AnyConnection::into_transport`].
+    /// as [`AnyConnection::finish_request`], [`Connection::send`] and
+    /// [`AnyConnection::into_transport`].
     pub async fn accept_websocket(self, request: &mut Message, limits: impl Into<WebSocketLimits>) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
         let id = self.id();
         let limits = limits.into();
@@ -1203,6 +1204,7 @@ impl AnyConnection {
         if let Some((_, answer)) = &deflate {
             response.headers.append("sec-websocket-extensions", answer.as_str());
         }
+        connection.finish_request(request).await?;
         connection.send(response).await?;
 
         let (transport, buffered) = connection.into_transport(request)?;
@@ -1227,8 +1229,8 @@ impl AnyConnection {
     /// [`Error::Protocol`] when the server's answer does not check out or
     /// names no stream, as [`AnyConnection::extended_connect`] over HTTP/2
     /// and HTTP/3 — which waits up to [`WebSocketLimits::read_timeout`] for
-    /// the server to allow the handshake — and otherwise as [`Connection::send`],
-    /// [`Connection::receive`] and [`AnyConnection::into_transport`].
+    /// the server to allow the handshake — and otherwise as
+    /// [`AnyConnection::request_switch`] and [`AnyConnection::into_transport`].
     pub async fn open_websocket(self, authority: &str, target: &str, limits: impl Into<WebSocketLimits>) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
         let limits = limits.into();
         let options = WebSocketOptions { protocols: limits.subprotocols.iter().map(|protocol| (*protocol).to_owned()).collect(), ..WebSocketOptions::default() };
@@ -1268,9 +1270,8 @@ impl AnyConnection {
                 Handshake::offer_subprotocols(&mut request.headers, &offered);
                 Handshake::offer_deflate(&mut request.headers, deflate.as_ref());
                 options.apply(&mut request.headers);
-                connection.send(request).await?;
 
-                let response = connection.receive().await?;
+                let response = connection.request_switch(request).await?;
                 let (subprotocol, agreed) = Upgrade::verify_response_with(&response, &key, &offered, deflate.as_ref())?;
                 (response, subprotocol.map(str::to_owned), agreed)
             }
@@ -1286,7 +1287,7 @@ impl AnyConnection {
                 options.apply(&mut request.headers);
                 request.security = connection.security();
 
-                let response = connection.request(request, 0).await?;
+                let response = connection.request_switch(request).await?;
                 let (subprotocol, agreed) = Connect::verify_response_with(&response, &offered, deflate.as_ref())?;
 
                 if response.stream_id.is_none() {
@@ -1971,10 +1972,13 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::IO`] when the transport fails.
+    /// Returns [`Error::IO`] when the transport fails, and
+    /// [`Error::Timeout`] when it does not shut down within the write
+    /// timeout: over TLS that waits on a peer that has stopped reading, which
+    /// must not hold the connection open.
     pub async fn shutdown(&mut self) -> Result<(), Error> {
         let _ = self.finish().await;
-        self.sink.shutdown().await?;
+        Timeout::within(self.write_timeout, self.sink.shutdown()).await??;
         Ok(())
     }
 }

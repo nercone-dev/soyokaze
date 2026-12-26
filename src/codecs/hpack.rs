@@ -153,6 +153,11 @@ impl DynamicTable {
         }
     }
 
+    /// Whether a field could ever fit in the table as it is sized now.
+    pub fn fits(&self, field: &HeaderField) -> bool {
+        self.table.fits(field)
+    }
+
     /// The entry `index` places back from the most recent insertion.
     pub fn get(&self, index: usize) -> Option<&HeaderField> {
         self.table.get(index)
@@ -361,6 +366,11 @@ impl Encoder {
     /// representation is what tells every intermediary after this one to
     /// keep it out of its tables too (§7.1.3), and a bare index would not
     /// carry that. Its name may still be referenced by index.
+    ///
+    /// A field larger than the whole table goes out as a "Literal Header
+    /// Field without Indexing" (§6.2.2): inserting it would only empty the
+    /// table at both ends (§4.4), and every other field of every message
+    /// after it would be sent in full again.
     pub fn encode_field(&mut self, out: &mut Vec<u8>, field: &HeaderField) {
         let indexable = field.indexable();
         let found = self.reference(field);
@@ -373,9 +383,12 @@ impl Encoder {
         // An index that matched name and value names the name as well, so
         // it serves as a name reference for a literal.
         let index = found.map_or(0, |(index, _)| index as u64);
+        let inserted = indexable && self.dynamic_table.fits(field);
 
-        if indexable {
+        if inserted {
             Integer::encode(out, index, 6, 0x40);
+        } else if indexable {
+            Integer::encode(out, index, 4, 0x00);
         } else {
             Integer::encode(out, index, 4, 0x10);
         }
@@ -385,7 +398,7 @@ impl Encoder {
         }
         StringLiteral::encode_shorter(out, field.value.as_bytes(), 7, 0x00);
 
-        if indexable {
+        if inserted {
             self.dynamic_table.insert(field.clone());
         }
     }

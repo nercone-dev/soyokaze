@@ -23,9 +23,9 @@ pub struct CountedCluster {
 /// the cluster is closed. Freed with `soyokaze_callback_count_free`; null
 /// when `cluster` is.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_cluster_callbacks(cluster: Option<&CountedCluster>) -> *const CallbackCount {
+pub extern "C" fn soyokaze_cluster_callbacks(cluster: Option<&CountedCluster>) -> *mut CallbackCount {
     crate::ffi::Guard::run(move || {
-        cluster.map_or(std::ptr::null(), |cluster| CallbackCount::into_raw(&cluster.callbacks))
+        cluster.map_or(std::ptr::null_mut(), |cluster| CallbackCount::into_raw(&cluster.callbacks))
     })
 }
 
@@ -101,7 +101,11 @@ pub extern "C" fn soyokaze_cluster_signal(cluster: Option<&CountedCluster>) -> *
 ///
 /// Consumes `cluster`, which must not be used again. `timeout` is read as
 /// `soyokaze_server_handle_close` reads it: zero takes the server's
-/// `shutdown_timeout`, and a negative value waits as long as it takes.
+/// `shutdown_timeout`, and a negative value waits as long as it takes. Under
+/// a timeout callbacks may still be running when this returns, but none
+/// starts afterwards; [`soyokaze_cluster_callbacks`], taken first, says when
+/// they are done. An observer that blocks holds its worker, and this call,
+/// for as long as it does.
 ///
 /// # Safety
 ///
@@ -115,6 +119,8 @@ pub unsafe extern "C" fn soyokaze_cluster_close(cluster: *mut CountedCluster, ti
 
         // SAFETY: `cluster` is not null, and the caller promises it is a live
         // handle from `Box::into_raw`, which it hands over here.
-        unsafe { Box::from_raw(cluster) }.cluster.close(crate::ffi::Double::optional(timeout));
+        let CountedCluster { cluster, callbacks } = *unsafe { Box::from_raw(cluster) };
+        cluster.close(crate::ffi::Double::optional(timeout));
+        callbacks.seal();
     })
 }

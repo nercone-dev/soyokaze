@@ -540,10 +540,15 @@ impl AltSvcCache {
     /// port ([`AltService::same`]): what a client does with an alternative
     /// that failed it (RFC 7838 §2.4).
     pub fn forget(&self, origin: &str, service: &AltService) {
+        self.forget_where(origin, |held| held.same(service));
+    }
+
+    /// Removes the alternatives of `origin` that `matches` picks.
+    pub fn forget_where(&self, origin: &str, matches: impl Fn(&AltService) -> bool) {
         let mut entries = Lock::on(&self.entries);
 
         if let Some(services) = entries.get_mut(origin) {
-            services.retain(|(held, _)| !held.same(service));
+            services.retain(|(held, _)| !matches(held));
 
             if services.is_empty() {
                 entries.remove(origin);

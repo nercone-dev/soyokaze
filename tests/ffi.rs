@@ -651,7 +651,7 @@ mod c {
             unsafe extern "C" {
                 pub fn soyokaze_cluster_address_at(cluster: *const CountedCluster, index: usize) -> soyokaze::ffi::Buffer;
                 pub fn soyokaze_cluster_address_count(cluster: *const CountedCluster) -> usize;
-                pub fn soyokaze_cluster_callbacks(cluster: *const CountedCluster) -> *const CallbackCount;
+                pub fn soyokaze_cluster_callbacks(cluster: *const CountedCluster) -> *mut CallbackCount;
                 pub fn soyokaze_cluster_port(cluster: *const CountedCluster) -> u16;
                 pub fn soyokaze_cluster_port_at(cluster: *const CountedCluster, index: usize) -> u16;
                 pub fn soyokaze_cluster_workers(cluster: *const CountedCluster) -> u32;
@@ -1823,7 +1823,7 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(crate::c::websocket::FrameHead, 24, 8, { fin: 0, opcode: 1, masked: 2, mask: 3, start: 8, length: 16 });
     layout!(crate::c::websocket::WebSocketLimits, 64, 8, { max_message_size: 0, websocket_max_fragments: 8, websocket_linger_timeout: 16, read_timeout: 24, write_timeout: 32, read_chunk_size: 40, idle_capacity: 48, websocket_deflate: 56, websocket_deflate_no_context_takeover: 57, deflate_level: 60 });
     layout!(crate::c::api::server::HandlerCallbacks, 80, 8, { context: 0, on_request: 8, accept_websocket: 16, on_websocket: 24, websocket_any_origin: 32, on_connection: 40, accept_udp_proxy: 48, on_udp_proxy: 56, udp_proxy_template: 64 });
-    layout!(crate::c::api::server::ServerLimits, 416, 8, { message: 0, backlog: 368, max_connections: 372, max_connections_per_ip: 376, max_connection_rate: 384, rate_count: 392, max_connection_history: 400, worker_stack_size: 408 });
+    layout!(crate::c::api::server::ServerLimits, 424, 8, { message: 0, backlog: 368, max_connections: 372, max_connections_per_ip: 376, max_connection_rate: 384, rate_count: 392, max_connection_history: 400, worker_stack_size: 408, max_pending_handshakes_per_ip: 416 });
     layout!(crate::c::api::server::ServerConfig, 232, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136, disable_quic_retry: 144, shutdown_timeout: 152, client_auth_roots: 160, client_auth_root_count: 168, client_auth_required: 176, server_names: 184, server_name_count: 192, proxy_protocol: 200, observer: 208, omit_server_header: 224 });
     layout!(crate::c::api::server::Observer, 16, 8, { context: 0, on_event: 8 });
     layout!(crate::c::api::server::NamedIdentity, 24, 8, { name: 0, identity: 16 });
@@ -4053,4 +4053,452 @@ fn content_codings_cross_inverted_and_reach_every_version() {
         unsafe { soyokaze_message_free(message) };
     }
     unsafe { soyokaze_request_finalizer_free(finalizer) };
+}
+
+/// What a call may find when another thread, another callback or the end of
+/// its input gets in the way.
+mod boundaries {
+    use super::{echo, handler, refuse, text};
+    use crate::c::api::client::{soyokaze_client_connect, soyokaze_client_free, soyokaze_client_new, soyokaze_connection_interrupt, soyokaze_connection_open_websocket, ClientConfig, ConnectionHandle, Interrupter};
+    use crate::c::api::cluster::soyokaze_cluster_close;
+    use crate::c::api::server::{soyokaze_callback_count_free, soyokaze_callback_count_in_flight, soyokaze_server_free, soyokaze_server_handle_callbacks, soyokaze_server_handle_close, soyokaze_server_handle_port, soyokaze_server_new, soyokaze_server_serve, HandlerCallbacks, Observer, ServerConfig, ServerEvent};
+    use crate::c::codecs::fields::Field;
+    use crate::c::errors::{ErrorHandle, Status};
+    use crate::c::types::{Port, PortKind};
+    use crate::c::{soyokaze_buffer_free, soyokaze_runtime_free, soyokaze_runtime_new, Buffer, CallbackSlots, Runtime, Slice};
+    use soyokaze::api::server::Server;
+    use soyokaze::types::Message;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[allow(improper_ctypes)]
+    unsafe extern "C" {
+        fn soyokaze_runtime_new_with(workers: u32, blocking_threads: u32) -> *mut Runtime;
+        fn soyokaze_server_run_with(server: *const Server, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, workers: u32, blocking_threads: u32, out: *mut *mut soyokaze::ffi::api::cluster::CountedCluster, error: *mut *mut ErrorHandle) -> Status;
+        fn soyokaze_connection_interrupter(connection: *const ConnectionHandle) -> *mut Interrupter;
+        fn soyokaze_interrupter_raise(interrupter: *const Interrupter);
+        fn soyokaze_interrupter_free(interrupter: *mut Interrupter);
+        fn soyokaze_capsule_decode(data: *const u8, data_len: usize, max_capsule_size: u64, kind: *mut u64, value: *mut Slice, read: *mut usize, error: *mut *mut ErrorHandle) -> Status;
+        fn soyokaze_message_fields(message: *const Message, trailers: bool, out: *mut Field, capacity: usize) -> usize;
+    }
+
+    const LOOPBACK: Port = Port { kind: PortKind::TCP as i32, number: 0, path: ptr::null(), path_len: 0 };
+
+    /// Waits, for as long as a slow machine could need, until `true`.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The handshake consumes the connection, and must keep its handle until
+    /// it returns: an interrupt reads the flag in it. An interrupter works
+    /// before, during and after.
+    #[test]
+    fn a_waiting_handshake_gives_up_when_interrupted() {
+        struct Shared(*mut Runtime, *mut ConnectionHandle);
+        unsafe impl Send for Shared {}
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bound = listener.local_addr().unwrap().port();
+        let runtime = soyokaze_runtime_new(1);
+        let client = unsafe { soyokaze_client_new(&ClientConfig { secure: false, ..ClientConfig::DEFAULT }) };
+        let (host, host_len) = text("127.0.0.1");
+        let port = Port { number: bound, ..LOOPBACK };
+
+        for apart in [false, true] {
+            let mut connection: *mut ConnectionHandle = ptr::null_mut();
+            assert_eq!(unsafe { soyokaze_client_connect(runtime, client, host, host_len, &port, &mut connection, ptr::null_mut()) }, Status::Ok);
+            let (_peer, _) = listener.accept().unwrap();
+            let interrupter = unsafe { soyokaze_connection_interrupter(connection) };
+
+            let shared = Shared(runtime, connection);
+            let opening = std::thread::spawn(move || {
+                let shared = shared;
+                let (target, target_len) = text("/");
+                let mut socket = ptr::null_mut();
+                let began = Instant::now();
+                let status = unsafe { soyokaze_connection_open_websocket(shared.0, shared.1, target, target_len, target, target_len, ptr::null(), &mut socket, ptr::null_mut()) };
+                (status, began.elapsed())
+            });
+
+            std::thread::sleep(Duration::from_millis(200));
+            match apart {
+                true => unsafe { soyokaze_interrupter_raise(interrupter) },
+                false => unsafe { soyokaze_connection_interrupt(connection) },
+            }
+
+            let (status, waited) = opening.join().unwrap();
+            assert_eq!(status, Status::Closed);
+            assert!(waited < Duration::from_secs(5), "the handshake must give up when interrupted, not when it times out");
+
+            // The handle is gone; the interrupter is not.
+            unsafe { soyokaze_interrupter_raise(interrupter) };
+            unsafe { soyokaze_interrupter_free(interrupter) };
+        }
+
+        assert!(unsafe { soyokaze_connection_interrupter(ptr::null()) }.is_null());
+        unsafe { soyokaze_interrupter_raise(ptr::null()) };
+        unsafe { soyokaze_client_free(client) };
+        unsafe { soyokaze_runtime_free(runtime) };
+    }
+
+    /// Where the observer of the test below stands.
+    #[derive(Default)]
+    struct Watched {
+        entered: AtomicBool,
+        leave: AtomicBool,
+        closed: AtomicBool,
+        late: AtomicUsize,
+    }
+
+    extern "C" fn watch(context: *mut c_void, event: *const ServerEvent) {
+        let watched = unsafe { &*(context as *const Watched) };
+        watched.late.fetch_add(watched.closed.load(Ordering::SeqCst) as usize, Ordering::SeqCst);
+        if unsafe { (*event).kind } == 3 {
+            watched.entered.store(true, Ordering::SeqCst);
+            while !watched.leave.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    extern "C" fn note(context: *mut c_void, request: *mut Message) -> *mut Message {
+        let watched = unsafe { &*(context as *const Watched) };
+        watched.late.fetch_add(watched.closed.load(Ordering::SeqCst) as usize, Ordering::SeqCst);
+        refuse(context, request)
+    }
+
+    /// A close under a deadline gives up on a connection that is between two
+    /// callbacks. The one it is in counts until it returns; the next must
+    /// never come, since the caller frees what it calls into at zero.
+    #[test]
+    fn no_callback_starts_once_a_close_has_returned() {
+        for version in [soyokaze::Version::V1_1, soyokaze::Version::V2_0] {
+            let watched = Watched::default();
+            let context = &watched as *const _ as *mut c_void;
+            let runtime = soyokaze_runtime_new(4);
+            let config = ServerConfig { observer: Observer { context, on_event: Some(watch) }, ..ServerConfig::DEFAULT };
+            let server = unsafe { soyokaze_server_new(&config) };
+            let mut handle = ptr::null_mut();
+            assert_eq!(unsafe { soyokaze_server_serve(runtime, server, &handler(note, None, context), &LOOPBACK, 1, &mut handle, ptr::null_mut()) }, Status::Ok);
+            let url = format!("http://127.0.0.1:{}/", unsafe { soyokaze_server_handle_port(handle) });
+            let count = unsafe { soyokaze_server_handle_callbacks(handle) };
+
+            let asking = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let client = soyokaze::Client::new(soyokaze::ClientConfig { secure: false, versions: vec![version], ..Default::default() });
+                let _ = runtime.block_on(client.get(&url).send());
+            });
+            until("the observer was never told of the request", || watched.entered.load(Ordering::SeqCst));
+
+            let began = Instant::now();
+            assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 0.1) }, Status::Ok);
+            watched.closed.store(true, Ordering::SeqCst);
+            assert!(began.elapsed() < Duration::from_secs(5), "a callback that does not return must not hold the close");
+            assert_eq!(unsafe { soyokaze_callback_count_in_flight(count) }, 1, "the observer is still being called, and must be counted");
+
+            watched.leave.store(true, Ordering::SeqCst);
+            until("the count never fell", || unsafe { soyokaze_callback_count_in_flight(count) } == 0);
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(watched.late.load(Ordering::SeqCst), 0, "a callback started after the close returned");
+
+            asking.join().unwrap();
+            unsafe { soyokaze_callback_count_free(count) };
+            unsafe { soyokaze_server_free(server) };
+            unsafe { soyokaze_runtime_free(runtime) };
+        }
+    }
+
+    /// Entered and left by the callback below.
+    struct Gate {
+        inside: AtomicUsize,
+        most: AtomicUsize,
+        open: AtomicBool,
+    }
+
+    extern "C" fn wait_at(context: *mut c_void, request: *mut Message) -> *mut Message {
+        let gate = unsafe { &*(context as *const Gate) };
+        gate.most.fetch_max(gate.inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        while !gate.open.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        gate.inside.fetch_sub(1, Ordering::SeqCst);
+        refuse(context, request)
+    }
+
+    /// Sends `count` requests to `port`, each on a connection of its own.
+    fn ask(port: u16, count: usize) -> Vec<std::thread::JoinHandle<Vec<u8>>> {
+        (0..count)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+                    let mut answer = Vec::new();
+                    let _ = stream.read_to_end(&mut answer);
+                    answer
+                })
+            })
+            .collect()
+    }
+
+    /// Callbacks past the runtime's slots wait their turn, and a thread is
+    /// left for what is not a callback.
+    #[test]
+    fn callbacks_leave_a_thread_for_files() {
+        let path = std::env::temp_dir().join(format!("soyokaze-ffi-slots-{}", std::process::id()));
+        std::fs::write(&path, b"from a file").unwrap();
+
+        let gate = Gate { inside: AtomicUsize::new(0), most: AtomicUsize::new(0), open: AtomicBool::new(false) };
+        let runtime = unsafe { soyokaze_runtime_new_with(2, 4) };
+        let server = unsafe { soyokaze_server_new(ptr::null()) };
+        let mut handle = ptr::null_mut();
+        assert_eq!(unsafe { soyokaze_server_serve(runtime, server, &handler(wait_at, None, &gate as *const _ as *mut c_void), &LOOPBACK, 1, &mut handle, ptr::null_mut()) }, Status::Ok);
+        let asking = ask(unsafe { soyokaze_server_handle_port(handle) }, 6);
+
+        until("three of four threads take callbacks", || gate.inside.load(Ordering::SeqCst) == 3);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(gate.most.load(Ordering::SeqCst), 3);
+
+        let name = path.to_string_lossy();
+        let (data, len) = text(&name);
+        let response = unsafe { crate::c::responses::soyokaze_file_response(data, len) };
+        let shared = (runtime as usize, response as usize);
+        let (sent, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut body = Buffer::EMPTY;
+            let status = unsafe { crate::c::types::soyokaze_message_body(shared.0 as *mut Runtime, shared.1 as *mut Message, &mut body, ptr::null_mut()) };
+            let _ = sent.send((status, body.len));
+            unsafe { soyokaze_buffer_free(body) };
+        });
+        assert_eq!(read.recv_timeout(Duration::from_secs(5)).expect("a file must be read while every slot is taken"), (Status::Ok, 11));
+
+        gate.open.store(true, Ordering::SeqCst);
+        for answer in asking {
+            assert!(answer.join().unwrap().starts_with(b"HTTP/1.1 500"), "every request is answered in its turn");
+        }
+        assert_eq!(gate.most.load(Ordering::SeqCst), 3);
+
+        unsafe { crate::c::types::soyokaze_message_free(response) };
+        assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) }, Status::Ok);
+        unsafe { soyokaze_server_free(server) };
+        unsafe { soyokaze_runtime_free(runtime) };
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_ceiling_of_blocking_threads_reads_zero_as_its_default() {
+        assert_eq!(CallbackSlots::threads(0), 512);
+        assert_eq!(CallbackSlots::threads(1), 2, "a callback and the file it waits for need a thread each");
+        assert_eq!(CallbackSlots::threads(100), 100);
+        for (threads, limit) in [(512, 448), (8, 7), (4, 3), (2, 1), (1, 1)] {
+            assert_eq!(CallbackSlots::new(threads).limit(), limit);
+        }
+    }
+
+    /// Each worker of a cluster has threads, and so slots, of its own, and a
+    /// close does not wait past its deadline for a callback that stays.
+    #[test]
+    fn a_clusters_close_keeps_its_deadline() {
+        let gate = Box::leak(Box::new(Gate { inside: AtomicUsize::new(0), most: AtomicUsize::new(0), open: AtomicBool::new(false) }));
+        let server = unsafe { soyokaze_server_new(ptr::null()) };
+        let mut cluster = ptr::null_mut();
+        assert_eq!(unsafe { soyokaze_server_run_with(server, &handler(wait_at, None, gate as *const _ as *mut c_void), &LOOPBACK, 1, 1, 2, &mut cluster, ptr::null_mut()) }, Status::Ok);
+        let count = unsafe { crate::c::api::cluster::soyokaze_cluster_callbacks(cluster) };
+        let asking = ask(unsafe { crate::c::api::cluster::soyokaze_cluster_port(cluster) }, 2);
+
+        until("no callback ran", || gate.inside.load(Ordering::SeqCst) == 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(gate.most.load(Ordering::SeqCst), 1, "one of two threads is kept from callbacks");
+
+        let began = Instant::now();
+        unsafe { soyokaze_cluster_close(cluster, 0.2) };
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!(unsafe { soyokaze_callback_count_in_flight(count) }, 1, "the callback still runs, and the count must say so");
+
+        gate.open.store(true, Ordering::SeqCst);
+        until("the count never fell", || unsafe { soyokaze_callback_count_in_flight(count) } == 0);
+        for answer in asking {
+            let _ = answer.join();
+        }
+        unsafe { soyokaze_callback_count_free(count) };
+        unsafe { soyokaze_server_free(server) };
+    }
+
+    /// A worker that fails to start leaves no callback of the others behind,
+    /// since the caller gets no count to watch.
+    #[test]
+    fn a_cluster_that_does_not_start_reports_why() {
+        let seen = AtomicUsize::new(0);
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = unsafe { soyokaze_server_new(ptr::null()) };
+        let mut cluster = ptr::null_mut();
+        let port = Port { number: taken.local_addr().unwrap().port(), ..LOOPBACK };
+        assert_eq!(unsafe { soyokaze_server_run_with(server, &handler(echo, None, &seen as *const _ as *mut c_void), &port, 1, 1, 0, &mut cluster, ptr::null_mut()) }, Status::IO);
+        assert!(cluster.is_null());
+        unsafe { soyokaze_server_free(server) };
+    }
+
+    /// A callback's thread carries a runtime's context but may wait, so a
+    /// piece may be sent from it; a thread driving the runtime may not.
+    #[test]
+    fn a_body_is_fed_from_a_blocking_thread_and_refused_on_an_asynchronous_one() {
+        use crate::c::types::{soyokaze_body_sender_free, soyokaze_body_sender_send, soyokaze_message_free, soyokaze_message_set_body_channel};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let send = |sender: usize| unsafe { soyokaze_body_sender_send(sender as *const soyokaze::types::BodySender, b"piece".as_ptr(), 5, ptr::null_mut()) };
+
+        let message = unsafe { crate::c::responses::soyokaze_response_new(200, ptr::null(), 0) };
+        // A length of ten: a refused piece must not count against it.
+        let sender = unsafe { soyokaze_message_set_body_channel(message, 4, 10) } as usize;
+
+        assert_eq!(runtime.block_on(async move { tokio::spawn(async move { send(sender) }).await }).unwrap(), Status::Runtime);
+        for _ in 0..2 {
+            assert_eq!(runtime.block_on(runtime.spawn_blocking(move || send(sender))).unwrap(), Status::Ok);
+        }
+        assert_eq!(send(sender), Status::Limit);
+
+        unsafe { soyokaze_body_sender_free(sender as *mut soyokaze::types::BodySender) };
+        unsafe { soyokaze_message_free(message) };
+    }
+
+    /// Input that merely ends early is no failure, so there is no handle, and
+    /// a caller whose pointer was never initialised must not be left with it.
+    #[test]
+    fn a_decoder_short_of_octets_writes_no_error() {
+        let stale = 0x4141 as *mut ErrorHandle;
+        let mut errors = [stale; 5];
+        let (mut read, mut frame, mut third) = (0usize, ptr::null_mut(), ptr::null_mut());
+        let mut head = std::mem::MaybeUninit::uninit();
+
+        let statuses = unsafe {
+            [
+                crate::c::websocket::soyokaze_websocket_frame_head([0x81].as_ptr(), 1, head.as_mut_ptr(), &mut errors[0]),
+                crate::c::websocket::soyokaze_websocket_frame_decode([0x81].as_ptr(), 1, head.as_mut_ptr(), ptr::null_mut(), &mut read, &mut errors[1]),
+                crate::c::versions::h1::soyokaze_h1_chunk_parse_size(b"1".as_ptr(), 1, ptr::null_mut(), ptr::null_mut(), &mut errors[2]),
+                crate::c::versions::h2::soyokaze_h2_frame_decode([0].as_ptr(), 1, 16_384, &mut frame, &mut read, &mut errors[3]),
+                crate::c::versions::h3::soyokaze_h3_frame_decode([0].as_ptr(), 1, &mut third, &mut read, &mut errors[4]),
+            ]
+        };
+        assert_eq!(statuses, [Status::Closed; 5]);
+        assert!(errors.iter().all(|error| error.is_null()), "{errors:?}");
+        unsafe { crate::c::errors::soyokaze_error_free(errors[0]) };
+    }
+
+    /// RFC 9113 §4.1 and RFC 9114 §9: a frame of an unknown type is discarded.
+    /// The one after it is still found, one cut short is asked for again
+    /// without its header's octets being taken, and one too long is refused
+    /// from its header alone.
+    #[test]
+    fn frames_are_walked_one_at_a_time() {
+        use crate::c::versions::h2::{soyokaze_h2_frame_decode, soyokaze_h2_frame_free};
+        use crate::c::versions::h3::{soyokaze_h3_frame_decode, soyokaze_h3_frame_free};
+
+        let unknown = [0, 0, 2, 0xee, 0, 0, 0, 0, 0, 9, 9];
+        let ping = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let stream = [&unknown[..], &unknown, &ping, &ping].concat();
+        let decode = |data: &[u8], max: u32| {
+            let (mut frame, mut read) = (ptr::null_mut(), usize::MAX);
+            let status = unsafe { soyokaze_h2_frame_decode(data.as_ptr(), data.len(), max, &mut frame, &mut read, ptr::null_mut()) };
+            let found = !frame.is_null();
+            unsafe { soyokaze_h2_frame_free(frame) };
+            (status, found, read)
+        };
+        assert_eq!(decode(&stream, 16_384), (Status::Ok, true, 39), "two unknown frames and a PING");
+        assert_eq!(decode(&stream[39..], 16_384), (Status::Ok, true, 17));
+        assert_eq!(decode(&stream[..30], 16_384), (Status::Closed, false, 22), "the unknown frames are skipped, the PING is not all there");
+        assert_eq!(decode(&unknown, 16_384), (Status::Closed, false, 11));
+        assert_eq!(decode(&ping[..9], 4), (Status::Limit, false, 0), "RFC 9113 §4.2: refused before its payload arrives");
+
+        // Type 0x21 is reserved to be unknown (RFC 9114 §7.2.8), 0 is DATA.
+        let stream = [0x21, 1, 9, 0x21, 0, 0, 3, b'a', b'b', b'c', 0, 1, b'd'];
+        let decode = |data: &[u8]| {
+            let (mut frame, mut read) = (ptr::null_mut(), usize::MAX);
+            let status = unsafe { soyokaze_h3_frame_decode(data.as_ptr(), data.len(), &mut frame, &mut read, ptr::null_mut()) };
+            let found = !frame.is_null();
+            unsafe { soyokaze_h3_frame_free(frame) };
+            (status, found, read)
+        };
+        assert_eq!(decode(&stream), (Status::Ok, true, 10));
+        assert_eq!(decode(&stream[10..]), (Status::Ok, true, 3));
+        assert_eq!(decode(&stream[..9]), (Status::Closed, false, 5));
+    }
+
+    /// Walking a run of frames costs what the run is long, not its square.
+    #[test]
+    fn walking_many_frames_does_not_copy_what_is_left_each_time() {
+        use crate::c::versions::h2::{soyokaze_h2_frame_decode, soyokaze_h2_frame_free};
+
+        // 4 MiB of empty DATA frames and as much of empty capsules: copying
+        // the rest at each would move about a terabyte.
+        let frames = [0u8, 0, 0, 0, 0, 0, 0, 0, 1].repeat(4 * 1024 * 1024 / 9);
+        let began = Instant::now();
+        let mut at = 0;
+        while at < frames.len() {
+            let (mut frame, mut read) = (ptr::null_mut(), 0);
+            assert_eq!(unsafe { soyokaze_h2_frame_decode(frames[at..].as_ptr(), frames.len() - at, 16_384, &mut frame, &mut read, ptr::null_mut()) }, Status::Ok);
+            unsafe { soyokaze_h2_frame_free(frame) };
+            at += read;
+        }
+
+        let capsules = vec![0u8; 1024 * 1024];
+        let mut at = 0;
+        while at < capsules.len() {
+            let (mut kind, mut value, mut read) = (0, Slice::ABSENT, 0);
+            assert_eq!(unsafe { soyokaze_capsule_decode(capsules[at..].as_ptr(), capsules.len() - at, 100, &mut kind, &mut value, &mut read, ptr::null_mut()) }, Status::Ok);
+            assert_eq!((kind, value.len, read), (0, 0, 2));
+            at += read;
+        }
+        assert!(began.elapsed() < Duration::from_secs(20));
+    }
+
+    /// The whole section in one call: more room than fields, less, and none.
+    #[test]
+    fn a_messages_fields_are_listed_in_one_call() {
+        let mut message = Message::response(200, soyokaze::Version::V1_1);
+        message.headers.append("X-One", "1");
+        message.headers.append("x-two", &b"\xe9"[..]);
+        message.headers.append("x-one", "");
+        message.trailers.get_or_insert_default().append("x-sum", "9");
+
+        let list = |trailers: bool, capacity: usize| {
+            let mut out = vec![Field { name: Slice::ABSENT, value: Slice::ABSENT }; capacity];
+            let count = unsafe { soyokaze_message_fields(&message, trailers, out.as_mut_ptr(), capacity) };
+            let read = |slice: Slice| (!slice.is_absent()).then(|| unsafe { std::slice::from_raw_parts(slice.data, slice.len) }.to_vec());
+            (count, out.into_iter().map(|field| (read(field.name), read(field.value))).collect::<Vec<_>>())
+        };
+        let entry = |name: &[u8], value: &[u8]| (Some(name.to_vec()), Some(value.to_vec()));
+
+        assert_eq!(list(false, 4), (3, vec![entry(b"x-one", b"1"), entry(b"x-two", b"\xe9"), entry(b"x-one", b""), (None, None)]));
+        assert_eq!(list(false, 1), (3, vec![entry(b"x-one", b"1")]));
+        assert_eq!(list(true, 1), (1, vec![entry(b"x-sum", b"9")]));
+        assert_eq!(unsafe { soyokaze_message_fields(&message, false, ptr::null_mut(), 9) }, 3);
+        assert_eq!(unsafe { soyokaze_message_fields(ptr::null(), false, ptr::null_mut(), 0) }, 0);
+        assert_eq!(unsafe { soyokaze_message_fields(&Message::new(soyokaze::Version::V2_0), true, ptr::null_mut(), 0) }, 0);
+    }
+
+    /// A payload goes out in the allocation it came in, unless that is much
+    /// larger than it.
+    #[test]
+    fn a_buffer_keeps_its_octets_allocation_but_not_a_larger_ones() {
+        let octets = bytes::Bytes::from(vec![7u8; 4096]);
+        let at = octets.as_ptr();
+        let buffer = Buffer::of(octets);
+        assert_eq!((buffer.data.cast_const(), buffer.len), (at, 4096), "handed over without a copy");
+        unsafe { soyokaze_buffer_free(buffer) };
+
+        let mut read = bytes::BytesMut::from(&[7u8; 65_536][..]);
+        let small = read.split_to(10).freeze();
+        drop(read);
+        let buffer = Buffer::of(small);
+        assert_eq!(buffer.len, 10);
+        assert!(buffer.capacity < 1024, "ten octets must not hold {}", buffer.capacity);
+        unsafe { soyokaze_buffer_free(buffer) };
+        assert!(Buffer::of(bytes::Bytes::new()).data.is_null());
+    }
 }

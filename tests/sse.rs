@@ -442,3 +442,25 @@ fn a_long_line_arriving_an_octet_at_a_time_is_one_line() {
     let (events, _) = feed(&octets, EventLimits::default()).expect("the stream was refused");
     assert_eq!(events, vec![event("message", &"x".repeat(EventLimits::MAX_LINE - 16), "")]);
 }
+
+// HTML §9.2.6: the last event ID stays until an `id` field changes it, and
+// every blank line dispatches with it. A stream that sets a long one and then
+// sends only blank lines, one octet each, must not cost a copy of it per
+// octet; and a changed or emptied ID still takes effect at the next dispatch.
+#[test]
+fn blank_lines_do_not_cost_a_copy_of_the_last_event_id_each() {
+    let id = "x".repeat(EventLimits::MAX_LINE - 16);
+    let mut stream = EventStream::new(EventLimits::default());
+    stream.push(format!("id: {id}\n\n").as_bytes()).expect("the push was refused");
+    stream.push(&vec![b'\n'; 4 << 20]).expect("the push was refused");
+
+    let started = std::time::Instant::now();
+    assert_eq!(stream.next_event().expect("the stream was refused"), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(stream.last_event_id(), id);
+
+    stream.push(b"data: a\n\nid: 2\ndata: b\n\nid\n\ndata: c\n\n").expect("the push was refused");
+    for (data, id) in [("a", id.as_str()), ("b", "2"), ("c", "")] {
+        assert_eq!(stream.next_event().expect("the stream was refused"), Some(event("message", data, id)));
+    }
+}

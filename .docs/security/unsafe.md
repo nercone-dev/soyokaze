@@ -34,6 +34,7 @@ Rust wrapper does not offer the operation.
 | Where | What | Why it is sound |
 |---|---|---|
 | `tls.rs` | `SSL_early_data_accepted` | Reads a live connection for the call; `boring` has no safe way to ask |
+| `tls.rs` | `SSL_get_shutdown` | Reads a live connection for the call; `boring` offers it only on its own stream, which `tokio_boring` keeps to itself |
 | `tls.rs` | `SSL_CTX_set1_tls13_ciphers` | The two buffers are the same length and outlive the call, which copies them; the builder is a live context |
 | `tls.rs` | `SSL_CTX_set_early_data_enabled` | Sets a flag on a live context; `boring` has no safe call |
 | `tls.rs` | `SslContextBuilder::set_ticket_key_callback` | `unsafe` in `boring` because the callback must fill in the key name and IV and set up both cipher contexts whenever it reports success, which `TicketKeys::answer` does |
@@ -43,7 +44,7 @@ Rust wrapper does not offer the operation.
 | `helpers/random.rs` | `getentropy`, without the `tls` feature | The pointer and length are those of a live, writable slice of at most 256 octets, the most `getentropy` accepts per call; on platforms without it, `/dev/urandom` is read through `std` instead |
 | `helpers/text.rs` | `str::from_utf8_unchecked` in `Text::as_str` | Every constructor of a `Text` takes a `&str`, checks its octets, or produces UTF-8, and the one change made afterwards (`make_ascii_lowercase`) keeps them UTF-8; the field is private. A debug build still checks. Checking on every read cost about 5% of an h2c request, since every field name is read through here |
 | `versions/quic.rs` | `X509VerifyParamRef::from_ptr_mut(SSL_CTX_get0_param(...))` | `SSL_CTX_get0_param` returns the context's own parameters, never null, owned by the builder and borrowed only while it is. Used to set the expected IP on the *context* (every connection made from it inherits the verify parameters); setting it on the certificate store would affect every other context sharing it |
-| `versions/quic/udp.rs` | `setsockopt`, `getsockopt`, `sendmsg`, `recvmsg` with control messages | Values live for the call and their size is what is passed; zeroed `msghdr` is a valid empty one; control buffers are aligned for `cmsghdr`; address storage is handed over zeroed and its length checked. This is UDP segmentation offload and ancillary data, which `std`/`socket2` do not offer |
+| `versions/quic/udp.rs` | `setsockopt`, `getsockopt`, `sendmsg`, `recvmsg` with control messages | Values live for the call and their size is what is passed; zeroed `msghdr` is a valid empty one; control buffers are aligned for `cmsghdr`, and an assert keeps every message written inside them; what is read from one is a plain C struct any octets are valid for; address storage is handed over zeroed and its length checked. This is UDP segmentation offload (Linux), Don't Fragment and the address a datagram was sent to and is sent from (Linux and Apple's systems), which `std`/`socket2` do not offer |
 | `connectudp.rs` | `setsockopt` in `UDPForwarder::unfragmented` | The descriptor is the socket's own and stays open for the call (it is borrowed from a live `UdpSocket`); the value is an `i32` on the stack and its size is what is passed. It sets Don't Fragment (RFC 9298 §3.1), which socket2 0.6 has no setter for |
 | `api/client.rs` | `SslRef::set_session` in `connect_stream_tls` | `SSL_set_session` needs a session made by the same context. Every session in `Client::sessions` was handed over by the new-session callback that `Client::connector` installs on the one context the client dials TCP with, and `config` comes from that context; the proxy connector installs no callback, so its sessions never enter the cache |
 | `api/server.rs` | `geteuid`, `fchmodat`, `linkat`, `unlinkat` | `geteuid` takes nothing. The rest take NUL-terminated strings that outlive the call and a descriptor held by `PrivateDirectory`. They exist so a Unix socket's mode can be set and the socket linked into place **through a descriptor, not a path**, which a swapped symlink cannot redirect |
@@ -90,11 +91,16 @@ dereferences, only passes back. The header documents this obligation on
 - A function whose arguments are all `Option<&T>`, `Option<&mut T>`,
   `Option<&mut MaybeUninit<T>>` or plain values is a **safe** `extern "C" fn`. The `unsafe`
   that remains in such a function is internal and cites why.
+- A call that consumes a handle and then blocks keeps the box in an `Owned` until it
+  returns when another thread may still reach into it. `ConnectionHandle::take` moves the
+  connection out and leaves the flag an interrupt reads.
+- An array written to C (`soyokaze_message_fields`, `soyokaze_port_offers`) stays a raw
+  pointer: `SAFETY:` is that the index stays below the capacity the caller promised.
 - Two out parameters of one C type stay raw pointers (the C caller may legitimately pass the
   same address), and the function is `unsafe`.
 - A call that would panic across the boundary is refused instead (for example
-  `soyokaze_body_sender_send` returns `_RUNTIME` when called on a runtime thread, where
-  `blocking_send` would panic). **Never let a panic cross an `extern "C"` boundary.**
+  `soyokaze_body_sender_send` returns `_RUNTIME` on a thread driving asynchronous work,
+  where waiting would panic). **Never let a panic cross an `extern "C"` boundary.**
 
 ## Auditing
 

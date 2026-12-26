@@ -726,6 +726,83 @@ async fn a_connection_that_negotiated_is_counted_until_it_is_dropped() {
     assert_eq!(watched.gate.count(), 1, "the permit belongs to the connection, not to the peer's socket");
 }
 
+/// A request on a new connection to `address`, answered within five seconds.
+async fn answered(watched: &mut Watched, address: SocketAddr) -> bool {
+    let mut stream = tokio::net::TcpStream::connect(address).await.expect("no connection");
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("the request did not go out");
+    watched.handed(1).await == 1
+}
+
+/// Connections that never speak hold handshake slots until the deadline; one
+/// address opening them must not leave the others none.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_address_cannot_hold_every_handshake_slot() {
+    let message = soyokaze::Limits { max_pending_handshakes: 8, handshake_timeout: 30.0, ..soyokaze::Limits::default() };
+    let limits = soyokaze::ServerLimits { message, ..soyokaze::ServerLimits::default() };
+    let config = ServerConfig { versions: vec![soyokaze::Version::V1_1], limits, address: "::".parse().expect("not an address"), ..ServerConfig::default() };
+    let mut watched = watch(Server::new(config), Port::TCP(0)).await;
+
+    let mut held = Vec::new();
+    for _ in 0..16 {
+        held.push(silent(watched.port).await);
+    }
+    assert_eq!(settles(&watched.gate, 16).await, 16, "the silent connections must be admitted");
+
+    let other = SocketAddr::new("::1".parse().expect("not an address"), watched.port);
+    assert!(answered(&mut watched, other).await, "another address was left waiting behind silent connections");
+    drop(held);
+}
+
+/// An address past its share is served in turn rather than refused: many
+/// clients may share one, behind a NAT.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_past_its_address_share_waits_its_turn() {
+    let limits = patient(soyokaze::ServerLimits { max_pending_handshakes_per_ip: 1, ..soyokaze::ServerLimits::default() });
+    let mut watched = watch(plaintext(limits), Port::TCP(0)).await;
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    let mut first = silent(watched.port).await;
+    assert_eq!(settles(&watched.gate, 1).await, 1);
+    let mut second = silent(watched.port).await;
+    let mut third = silent(watched.port).await;
+    second.write_all(request).await.expect("not sent");
+    third.write_all(request).await.expect("not sent");
+    assert_eq!(settles(&watched.gate, 3).await, 3, "a connection that waits is counted");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(watched.served(), 0, "the address's one handshake is still under way");
+
+    first.write_all(request).await.expect("not sent");
+    assert_eq!(watched.handed(3).await, 3, "those waiting must follow once it is done");
+}
+
+/// Without a limit per address, those that wait are bounded all the same, or
+/// one address could hold every connection the server takes.
+#[tokio::test]
+async fn one_address_does_not_queue_without_bound() {
+    let mut limits = patient(soyokaze::ServerLimits { max_pending_handshakes_per_ip: 1, max_connections_per_ip: 0, ..soyokaze::ServerLimits::default() });
+    limits.message.max_pending_handshakes = 4;
+    let watched = watch(plaintext(limits), Port::TCP(0)).await;
+
+    let mut held = Vec::new();
+    for _ in 0..12 {
+        held.push(silent(watched.port).await);
+    }
+    // One under way and four waiting.
+    assert_eq!(settles(&watched.gate, 5).await, 5);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(settles(&watched.gate, 5).await, 5, "more than the share and the queue are held");
+}
+
+/// The default share is a quarter of the slots, and applies only where
+/// addresses are limited at all.
+#[test]
+fn the_default_handshake_share_leaves_room_for_others() {
+    let limits = soyokaze::ServerLimits::default();
+    assert_eq!(limits.handshake_share(), limits.message.max_pending_handshakes / 4);
+    assert_eq!(soyokaze::ServerLimits { max_connections_per_ip: 0, ..limits.clone() }.handshake_share(), u32::MAX);
+    assert_eq!(soyokaze::ServerLimits { max_pending_handshakes_per_ip: 7, max_connections_per_ip: 0, ..limits }.handshake_share(), 7);
+}
+
 /// Negotiating is given less patience than reading.
 ///
 /// The handshake deadline bounds how long one of the
@@ -812,6 +889,47 @@ fn a_live_unix_socket_is_not_taken_over() {
     assert!(std::os::unix::net::UnixStream::connect(&path).is_ok(), "the running server must keep its socket");
 
     drop(live);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A server that is not taking connections, so that its backlog is full, is
+/// still there: a second one must be told so, at once, and leave it alone.
+#[test]
+fn a_live_unix_socket_with_a_full_backlog_is_not_taken_over() {
+    let path = socket_path("full");
+    let address = socket2::SockAddr::unix(&path).expect("not a path");
+    let stream = || {
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).expect("no socket");
+        socket.set_nonblocking(true).expect("not made non-blocking");
+        socket
+    };
+
+    let live = stream();
+    live.bind(&address).expect("the live socket did not bind");
+    live.listen(1).expect("not listening");
+    let mut waiting = Vec::new();
+    loop {
+        let client = stream();
+        if client.connect(&address).is_err() {
+            break;
+        }
+        waiting.push(client);
+    }
+
+    for uds_mode in [ServerConfig::UDS_MODE, 0] {
+        let (sender, opened) = std::sync::mpsc::channel();
+        let port = Port::UDS(path.to_string_lossy().into_owned());
+        std::thread::spawn(move || {
+            let server = Server::new(ServerConfig { uds_mode, ..ServerConfig::default() });
+            let _ = sender.send(server.open(&port).map(drop));
+        });
+        let opened = opened.recv_timeout(std::time::Duration::from_secs(5)).expect("opening waited on the other server");
+        assert!(matches!(opened, Err(soyokaze::Error::IO(error)) if error.kind() == std::io::ErrorKind::AddrInUse), "mode {uds_mode:o}");
+    }
+
+    waiting.clear();
+    while live.accept().is_ok() {}
+    assert!(stream().connect(&address).is_ok(), "the running server must keep its socket");
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1528,6 +1646,134 @@ async fn an_open_websocket_is_closed_with_1001_when_the_server_closes() {
     assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 1001);
 
     tokio::time::timeout(std::time::Duration::from_secs(10), closing).await.expect("close did not finish").expect("close panicked");
+}
+
+/// The same, for a handler caught part way through a send: closing the
+/// socket needs the writer that send holds, so the handler has to go on
+/// running until it lets go of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_websocket_part_way_through_a_send_is_closed_when_the_server_closes() {
+    struct Pushing;
+    impl Handler for Pushing {
+        async fn on_request(&self, _request: Request) -> Response {
+            Response::new(404)
+        }
+
+        async fn accept_websocket(&self, _request: &Request) -> bool {
+            true
+        }
+
+        async fn on_websocket(&self, websocket: soyokaze::websocket::WebSocketConnection, _request: Request) {
+            let mut websocket = websocket;
+            while websocket.write(vec![0u8; 1 << 20]).await.is_ok() {}
+        }
+    }
+
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let handle = server.serve(Pushing, &[Port::TCP(0)]).await.expect("the server did not start");
+
+    let mut stream = tokio::net::TcpStream::connect(handle.address().expect("no address")).await.expect("no connection");
+    stream
+        .write_all(b"GET /chat HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        .await
+        .expect("the handshake did not go out");
+
+    // Nothing is read, so the send under way fills the socket and waits.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let closing = tokio::spawn(handle.close(Some(30.0)));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let mut received = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), stream.read_to_end(&mut received)).await.expect("the socket was not closed").expect("unreadable");
+    assert_eq!(&received[received.len() - 4..], &[0x88, 0x02, 0x03, 0xe9], "the last frame is a close with 1001 (RFC 6455 §7.4.1)");
+    tokio::time::timeout(std::time::Duration::from_secs(5), closing).await.expect("close did not finish").expect("close panicked");
+}
+
+/// An HTTP/2 connection written by hand, so that what it does with its
+/// streams is not up to a client.
+struct RawHTTP2(tokio::net::TcpStream);
+
+impl RawHTTP2 {
+    async fn open(address: SocketAddr) -> Self {
+        let mut stream = tokio::net::TcpStream::connect(address).await.expect("no connection");
+        stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00").await.expect("not sent");
+        Self(stream)
+    }
+
+    /// HEADERS ending the stream: `GET /` from the static table (RFC 7541
+    /// appendix A), and an `:authority` of `a`.
+    async fn request(&mut self, stream_id: u32) {
+        let mut frame = vec![0, 0, 6, 0x1, 0x5];
+        frame.extend_from_slice(&stream_id.to_be_bytes());
+        frame.extend_from_slice(&[0x82, 0x86, 0x84, 0x41, 1, b'a']);
+        self.0.write_all(&frame).await.expect("not sent");
+    }
+
+    /// RST_STREAM with CANCEL.
+    async fn reset(&mut self, stream_id: u32) {
+        let mut frame = vec![0, 0, 4, 0x3, 0];
+        frame.extend_from_slice(&stream_id.to_be_bytes());
+        frame.extend_from_slice(&8u32.to_be_bytes());
+        self.0.write_all(&frame).await.expect("not sent");
+    }
+}
+
+/// `SETTINGS_MAX_CONCURRENT_STREAMS` (RFC 9113 §6.5.2) is what a peer is
+/// allowed to have worked on at once. A reset frees the stream, but not the
+/// handler, so it must not buy another one while that runs (§10.5,
+/// CVE-2023-44487); and a connection waiting for one to finish still learns
+/// that the server is closing.
+#[tokio::test(flavor = "multi_thread")]
+async fn resetting_streams_does_not_buy_more_handlers_than_streams() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let running = Arc::new(AtomicUsize::new(0));
+    let finish = Arc::new(tokio::sync::Semaphore::new(0));
+    let (count, gate) = (running.clone(), finish.clone());
+    let handler = move |_request: Request| {
+        let (count, gate) = (count.clone(), gate.clone());
+        async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = gate.acquire().await;
+            Response::new(200)
+        }
+    };
+
+    let message = soyokaze::Limits { max_concurrent_streams: 4, ..soyokaze::Limits::default() };
+    let limits = soyokaze::ServerLimits { message, ..soyokaze::ServerLimits::default() };
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V2_0], limits, ..ServerConfig::default() });
+    let handle = server.serve(handler, &[Port::TCP(0)]).await.expect("the server did not start");
+
+    let mut peer = RawHTTP2::open(handle.address().expect("no address")).await;
+    let pause = std::time::Duration::from_millis(50);
+    for round in 0..5u32 {
+        for stream in 0..4 {
+            peer.request(round * 8 + stream * 2 + 1).await;
+        }
+        tokio::time::sleep(pause).await;
+        for stream in 0..4 {
+            peer.reset(round * 8 + stream * 2 + 1).await;
+        }
+    }
+    tokio::time::sleep(pause).await;
+    assert_eq!(running.load(Ordering::SeqCst), 4, "handlers started while the first four still run");
+
+    let closing = tokio::spawn(handle.close(Some(30.0)));
+    let goaway = async {
+        let mut head = [0u8; 9];
+        loop {
+            peer.0.read_exact(&mut head).await.expect("closed without a GOAWAY");
+            if head[3] == 0x7 {
+                break;
+            }
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+            peer.0.read_exact(&mut vec![0u8; length]).await.expect("cut short");
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), goaway).await.expect("the close was not noticed");
+
+    finish.close();
+    tokio::time::timeout(std::time::Duration::from_secs(5), closing).await.expect("close did not finish").expect("close panicked");
 }
 
 /// The descriptor of a socket one process opened is what another process

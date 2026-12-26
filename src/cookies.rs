@@ -500,9 +500,11 @@ pub trait PublicSuffixes: Send + Sync {
     /// `domain` itself when it is a public suffix or an IP address, neither
     /// of which has a label to spare; an IP address is no name under a
     /// suffix at all. The public suffix is the longest proper suffix of
-    /// `domain` this type calls one, so every rule shape — plain, wildcard
-    /// and exception — is answered by [`PublicSuffixes::is_public_suffix`]
-    /// alone.
+    /// `domain` this type calls one, so plain and wildcard rules are
+    /// answered by [`PublicSuffixes::is_public_suffix`] alone. The suffix of
+    /// a name under an exception rule may be no public suffix by itself
+    /// (`kawasaki.jp`, under `*.kawasaki.jp`), so a type that knows its rules
+    /// answers this itself.
     fn registrable_domain<'a>(&self, domain: &'a str) -> &'a str {
         if domain.parse::<std::net::IpAddr>().is_ok() || self.is_public_suffix(domain) {
             return domain;
@@ -691,9 +693,30 @@ impl PublicSuffixList {
     }
 }
 
+impl PublicSuffixList {
+    /// The registrable domain of `domain` ([`PublicSuffixes::registrable_domain`])
+    /// given its public `suffix`: one label more.
+    ///
+    /// One walk of the rules finds the suffix, where asking about each
+    /// parent of `domain` in turn would take a walk for each.
+    pub fn above<'a>(domain: &'a str, suffix: &str) -> &'a str {
+        let rest = &domain[..domain.len() - suffix.len()];
+        if rest.is_empty() || domain.parse::<std::net::IpAddr>().is_ok() {
+            return domain;
+        }
+
+        let label = rest.strip_suffix('.').unwrap_or(rest).rfind('.').map_or(0, |dot| dot + 1);
+        &domain[label..]
+    }
+}
+
 impl PublicSuffixes for PublicSuffixList {
     fn is_public_suffix(&self, domain: &str) -> bool {
         !domain.is_empty() && self.public_suffix(domain).len() == domain.len()
+    }
+
+    fn registrable_domain<'a>(&self, domain: &'a str) -> &'a str {
+        Self::above(domain, self.public_suffix(domain))
     }
 }
 
@@ -784,6 +807,10 @@ impl PublicSuffixes for BundledSuffixes {
     fn is_public_suffix(&self, domain: &str) -> bool {
         !domain.is_empty() && Self::public_suffix(domain).len() == domain.len()
     }
+
+    fn registrable_domain<'a>(&self, domain: &'a str) -> &'a str {
+        PublicSuffixList::above(domain, Self::public_suffix(domain))
+    }
 }
 
 /// A cookie as a [`CookieJar`] holds it, with its attributes resolved.
@@ -835,11 +862,13 @@ impl StoredCookie {
             return true;
         }
 
-        if host.parse::<std::net::IpAddr>().is_ok() {
-            return false;
-        }
-
-        !domain.is_empty() && host.len() > domain.len() && host.ends_with(domain) && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+        // Whether the host is an address is asked last: it takes the
+        // longest, and a jar asks this of every cookie it holds.
+        !domain.is_empty()
+            && host.len() > domain.len()
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+            && host.ends_with(domain)
+            && host.parse::<std::net::IpAddr>().is_err()
     }
 
     /// Whether a domain is broad enough that no one host may claim it.
@@ -1031,13 +1060,23 @@ impl CookieJar {
     /// site's cookies out: a host under a wildcard DNS entry can make up as
     /// many names as it likes, but they all count against it.
     pub fn evict(entries: &mut Vec<StoredCookie>, domain: &str, limits: &CookieLimits, suffixes: &dyn PublicSuffixes) {
+        let room = CookieLimits { max_cookies: limits.max_cookies.saturating_sub(1), max_cookies_per_domain: limits.max_cookies_per_domain.saturating_sub(1) };
+        Self::hold(entries, domain, &room, suffixes, false);
+    }
+
+    /// Holds the jar to `limits` by the rule [`CookieJar::evict`] describes.
+    /// With `added`, cookies of `domain`'s registrable domain were just put
+    /// at the end. Room is made for all of them together, first under the
+    /// domain's own limit and then under the jar's, so that the suffix list
+    /// is asked about each domain held only once.
+    fn hold(entries: &mut Vec<StoredCookie>, domain: &str, limits: &CookieLimits, suffixes: &dyn PublicSuffixes, added: bool) {
         let group = suffixes.registrable_domain(domain);
         // Only a domain under the group's name can belong to it, so the
         // suffix list is asked about those alone.
         let member = |stored: &StoredCookie| StoredCookie::domain_matches(&stored.domain, group) && suffixes.registrable_domain(&stored.domain) == group;
 
         let held = entries.iter().filter(|stored| member(stored)).count();
-        let room = (limits.max_cookies_per_domain as usize).saturating_sub(1);
+        let room = limits.max_cookies_per_domain as usize;
         if held > room {
             let mut excess = held - room;
             entries.retain(|stored| {
@@ -1047,7 +1086,7 @@ impl CookieJar {
             });
         }
 
-        let room = (limits.max_cookies as usize).saturating_sub(1);
+        let room = limits.max_cookies as usize;
         if entries.len() <= room {
             return;
         }
@@ -1056,26 +1095,38 @@ impl CookieJar {
             return;
         }
 
-        // Cookies of one domain far outnumber domains, so each domain's
-        // group is looked up once.
-        let mut known: HashMap<&str, &str> = HashMap::new();
-        let groups: Vec<&str> = entries.iter().map(|stored| *known.entry(stored.domain.as_str()).or_insert_with(|| suffixes.registrable_domain(&stored.domain))).collect();
-        let mut sizes: HashMap<&str, usize> = HashMap::new();
-        for group in &groups {
-            *sizes.entry(group).or_insert(0) += 1;
+        // Each domain's group is looked up once, and is a number from there:
+        // the loop below reads them many times over.
+        let mut known: HashMap<&str, usize> = HashMap::new();
+        let mut numbers: HashMap<&str, usize> = HashMap::new();
+        let mut sizes: Vec<usize> = Vec::new();
+        let mut groups: Vec<usize> = Vec::with_capacity(entries.len());
+        // The entries counted so far; those past it have yet to come.
+        let mut settled = if added { room } else { entries.len() };
+        for (index, stored) in entries.iter().enumerate() {
+            let group = *known.entry(stored.domain.as_str()).or_insert_with(|| {
+                *numbers.entry(suffixes.registrable_domain(&stored.domain)).or_insert_with(|| {
+                    sizes.push(0);
+                    sizes.len() - 1
+                })
+            });
+            sizes[group] += usize::from(index < settled);
+            groups.push(group);
         }
 
         let mut doomed = vec![false; entries.len()];
         for _ in room..entries.len() {
-            let largest = sizes.values().copied().max().unwrap_or(0);
+            let largest = sizes.iter().copied().max().unwrap_or(0);
             // The first index of a largest group is that group's oldest
             // cookie, and the oldest among the groups that tie.
-            let Some(index) = (0..groups.len()).find(|&index| !doomed[index] && sizes[groups[index]] == largest) else {
+            let Some(index) = (0..settled).find(|&index| !doomed[index] && sizes[groups[index]] == largest) else {
                 break;
             };
             doomed[index] = true;
-            if let Some(size) = sizes.get_mut(groups[index]) {
-                *size -= 1;
+            sizes[groups[index]] -= 1;
+            if let Some(&group) = groups.get(settled) {
+                sizes[group] += 1;
+                settled += 1;
             }
         }
 
@@ -1172,6 +1223,7 @@ impl CookieJar {
         let wall = Self::wall_clock();
         let suffixes = self.suffixes();
         let mut entries = Lock::on(&self.entries);
+        let mut added = false;
 
         for value in values {
             let Ok(cookie) = SetCookie::parse(value) else {
@@ -1226,9 +1278,16 @@ impl CookieJar {
                 continue;
             }
 
-            entries.retain(|stored| !stored.expires.is_some_and(|expiry| expiry <= now));
-            Self::evict(&mut entries, &stored.domain, &self.limits, suffixes.as_ref());
             entries.push(stored);
+            added = true;
+        }
+
+        // Once for the whole response: making room asks the suffix list
+        // about every domain in a full jar. Every cookie added is of the
+        // host's own registrable domain.
+        if added {
+            entries.retain(|stored| !stored.expires.is_some_and(|expiry| expiry <= now));
+            Self::hold(&mut entries, &host, &self.limits, suffixes.as_ref(), true);
         }
     }
 

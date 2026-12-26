@@ -15,6 +15,7 @@
 //! [`crate::connectudp`] builds on this one.
 
 use crate::errors::Error;
+use crate::helpers::sync::Timeout;
 use crate::types::{Headers, Message, Method, Version};
 use crate::versions::common::Buffer;
 use crate::versions::connection::{AnyConnection, Connection, Transport};
@@ -120,10 +121,10 @@ impl Tunnel {
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] for anything but `101` confirming
-    /// `protocol` over HTTP/1.1, or a `2xx` above it.
+    /// `protocol` over HTTP/1.x, or a `2xx` above it.
     pub fn verify_response(response: &Message, protocol: &str) -> Result<(), Error> {
         match response.version {
-            Version::V1_1 => {
+            Version::V1_0 | Version::V1_1 => {
                 if response.status_code != Some(101) {
                     return Err(Error::Protocol(format!("the server answered {:?} rather than 101", response.status_code)));
                 }
@@ -132,7 +133,7 @@ impl Tunnel {
                 }
                 Ok(())
             }
-            _ => match response.status_code {
+            Version::V2_0 | Version::V3_0 => match response.status_code {
                 Some(200..=299) => Ok(()),
                 status_code => Err(Error::Protocol(format!("the server answered {status_code:?} rather than 2xx"))),
             },
@@ -148,6 +149,60 @@ impl Tunnel {
 }
 
 impl AnyConnection {
+    /// Sends a request that asks for another protocol to take the exchange
+    /// over, and returns the answer: the first response that is not interim,
+    /// or the `101 (Switching Protocols)` that accepts it.
+    ///
+    /// What [`AnyConnection::request`] is to an ordinary request, where a
+    /// `101` answers nothing. Interim responses are read past (RFC 9110
+    /// §15.2), up to [`Message::MAX_INFORMATIONAL`] of them over HTTP/1.x,
+    /// and handed back and posted as they are there. The answer has the
+    /// connection's `receive_timeout` in all to arrive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Timeout`] past the deadline, [`Error::Limit`] for
+    /// too many interim responses, and otherwise as [`Connection::send`] and
+    /// [`Connection::receive`].
+    pub async fn request_switch(&mut self, request: Message) -> Result<Message, Error> {
+        let timeout = match self {
+            Self::H1(connection) => connection.limits().receive_timeout,
+            Self::H2(connection) => connection.limits().receive_timeout,
+            #[cfg(feature = "http3")]
+            Self::H3(connection) => connection.limits().receive_timeout,
+        };
+
+        if !matches!(self, Self::H1(_)) {
+            let answering = std::pin::pin!(self.request(request, 0));
+            return Timeout::within(timeout, answering).await?;
+        }
+
+        let delivery = request.interim.clone();
+        self.send(request).await?;
+
+        let answering = std::pin::pin!(async {
+            let mut informational = Vec::new();
+
+            loop {
+                let mut response = self.receive().await?;
+
+                if !response.is_informational() || response.status_code == Some(101) {
+                    response.informational = informational;
+                    return Ok(response);
+                }
+
+                if informational.len() == Message::MAX_INFORMATIONAL {
+                    return Err(Error::Limit(format!("the server sent more than {} interim responses without a final one", Message::MAX_INFORMATIONAL)));
+                }
+                if let Some(delivery) = &delivery {
+                    delivery.post_message(&response);
+                }
+                informational.push(response);
+            }
+        });
+        Timeout::within(timeout, answering).await?
+    }
+
     /// Sends `request`, built with [`Tunnel::request`], and takes the
     /// connection over once the server accepts.
     ///
@@ -164,8 +219,8 @@ impl AnyConnection {
     ///
     /// Returns [`Error::Protocol`] when `request` asks for no tunnel, or the
     /// answer does not accept it, and otherwise as
-    /// [`AnyConnection::extended_connect`], [`Connection::send`],
-    /// [`Connection::receive`] and [`AnyConnection::into_transport`].
+    /// [`AnyConnection::extended_connect`], [`AnyConnection::request_switch`]
+    /// and [`AnyConnection::into_transport`].
     pub async fn open_tunnel(self, mut request: Message, within: f64) -> Result<(Box<dyn Transport>, Option<Buffer>, Message), Error> {
         request.version = self.version();
         let protocol = Tunnel::requested(&request).ok_or_else(|| Error::Protocol("the request asks for no tunnel".into()))?.to_owned();
@@ -174,13 +229,10 @@ impl AnyConnection {
         request.security = connection.security();
 
         let mut response = match connection.version() {
-            Version::V1_1 => {
-                connection.send(request).await?;
-                connection.receive().await?
-            }
+            Version::V1_1 => connection.request_switch(request).await?,
             Version::V2_0 | Version::V3_0 => {
                 connection.extended_connect(within).await?;
-                connection.request(request, 0).await?
+                connection.request_switch(request).await?
             }
             Version::V1_0 => return Err(Error::Version("HTTP/1.0 has no protocol upgrade".into())),
         };
@@ -197,8 +249,8 @@ impl AnyConnection {
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when `request` asks for no tunnel, and
-    /// otherwise as [`Connection::send`] and
-    /// [`AnyConnection::into_transport`].
+    /// otherwise as [`AnyConnection::finish_request`], [`Connection::send`]
+    /// and [`AnyConnection::into_transport`].
     pub async fn accept_tunnel(self, request: &mut Message, response: Message) -> Result<(Box<dyn Transport>, Option<Buffer>), Error> {
         if Tunnel::requested(request).is_none() {
             return Err(Error::Protocol("the request asks for no tunnel".into()));
@@ -208,6 +260,7 @@ impl AnyConnection {
         let mut response = response;
         response.version = connection.version();
         response.stream_id = request.stream_id;
+        connection.finish_request(request).await?;
         connection.send(response).await?;
         connection.into_transport(request)
     }

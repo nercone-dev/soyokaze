@@ -34,21 +34,31 @@ closed, since it may have stopped partway through a message. A call that
 works on no connection — a :meth:`Client.send <soyokaze.api.client.Client.send>`
 or a body being read — runs on until the library returns, and only the
 waiting stops; the objects it uses are kept alive until then.
+
+None of this survives ``os.fork``: a child has the parent's memory but none of
+its threads. The child is given a shared runtime and a shared pool of its own
+the first time it needs them, and every :class:`Handle` it inherited refuses
+its calls with :class:`InvalidError` rather than wait for threads that are not
+there. Make a new :class:`Client <soyokaze.api.client.Client>` or
+:class:`Server <soyokaze.api.server.Server>` in the child.
 """
 
 import asyncio
 import builtins
 import concurrent.futures
 import contextlib
+import functools
 import inspect
+import os
 import threading
 
-from typing import Awaitable, Callable, ClassVar, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar, cast
+from typing import Any, Awaitable, Callable, ClassVar, Iterator, List, Optional, Sequence, Set, Tuple, Type, TypeVar, cast
 
 from .errors import InvalidError, RuntimeError
 from .ffi import library
 
 T = TypeVar("T")
+S = TypeVar("S", bound="Serialized")
 
 GUARD: threading.Lock = threading.Lock()
 """Guards building the shared runtime and the shared pool.
@@ -103,6 +113,25 @@ class Handle:
         self.dropped: bool = False
         """Whether the owner has let go, so the last use frees it."""
 
+        self.made: int = Handle.generation
+        """The :attr:`generation` the handle was made in."""
+
+    generation: ClassVar[int] = 0
+    """How many forks lie between the first process and this one."""
+
+    def inherited(self) -> bool:
+        """Whether the handle was made by a process this one was forked from.
+
+        Its locks may then be held by threads that no longer exist, so this
+        is asked before any is taken.
+        """
+        return self.made != Handle.generation
+
+    def own(self) -> None:
+        """Raises :class:`InvalidError` for a handle that was :meth:`inherited`."""
+        if self.inherited():
+            raise InvalidError(f"the {self.name} belongs to the process this one was forked from")
+
     def __bool__(self) -> bool:
         return self.pointer is not None and not self.dropped
 
@@ -115,6 +144,7 @@ class Handle:
         ticket for :meth:`turn` here, which every such call must then hand to
         :meth:`finish` exactly once, whether or not it ever ran.
         """
+        self.own()
         with self.guard:
             if self.pointer is None or self.dropped:
                 raise InvalidError(f"the {self.name} was already consumed or closed")
@@ -184,6 +214,7 @@ class Handle:
         Refused with :class:`InvalidError` while a call that changes the
         handle is queued or running, since the two would race.
         """
+        self.own()
         with self.guard:
             if self.pointer is None or self.dropped:
                 raise InvalidError(f"the {self.name} was already consumed or closed")
@@ -196,6 +227,7 @@ class Handle:
 
         Refused while any call on the handle is queued or running.
         """
+        self.own()
         with self.guard:
             if self.pointer is None or self.dropped:
                 raise InvalidError(f"the {self.name} was already consumed")
@@ -208,8 +240,12 @@ class Handle:
         """Lets go of the handle: frees it now if nothing is using it, or once the last call finishes.
 
         Returns what ``free`` returned when the free was made here, and
-        ``None`` otherwise.
+        ``None`` otherwise. An :meth:`inherited` handle is let go of without
+        being freed, since what freeing it would wait for is in another
+        process.
         """
+        if self.inherited():
+            return None
         with self.guard:
             self.dropped = True
             pointer = self.detach_idle()
@@ -222,6 +258,8 @@ class Handle:
         ``_interrupt``. The pointer is read and used under :attr:`guard`, so
         it cannot be freed in between.
         """
+        if self.inherited():
+            return
         with self.guard:
             if self.pointer is not None:
                 call(self.pointer)
@@ -243,7 +281,7 @@ class Handle:
         return self.free(pointer)
 
     @classmethod
-    async def offload(cls, call: Callable[[], T], exclusive: Optional["Handle"] = None, shared: Sequence["Handle"] = (), owned: Sequence["Handle"] = (), interrupt: Optional[Callable[[int], object]] = None, abandon: Optional[Callable[[T], object]] = None, changed: Sequence["Handle"] = (), unstarted: Optional[Callable[[], object]] = None) -> T:
+    async def offload(cls, call: Callable[[], T], exclusive: Optional["Handle"] = None, shared: Sequence["Handle"] = (), owned: Sequence["Handle"] = (), interrupt: Optional[Callable[[int], object]] = None, abandon: Optional[Callable[[T], object]] = None, changed: Sequence["Handle"] = (), unstarted: Optional[Callable[[], object]] = None, flag: Optional["Handle"] = None, threads: Optional[concurrent.futures.ThreadPoolExecutor] = None) -> T:
         """Awaits ``call`` on a worker thread, holding the handles it uses.
 
         ``exclusive`` is the handle the call changes, which it has to itself;
@@ -262,7 +300,12 @@ class Handle:
 
         When the awaiting task is cancelled, a call that has not started yet
         never starts, and one that is running is made to give up through
-        ``interrupt`` on ``exclusive`` when one was given.
+        ``interrupt`` on ``exclusive`` when one was given. A call that
+        consumes ``exclusive`` leaves nothing there to interrupt, so ``flag``
+        is then the handle ``interrupt`` is made on instead.
+
+        ``threads`` are the workers to make the call on, :class:`Threads`
+        unless given.
 
         A call that runs to completion all the same has nobody left to hand
         its result to. So a call that produces a native handle wraps it in
@@ -324,7 +367,7 @@ class Handle:
                 settle()
 
         try:
-            future = Threads.default().submit(work)
+            future = (threads if threads is not None else Threads.default()).submit(work)
         except BaseException:
             forfeit()
             settle()
@@ -342,7 +385,7 @@ class Handle:
                     progress[0] = "abandoned"
                     never = True
                 elif progress[0] == "running" and exclusive is not None and interrupt is not None:
-                    exclusive.interrupt(interrupt)
+                    (flag if flag is not None else exclusive).interrupt(interrupt)
             if never and unstarted is not None:
                 unstarted()
             if abandon is not None:
@@ -390,9 +433,17 @@ class Runtime:
     it, so it is not released while any of them is still alive.
     """
 
-    def __init__(self, workers: int = 0) -> None:
-        """Builds a runtime with ``workers`` threads, or one per core when zero."""
-        pointer = library.soyokaze_runtime_new(workers)
+    def __init__(self, workers: int = 0, blocking_threads: int = 0) -> None:
+        """Builds a runtime with ``workers`` threads, or one per core when zero.
+
+        ``blocking_threads`` is the most threads it starts for work that
+        blocks, 512 when zero. Every call of a server's handler holds one
+        until it returns, a coroutine's included and a WebSocket's for as long
+        as it lives, and files are read and names resolved on them. One in
+        eight is kept from handlers, so 448 of 512 calls run at once and the
+        next one waits.
+        """
+        pointer = library.soyokaze_runtime_new_with(workers, blocking_threads)
         if not pointer:
             raise RuntimeError("the runtime could not be built")
         self.native: Handle = Handle(pointer, Runtime.dispose, "runtime")
@@ -509,6 +560,16 @@ class Threads:
         return cls.shared
 
     @classmethod
+    def single(cls) -> concurrent.futures.ThreadPoolExecutor:
+        """A thread for one call that must not wait for the shared pool.
+
+        Closing a server is one: the calls holding the pool may be waiting
+        for that very close. The caller shuts it down, without waiting, once
+        the call is submitted.
+        """
+        return concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="soyokaze-close")
+
+    @classmethod
     def configure(cls, workers: int) -> concurrent.futures.ThreadPoolExecutor:
         """Builds the shared pool with ``workers`` threads instead of :data:`WORKERS`.
 
@@ -543,3 +604,69 @@ class Threads:
         itself until the call returns.
         """
         return await asyncio.get_running_loop().run_in_executor(cls.default(), call, *arguments)
+
+class Serialized:
+    """An object over a native handle that one call uses at a time.
+
+    The library asks that a call which changes a handle have it to itself,
+    and ctypes releases the GIL for the length of every call, so two threads
+    sharing an encoder, say, would otherwise change it at once and corrupt
+    it. Every method and property a subclass defines takes :attr:`lock`; the
+    lock is reentrant, since they use each other. Classes whose calls wait on
+    a peer use :class:`Handle` instead, which orders calls without blocking
+    the event loop.
+    """
+
+    lock: threading.RLock
+
+    # Any: whatever the subclass's own constructor takes.
+    def __new__(cls: Type[S], *arguments: Any, **options: Any) -> S:
+        serialized = super().__new__(cls)
+        serialized.lock = threading.RLock()
+        return serialized
+
+    def __init_subclass__(cls, **options: Any) -> None:
+        # Any: ``options`` are whatever class keywords a base takes.
+        super().__init_subclass__(**options)
+        for name, member in list(vars(cls).items()):
+            # Nothing else can be using an object being made or collected. A
+            # comparison reads each side under its own lock, one after the
+            # other: holding both would let `a == b` and `b == a` wait for
+            # each other.
+            if name in ("__new__", "__init__", "__del__", "__eq__", "__lt__"):
+                continue
+            if inspect.isfunction(member):
+                setattr(cls, name, Serialized.locked(member))
+            elif isinstance(member, property):
+                read, write, remove = [None if accessor is None else Serialized.locked(accessor) for accessor in (member.fget, member.fset, member.fdel)]
+                setattr(cls, name, property(read, write, remove, member.__doc__))
+
+    @staticmethod
+    def locked(method: Callable[..., T]) -> Callable[..., T]:
+        """``method``, made with its object's :attr:`lock` held."""
+
+        @functools.wraps(method)
+        def call(self: "Serialized", *arguments: Any, **options: Any) -> T:
+            # Any: whatever ``method`` takes.
+            with self.lock:
+                return method(self, *arguments, **options)
+
+        return call
+
+class Forked:
+    """What a child process made by ``os.fork`` does with what it inherited."""
+
+    @classmethod
+    def renew(cls) -> None:
+        """Gives the child a runtime and a pool of its own, on first use.
+
+        The generation goes first, so that letting go of the inherited ones
+        frees nothing: their threads are in the parent.
+        """
+        global GUARD
+        Handle.generation += 1
+        GUARD = threading.Lock()
+        Runtime.shared = None
+        Threads.shared = None
+
+os.register_at_fork(after_in_child=Forked.renew)

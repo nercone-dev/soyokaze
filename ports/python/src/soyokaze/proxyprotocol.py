@@ -16,8 +16,9 @@ from . import ffi
 from .errors import Error, InvalidError
 from .ffi import library
 from .forwarded import TrustedProxies
+from .runtime import Serialized
 
-class ProxyHeader:
+class ProxyHeader(Serialized):
     """One PROXY protocol header: the crate's ``ProxyHeader``.
 
     ``relayed`` is ``False`` for a header that relays no client (a ``LOCAL``

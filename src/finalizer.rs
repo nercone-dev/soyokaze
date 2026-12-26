@@ -130,15 +130,7 @@ impl ResponseFinalizer {
     /// the field section.
     pub fn finalize(&self, role: Role, secure: bool, message: &mut Message) {
         if role.is_server() && message.is_response() {
-            if message.status_code.is_some_and(|code| !(100..600).contains(&code)) {
-                message.status_code = Some(500);
-            }
-            if message.status_code == Some(205) {
-                message.body = None;
-                message.trailers = None;
-                message.headers.remove("content-length");
-                message.headers.remove("transfer-encoding");
-            }
+            message.settle_status();
             message.security.secure = secure;
             message.finalize_response_with(&DateCache, self.hsts.as_ref(), self.server);
         }
@@ -146,6 +138,22 @@ impl ResponseFinalizer {
 }
 
 impl Message {
+    /// Gives a response a status that can be sent, and no content where its
+    /// status allows none; see [`ResponseFinalizer::finalize`], which is
+    /// where a connection does this. Doing it twice changes nothing.
+    pub fn settle_status(&mut self) {
+        if self.status_code.is_some_and(|code| !(100..600).contains(&code)) {
+            self.status_code = Some(500);
+        }
+
+        if self.status_code == Some(205) {
+            self.body = None;
+            self.trailers = None;
+            self.headers.remove("content-length");
+            self.headers.remove("transfer-encoding");
+        }
+    }
+
     /// Fills in the fields a server owes on a response.
     ///
     /// Adds `Date` and `Server` when the handler left them out — `Date`

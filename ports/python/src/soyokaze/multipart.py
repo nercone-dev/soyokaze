@@ -18,6 +18,7 @@ from typing import Iterator, List, Optional, Union
 from . import ffi
 from .errors import Error, InvalidError
 from .ffi import library
+from .runtime import Serialized
 from .types import Headers
 
 class MultipartLimits:
@@ -185,7 +186,7 @@ class MultipartEvent:
     def __repr__(self) -> str:
         return f"MultipartEvent({self.kind}, headers={self.headers!r}, data={len(self.data)} octets)"
 
-class MultipartParser:
+class MultipartParser(Serialized):
     """Reads a ``multipart/*`` body a piece at a time: the crate's
     ``MultipartParser``.
 

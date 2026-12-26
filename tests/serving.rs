@@ -141,6 +141,22 @@ async fn an_early_hint_arrives_on_the_request_stream_over_http_2() {
 
 /// RFC 9110 §15.2: 101 is final for the connection it switches, and
 /// anything outside 1xx is a final response.
+/// RFC 9110 §15.2: a 1xx is "an interim response", and the client goes on
+/// waiting for the final one, so a handler's answer is never sent as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_always_given_a_final_response() {
+    async fn informational(request: Request) -> Response {
+        Response::new(if request.path() == "/101" { 101 } else { 103 })
+    }
+
+    let (_server, handle, port) = start(informational, http1()).await;
+    for target in ["/101", "/103"] {
+        let received = exchange(port, format!("GET {target} HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes(), b"\r\n\r\n").await;
+        assert!(received.starts_with(b"HTTP/1.1 500"), "{target}: {:?}", String::from_utf8_lossy(&received));
+    }
+    handle.close(Some(5.0)).await;
+}
+
 #[tokio::test]
 async fn only_an_informational_status_other_than_101_is_interim() {
     let (interim, _receiver) = soyokaze::Interim::channel();
@@ -283,6 +299,31 @@ fn only_a_boundary_rfc_2046_allows_makes_a_parser() {
 }
 
 /// However the body is split, the parts read the same.
+#[test]
+fn a_backslash_in_a_field_or_file_name_is_read_from_browsers_and_others() {
+    // HTML "Multipart form data": a browser writes a quote in a name as %22,
+    // CR and LF as %0D and %0A, and "must not perform any other escapes", so
+    // a backslash comes as it is. RFC 9110 §5.6.4: others write \" and \\.
+    let cases = [
+        (r#"name="f"; filename="a\b.txt""#, "f", r"a\b.txt"),
+        (r#"name="f"; filename="trail\""#, "f", r"trail\"),
+        (r#"name="trail\"; filename="b""#, r"trail\", "b"),
+        (r#"name="f"; filename="a\\b""#, "f", r"a\b"),
+        (r#"name="f"; filename="say \"hi\"""#, "f", r#"say "hi""#),
+        (r#"name="a\"; b"; filename="c""#, r#"a"; b"#, "c"),
+        (r#"name="f"; filename="a%22b""#, "f", "a%22b"),
+    ];
+
+    for (parameters, name, filename) in cases {
+        let body = format!("--XyZ\r\nContent-Disposition: form-data; {parameters}\r\n\r\nx\r\n--XyZ--\r\n");
+        let form = Form::multipart("XyZ", body.as_bytes(), &MultipartLimits::default()).expect(parameters);
+        assert_eq!((form.fields[0].name.as_str(), form.fields[0].filename.as_deref()), (name, Some(filename)), "{parameters}");
+    }
+
+    let open = b"--XyZ\r\nContent-Disposition: form-data; name=\"open\r\n\r\nx\r\n--XyZ--\r\n";
+    assert!(Form::multipart("XyZ", open, &MultipartLimits::default()).is_err(), "a value that is never closed names nothing");
+}
+
 #[test]
 fn a_multipart_body_parses_the_same_however_it_is_split() {
     let body = b"--b\r\nX-A: 1\r\n\r\nfirst\r\n--b\r\n\r\nsecond\r\n--b--\r\n";
@@ -503,11 +544,53 @@ fn an_unreadable_field_from_a_trusted_proxy_leaves_the_client_unknown() {
     assert_eq!((client.address, client.hops), (None, 0));
 
     let legacy = TrustedProxies::parse(&["10.0.0.0/8"]).expect("refused");
-    let mut bad_proto = Headers::new();
-    bad_proto.append("x-forwarded-for", "198.51.100.7");
-    bad_proto.append("x-forwarded-proto", "not a scheme");
-    let client = legacy.resolve(Some(peer), &bad_proto);
-    assert_eq!((client.address, client.hops), (None, 0));
+    let mut junk = Headers::new();
+    junk.append("x-forwarded-for", "not an address");
+    assert_eq!(legacy.resolve(Some(peer), &junk).address, None);
+}
+
+/// Each proxy adds to the end of the list (RFC 7239 §4), so what comes
+/// before a trusted proxy's entry is the client's to write, and no octet of
+/// it may hide the address the proxy reported.
+#[test]
+fn what_a_client_writes_cannot_hide_the_address_its_proxy_adds() {
+    let peer: SocketAddr = "10.0.0.1:443".parse().expect("not an address");
+    let expected = Some("198.51.100.7".parse().expect("not an address"));
+
+    let legacy = TrustedProxies::parse(&["10.0.0.0/8"]).expect("refused");
+    for forged in [&b"\xff"[..], b"junk", b"\"", b",,", b"10.0.0.9, \xff"] {
+        let mut headers = Headers::new();
+        headers.append("x-forwarded-for", [forged, b", 198.51.100.7"].concat());
+        let client = legacy.resolve(Some(peer), &headers);
+        assert_eq!((client.address, client.hops), (expected, 1), "{forged:?}");
+    }
+
+    let mut headers = Headers::new();
+    headers.append("x-forwarded-for", "198.51.100.7");
+    headers.append("x-forwarded-proto", "not a scheme");
+    headers.append("x-forwarded-host", "not/a/host");
+    let client = legacy.resolve(Some(peer), &headers);
+    assert_eq!((client.address, client.proto, client.host), (expected, None, None));
+
+    let standard = TrustedProxies { fields: ForwardingFields::Forwarded, ..legacy };
+    for forged in [&b"\xff"[..], b"junk", b"for=\"", b"for=\"\\", b"for=\"a\\\"", b"for=\"x, for=10.0.0.9"] {
+        let added = b"for=198.51.100.7;ext=\"a, \\\"b\\\\\"";
+
+        let mut one_line = Headers::new();
+        one_line.append("forwarded", [forged, b", ", added].concat());
+        assert_eq!(standard.resolve(Some(peer), &one_line).address, expected, "{forged:?} on the same line");
+
+        let mut two_lines = Headers::new();
+        two_lines.append("forwarded", forged.to_vec());
+        two_lines.append("forwarded", added.to_vec());
+        assert_eq!(standard.resolve(Some(peer), &two_lines).address, expected, "{forged:?} on a line of its own");
+    }
+
+    // Beyond a trusted hop, what cannot be read is still not known.
+    let mut beyond = Headers::new();
+    beyond.append("forwarded", "junk, for=10.0.0.2");
+    let client = standard.resolve(Some(peer), &beyond);
+    assert_eq!((client.address, client.hops), (None, 1));
 }
 
 // ----------------------------------------------------------- PROXY protocol
@@ -535,6 +618,44 @@ fn a_proxy_header_reads_and_round_trips() {
 
     assert!(ProxyHeader::parse(b"PROXY TCP4 192.0.2.1", ProxyProtocol::MAX_SIZE).expect("refused").is_none());
     assert!(ProxyHeader::parse(b"GET / HTTP/1.1\r\n\r\n", ProxyProtocol::MAX_SIZE).is_err());
+}
+
+/// PROXY protocol §2.2: a receiver "must accept this connection as valid" for
+/// a LOCAL command and "discard the protocol block including the family which
+/// is ignored".
+#[test]
+fn a_local_header_is_taken_whatever_its_block_holds() {
+    for (family, block) in [(0x00, &b""[..]), (0x11, b""), (0x50, b""), (0x00, b"\x01\x02"), (0x11, &[7; 12])] {
+        let mut octets = ProxyHeader::SIGNATURE.to_vec();
+        octets.extend_from_slice(&[0x20, family, 0, block.len() as u8]);
+        octets.extend_from_slice(block);
+        octets.extend_from_slice(b"GET");
+
+        let (header, used) = ProxyHeader::parse(&octets, ProxyProtocol::MAX_SIZE).expect("refused").expect("incomplete");
+        assert_eq!((header.relayed, header.source, header.destination, used), (false, None, None, 16 + block.len()), "family {family:#x}");
+    }
+}
+
+/// Behind a load balancer the per-address ceiling is the client's its PROXY
+/// header names: the balancer's own address stands for all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relayed_client_is_counted_by_its_own_address() {
+    let limits = soyokaze::ServerLimits { max_connections_per_ip: 1, ..soyokaze::ServerLimits::default() };
+    let (_server, handle, port) = start(Clients::default(), ServerConfig { limits, proxy_protocol: Some(ProxyProtocol::default()), ..http1() }).await;
+
+    let mut open = Vec::new();
+    for (client, served) in [("192.0.2.1", true), ("192.0.2.2", true), ("192.0.2.3", true), ("192.0.2.1", false)] {
+        let mut stream = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await.expect("no connection");
+        stream.write_all(format!("PROXY TCP4 {client} 198.51.100.1 1000 80\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes()).await.expect("not sent");
+
+        let mut buffer = [0u8; 1024];
+        let read = tokio::time::timeout(WAIT, stream.read(&mut buffer)).await.expect("neither answered nor closed").unwrap_or(0);
+        assert_eq!(read > 0, served, "{client}");
+        open.push(stream);
+    }
+
+    drop(open);
+    handle.close(Some(5.0)).await;
 }
 
 #[derive(Clone, Default)]
@@ -767,6 +888,78 @@ async fn the_observer_is_told_of_a_connection_aborted_at_shutdown() {
     assert_eq!(kinds.iter().filter(|kind| **kind == EventKind::ConnectionClosed).count(), 1, "the aborted connection must be told closed, once: {kinds:?}");
     assert_eq!(kinds.last(), Some(&EventKind::ConnectionClosed));
     drop(stream);
+}
+
+/// Every request started is finished once, also when its handler panics, and
+/// the finish says what was sent rather than what the handler gave: a status
+/// that cannot be sent goes out as `500` (RFC 9110 §15), and a `205` has no
+/// content (§15.3.6).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_observer_is_told_how_each_exchange_ended() {
+    async fn handler(mut request: Request) -> Response {
+        match request.path() {
+            "/panic" => panic!("on purpose"),
+            "/999" => Response::new(999),
+            "/205" => Response::new(205).with_body("dropped"),
+            _ => {
+                let _ = request.bytes().await;
+                Response::new(200)
+            }
+        }
+    }
+
+    let events: Arc<Mutex<Vec<ServerEvent>>> = Arc::default();
+    let log = events.clone();
+    let observer: Arc<dyn soyokaze::Observer> = Arc::new(move |event: &ServerEvent| log.lock().expect("poisoned").push(event.clone()));
+    let (_server, handle, port) = start(handler, ServerConfig { observer: Some(observer), ..http1() }).await;
+
+    for (target, fields) in [("/panic", ""), ("/999", ""), ("/205", ""), ("/malformed", "Transfer-Encoding: chunked\r\n")] {
+        let request = format!("POST {target} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n{fields}\r\nnot a chunk\r\n");
+        exchange(port, request.as_bytes(), b"").await;
+    }
+    handle.close(Some(5.0)).await;
+
+    let events = events.lock().expect("poisoned").clone();
+    let started = events.iter().filter(|event| event.kind == EventKind::RequestStarted).count();
+    let finished: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == EventKind::RequestFinished)
+        .map(|event| (event.target.as_deref().unwrap_or_default().to_string(), event.status_code, event.response_bytes, event.error.is_some()))
+        .collect();
+
+    assert_eq!(started, 4);
+    assert_eq!(
+        finished,
+        vec![("/panic".into(), None, None, true), ("/999".into(), Some(500), None, false), ("/205".into(), Some(205), None, false), ("/malformed".into(), Some(400), None, false)],
+    );
+}
+
+/// A connection ID tells connections apart, over a Unix socket too, whose
+/// peers have no address to do it by.
+#[tokio::test(flavor = "multi_thread")]
+async fn unix_socket_connections_are_told_apart() {
+    async fn hello(_request: Request) -> Response {
+        Response::new(200)
+    }
+
+    let path = std::env::temp_dir().join(format!("soyokaze-ids-{}.sock", std::process::id()));
+    let events: Arc<Mutex<Vec<ServerEvent>>> = Arc::default();
+    let log = events.clone();
+    let observer: Arc<dyn soyokaze::Observer> = Arc::new(move |event: &ServerEvent| log.lock().expect("poisoned").push(event.clone()));
+    let server = Server::new(ServerConfig { observer: Some(observer), ..http1() });
+    let handle = server.serve(hello, &[Port::UDS(path.to_string_lossy().into_owned())]).await.expect("the port did not bind");
+
+    for _ in 0..3 {
+        let mut stream = tokio::net::UnixStream::connect(&path).await.expect("no connection");
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").await.expect("not sent");
+        stream.read_to_end(&mut Vec::new()).await.expect("not answered");
+    }
+    handle.close(Some(5.0)).await;
+    let _ = std::fs::remove_file(&path);
+
+    let events = events.lock().expect("poisoned");
+    let ids: std::collections::HashSet<_> = events.iter().filter(|event| event.kind == EventKind::ConnectionOpened).map(|event| event.connection_id.clone()).collect();
+    assert_eq!(ids.len(), 3, "{ids:?}");
 }
 
 // ----------------------------------------------------------------------- TLS

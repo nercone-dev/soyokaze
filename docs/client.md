@@ -101,9 +101,14 @@ advance, and a bound that suits a JSON reply cuts a large file short. When it is
 set, a body still arriving when it passes fails to read with
 `Error::Timeout`, so the bound holds even though `send` has already returned.
 
+`websocket` and `udp_proxy` are held to `request_timeout` for the handshake and
+to `total_timeout` for the dial and the handshake together; neither bounds the
+session that follows.
+
 The calls in [Driving a connection yourself](#driving-a-connection-yourself)
 (`open`, `connect`, `request`) are building blocks: they skip the pool,
-cookies, HSTS and redirects.
+cookies, HSTS and redirects. They go through the configured proxy as `send`
+does.
 
 ## What `send` does for you
 
@@ -127,6 +132,13 @@ cookies, HSTS and redirects.
   sent again on a fresh connection, but only when that is safe: the method is
   idempotent (RFC 9110 §9.2.2) and the body can be sent again (not a
   `Body::Stream`).
+- **A response that only the close ends** (neither `Content-Length` nor
+  chunks) is whole over TLS only if the server sent its closure alert first
+  (RFC 9112 §9.8). Without the alert, which anyone who can cut the connection
+  can bring about, the pieces that arrived can be read with `chunk()`, and then
+  the body fails with `Error::Closed` instead of ending. `text()` and
+  `bytes()` fail. There is no switch for it: a caller that accepts what such a
+  server sent reads the pieces and decides at the error.
 - **Redirects** are followed up to `max_redirects` times (see below).
 - **Retries**, when a `RetryPolicy` asks for them (none by default; see
   [Retries](#retries)).
@@ -269,6 +281,11 @@ origin and 8 in all. Two per origin is the persistent-connection limit RFC
 2616 §8.1.4 once set, and still lets a request go out while another's
 connection is busy.
 
+A request that times out, or whose future is dropped, is cancelled: over HTTP/2
+and HTTP/3 its stream is reset, so the server stops working on it and the
+connection goes on carrying others. So is one whose response body is dropped
+before its end.
+
 ### Uploads that take longer than five minutes
 
 `request_timeout` bounds the sum of the per-step timeouts. `Limits::send_timeout`
@@ -288,7 +305,8 @@ at once.
 ### Trust
 
 By default the platform trust store is used. `roots` replaces it: a client with
-`roots` set trusts exactly those certificates. To trust a private CA or a
+`roots` set trusts exactly those certificates. An empty list trusts nothing,
+and a secure dial then fails with `Error::TLS`. To trust a private CA or a
 self-signed test certificate, give its PEM.
 
 ### Mutual TLS
@@ -329,7 +347,9 @@ Every request is **tunnelled**: an HTTP proxy gets `CONNECT host:port` (RFC
 9110 §9.3.6), a SOCKS5 proxy a SOCKS `CONNECT` (RFC 1928), and TLS runs end to
 end through it, for `http` URLs as much as `https` ones. A proxy never sees the
 request itself, so it cannot read or cache it. HTTP/3 is never used through a
-proxy.
+proxy, and `connect` refuses a QUIC port one applies to with `Error::Invalid`.
+With `socks5`, a name that resolves to several addresses is tried one address
+after another while the proxy answers that it cannot reach the one before.
 
 `no_proxy` lists the hosts that go direct, in the usual syntax (`localhost,
 .internal, 10.0.0.0/8, *`). `proxy_from_environment` reads `http_proxy`,
@@ -352,7 +372,8 @@ used once, as RFC 8446 Appendix C.4 asks) and resumes later handshakes with
 them, over TCP and QUIC. 0-RTT early data is never sent: a replayed request is
 the server's problem to detect, and most servers do not. Call
 `client.network_changed()` when the machine moves to another network; it
-forgets the sessions and the learnt `Alt-Svc` alternatives.
+forgets the sessions and the learnt `Alt-Svc` alternatives, and stops reusing
+the pooled connections, whose paths may be gone.
 
 ### HTTP/3 through Alt-Svc
 
@@ -365,7 +386,9 @@ forgotten, so a network that blocks UDP costs one delay, not one per request.
 The certificate is always checked against the origin's host. Every request
 over a connection that reached an alternative carries `Alt-Used: host:port`
 naming it (RFC 7838 §5), so the server can tell. `Alt-Svc: clear` forgets the
-origin's alternatives.
+origin's alternatives. A `421 (Misdirected Request)` from an alternative
+forgets it too, and the request is sent once more, to the origin, if its body can
+be (RFC 7838 §6).
 
 ### Retries
 
@@ -395,7 +418,9 @@ requests to the origin (a Basic answer to the whole origin, not only the path
 that was challenged). Credentials never go to another origin, a redirect's
 included. Basic sends the password as it is, so it is only sent over TLS unless
 `basic_over_plaintext` is set. A request that already has `Authorization` is
-left alone.
+left alone. A `401` that refuses what was sent unprompted, with the same challenge
+as before, is returned as it is (RFC 9110 §15.5.2); a Digest challenge with a
+new nonce is answered.
 
 ### Expect: 100-continue
 
@@ -441,6 +466,13 @@ multiplexed on it, up to the server's `SETTINGS_MAX_CONCURRENT_STREAMS`, and
 a new connection is dialled only when it is full. Requests that start
 together before any connection exists each dial their own. HTTP/3
 connections are pooled one request at a time.
+
+A connection on which a request times out waiting for its response is not used
+for new requests: its server may be gone, and a dead path says nothing by
+itself. Nor is a shared connection that has answered nothing for the pool's
+`idle_timeout` while requests waited on it, which covers requests the caller
+gave up on. Requests already on either go on, and a response to one puts the
+connection back in use.
 
 ## WebSocket
 
@@ -604,7 +636,9 @@ Underneath is a runtime of its own: a single-threaded Tokio runtime driven
 by a thread it owns. Connections stay alive between calls (an HTTP/2
 connection's driver, a pooled connection's keepalive), and the calling
 thread only waits. Dropping the last client or server that uses the runtime
-stops that thread. `Client::default()` panics if the runtime cannot be
+stops that thread; a name lookup or handler still running then is waited for
+at most 5 seconds (`Runtime::SHUTDOWN_TIMEOUT`). To let handlers finish, close
+the server with `ServerHandle::close` first. `Client::default()` panics if the runtime cannot be
 started; `Client::new(config)` returns the error instead.
 `blocking::Response` implements `std::io::Read`, so a body can be copied
 with `std::io::copy`. `blocking::WebSocket` wraps a WebSocket the same way,

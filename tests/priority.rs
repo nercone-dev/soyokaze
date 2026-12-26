@@ -202,3 +202,41 @@ fn an_urgency_past_the_lowest_is_the_lowest() {
     assert_eq!(Priority::LOWEST, 7);
     assert_eq!(Priority::FIELD, "priority");
 }
+
+// ------------------------------------------------------- many members
+
+/// RFC 9651 §3.1.2, §3.2: a repeated key keeps its first place and its last
+/// value, and a parser takes at least 1024 members and 256 parameters. How
+/// many come is the peer's choice, so past the few that real fields carry the
+/// rule has to hold without comparing every key with every other one: 64 KiB
+/// of short keys, a field section at its default ceiling, must not cost
+/// seconds.
+#[test]
+fn many_keys_keep_their_places_and_do_not_cost_their_square() {
+    let names: Vec<String> = (0..16_000u32).map(|index| format!("k{index}")).collect();
+
+    for count in [3, 16, 17, 18, 1024] {
+        let keys = &names[..count];
+        // Every key once, then each again in reverse order with a value.
+        let again: Vec<String> = keys.iter().rev().enumerate().map(|(index, key)| format!("{key}={index}")).collect();
+        let expected = |index: usize| BareItem::Integer((count - 1 - index) as i64);
+
+        let text = format!("{}, {}", keys.join(", "), again.join(", "));
+        let dictionary = Dictionary::parse(text.as_bytes()).expect("the dictionary did not parse");
+        let expected_members: Vec<_> = keys.iter().enumerate().map(|(index, key)| (key.clone(), Member::Item(item(expected(index))))).collect();
+        assert_eq!(dictionary.0, expected_members, "{count} keys");
+
+        let text = format!("a;{};{}", keys.join(";"), again.join(";"));
+        let parsed = Item::parse(text.as_bytes()).expect("the parameters did not parse");
+        let expected_parameters: Vec<_> = keys.iter().enumerate().map(|(index, key)| (key.clone(), expected(index))).collect();
+        assert_eq!(parsed.parameters.0, expected_parameters, "{count} keys");
+    }
+
+    let (dictionary, parameters) = (names.join(","), format!("a;{}", names.join(";")));
+    let started = std::time::Instant::now();
+    for _ in 0..10 {
+        assert_eq!(Dictionary::parse(dictionary.as_bytes()).map(|parsed| parsed.0.len()).ok(), Some(names.len()));
+        assert_eq!(Item::parse(parameters.as_bytes()).map(|parsed| parsed.parameters.0.len()).ok(), Some(names.len()));
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+}

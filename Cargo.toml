@@ -51,7 +51,10 @@ boring = { version = "=5.7.2", optional = true }
 boring-sys = { version = "=5.7.2", optional = true }
 brotli = { version = "9", optional = true }
 bytes = "1.12.1"
-flate2 = { version = "1", optional = true }
+# zlib-rs rather than the default miniz_oxide, which spends some 200 times as
+# long on input made of tiny blocks: a peer could buy over a second of CPU with
+# one MiB. Both are Rust.
+flate2 = { version = "1", default-features = false, features = ["runtime_detection", "zlib-rs"], optional = true }
 foreign-types = { version = "0.5", optional = true }
 libc = "0.2"
 quiche = { version = "0.30", default-features = false, features = ["boringssl-boring-crate"], optional = true }
@@ -149,6 +152,10 @@ required-features = ["full"]
 
 [[test]]
 name = "quic"
+required-features = ["full"]
+
+[[test]]
+name = "quic_flood"
 required-features = ["full"]
 
 [[test]]

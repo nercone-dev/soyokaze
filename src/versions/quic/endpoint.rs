@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use super::{AddressTokens, InitialHeader, InitialKeys, LongHeader, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICError, QUICHandshake, QUICServerTLS, StatelessResets, UDPBatching, UDPRun};
+use super::{AddressTokens, InitialHeader, InitialKeys, LongHeader, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICError, QUICHandshake, QUICServerTLS, QUICTransport, StatelessResets, UDPBatching, UDPRun};
 use crate::versions::common::Error;
 use crate::helpers::sync::{AbortOnDrop, Lock};
 
@@ -275,6 +275,9 @@ pub type QUICIncomingStream = mpsc::Receiver<QUICIncoming>;
 pub struct QUICListener {
     socket: Arc<UdpSocket>,
     local: SocketAddr,
+    /// Where the datagram being routed was sent, which is where whatever
+    /// answers it has to come from (RFC 9000 §9).
+    to: SocketAddr,
     config: quiche::Config,
     settings: QUICConfig,
     routes: QUICRoutes,
@@ -347,6 +350,7 @@ impl QUICListener {
         let listener = Self {
             socket,
             local,
+            to: local,
             config: quiche,
             settings: config.clone(),
             routes: QUICRoutes::new(retired_for, config.max_retired),
@@ -368,8 +372,14 @@ impl QUICListener {
     /// ICMP error some platforms report on the next read. A failure that
     /// is not known to be one of those pauses briefly first, so a socket
     /// that fails every read does not spin a core.
+    ///
+    /// Every [`QUICListener::BATCH`] datagrams it lets other tasks run. A read
+    /// that finds something waiting does not suspend, so under a flood it
+    /// would otherwise hold its thread, and every connection on a server
+    /// worker shares that thread.
     pub async fn run(mut self) {
         let mut buffer = vec![0u8; Self::RECEIVE_BUFFER];
+        let mut routed = 0;
 
         loop {
             let closing = self.accepted.is_closed();
@@ -379,15 +389,23 @@ impl QUICListener {
 
             let (socket, batching) = (Arc::clone(&self.socket), Arc::clone(&self.batching));
             let received = tokio::select! {
-                received = batching.receive(&socket, &mut buffer) => Some(received),
+                received = batching.receive_to(&socket, &mut buffer) => Some(received),
                 () = self.accepted.closed(), if !closing => None,
                 () = self.routes.emptied(), if closing => None,
             };
 
             match received {
-                Some(Ok((len, from, segment))) => {
-                    for datagram in buffer[..len].chunks(segment.max(1)) {
-                        self.route(datagram, from);
+                Some(Ok(arrival)) => {
+                    self.to = arrival.to.map_or(self.local, |address| SocketAddr::new(address, self.local.port()));
+                    // An empty datagram is work as well.
+                    routed += arrival.len.div_ceil(arrival.segment.max(1)).max(1);
+                    for datagram in buffer[..arrival.len].chunks(arrival.segment.max(1)) {
+                        self.route(datagram, arrival.from);
+                    }
+
+                    if routed >= Self::BATCH {
+                        routed = 0;
+                        tokio::task::yield_now().await;
                     }
                 }
                 Some(Err(error)) if !Self::transient(&error) => tokio::time::sleep(self.pause()).await,
@@ -395,6 +413,10 @@ impl QUICListener {
             }
         }
     }
+
+    /// How many datagrams are routed before other tasks get a turn, the same
+    /// as one pass of a connection takes in ([`QUICDriver::BATCH`]).
+    pub const BATCH: usize = QUICDriver::BATCH;
 
     /// How long a read that failed for no known reason pauses the listener
     /// by default; [`QUICConfig::read_error_pause`] sets a listener's own.
@@ -434,6 +456,8 @@ impl QUICListener {
     /// §14.1 says a server MUST discard it. Only version 1 is read so
     /// ([`InitialHeader::carried`]); every other version this end speaks
     /// none of, and is answered by [`QUICListener::negotiate`].
+    ///
+    /// A datagram from port 0, which nothing can be sent back to, is dropped.
     pub fn route(&mut self, data: &[u8], from: SocketAddr) {
         let Some(first) = data.first() else {
             return;
@@ -441,12 +465,12 @@ impl QUICListener {
 
         // Bounds what a connection's queue can hold, as datagrams are
         // copied into it; see [`QUICListener::MAX_DATAGRAM`].
-        if data.len() > self.max_datagram() {
+        if data.len() > self.max_datagram() || from.port() == 0 {
             return;
         }
 
-        let local = self.local;
-        let datagram = || QUICDatagram { data: data.to_vec(), from, to: local };
+        let to = self.to;
+        let datagram = || QUICDatagram { data: data.to_vec(), from, to };
 
         if first & 0x80 == 0 {
             if let Some(id) = data.get(1..1 + QUICRoutes::ID_LEN) {
@@ -475,6 +499,13 @@ impl QUICListener {
         }
 
         if self.routes.deliver(header.dcid, datagram) {
+            return;
+        }
+
+        // The ID a client first sent to is retired once its handshake has
+        // completed, so a late duplicate or a replay of its Initial is not
+        // taken for another connection (RFC 9000 §8.1.4).
+        if self.routes.retired(header.dcid) {
             return;
         }
 
@@ -554,9 +585,9 @@ impl QUICListener {
             Some(original) => {
                 let original = quiche::ConnectionId::from_ref(original);
                 let ids = quiche::RetryConnectionIds { original_destination_cid: &original, retry_source_cid: &header.dcid };
-                quiche::accept_with_retry(&scid, ids, self.local, from, &mut self.config)
+                quiche::accept_with_retry(&scid, ids, self.to, from, &mut self.config)
             }
-            None => quiche::accept(&scid, None, self.local, from, &mut self.config),
+            None => quiche::accept(&scid, None, self.to, from, &mut self.config),
         };
         let Ok(conn) = accepted else {
             return;
@@ -571,7 +602,7 @@ impl QUICListener {
             return;
         }
 
-        let first = QUICDatagram { data, from, to: self.local };
+        let first = QUICDatagram { data, from, to: self.to };
         let mut driver = QUICDriver::server(conn, Arc::clone(&self.socket), inbound, route, header.dcid.to_vec(), first, now, self.settings.handshake_deadline(now));
         driver.resets = Some(Arc::clone(&self.resets));
         driver.ack_hold = self.settings.ack_hold();
@@ -618,10 +649,16 @@ impl QUICListener {
 
         let (dcid, scid) = (quiche::ConnectionId::from_ref(dcid), quiche::ConnectionId::from_ref(scid));
         if let Ok(len) = quiche::negotiate_version(&scid, &dcid, &mut self.reply) {
-            let _ = self.socket.try_send_to(&self.reply[..len], from);
+            self.answer(&self.reply[..len], from);
         }
 
         true
+    }
+
+    /// Sends `packet` back to `from`, from the address the datagram being
+    /// routed was sent to. A full socket buffer drops it.
+    fn answer(&self, packet: &[u8], from: SocketAddr) {
+        let _ = self.batching.try_send_from(&self.socket, packet, from, self.batching.source(self.to));
     }
 
     /// Answers a short-header packet for connection ID `id`, which no
@@ -641,7 +678,7 @@ impl QUICListener {
         }
 
         if let Ok(Some(len)) = self.resets.packet(id, received, &mut self.reply) {
-            let _ = self.socket.try_send_to(&self.reply[..len], from);
+            self.answer(&self.reply[..len], from);
         }
     }
 
@@ -649,34 +686,31 @@ impl QUICListener {
     /// §20.1).
     pub const INVALID_TOKEN: u64 = 0x0b;
 
-    /// Answers the client Initial at the front of `data` with an Initial
-    /// that closes the connection with transport error `code`, before any
-    /// connection exists (RFC 9000 §10.2.3).
+    /// Answers the client Initial at the front of `data` with
+    /// [`QUICListener::refusal`]. Sent without waiting, like a Retry.
+    pub fn refuse(&mut self, data: &[u8], from: SocketAddr, code: u64) {
+        if let Some(packet) = Self::refusal(data, code) {
+            self.answer(&packet, from);
+        }
+    }
+
+    /// The Initial that answers the client Initial at the front of `data` by
+    /// closing the connection with transport error `code`, before any
+    /// connection exists (RFC 9000 §10.2.3), or `None` when nothing is to be
+    /// answered.
     ///
     /// The Initial is opened first with the client's Initial keys, and only
     /// one that authenticates is answered: §8.1.2 asks for the close only for
     /// an Initial that is "otherwise valid", and a datagram that is not one
     /// costs nothing but the attempt. The answer is a few dozen octets to a
     /// datagram of at least 1200, so nothing is amplified, and nothing is
-    /// kept: the server has no state to put in a closing period. Sent with
-    /// `try_send_to`, like a Retry.
-    pub fn refuse(&mut self, data: &[u8], from: SocketAddr, code: u64) {
-        let Some(header) = InitialHeader::parse(data) else {
-            return;
-        };
-        let Ok(keys) = InitialKeys::client(&header.dcid) else {
-            return;
-        };
-        if keys.open(data, &header).is_err() {
-            return;
-        }
+    /// kept: the server has no state to put in a closing period.
+    pub fn refusal(data: &[u8], code: u64) -> Option<Vec<u8>> {
+        let header = InitialHeader::parse(data)?;
+        InitialKeys::client(&header.dcid).ok()?.open(data, &header).ok()?;
 
-        let Ok(scid) = QUICRoutes::fresh_id() else {
-            return;
-        };
-        if let Ok(packet) = InitialKeys::close(&header, &scid, code) {
-            let _ = self.socket.try_send_to(&packet, from);
-        }
+        let scid = QUICRoutes::fresh_id().ok()?;
+        InitialKeys::close(&header, &scid, code).ok()
     }
 
     /// Answers an Initial without a token with a Retry carrying one.
@@ -690,7 +724,7 @@ impl QUICListener {
 
         let scid = quiche::ConnectionId::from_ref(&scid);
         if let Ok(len) = quiche::retry(&header.scid, &header.dcid, &scid, &token, header.version, &mut self.reply) {
-            let _ = self.socket.try_send_to(&self.reply[..len], from);
+            self.answer(&self.reply[..len], from);
         }
     }
 }
@@ -729,6 +763,27 @@ impl QUICIncoming {
     /// Runs the connection with `application`, in a task of its own.
     pub fn start<A: QUICApplication>(self, application: A) {
         tokio::spawn(self.driver.run(application));
+    }
+
+    /// The transport error code of a server that will not accept a connection
+    /// (RFC 9000 §20.1).
+    pub const CONNECTION_REFUSED: u64 = 0x02;
+
+    /// Turns the connection away with transport error `code`, telling the
+    /// client so with an Initial that closes it (RFC 9000 §5.2.2), and forgets
+    /// it.
+    ///
+    /// No handshake runs and nothing is kept, so a refusal costs the same few
+    /// steps however many there are; see [`QUICListener::refusal`]. A full
+    /// socket buffer drops the answer, and the client's next Initial earns
+    /// another.
+    pub fn refuse(self, code: u64) {
+        let QUICDriver { held, socket, batching, .. } = &self.driver;
+        if let Some(first) = held
+            && let Some(packet) = QUICListener::refusal(&first.data, code)
+        {
+            let _ = batching.try_send_from(socket, &packet, first.from, batching.source(first.to));
+        }
     }
 }
 
@@ -781,6 +836,16 @@ pub struct QUICDriver {
     pub ack_hold: Option<Duration>,
     /// When the pass that started the current hold ran.
     held_since: Option<Instant>,
+    /// Whether the last read of a connected socket failed for no known
+    /// reason, so the next one waits a little.
+    unreadable: bool,
+    /// Whether the peer has appeared on another path than the one the
+    /// connection began on.
+    moved: bool,
+    /// How much the peer had acknowledged when probe timeouts were last
+    /// counted, and how many had fired before then; see
+    /// [`QUICDriver::watch_path_mtu`].
+    unanswered: (u64, usize),
     /// How the socket sends and receives more than one datagram per call;
     /// shared with the listener for a server's connections.
     pub batching: Arc<UDPBatching>,
@@ -790,7 +855,8 @@ pub struct QUICDriver {
     pub sessions: Option<Arc<dyn Fn(crate::tls::SessionTicket) + Send + Sync>>,
     /// In octets, the largest UDP payload sent: what the connection's
     /// configuration says ([`QUICConfig::udp_payload`]);
-    /// [`QUICConfig::MAX_UDP_PAYLOAD`] unless set.
+    /// [`QUICConfig::MAX_UDP_PAYLOAD`] unless set. `quiche` sends less while
+    /// the path is not known to carry it ([`QUICConfig::quiche`]).
     pub max_udp_payload: usize,
 }
 
@@ -845,6 +911,9 @@ impl QUICDriver {
             early: Vec::new(),
             ack_hold: None,
             held_since: None,
+            unreadable: false,
+            moved: false,
+            unanswered: (0, 0),
             batching: Arc::new(UDPBatching::none()),
             sessions: None,
             max_udp_payload: QUICConfig::MAX_UDP_PAYLOAD,
@@ -880,6 +949,9 @@ impl QUICDriver {
             early: Vec::new(),
             ack_hold: None,
             held_since: None,
+            unreadable: false,
+            moved: false,
+            unanswered: (0, 0),
             batching: Arc::new(UDPBatching::none()),
             sessions: None,
             max_udp_payload: QUICConfig::MAX_UDP_PAYLOAD,
@@ -897,7 +969,10 @@ impl QUICDriver {
 
             if self.conn.timeout_instant().is_some_and(|timeout| timeout <= Instant::now()) {
                 self.conn.on_timeout();
+                self.watch_path_mtu();
             }
+
+            self.watch_paths();
 
             if !self.conn.is_established() && self.deadline.is_some_and(|deadline| deadline <= Instant::now()) {
                 // Spent either way: a deadline left in place would wake every
@@ -999,6 +1074,54 @@ impl QUICDriver {
         }
     }
 
+    /// How many probe timeouts in a row, with nothing acknowledged between
+    /// them, make a path's MTU suspect: RFC 8899's MAX_PROBES (§5.1.2).
+    pub const MTU_SUSPECT: usize = 3;
+
+    /// Has the path's MTU found again when packets of the size it was found
+    /// to carry stop arriving (black hole detection, RFC 8899 §4.3).
+    ///
+    /// A path can change under a connection to one that carries less, and
+    /// `quiche` does not look again by itself: every full packet, and every
+    /// retransmission of one, would be lost until the connection timed out.
+    /// Called after the timer has fired, so an active connection never pays
+    /// for it.
+    pub fn watch_path_mtu(&mut self) {
+        let Some(timeouts) = self.conn.path_stats().find(|path| path.active).map(|path| path.total_pto_count) else {
+            return;
+        };
+
+        let acknowledged = self.conn.stats().acked_bytes;
+        if acknowledged != self.unanswered.0 {
+            self.unanswered = (acknowledged, timeouts.saturating_sub(1));
+        }
+
+        if timeouts.saturating_sub(self.unanswered.1) >= Self::MTU_SUSPECT && self.conn.pmtu().is_some_and(|mtu| mtu > QUICConfig::MIN_UDP_PAYLOAD) {
+            self.conn.revalidate_pmtu();
+        }
+    }
+
+    /// Takes what `quiche` reports about paths, which it queues without bound
+    /// until it is taken, and a peer that keeps changing its address makes
+    /// grow.
+    ///
+    /// `quiche` looks for the MTU of the path a connection began on only, so
+    /// once the peer has appeared on another, packets on a path whose MTU was
+    /// not found keep to what every path carries (RFC 9000 §14.2);
+    /// [`QUICDriver::flush`] sees to that. A queued datagram that no longer
+    /// fits a packet is dropped, since it would hold up those behind it.
+    pub fn watch_paths(&mut self) {
+        let mut changed = false;
+        while let Some(event) = self.conn.path_event_next() {
+            changed = true;
+            self.moved |= matches!(event, quiche::PathEvent::New(..));
+        }
+
+        if changed && let Some(room) = QUICTransport::datagram_room(&*self.conn) {
+            self.conn.dgram_purge_outgoing(|datagram| datagram.len() > room);
+        }
+    }
+
     /// Until when this pass holds what it would send, or `None` to send now.
     ///
     /// A pass holds when it handed the application something to answer
@@ -1030,8 +1153,16 @@ impl QUICDriver {
     pub async fn wait<A: QUICApplication>(&mut self, application: Option<&mut A>, inbound_open: bool, hold: Option<Instant>) -> QUICWake {
         let deadline = [self.conn.timeout_instant(), self.deadline.filter(|_| !self.conn.is_established()), hold].into_iter().flatten().min();
 
-        let Self { conn, socket, inbound, held, .. } = self;
-        let arrival = Self::arrival(inbound, socket, held);
+        let Self { conn, socket, inbound, held, unreadable, .. } = self;
+        let pause = *unreadable;
+        // A socket that fails every read is always ready to be read, and
+        // would spin; the listener pauses for the same reason.
+        let arrival = async {
+            if pause {
+                tokio::time::sleep(QUICListener::PAUSE).await;
+            }
+            Self::arrival(inbound, socket, held).await
+        };
         let acting = application.is_some();
         let work = async {
             match application {
@@ -1076,6 +1207,7 @@ impl QUICDriver {
     /// ([`QUICDriver::take_in`]).
     pub fn receive(&mut self) -> bool {
         let mut received = 0;
+        self.unreadable = false;
 
         if let Some(mut datagram) = self.held.take() {
             let info = quiche::RecvInfo { from: datagram.from, to: datagram.to };
@@ -1098,9 +1230,19 @@ impl QUICDriver {
 
             QUICInbound::Connected(buffer) => {
                 while received < Self::BATCH {
-                    let Ok((len, from, segment)) = self.batching.try_receive(&self.socket, buffer) else {
-                        break;
+                    let (len, from, segment) = match self.batching.try_receive(&self.socket, buffer) {
+                        Ok(arrival) => arrival,
+                        Err(error) => {
+                            self.unreadable = !QUICListener::transient(&error);
+                            break;
+                        }
                     };
+
+                    // Nothing to hand over, but a read all the same: a flood
+                    // of empty datagrams must not hold the pass.
+                    if len == 0 {
+                        received += 1;
+                    }
 
                     let info = quiche::RecvInfo { from, to: self.local };
                     for datagram in buffer[..len].chunks_mut(segment.max(1)) {
@@ -1162,7 +1304,11 @@ impl QUICDriver {
     /// not waited for: pacing is off ([`QUICConfig::quiche`]).
     pub async fn flush(&mut self) {
         let limit = if self.batching.segmentation() { UDPBatching::MAX_SEGMENTS } else { 1 };
-        let payload = self.max_udp_payload.max(1);
+        let payload = match self.moved && self.conn.pmtu().is_none() {
+            true => self.max_udp_payload.min(QUICConfig::MIN_UDP_PAYLOAD),
+            false => self.max_udp_payload,
+        }
+        .max(1);
         let room = limit * payload;
         if self.send.len() < room {
             self.send.resize(room, 0);
@@ -1172,6 +1318,7 @@ impl QUICDriver {
         // that is not full holds fewer than `limit` packets, so there is
         // always room for one more.
         let mut run = UDPRun::new(limit);
+        let mut source = None;
 
         loop {
             let start = run.len;
@@ -1190,34 +1337,39 @@ impl QUICDriver {
             };
 
             // A packet that cannot join goes out after the run, as the start
-            // of the next.
-            if !run.try_push(len, info.to) {
-                self.send_run(&run).await;
+            // of the next. A run leaves from one address too: a client that
+            // reached another of this host's is on a path of its own.
+            let from = self.batching.source(info.from);
+            if (!run.is_empty() && from != source) || !run.try_push(len, info.to) {
+                self.send_run(&run, source).await;
                 self.send.copy_within(start..start + len, 0);
                 run.clear();
                 run.try_push(len, info.to);
             }
+            source = from;
 
             if run.full() {
-                self.send_run(&run).await;
+                self.send_run(&run, source).await;
                 run.clear();
             }
         }
 
         if !run.is_empty() {
-            self.send_run(&run).await;
+            self.send_run(&run, source).await;
         }
     }
 
-    /// Sends `run` from the front of the send buffer, to where it goes — or
-    /// to the peer of a connected socket.
-    async fn send_run(&self, run: &UDPRun) {
+    /// Sends `run` from the front of the send buffer and the address `source`
+    /// of this host, to where it goes — or to the peer of a connected socket.
+    async fn send_run(&self, run: &UDPRun, source: Option<std::net::IpAddr>) {
         let to = if self.connected { None } else { run.to };
-        let _ = self.batching.send(&self.socket, &self.send[..run.len], run.segment, to).await;
+        let _ = self.batching.send_from(&self.socket, &self.send[..run.len], run.segment, to, source).await;
     }
 
     /// What happens once the handshake completes: the ID the client first
-    /// sent to stops being routed. Harmless to call again.
+    /// sent to stops being routed, and is remembered as retired, so that a
+    /// copy of its Initial starts no other connection. Harmless to call
+    /// again.
     ///
     /// A dialler waiting on the handshake is told afterwards, once the
     /// application has accepted the connection, so that a dial whose
@@ -1225,7 +1377,7 @@ impl QUICDriver {
     /// into a connection that is already closing.
     pub fn on_established(&mut self) {
         if let (Some(route), Some(pending)) = (self.route.as_mut(), self.pending.take()) {
-            route.remove(&pending);
+            route.retire(&pending);
         }
     }
 

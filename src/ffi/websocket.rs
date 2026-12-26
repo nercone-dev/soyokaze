@@ -279,7 +279,7 @@ pub unsafe extern "C" fn soyokaze_websocket_receive(socket: *mut WebSocket, fin:
                 if let Some(opcode) = opcode {
                     opcode.write(frame.opcode.code());
                 }
-                out.write(Buffer::new(frame.payload.to_vec()));
+                out.write(Buffer::of(frame.payload));
                 Status::Ok
             }
             Err(failure) => ErrorHandle::fail(error, &failure),
@@ -329,7 +329,7 @@ pub unsafe extern "C" fn soyokaze_websocket_receive_message(socket: *mut WebSock
                 if let Some(opcode) = opcode {
                     opcode.write(received.code());
                 }
-                out.write(Buffer::new(payload.to_vec()));
+                out.write(Buffer::of(payload));
                 Status::Ok
             }
             Err(failure) => ErrorHandle::fail(error, &failure),
@@ -724,7 +724,7 @@ pub unsafe extern "C" fn soyokaze_websocket_frame_head(data: *const u8, data_len
 
                 Status::Ok
             }
-            Ok(None) => Status::Closed,
+            Ok(None) => ErrorHandle::incomplete(error),
             Err(failure) => ErrorHandle::fail(error, &failure),
         }
     })
@@ -806,7 +806,7 @@ pub unsafe extern "C" fn soyokaze_websocket_frame_decode(data: *const u8, data_l
 
                 Status::Ok
             }
-            Ok(None) => Status::Closed,
+            Ok(None) => ErrorHandle::incomplete(error),
             Err(failure) => ErrorHandle::fail(error, &failure),
         }
     })

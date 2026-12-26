@@ -313,6 +313,27 @@ fn qpack() {
         },
     );
 
+    let response = &sections[1];
+    group.growth(
+        "a response, over the fields its table holds",
+        Fixtures::COUNTS,
+        |held| {
+            let mut encoder = QpackEncoder::new();
+            encoder.set_capacity_limit(usize::MAX);
+            encoder.set_max_capacity(1 << 20);
+            encoder.encode(0, &response.fields);
+            encoder.encode(0, &(0..held).map(|index| HeaderField::new("x-request-id", index.to_string())).collect::<Vec<HeaderField>>());
+            let inserted = encoder.dynamic_table().inserted_count();
+            encoder.on_decoder_instruction(DecoderInstruction::InsertCountIncrement { increment: inserted }).expect("the increment was refused");
+            encoder
+        },
+        |encoder| {
+            let encoded = encoder.encode(4, black_box(&response.fields));
+            let _ = encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 });
+            encoded
+        },
+    );
+
     let mut group = Group::new("qpack::Decoder::decode");
     for section in &sections {
         // An encoder whose table was never given room references only the

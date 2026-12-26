@@ -12,6 +12,7 @@
 //! thousandths rather than a float, since RFC 9651 §3.3.2 gives them three
 //! fractional digits and no more.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::codecs::base64::Base64;
@@ -100,6 +101,7 @@ impl Parameters {
     /// Parses parameters off the front of `input` (RFC 9651 §4.2.3.2).
     fn parse(input: &mut Input) -> Result<Self, Error> {
         let mut parameters = Self::default();
+        let mut keys = Keys::default();
 
         while input.peek() == Some(b';') {
             input.next();
@@ -112,7 +114,7 @@ impl Parameters {
                 }
                 _ => BareItem::Boolean(true),
             };
-            parameters.set(key, value);
+            keys.set(&mut parameters.0, key, value);
         }
 
         Ok(parameters)
@@ -218,6 +220,7 @@ impl Dictionary {
     pub fn parse(input: &[u8]) -> Result<Self, Error> {
         Input::whole(input, |input| {
             let mut dictionary = Self::default();
+            let mut keys = Keys::default();
 
             while !input.is_empty() {
                 let key = Input::key(input)?;
@@ -231,7 +234,7 @@ impl Dictionary {
                         Member::Item(Item { bare: BareItem::Boolean(true), parameters })
                     }
                 };
-                dictionary.set(key, member);
+                keys.set(&mut dictionary.0, key, member);
 
                 if !Input::separator(input)? {
                     break;
@@ -608,6 +611,47 @@ impl fmt::Display for Dictionary {
             }
         }
         Ok(())
+    }
+}
+
+/// Where each key of a Dictionary or of Parameters being parsed sits, so
+/// that finding a repeated one does not mean a walk over every key before it:
+/// the peer chooses how many there are.
+///
+/// A few keys, which is what real fields carry, are compared one by one
+/// without allocating. The map hashes with a random seed, so the peer cannot
+/// pick keys that collide in it.
+#[derive(Default)]
+struct Keys {
+    places: HashMap<String, usize>,
+}
+
+impl Keys {
+    /// The most keys that are compared one by one.
+    const COMPARED: usize = 16;
+
+    /// Puts `value` under `key` in `held`: in place of the one a repeated key
+    /// had, and at the end otherwise (RFC 9651 §4.2.2, §4.2.3.2).
+    fn set<T>(&mut self, held: &mut Vec<(String, T)>, key: String, value: T) {
+        let place = match held.len() <= Self::COMPARED {
+            true => held.iter().position(|(name, _)| *name == key),
+            false => {
+                if self.places.is_empty() {
+                    self.places = held.iter().enumerate().map(|(place, (name, _))| (name.clone(), place)).collect();
+                }
+                self.places.get(&key).copied()
+            }
+        };
+
+        if let Some(place) = place {
+            held[place].1 = value;
+            return;
+        }
+
+        if !self.places.is_empty() {
+            self.places.insert(key.clone(), held.len());
+        }
+        held.push((key, value));
     }
 }
 

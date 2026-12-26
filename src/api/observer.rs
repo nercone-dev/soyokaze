@@ -28,7 +28,8 @@ pub enum EventKind {
     ConnectionClosed = 2,
     /// A request arrived and is about to be handed to the handler.
     RequestStarted = 3,
-    /// A request was answered, or failed to be.
+    /// A request was answered, or failed to be. Told once for every
+    /// [`EventKind::RequestStarted`], however the exchange ends.
     RequestFinished = 4,
 }
 
@@ -62,7 +63,8 @@ pub struct ServerEvent {
     /// [`EventKind::RequestFinished`].
     pub request_bytes: u64,
     /// The octets of response body sent, coded as they were sent, for
-    /// [`EventKind::RequestFinished`]; `None` when none was sent.
+    /// [`EventKind::RequestFinished`]; `None` when none was sent. A body held
+    /// in memory that the connection compresses is counted before that.
     pub response_bytes: Option<u64>,
     /// In seconds, how long the connection was open, for
     /// [`EventKind::ConnectionClosed`], or how long the exchange took, from
@@ -180,6 +182,14 @@ impl Observation {
     pub fn emit(&self, event: ServerEvent) {
         self.observer.on_event(&event);
     }
+
+    /// Tells the observer of `event` from a drop, which may run while the
+    /// task is already unwinding from a handler's panic: a second panic from
+    /// the observer would abort the process, so it is contained here and
+    /// costs the event alone.
+    fn emit_dropping(&self, event: ServerEvent) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.emit(event)));
+    }
 }
 
 /// One connection as its observer sees it: [`EventKind::ConnectionOpened`]
@@ -215,11 +225,71 @@ impl Drop for ObservedConnection {
     fn drop(&mut self) {
         let mut closed = self.observation.event(EventKind::ConnectionClosed);
         closed.duration = self.opened.elapsed().as_secs_f64();
+        self.observation.emit_dropping(closed);
+    }
+}
 
-        // A drop may run while the task is already unwinding from a
-        // handler's panic, where a second panic from the observer would
-        // abort the process; it is contained here and costs the event alone.
-        let observation = &self.observation;
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observation.emit(closed)));
+/// One exchange as its observer sees it: [`EventKind::RequestStarted`] is
+/// told when this is made, and [`EventKind::RequestFinished`], with how long
+/// it took, when it is finished or dropped, once.
+///
+/// The counterpart of [`ObservedConnection`], for the same reason: a handler
+/// that panics, or is aborted at the end of a shutdown's grace period, still
+/// ends its exchange.
+#[derive(Debug)]
+pub struct ObservedRequest {
+    observation: Observation,
+    began: std::time::Instant,
+    /// The finish, filled in as it becomes known.
+    finished: Option<ServerEvent>,
+    /// Counts a request body still arriving.
+    progress: Option<crate::body::BodyProgress>,
+}
+
+impl ObservedRequest {
+    /// Why an exchange dropped before it was finished failed, in its event.
+    pub const ABANDONED: &'static str = "the exchange ended before it was answered";
+
+    /// Tells `observation`'s observer the request started, and starts timing
+    /// it. `held` is the octets of request body already here, and `progress`
+    /// counts those of one still arriving.
+    pub fn open(observation: Observation, stream_id: Option<StreamID>, method: Method, target: Text, held: u64, progress: Option<crate::body::BodyProgress>) -> Self {
+        let mut started = observation.event(EventKind::RequestStarted);
+        started.stream_id = stream_id;
+        started.method = Some(method);
+        started.target = Some(target);
+
+        let mut finished = started.clone();
+        finished.kind = EventKind::RequestFinished;
+        finished.request_bytes = held;
+        finished.error = Some(Self::ABANDONED.into());
+
+        observation.emit(started);
+        Self { observation, began: std::time::Instant::now(), finished: Some(finished), progress }
+    }
+
+    /// Tells the observer the exchange finished: the status and the octets
+    /// of body sent, or why it failed. An exchange that was taken over, by a
+    /// WebSocket, say, has none of them.
+    pub fn finish(mut self, status_code: Option<u16>, response_bytes: Option<u64>, error: Option<String>) {
+        if let Some(finished) = &mut self.finished {
+            finished.status_code = status_code;
+            finished.response_bytes = response_bytes;
+            finished.error = error;
+        }
+    }
+}
+
+impl Drop for ObservedRequest {
+    fn drop(&mut self) {
+        let Some(mut finished) = self.finished.take() else {
+            return;
+        };
+
+        if let Some(progress) = &self.progress {
+            finished.request_bytes = progress.received();
+        }
+        finished.duration = self.began.elapsed().as_secs_f64();
+        self.observation.emit_dropping(finished);
     }
 }

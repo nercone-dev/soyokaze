@@ -409,13 +409,38 @@ impl PlatformRoots {
     /// As [`PlatformRoots::load`].
     pub fn shared() -> Result<&'static Self, Error> {
         static ROOTS: std::sync::OnceLock<PlatformRoots> = std::sync::OnceLock::new();
+        // Callers that arrive while the roots are being loaded wait for them
+        // rather than load them again.
+        static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+        if let Some(roots) = ROOTS.get() {
+            return Ok(roots);
+        }
+
+        let _loading = crate::helpers::sync::Lock::on(&LOADING);
         if let Some(roots) = ROOTS.get() {
             return Ok(roots);
         }
 
         let roots = Self::load()?;
         Ok(ROOTS.get_or_init(|| roots))
+    }
+
+    /// Loads [`PlatformRoots::shared`] on Tokio's blocking pool, so a task
+    /// can wait for it: reading the macOS keychains takes about a tenth of a
+    /// second, which would hold up every other task on the thread. Returns
+    /// at once when they are loaded.
+    ///
+    /// # Errors
+    ///
+    /// As [`PlatformRoots::load`].
+    pub async fn ready() -> Result<(), Error> {
+        // One task of the many that may dial at once does the waiting on a
+        // blocking thread.
+        static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+        let load = || async { tokio::task::spawn_blocking(|| Self::shared().map(|_| ())).await.map_err(Error::tls)? };
+        READY.get_or_try_init(load).await.map(|_| ())
     }
 
     /// Loads the platform's roots afresh, in the order the type describes.
@@ -724,6 +749,89 @@ impl PlatformRoots {
             store.add_cert(certificate.clone()).map_err(Error::tls)?;
         }
         Ok(store.build())
+    }
+}
+
+/// A TLS connection over a stream transport, which tells an orderly end from
+/// one that was cut off.
+///
+/// BoringSSL's stream reports the end of the transport as the end of the
+/// data whether or not the peer sent its closure alert (RFC 8446 §6.1).
+/// Anyone on the path can close the transport and cannot forge the alert, so
+/// a reader that takes the end of the data as the end of a message has to
+/// know which it was: RFC 9112 §9.8, a response framed by neither length nor
+/// chunks "is complete only if a valid closure alert has been received".
+/// Here a transport that ends without the alert fails the read with
+/// [`UnexpectedEof`], as rustls and OpenSSL 3 do. The octets that arrived are
+/// handed over first.
+///
+/// [`UnexpectedEof`]: std::io::ErrorKind::UnexpectedEof
+#[cfg(feature = "tls")]
+#[derive(Debug)]
+pub struct TLSStream<S>(tokio_boring::SslStream<S>);
+
+#[cfg(feature = "tls")]
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> TLSStream<S> {
+    /// Runs the handshake as a client of `host`, whose certificate is
+    /// checked as `config` says; see [`TLSConfig::server_name`] for the name
+    /// sent and checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when the handshake fails.
+    pub async fn connect(config: boring::ssl::ConnectConfiguration, host: &str, transport: S) -> Result<Self, Error> {
+        tokio_boring::connect(config, TLSConfig::server_name(host), transport).await.map(Self).map_err(Error::tls)
+    }
+
+    /// Runs the handshake as a server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TLS`] when the handshake fails.
+    pub async fn accept(acceptor: &Acceptor, transport: S) -> Result<Self, Error> {
+        tokio_boring::accept(acceptor, transport).await.map(Self).map_err(Error::tls)
+    }
+
+    /// The session, for what the handshake settled.
+    pub fn ssl(&self) -> &boring::ssl::SslRef {
+        self.0.ssl()
+    }
+
+    /// Whether the peer has sent its closure alert.
+    pub fn closed_by_peer(&self) -> bool {
+        // SAFETY: the session is live for the length of the call, which only
+        // reads it. `boring` offers this on its own stream alone, which
+        // `tokio_boring` keeps to itself.
+        let state = unsafe { boring_sys::SSL_get_shutdown(self.0.ssl().as_ptr()) };
+        state & boring_sys::SSL_RECEIVED_SHUTDOWN as std::ffi::c_int != 0
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncRead for TLSStream<S> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, buffer: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let room = buffer.remaining();
+        std::task::ready!(std::pin::Pin::new(&mut self.0).poll_read(context, buffer))?;
+
+        if room > 0 && buffer.remaining() == room && !self.closed_by_peer() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the peer closed the transport without a TLS closure alert")));
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TLSStream<S> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, data: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(context, data)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(context)
     }
 }
 
@@ -1116,6 +1224,16 @@ impl TLSConfig {
         }
 
         Ok(())
+    }
+
+    /// The name a client asks for and checks the certificate against when it
+    /// dials `host`: `host` without a trailing root dot.
+    ///
+    /// `example.com.` names the same host to DNS, but RFC 6066 §3 has SNI
+    /// carry the name "without a trailing dot", and no certificate names one
+    /// with it.
+    pub fn server_name(host: &str) -> &str {
+        host.strip_suffix('.').unwrap_or(host)
     }
 
     /// The BoringSSL constant for a [`TLSVersion`], when it names one.

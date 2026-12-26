@@ -38,16 +38,16 @@ let config = ServerConfig { limits: ServerLimits { message: limits, ..ServerLimi
 | `stream_chunk_size` | 64 KiB | Target piece size for a file or stream. Reader buffers are capped at 64 MiB and the streaming decoder uses at most 64 KiB of output scratch space |
 | `idle_capacity` | 64 KiB | Buffer size above which an idle connection gives memory back |
 | `inline_body_size` | 64 KiB | HTTP/1: body size up to which head and body go out as one write |
-| `output_high_water` | 64 KiB | Buffered output size at which a body write flushes rather than growing |
+| `output_high_water` | 64 KiB | Buffered output size at which a body write flushes rather than growing. HTTP/2 stops reading once answers to what it read (PING, SETTINGS) take the output to about twice this |
 
 ## Timeouts
 
 | Field | Default | Meaning |
 |---|---|---|
 | `handshake_timeout` | 10 s | One connection's negotiation: the TLS handshake, or the wait for the first octets on a plaintext port. Shorter than `read_timeout` on purpose: a peer that has not begun speaking has not earned the patience of one that has |
-| `read_timeout` | 30 s | One read waiting for the peer to deliver more |
-| `write_timeout` | 30 s | One write waiting for the peer to accept more |
-| `receive_timeout` | 60 s | One whole message head arriving (start line and fields, plus over HTTP/1.x a body small enough to arrive with them). Over HTTP/2 and HTTP/3 the wait for the next message counts too. 60 s is nginx's `client_header_timeout` |
+| `read_timeout` | 30 s | One read waiting for the peer to deliver more. Over HTTP/1.x also the whole time spent reading past the rest of a body nobody reads any more |
+| `write_timeout` | 30 s | One write waiting for the peer to accept more. It starts again whenever the peer accepts some, so a slow peer that keeps reading is bounded by `send_timeout` alone. Over HTTP/1.x also how long closing may wait for the peer. Over HTTP/3, how long a connection that is closing waits, with nothing moving, for the peer to acknowledge what it was sent |
+| `receive_timeout` | 60 s | One whole message head arriving (start line and fields, plus over HTTP/1.x a body small enough to arrive with them), the answer to a WebSocket handshake or a tunnel request included. Over HTTP/2 and HTTP/3 the wait for the next message counts too. 60 s is nginx's `client_header_timeout` |
 | `send_timeout` | 1800 s | One whole message being sent |
 | `min_body_rate` | 500 B/s (server), off (client) | Octets per second a body being received must keep up once its grace is spent; 0 sets no floor. See below |
 | `body_rate_grace` | 20 s | How long a body's reader may wait before `min_body_rate` applies |
@@ -92,12 +92,12 @@ the last octet of the body; see [Client](client.md#timeouts).
 
 | Field | Default | Meaning |
 |---|---|---|
-| `max_pending_handshakes` | 256 | Connections a listener may negotiate at once (slow-handshake floods) |
+| `max_pending_handshakes` | 256 | Connections a listener may negotiate at once (slow-handshake floods). One address may hold `ServerLimits::max_pending_handshakes_per_ip` of them; see [Server](server.md#admission-control) |
 | `max_concurrent_streams` | 100 | Streams a peer may have open at once (HTTP/2, HTTP/3) |
 | `max_connection_buffer_size` | 64 MiB | Unread message data one connection may hold across all streams |
-| `max_premature_resets` | 1000 | Streams that may end early: reset by the peer before a response was sent (rapid reset), or reset by this end over something the peer sent on them (MadeYouReset). Counted the same way on HTTP/2 and HTTP/3. Over HTTP/2 it is a balance: each stream that finishes normally gives one back, so a long-lived connection that cancels now and then never runs out |
-| `max_idle_frames` | 1000 | HTTP/2 frames a peer may send without advancing a stream (PING and SETTINGS floods) |
-| `h2_progress_octets` | 1024 | HTTP/2 payload that buys back one frame of `max_idle_frames` |
+| `max_premature_resets` | 1000 | Streams that may end early: reset by the peer before a response was sent (rapid reset), or reset by this end over something the peer sent on them (MadeYouReset). Counted the same way on HTTP/2 and HTTP/3. It is a balance: each stream that finishes normally gives one back, so a long-lived connection that cancels now and then never runs out |
+| `max_idle_frames` | 1000 | HTTP/2 frames a peer may send without advancing a stream (PING and SETTINGS floods). Over HTTP/3, interim (1xx) responses. Ten a second are given back, one for every final field section, and one for every `h2_progress_octets` of payload |
+| `h2_progress_octets` | 1024 | HTTP/2 and HTTP/3 payload that buys back one frame of `max_idle_frames` |
 | `h2_linger_timeout` | 1 s | HTTP/2: how long closing after a connection error keeps reading and discarding, so a reset cannot overtake the GOAWAY. 0 does not linger |
 | `h2_initial_window_size` | 1 MiB | HTTP/2: the flow-control window each stream gives the peer (`SETTINGS_INITIAL_WINDOW_SIZE`), so how much of one body can be in flight before its reader takes any. Go's HTTP/2 server gives each stream 1 MiB too; 64 KiB caps an upload 100 ms away at about 650 KB/s. Held to 1..2^31-1. A value below 65,535 applies once the peer acknowledges it (RFC 9113 §6.9.3). In C, 0 takes the default |
 | `h2_max_send_frame_size` | 16 384 | HTTP/2: the largest frame this end sends, below whatever the peer's `SETTINGS_MAX_FRAME_SIZE` allows. A frame goes out whole before any other stream's, so a larger one delays every other stream and sits whole in the output buffer; 16 384 is what every peer accepts (RFC 9113 §4.2). 0 is read as 1. In C, 0 takes the default |
@@ -117,8 +117,8 @@ Per-address and total connection limits are `ServerLimits`; see [Server](server.
 | `qpack_feedback_delay` | 2 ms | QPACK decoder feedback is batched this long so many requests share one packet. 0 sends at once |
 | `qpack_feedback_timeout` | 100 ms | Longest feedback is held when no stream data arrives to carry it |
 | `quic_ack_hold` | 1 ms | How long a QUIC connection that just handed a request to its handler may hold its acknowledgement so it leaves with the response (capped at 5 ms; 0 sends at once) |
-| `tunnel_backlog` | 32 | Reads or writes a tunnel holds before applying back pressure |
-| `command_backlog` | 256 | Commands/events queued between a connection handle and its worker |
+| `tunnel_backlog` | 32 | Reads or writes a tunnel holds before applying back pressure; 0 is read as 1. Over HTTP/3 a tunnel also stops reading at two `stream_chunk_size` of unread octets, which count against `max_connection_buffer_size` |
+| `command_backlog` | 256 | Commands queued between a connection handle and its worker, and those the worker holds until the peer takes more |
 | `grease` | on | Send a reserved setting of no meaning, `0x1f * N + 0x21` with a random `N` and value, in HTTP/3 SETTINGS, as RFC 9114 §7.2.4.1 recommends, so a peer that gives unknown settings meaning is found out. Off only for a peer that fails on one. In C and Python's ABI struct it is `disable_grease`, so that zero keeps the default |
 
 The bodies of complete messages the connection has handed to its handle and the
@@ -139,7 +139,7 @@ defaults.
 | `max_stream_data` | 1 000 000 | Per-stream credit granted at the start, every kind of stream. At most 2^30 - 1 |
 | `max_connection_window` | 24 MiB | How far connection-level credit may grow as the peer's sending rate shows it is needed |
 | `max_stream_window` | 16 MiB | How far per-stream credit may grow |
-| `max_udp_payload` | 1350 | Largest UDP payload sent or accepted. Held between 1200 (RFC 9000 §14) and 16 383 |
+| `max_udp_payload` | 1350 | Largest UDP payload sent or accepted. Held between 1200 (RFC 9000 §14) and 16 383. A connection sends 1200 until the path has carried a probe of a larger size (RFC 9000 §14.2), so a path with a smaller MTU, a VPN for one, works without setting this; 1200 turns the search off |
 | `active_connection_id_limit` | 2 | Connection IDs kept active towards the peer. Held between 2 (RFC 9000 §18.2) and 63 |
 | `retired_for` | 30 s | How long a listener remembers a retired connection ID, so a packet still on its way is dropped rather than answered with a Stateless Reset |
 | `max_retired` | 65 536 | The most retired IDs a listener remembers; the oldest goes first |
@@ -162,9 +162,9 @@ leaves this to QUIC's own stream scheduler.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `max_datagram_size` | 65 535 B | Largest HTTP Datagram payload sent or accepted (RFC 9297), in a QUIC DATAGRAM frame or a DATAGRAM capsule. One received that is larger is dropped, which RFC 9297 §5 permits for any datagram; one this end is asked to send is refused. 65 535 holds the largest UDP proxying datagram, a Context ID and a 65 527-octet payload |
+| `max_datagram_size` | 65 535 B | Largest HTTP Datagram payload sent or accepted (RFC 9297), in a QUIC DATAGRAM frame or a DATAGRAM capsule. One received that is larger is dropped, which RFC 9297 §5 permits for any datagram; one this end is asked to send is refused, and one a UDP proxying relay reads from its target is dropped. 65 535 holds the largest UDP proxying datagram, a Context ID and a 65 527-octet payload |
 | `max_queued_datagrams` | 32 | Received datagrams one stream may hold unread before newer ones are dropped. Datagrams are unreliable by design, so dropping them is their back pressure, rather than flow control |
-| `max_capsule_size` | 65 600 B | Longest capsule accepted on a stream that uses the Capsule Protocol (RFC 9297 §3.2), type and length included. A capsule is read whole before it is acted on, so this bounds what one stream holds; a longer one fails the stream. The default fits a DATAGRAM capsule with the largest datagram |
+| `max_capsule_size` | 65 600 B | Longest capsule accepted on a stream that uses the Capsule Protocol (RFC 9297 §3.2), type and length included. A capsule is read whole before it is acted on, so this bounds what one stream holds; a longer one, of any type, is skipped as it arrives without being held (RFC 9297 §3.2, §3.5). The default fits a DATAGRAM capsule with the largest datagram |
 
 A server takes these for a UDP proxying tunnel from
 `Handler::udp_proxy_limits` (see [Server](server.md#proxying-udp)), and a
@@ -201,7 +201,7 @@ Without a setting, `Compression::encode` and `Message::compress` use
 The encoder state is the largest per-message allocation compression makes,
 and it is spent once for every body being sent at once. Peak memory one
 encoder held, measured on macOS arm64 with brotli 9.1, zstd 0.14 (libzstd
-1.5) and flate2 over miniz_oxide; the figures move with those versions:
+1.5) and flate2 over zlib-rs 0.6; the figures move with those versions:
 
 | Setting | 4 KiB body | 64 KiB body | 1 MiB body | Streamed, any size |
 |---|---|---|---|---|

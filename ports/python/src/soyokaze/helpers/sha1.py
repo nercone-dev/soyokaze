@@ -11,6 +11,7 @@ from typing import Optional, Tuple, Union
 
 from .. import ffi
 from ..ffi import library
+from ..runtime import Serialized
 
 BLOCK_SIZE: int = library.soyokaze_sha1_block_size()
 """How many octets one compression block holds."""
@@ -24,7 +25,7 @@ INITIAL_STATE: Tuple[int, ...] = tuple(library.soyokaze_sha1_initial_state()[ind
 CONSTANTS: Tuple[int, ...] = tuple(library.soyokaze_sha1_constants()[index] for index in range(4))
 """The four round constants."""
 
-class SHA1:
+class SHA1(Serialized):
     """A SHA-1 hash with nothing fed in yet."""
 
     handle: Optional[int]

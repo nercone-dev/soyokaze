@@ -504,7 +504,7 @@ pub unsafe extern "C" fn soyokaze_h1_chunk_parse_size(data: *const u8, data_len:
 
                 Status::Ok
             }
-            Ok(None) => Status::Closed,
+            Ok(None) => ErrorHandle::incomplete(error),
             Err(failure) => ErrorHandle::fail(error, &failure),
         }
     })

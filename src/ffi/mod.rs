@@ -374,6 +374,20 @@ impl Buffer {
         let mut octets = std::mem::ManuallyDrop::new(octets);
         Self { data: octets.as_mut_ptr(), len: octets.len(), capacity: octets.capacity() }
     }
+
+    /// Hands `octets` to the caller, without copying them to a new
+    /// allocation when nothing else shares theirs.
+    ///
+    /// Octets cut from a larger read keep all of it allocated. A caller that
+    /// holds on to a small message must not hold the rest with it, so an
+    /// allocation more than twice what it carries is cut down.
+    pub fn of(octets: bytes::Bytes) -> Self {
+        let mut octets = Vec::from(octets);
+        if octets.capacity() / 2 > octets.len() {
+            octets.shrink_to_fit();
+        }
+        Self::new(octets)
+    }
 }
 
 /// Releases a [`Buffer`].
@@ -721,7 +735,71 @@ fallback_zeroed!(
 /// Every call that runs on one takes it through a const pointer, since it is
 /// only ever reached shared: any number of calls, from any threads, may use
 /// one runtime at once. Only [`soyokaze_runtime_free`] must have it to itself.
-pub struct Runtime(pub tokio::runtime::Runtime);
+///
+/// Beside the runtime are the slots its callbacks take, shared by every
+/// server served on it.
+pub struct Runtime(pub tokio::runtime::Runtime, pub std::sync::Arc<CallbackSlots>);
+
+/// Which of a runtime's blocking threads callbacks may hold.
+///
+/// A callback holds a blocking thread until it returns, and the same threads
+/// read files and resolve names. Left to take every one, callbacks would
+/// stop both, and those that wait for a file or a name themselves would then
+/// wait on each other. So a callback takes a slot before it is queued, there
+/// are fewer slots than threads ([`CallbackSlots::RESERVED`]), and one that
+/// finds none free waits for its turn rather than failing.
+///
+/// The slots are counted for each runtime apart, as the threads are: the
+/// workers of a cluster share one of these, and each has a runtime of its
+/// own.
+pub struct CallbackSlots {
+    limit: usize,
+    runtimes: std::sync::Mutex<std::collections::HashMap<tokio::runtime::Id, std::sync::Arc<tokio::sync::Semaphore>>>,
+}
+
+impl CallbackSlots {
+    /// The most blocking threads a runtime starts unless told otherwise,
+    /// which is also what Tokio takes.
+    pub const BLOCKING_THREADS: usize = 512;
+
+    /// The share of the blocking threads kept from callbacks: one in this
+    /// many, and at least one.
+    pub const RESERVED: usize = 8;
+
+    /// The number of blocking threads a C `blocking_threads` stands for: zero
+    /// takes [`CallbackSlots::BLOCKING_THREADS`], and one is taken as two,
+    /// since a callback and the file it waits for need a thread each.
+    pub fn threads(blocking_threads: u32) -> usize {
+        match blocking_threads {
+            0 => Self::BLOCKING_THREADS,
+            count => (count as usize).max(2),
+        }
+    }
+
+    /// The slots of runtimes with `threads` blocking threads each.
+    pub fn new(threads: usize) -> std::sync::Arc<Self> {
+        let reserved = (threads / Self::RESERVED).max(1);
+        std::sync::Arc::new(Self { limit: threads.saturating_sub(reserved).max(1), runtimes: std::sync::Mutex::default() })
+    }
+
+    /// How many callbacks may hold a thread of one runtime at once.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Waits for a slot on the runtime this is awaited on, held until what
+    /// it returns is dropped.
+    pub async fn acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let slots = {
+            let mut runtimes = crate::helpers::sync::Lock::on(&self.runtimes);
+            let slots = runtimes.entry(tokio::runtime::Handle::current().id()).or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(self.limit)));
+            std::sync::Arc::clone(slots)
+        };
+
+        // Only a closed semaphore has none to give, and nothing closes these.
+        slots.acquire_owned().await.ok()
+    }
+}
 
 impl Runtime {
     /// Runs `future` to completion on this runtime, blocking the calling
@@ -760,15 +838,33 @@ impl Runtime {
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_runtime_new(workers: u32) -> *mut Runtime {
     crate::ffi::Guard::run(move || {
+        soyokaze_runtime_new_with(workers, 0)
+    })
+}
+
+/// [`soyokaze_runtime_new`] with at most `blocking_threads` threads for work
+/// that blocks: a server's callbacks, each of which holds one until it
+/// returns, and the reading of files and resolving of names.
+///
+/// Zero takes [`CallbackSlots::BLOCKING_THREADS`], 512, and one is taken as
+/// two. One in eight, and at least one, is kept from callbacks; past the rest
+/// a callback waits until another returns. Threads are started as they are
+/// needed and let go when idle, so a high ceiling costs nothing until it is
+/// reached.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_runtime_new_with(workers: u32, blocking_threads: u32) -> *mut Runtime {
+    crate::ffi::Guard::run(move || {
+        let threads = CallbackSlots::threads(blocking_threads);
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.enable_all();
+        builder.max_blocking_threads(threads);
 
         if workers > 0 {
             builder.worker_threads(workers as usize);
         }
 
         match builder.build() {
-            Ok(runtime) => Box::into_raw(Box::new(Runtime(runtime))),
+            Ok(runtime) => Box::into_raw(Box::new(Runtime(runtime, CallbackSlots::new(threads)))),
             Err(_) => std::ptr::null_mut(),
         }
     })

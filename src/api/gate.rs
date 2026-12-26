@@ -167,8 +167,10 @@ impl Gate {
     /// through the handshake, is what keeps the count honest.
     ///
     /// An `ip` of `None` skips the per-address checks; a Unix socket has no
-    /// address to limit by. So does a gate with no per-address limit
-    /// configured, which then takes no lock and remembers nothing.
+    /// address to limit by, and a connection behind a load balancer has one
+    /// only once its PROXY header has been read, when [`Permit::claim`] makes
+    /// those checks. So does a gate with no per-address limit configured,
+    /// which then takes no lock and remembers nothing.
     ///
     /// Once per rate window, an admission also [`Gate::sweep`]s the history,
     /// so addresses that stopped connecting are forgotten without anyone
@@ -190,32 +192,35 @@ impl Gate {
             }
         }
 
-        let ip = ip.filter(|_| self.per_address()).map(|ip| self.key(ip));
+        let permit = Permit { gate: Arc::clone(self), ip: None };
+        match ip {
+            Some(ip) => permit.claim(ip, now),
+            None => Some(permit),
+        }
+    }
 
-        if let Some(ip) = ip {
-            let mut state = Lock::on(&self.state);
+    /// Counts a connection against `ip`, already grouped by [`Gate::key`],
+    /// unless a per-address limit refuses it.
+    fn count_address(&self, ip: std::net::IpAddr, now: std::time::Instant) -> bool {
+        let mut state = Lock::on(&self.state);
 
-            if !self.max_connection_rate.is_empty() && state.swept.is_none_or(|swept| now.saturating_duration_since(swept).as_secs_f64() > self.window()) {
-                Self::prune(&mut state, self.window(), now);
-                state.swept = Some(now);
-            }
-
-            let count = state.per_ip.get(&ip).copied().unwrap_or(0);
-            let over_ip = self.max_connections_per_ip != 0 && count >= self.max_connections_per_ip;
-
-            if over_ip || (!self.max_connection_rate.is_empty() && !self.rate(&mut state, ip, now)) {
-                drop(state);
-                self.uncount();
-                return None;
-            }
-
-            if !self.max_connection_rate.is_empty() {
-                self.bound_history(&mut state, ip);
-            }
-            *state.per_ip.entry(ip).or_insert(0) += 1;
+        if !self.max_connection_rate.is_empty() && state.swept.is_none_or(|swept| now.saturating_duration_since(swept).as_secs_f64() > self.window()) {
+            Self::prune(&mut state, self.window(), now);
+            state.swept = Some(now);
         }
 
-        Some(Permit { gate: Arc::clone(self), ip })
+        let count = state.per_ip.get(&ip).copied().unwrap_or(0);
+        let over_ip = self.max_connections_per_ip != 0 && count >= self.max_connections_per_ip;
+
+        if over_ip || (!self.max_connection_rate.is_empty() && !self.rate(&mut state, ip, now)) {
+            return false;
+        }
+
+        if !self.max_connection_rate.is_empty() {
+            self.bound_history(&mut state, ip);
+        }
+        *state.per_ip.entry(ip).or_insert(0) += 1;
+        true
     }
 
     /// Whether an address is within every rate limit, recording the attempt
@@ -368,6 +373,24 @@ pub struct Permit {
 }
 
 impl Permit {
+    /// Counts the connection against `ip` as well, for a slot taken before
+    /// its address was known ([`Gate::admit`] given `None`).
+    ///
+    /// `None` means a per-address limit turns the connection away, and the
+    /// slot is given back. A permit already counted against an address is
+    /// returned as it is.
+    pub fn claim(mut self, ip: std::net::IpAddr, now: std::time::Instant) -> Option<Self> {
+        if self.ip.is_none() && self.gate.per_address() {
+            let ip = self.gate.key(ip);
+            if !self.gate.count_address(ip, now) {
+                return None;
+            }
+            self.ip = Some(ip);
+        }
+
+        Some(self)
+    }
+
     /// The gate the slot belongs to.
     pub fn gate(&self) -> &Arc<Gate> {
         &self.gate

@@ -31,7 +31,7 @@ The code is `versions::h1`; the tests are `tests/h1.rs`.
 | `Host`: none on 1.1; more than one; a value that is not an authority | Refused (`400`) | `Routing::settle` |
 | `Host` when sending: an HTTP/1.1 request with none and no authority to name, or with two | Refused (`Error::Invalid`); an absolute-form or `CONNECT` target's authority **replaces** any `Host` given (RFC 9112 §3.2: identical to the target's authority) | `Routing::address` |
 | Target form not allowed for the method (RFC 9112 §3.2) | Refused, received (`400`) and sent | `Routing::settle`, `StartLine::write`, `TargetForm` |
-| An origin-form target outside RFC 3986's path and query grammar: `#`, `"`, `<`, `>`, a space-like octet, `\` or `{`, `}`, `` ` `` in the path, a `%` in the path not followed by two hex digits | Answered with `400` (RFC 9112 §3). See [below](#why-the-origin-form-check-tolerates-what-browsers-send) for what is tolerated | `TargetForm::is_origin` |
+| An origin-form target outside RFC 3986's path and query grammar: `#`, `"`, `<`, `>`, a space-like octet, `\` or `{`, `}`, `` ` `` in the path, a `%` in the path not followed by two hex digits. The same for what follows the authority of an absolute-form target | Answered with `400` (RFC 9112 §3). See [below](#why-the-origin-form-check-tolerates-what-browsers-send) for what is tolerated | `TargetForm::is_origin`, `TargetForm::is_path_query` |
 | A version that is not `HTTP/<digit>.<digit>` | Refused. Any `HTTP/1.x` is read: `HTTP/1.0` as 1.0 and `HTTP/1.1` or any higher minor version as 1.1, as RFC 9110 §2.5 asks (refusing with 505 would lock out a future 1.2 for no benefit) | `StartLine` |
 | A request whose version is well formed but whose major version is not 1 (`HTTP/2.0`, `HTTP/0.9`) | Answered with `505` (RFC 9110 §15.6.6: the server does not support the **major** version) | `StartLine::error_status_bytes`, `StartLine::is_version_syntax` |
 | A request line that is not `method SP target SP HTTP/d.d` (a space in the target, a third space, a lowercase `http/`, `HTTP/1.10`) | Answered with `400` (RFC 9112 §3: an invalid request line). Not `505`: reading `GET /a b HTTP/1.1` as a request for version `b HTTP/1.1` and answering that the version is unsupported tells the client the wrong thing, and a proxy that splits differently may be lined up against it | `StartLine::error_status_bytes` |
@@ -93,6 +93,35 @@ connection, not even one pipelined before the answer went out (RFC 9112 §9.6 MU
 process). A final message sent on a closing connection says `close`, added beside
 any options the handler's own `Connection` lists; a 1xx is given no option, since the
 final response is what decides, and a 101's `Connection` names the upgrade.
+
+Any other final answer to a `CONNECT` **closes** the connection (RFC 9931 §8: "proxy
+servers MUST close the underlying connection when rejecting a CONNECT request without
+processing any further requests on that connection"). A client that forwards untrusted
+octets before the answer would have them read as its own next requests. The rule is held
+in `H1Connection::send_message`, for every server and not only a proxy: the connection
+cannot tell which it is, and an origin server that answers `501` has the same octets
+behind the request. The RFC's exception for clients known to wait (by `User-Agent`) is
+not offered.
+
+A client that finds octets already read when it sends a request, with none outstanding,
+refuses to send and closes (`H1Connection::unasked`, RFC 9112 §9.2): they would otherwise
+be taken for the answer. Bare CRLFs are discarded. Octets still in the transport are
+looked for by `H1Connection::quiet`, which a pool asks before it lends a connection.
+
+## Messages cut off part way
+
+Any `send` or `receive` can be dropped by its caller, not only by its own deadline.
+`H1Connection::receiving` and `::sending` are set for as long as a message is partly
+consumed or partly written, so they stay set when the future goes away. A connection with
+either set is not `reusable()`; the first refuses every later receive, the second every
+later send. Recording it only where the crate's own deadlines fire was the first design,
+and left a `select!` around `receive()` to read the rest of a body as a request. A
+receive dropped before the start line was consumed loses nothing and may be repeated,
+which is what lets a server wait for a request and a shutdown at once.
+
+The body of an upgrade request is finished with before the `101` goes out
+(`AnyConnection::finish_request`), since the new protocol begins where the request ends
+(RFC 9110 §7.8).
 
 ## Writing, too
 

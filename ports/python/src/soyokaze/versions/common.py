@@ -14,9 +14,10 @@ from .. import ffi
 from ..errors import Error, ProtocolError
 from ..ffi import library
 from ..codecs.fields import Fields as FieldSection, HeaderField
+from ..runtime import Serialized
 from ..types import Message, Version
 
-class Buffer:
+class Buffer(Serialized):
     """The read buffer a connection fills from its transport."""
 
     DEFAULT_CHUNK_SIZE: ClassVar[int] = library.soyokaze_read_buffer_default_chunk_size()

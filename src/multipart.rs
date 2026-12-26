@@ -430,26 +430,7 @@ impl Parameters {
             let after = after.trim_start();
 
             let (found, remainder) = match after.strip_prefix('"') {
-                Some(quoted) => {
-                    let mut found = String::new();
-                    let mut chars = quoted.char_indices();
-                    let mut end = None;
-                    while let Some((index, character)) = chars.next() {
-                        match character {
-                            '\\' => {
-                                if let Some((_, escaped)) = chars.next() {
-                                    found.push(escaped);
-                                }
-                            }
-                            '"' => {
-                                end = Some(index + 1);
-                                break;
-                            }
-                            other => found.push(other),
-                        }
-                    }
-                    (found, &quoted[end?..])
-                }
+                Some(quoted) => Self::quoted(quoted)?,
                 None => {
                     let end = after.find(';').unwrap_or(after.len());
                     (after[..end].trim().to_string(), &after[end..])
@@ -462,6 +443,57 @@ impl Parameters {
 
             rest = remainder;
         }
+    }
+}
+
+impl Parameters {
+    /// Reads a quoted value off the front of `text`, which starts just after
+    /// the opening quote, and returns it with what follows the closing one,
+    /// or `None` when it is not closed.
+    ///
+    /// Two kinds of sender are read. RFC 9110 §5.6.4 escapes a quote and a
+    /// backslash with a backslash. A browser escapes only a quote, a CR and an
+    /// LF, as `%22`, `%0D` and `%0A` (HTML §4.10.21.8, "must not perform any
+    /// other escapes"), so in a file name it sends a backslash stands for
+    /// itself. A backslash therefore escapes only a quote or another
+    /// backslash; and an escaped quote that another parameter or nothing
+    /// follows ends the value after all, when reading on finds no closing
+    /// quote that one does.
+    pub fn quoted(text: &str) -> Option<(String, &str)> {
+        let ends = |rest: &str| matches!(rest.trim_start_matches([' ', '\t']).chars().next(), None | Some(';'));
+        let mut found = String::new();
+        let mut chars = text.char_indices().peekable();
+        // The first escaped quote that could end the value: how much of the
+        // value came before its backslash, and what follows the quote.
+        let mut candidate = None;
+
+        while let Some((index, character)) = chars.next() {
+            match character {
+                '"' => {
+                    let rest = &text[index + 1..];
+                    if candidate.is_some() && !ends(rest) {
+                        break;
+                    }
+                    return Some((found, rest));
+                }
+                '\\' => match chars.next_if(|(_, next)| matches!(next, '"' | '\\')) {
+                    Some((at, escaped)) => {
+                        let rest = &text[at + 1..];
+                        if escaped == '"' && candidate.is_none() && ends(rest) {
+                            candidate = Some((found.len(), rest));
+                        }
+                        found.push(escaped);
+                    }
+                    None => found.push('\\'),
+                },
+                other => found.push(other),
+            }
+        }
+
+        let (kept, rest) = candidate?;
+        found.truncate(kept);
+        found.push('\\');
+        Some((found, rest))
     }
 }
 
@@ -534,8 +566,7 @@ impl Form {
             return Err(Error::Limit(format!("a form has more than {} fields", limits.max_parts)));
         }
 
-        let text = String::from_utf8_lossy(body);
-        let fields = crate::codecs::percent::Form::parse(&text)
+        let fields = crate::codecs::percent::Form::parse_bytes(body)
             .into_iter()
             .map(|(name, value)| FormField { name, filename: None, content_type: None, value: Bytes::from(value.into_bytes()) })
             .collect();

@@ -15,6 +15,7 @@ nothing and stays an ordinary call.
 """
 
 import ctypes
+import os
 import threading
 
 from types import TracebackType
@@ -110,6 +111,8 @@ class RetryPolicy:
         struct.max_retries = self.max_retries
         struct.retry_non_idempotent = not self.idempotent_only
         if self.statuses is not None:
+            for status in self.statuses:
+                ffi.Integer.check(ctypes.c_uint16, status, "a retried status")
             statuses = (ctypes.c_uint16 * max(len(self.statuses), 1))(*self.statuses)
             keepalive.append(statuses)
             struct.retry_statuses = statuses
@@ -433,6 +436,9 @@ class Connection:
     def __init__(self, handle: Union[int, ctypes.c_void_p], runtime: Runtime) -> None:
         pointer = handle.value if isinstance(handle, ctypes.c_void_p) else handle
         self.native: Handle = Handle(pointer, library.soyokaze_connection_free, "connection")
+        self.flag: Handle = Handle(library.soyokaze_connection_interrupter(pointer), library.soyokaze_interrupter_free, "interrupter")
+        """What makes a call waiting on the connection give up, a call that
+        consumed it included."""
         self.runtime: Runtime = runtime
 
         # What never changes is read once, here, while nothing else can be
@@ -446,9 +452,9 @@ class Connection:
         self.known_reusable: bool = library.soyokaze_connection_reusable(pointer)
 
     def __del__(self) -> None:
-        native = getattr(self, "native", None)
-        if native is not None:
-            native.release()
+        for held in (getattr(self, "native", None), getattr(self, "flag", None)):
+            if held is not None:
+                held.release()
 
     @property
     def handle(self) -> Optional[int]:
@@ -517,10 +523,9 @@ class Connection:
         The same shape as :meth:`Client.offload` and
         :meth:`Message.offload <soyokaze.types.Message.offload>`: ``call`` is
         handed the runtime pointer first and this object's second. A
-        cancelled call is made to give up through
-        ``soyokaze_connection_interrupt``.
+        cancelled call is made to give up through :attr:`flag`.
         """
-        return await Handle.offload(self.exchange(call, consume), exclusive=self.native, shared=(self.runtime.native,), owned=owned, interrupt=library.soyokaze_connection_interrupt)
+        return await Handle.offload(self.exchange(call, consume), exclusive=self.native, shared=(self.runtime.native,), owned=owned, interrupt=library.soyokaze_interrupter_raise, flag=self.flag)
 
     async def send(self, message: Message) -> None:
         """Sends one message, without waiting for anything back.
@@ -610,13 +615,14 @@ class Connection:
         """Closes the connection, leaving the object to be dropped.
 
         A call still waiting on the connection is made to give up first, and
-        fails with :class:`ClosedError <soyokaze.errors.ClosedError>`.
+        fails with :class:`ClosedError <soyokaze.errors.ClosedError>`. That
+        includes the handshake of :meth:`open_websocket`, which has consumed
+        the connection, so there is nothing more to close.
         """
+        if self.native.writers:
+            self.flag.interrupt(library.soyokaze_interrupter_raise)
         if not self.native:
             return
-
-        if self.native.writers:
-            self.native.interrupt(library.soyokaze_connection_interrupt)
         await Handle.offload(lambda: library.soyokaze_connection_close(self.runtime.native.current(), self.native.current()), exclusive=self.native, shared=(self.runtime.native,))
 
 class Tunnel:
@@ -723,6 +729,11 @@ class Client:
             with cls.retired_guard:
                 cls.retired.append(keepalive)
         cls.prune()
+
+    @classmethod
+    def renew(cls) -> None:
+        """Gives a forked child a lock no thread of its parent holds."""
+        cls.retired_guard = threading.RLock()
 
     @classmethod
     def prune(cls) -> None:
@@ -1020,3 +1031,5 @@ class Client:
         """The request finalizer this client would use for an authority."""
         encoded = ffi.Library.encoded(authority)
         return RequestFinalizer.adopt(library.soyokaze_client_request_finalizer(self.handle, encoded, len(encoded)))
+
+os.register_at_fork(after_in_child=Client.renew)

@@ -13,11 +13,12 @@ from typing import Optional, Union
 from .. import ffi
 from ..errors import InvalidError
 from ..ffi import library
+from ..runtime import Serialized
 
 INLINE: int = library.soyokaze_text_inline()
 """How many octets fit inside a :class:`Text` before it allocates."""
 
-class Text:
+class Text(Serialized):
     """A string held inline when it is short and behind a pointer when it is not."""
 
     handle: Optional[int]
@@ -98,13 +99,13 @@ class Text:
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, Text):
-            return bool(library.soyokaze_text_equals(self.handle, other.handle))
+            return self.as_bytes() == other.as_bytes()
         if isinstance(other, (str, bytes)):
             return self.as_bytes() == ffi.Library.encoded(other)
         return NotImplemented
 
     def __lt__(self, other: "Text") -> bool:
-        return bool(library.soyokaze_text_compare(self.handle, other.handle) < 0)
+        return self.as_bytes() < other.as_bytes()
 
     def __hash__(self) -> int:
         return hash(self.as_bytes())

@@ -9,6 +9,9 @@
  *  - A fallible call returns a soyokaze_status_t and writes its result through
  *    an out parameter. Passing a non-NULL `error` takes ownership of a
  *    soyokaze_error_t describing the failure, freed with soyokaze_error_free.
+ *    A decoder that answers SOYOKAZE_CLOSED for want of more octets reports no
+ *    failure: it writes NULL there, which soyokaze_error_free accepts.
+ *    soyokaze_capsule_decode is the exception, and says so.
  *  - Text and octets go in as a pointer and a length, never NUL-terminated.
  *  - Text and octets come back either as a soyokaze_slice_t, borrowed from a
  *    handle and valid until that handle is freed or modified, or as a
@@ -356,8 +359,22 @@ soyokaze_slice_t soyokaze_version(void);
  * soyokaze_runtime_free must have it to itself, once nothing else uses it.
  * It waits for the runtime's work to finish, except on a thread inside a
  * runtime (a callback's), where it cannot wait: there the work is dropped
- * where it stands. */
+ * where it stands.
+ *
+ * A runtime does not survive fork(): the child has its memory but none of its
+ * threads, so a call on it, or on anything made with it (a client, a server,
+ * a connection, a socket), waits forever, and so does freeing it. In the
+ * child make new ones and leave the inherited ones alone. A
+ * soyokaze_raw_socket_t is only a descriptor and may be used on both sides. */
 soyokaze_runtime_t *soyokaze_runtime_new(uint32_t workers);
+/* Added after 2.0.0. soyokaze_runtime_new with at most `blocking_threads`
+ * threads for work that blocks; 0 takes 512, and 1 is taken as 2. Each server
+ * callback holds one until it returns (a WebSocket's or a connection's for as
+ * long as that lives), and files are read and names resolved on them. One in
+ * eight, and at least one, is kept from callbacks: past the rest, 448 of 512,
+ * a callback waits until another returns. Threads are started as they are
+ * needed, so a high ceiling costs nothing until it is reached. */
+soyokaze_runtime_t *soyokaze_runtime_new_with(uint32_t workers, uint32_t blocking_threads);
 void soyokaze_runtime_free(soyokaze_runtime_t *runtime);
 
 /* ------------------------------------------------------------------ errors */
@@ -723,8 +740,11 @@ int64_t soyokaze_message_body_len(const soyokaze_message_t *message); /* -1 when
  * is -1 when unknown, and otherwise must be delivered exactly. Feed it from a
  * thread of its own after the message has been handed over; free the sender to
  * end the body, or abort it to cut the body off so the peer sees it incomplete.
- * soyokaze_body_sender_send returns SOYOKAZE_STATUS_CLOSED once nothing will
- * read the body, and SOYOKAZE_STATUS_RUNTIME on one of the runtime's threads. */
+ * soyokaze_body_sender_send returns SOYOKAZE_CLOSED once nothing will read the
+ * body, and SOYOKAZE_RUNTIME on a thread driving the runtime's asynchronous
+ * work. A handler's callback is not one, but the body is read only once the
+ * callback has returned the message: more than `capacity` pieces sent before
+ * that wait forever. */
 typedef struct soyokaze_body_sender soyokaze_body_sender_t;
 soyokaze_body_sender_t *soyokaze_message_set_body_channel(soyokaze_message_t *message, size_t capacity, int64_t length);
 soyokaze_status_t soyokaze_body_sender_send(const soyokaze_body_sender_t *sender, const uint8_t *data, size_t data_len,
@@ -734,7 +754,7 @@ void soyokaze_body_sender_abort(soyokaze_body_sender_t *sender, const uint8_t *r
  * `trailers` (borrowed): sent after the last piece, as chunked trailers over
  * HTTP/1.1 and a trailing HEADERS over HTTP/2 and HTTP/3, after the
  * message's own trailers. Set it before freeing the last sender, or, for a
- * body with a length, before sending its last piece. SOYOKAZE_STATUS_INVALID
+ * body with a length, before sending its last piece. SOYOKAZE_INVALID
  * for a field a trailer may not carry or a section set already; never blocks. */
 soyokaze_status_t soyokaze_body_sender_set_trailers(const soyokaze_body_sender_t *sender, const soyokaze_headers_t *trailers,
                                                     soyokaze_error_t **error);
@@ -1744,8 +1764,17 @@ void soyokaze_connection_close(const soyokaze_runtime_t *runtime, soyokaze_conne
 /* The one call that may run alongside another on the same connection, from
  * any thread. The send, receive, request or WebSocket handshake waiting on it
  * returns SOYOKAZE_CLOSED, and so does every later one; the connection is then
- * fit only to be closed and freed — and not freed until that call returns. */
+ * fit only to be closed and freed — and not freed until that call returns. The
+ * handshake frees the handle as it returns, so a thread that cannot tell
+ * whether it has uses an interrupter. */
 void soyokaze_connection_interrupt(const soyokaze_connection_t *connection);
+/* Added after 2.0.0. What interrupts a connection apart from its handle: made
+ * before the call, raised from any thread at any time, whatever became of the
+ * connection, and freed with soyokaze_interrupter_free. */
+typedef struct soyokaze_interrupter soyokaze_interrupter_t;
+soyokaze_interrupter_t *soyokaze_connection_interrupter(const soyokaze_connection_t *connection);
+void soyokaze_interrupter_raise(const soyokaze_interrupter_t *interrupter);
+void soyokaze_interrupter_free(soyokaze_interrupter_t *interrupter);
 void soyokaze_connection_free(soyokaze_connection_t *connection);
 
 /* Added after 0.8.1. The byte stream under one exchange, for a CONNECT tunnel
@@ -1807,7 +1836,8 @@ soyokaze_status_t soyokaze_connection_prioritize(const soyokaze_runtime_t *runti
 soyokaze_buffer_t soyokaze_capsule_encode(uint64_t kind, const uint8_t *value, size_t value_len);
 /* The capsule at the start of `data`; *value points into `data`.
  * SOYOKAZE_CLOSED when no whole capsule has arrived, SOYOKAZE_LIMIT for one
- * longer than `max_capsule_size` (type and length included). */
+ * longer than `max_capsule_size` (type and length included). Either writes an
+ * error to free. */
 soyokaze_status_t soyokaze_capsule_decode(const uint8_t *data, size_t data_len, uint64_t max_capsule_size,
                                           uint64_t *kind, soyokaze_slice_t *value, size_t *read,
                                           soyokaze_error_t **error);
@@ -2143,6 +2173,11 @@ typedef struct {
     size_t rate_count;
     size_t max_connection_history;
     size_t worker_stack_size;        /* the stack size for a worker thread */
+    /* Added after 2.0.0. The pending handshakes one address may hold on one
+     * port; its connections past that wait. 0 takes a quarter of
+     * message.max_pending_handshakes while max_connections_per_ip is set, and
+     * is unbounded otherwise. */
+    uint32_t max_pending_handshakes_per_ip;
 } soyokaze_server_limits_t;
 
 soyokaze_server_limits_t soyokaze_server_limits_default(void);
@@ -2173,7 +2208,9 @@ typedef struct {
     soyokaze_slice_t method_name; /* the method as written, whichever it is (an extension method's too); absent for a connection event */
 } soyokaze_server_event_t;
 
-/* Called on the connection's own thread: return quickly, never block. */
+/* Called on the connection's own thread: return quickly, never block. Counted
+ * among the server's callbacks (soyokaze_server_handle_callbacks): keep
+ * `context` until that count is zero after the close. */
 typedef void (*soyokaze_on_event_t)(void *context, const soyokaze_server_event_t *event);
 
 /* A NULL on_event observes nothing and costs nothing. */
@@ -2301,7 +2338,7 @@ soyokaze_status_t soyokaze_server_adopt(const soyokaze_runtime_t *runtime,
                                         soyokaze_server_handle_t **out,
                                         soyokaze_error_t **error);
 
-/* How many handler callbacks, across every server in the
+/* How many handler and observer callbacks, across every server in the
  * process, are queued or running: each is counted from just before it is
  * queued until it has returned. */
 size_t soyokaze_server_callbacks_in_flight(void);
@@ -2309,7 +2346,9 @@ size_t soyokaze_server_callbacks_in_flight(void);
  * cluster it was taken from, freed with soyokaze_callback_count_free. A close
  * under a deadline can return while a callback of that server is still
  * running, so a caller whose callbacks are themselves freeable takes this
- * before closing and frees them once it reads zero. */
+ * before closing and frees them once it reads zero. No callback, the
+ * observer's included, starts once the close has returned, so a zero read
+ * then is final. */
 soyokaze_callback_count_t *soyokaze_server_handle_callbacks(const soyokaze_server_handle_t *handle);
 soyokaze_callback_count_t *soyokaze_cluster_callbacks(const soyokaze_cluster_t *cluster);
 size_t soyokaze_callback_count_in_flight(const soyokaze_callback_count_t *count);
@@ -2340,13 +2379,22 @@ soyokaze_status_t soyokaze_server_handle_close(const soyokaze_runtime_t *runtime
                                                double timeout);
 
 /* The multi-worker counterpart of soyokaze_server_serve: each worker brings
- * its own runtime. A `workers` of 0 takes one per core. */
+ * its own runtime, with 512 blocking threads. A `workers` of 0 takes one per
+ * core. */
 soyokaze_status_t soyokaze_server_run(const soyokaze_server_t *server,
                                       const soyokaze_handler_t *handler,
                                       const soyokaze_port_t *ports, size_t port_count,
                                       uint32_t workers,
                                       soyokaze_cluster_t **out,
                                       soyokaze_error_t **error);
+/* Added after 2.0.0. soyokaze_server_run with `blocking_threads` on each
+ * worker, read as soyokaze_runtime_new_with reads it. */
+soyokaze_status_t soyokaze_server_run_with(const soyokaze_server_t *server,
+                                           const soyokaze_handler_t *handler,
+                                           const soyokaze_port_t *ports, size_t port_count,
+                                           uint32_t workers, uint32_t blocking_threads,
+                                           soyokaze_cluster_t **out,
+                                           soyokaze_error_t **error);
 uint16_t soyokaze_cluster_port(const soyokaze_cluster_t *cluster);
 size_t soyokaze_cluster_address_count(const soyokaze_cluster_t *cluster);
 uint16_t soyokaze_cluster_port_at(const soyokaze_cluster_t *cluster, size_t index);
@@ -2354,7 +2402,10 @@ uint32_t soyokaze_cluster_workers(const soyokaze_cluster_t *cluster);
 soyokaze_buffer_t soyokaze_cluster_address_at(const soyokaze_cluster_t *cluster, size_t index);
 /* Consumes `cluster` and blocks until the workers finish. `timeout` as for
  * soyokaze_server_handle_close: 0 takes shutdown_timeout, negative waits as
- * long as it takes. */
+ * long as it takes. Under a timeout callbacks may still be running when this
+ * returns, as there; do not call it from one with a negative timeout, which
+ * would wait for the caller itself. An observer runs on its worker's only
+ * thread, so one that blocks holds this up for as long as it does. */
 void soyokaze_cluster_close(soyokaze_cluster_t *cluster, double timeout);
 
 /* --------------------------------------------------------------- finalizer */
@@ -3134,6 +3185,13 @@ typedef struct {
     soyokaze_slice_t name;
     soyokaze_slice_t value;
 } soyokaze_field_t;
+
+/* Added after 2.0.0. Every field of the message, or with `trailers` every
+ * trailer field, in one call: names and values exactly as held, borrowed from
+ * the message. Writes at most `capacity` entries and returns how many the
+ * section holds, so a larger answer means calling again with more room. */
+size_t soyokaze_message_fields(const soyokaze_message_t *message, bool trailers,
+                               soyokaze_field_t *out, size_t capacity);
 
 soyokaze_slice_t soyokaze_fields_error_message(soyokaze_fields_error_t error);
 size_t soyokaze_field_overhead(void);

@@ -659,3 +659,43 @@ fn a_message_of_a_few_final_blocks_decodes() {
     let out = inflater.inflate(&payload, true, 1024 * 1024).unwrap();
     assert_eq!(out, b"aa");
 }
+
+/// RFC 7692 §7.2.3.4 lets a message end its DEFLATE stream, so how it does
+/// cannot change how large a message is taken: `max` is what it inflates to
+/// and nothing else, under the size of the window as well as over it.
+#[test]
+fn a_final_block_costs_a_message_none_of_its_size() {
+    for size in [1, 1000, 60_000] {
+        let data = vec![b'a'; size];
+        let message = Bits::stored(&data, true);
+        assert_eq!(MessageInflater::new(false).inflate(&message, true, size as u64).ok().as_ref(), Some(&data), "{size}");
+        assert!(matches!(MessageInflater::new(false).inflate(&message, true, size as u64 - 1), Err(Error::Limit(_))), "{size}");
+    }
+}
+
+/// The bound on ended streams holds across the frames of a message
+/// (RFC 7692 §7.2.3.4, RFC 6455 §5.4), and starts over with the next one.
+#[test]
+fn ended_streams_are_counted_over_the_whole_message() {
+    let mut inflater = MessageInflater::new(false);
+    for _ in 0..100 {
+        assert_eq!(inflater.inflate(&[0x03, 0x00, 0x00], true, 1 << 20).ok(), Some(Vec::new()));
+    }
+
+    let ended = (0..4096).map(|_| inflater.inflate(&[0x03, 0x00], false, 1 << 20)).take_while(Result::is_ok).count();
+    assert!(ended < 4096, "a message ended {ended} streams that inflate to nothing");
+}
+
+/// A message is held by the application for as long as it likes, so a short
+/// one must not hold on to much more room than it needs.
+#[tokio::test]
+async fn a_short_message_does_not_hold_a_large_allocation() {
+    let deflate = agreed(false, false);
+    let (peer, mut socket) = client(deflate, limits());
+    let mut peer = WebSocketConnection::new(peer, Role::Origin, id(), limits()).with_deflate(Some(deflate));
+    peer.write("0123456789").await.expect("the message was not sent");
+
+    let Some(soyokaze::WebSocketMessage::Text(text)) = socket.read().await.expect("nothing was read") else { panic!("not a text message") };
+    assert_eq!(text, "0123456789");
+    assert!(text.capacity() <= 256, "ten octets hold {}", text.capacity());
+}

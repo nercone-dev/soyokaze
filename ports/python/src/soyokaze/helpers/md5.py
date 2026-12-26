@@ -12,6 +12,7 @@ from typing import Optional, Tuple, Union
 
 from .. import ffi
 from ..ffi import library
+from ..runtime import Serialized
 
 BLOCK_SIZE: int = library.soyokaze_md5_block_size()
 """How many octets one compression block holds."""
@@ -25,7 +26,7 @@ INITIAL_STATE: Tuple[int, ...] = tuple(library.soyokaze_md5_initial_state()[inde
 CONSTANTS: Tuple[int, ...] = tuple(library.soyokaze_md5_constants()[index] for index in range(64))
 """The 64 round constants."""
 
-class MD5:
+class MD5(Serialized):
     """An MD5 hash with nothing fed in yet."""
 
     handle: Optional[int]

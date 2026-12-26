@@ -107,7 +107,7 @@ checked a build other than the one under test.
   `server_max_window_bits=9`: a window `flate2`'s codec cannot keep to, so the server
   declines them (`src/websocket/deflate.rs`) and the cases, which expect compression,
   cannot pass. The `12.*` cases send up to 1000 messages of up to 128 KiB each, and
-  they are what found that miniz_oxide (`flate2`'s default backend) can return from
+  they are what found that miniz_oxide (`flate2`'s backend at the time) can return from
   a sync flush before finishing it, after a call that filled the output buffer
   (`MessageDeflater::compress` explains the rule it follows). `ci.py autobahn` fails unless
   every case for the agent ended `OK` or `INFORMATIONAL`, both in behavior and in how it

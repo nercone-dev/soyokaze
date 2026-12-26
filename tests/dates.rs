@@ -260,3 +260,18 @@ fn a_leap_second_is_never_written() {
     assert_eq!(HTTPDate::format(1_483_228_799), "Sat, 31 Dec 2016 23:59:59 GMT");
     assert_eq!(HTTPDate::format(1_483_228_800), "Sun, 01 Jan 2017 00:00:00 GMT");
 }
+
+#[test]
+fn an_rfc850_date_is_judged_as_a_timestamp_and_not_by_its_year_alone() {
+    // RFC 9110 §5.6.7: "a timestamp that appears to be more than 50 years in
+    // the future" is in the most recent past year with the same last two
+    // digits. At 2026-01-01 00:00:00, 2076-01-01 00:00:00 is 50 years away
+    // and one second later is more.
+    let now = 1_767_225_600;
+    let year = |text: &str| HTTPDate::parse(text, now).map(HTTPDate::year_of);
+
+    assert_eq!(year("Wednesday, 01-Jan-76 00:00:00 GMT"), Some(2076));
+    assert_eq!(year("Wednesday, 01-Jan-76 00:00:01 GMT"), Some(1976));
+    assert_eq!(year("Friday, 31-Dec-76 00:00:00 GMT"), Some(1976));
+    assert_eq!(year("Tuesday, 31-Dec-75 23:59:59 GMT"), Some(2075));
+}

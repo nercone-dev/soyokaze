@@ -310,7 +310,7 @@ pub unsafe extern "C" fn soyokaze_multipart_parser_next_event(parser: Option<&mu
         let (kind, headers, data) = match event {
             None => (0, std::ptr::null_mut(), Buffer::EMPTY),
             Some(MultipartEvent::Part(headers)) => (1, Box::into_raw(Box::new(headers)), Buffer::EMPTY),
-            Some(MultipartEvent::Data(piece)) => (2, std::ptr::null_mut(), Buffer::new(piece.to_vec())),
+            Some(MultipartEvent::Data(piece)) => (2, std::ptr::null_mut(), Buffer::of(piece)),
             Some(MultipartEvent::PartEnd) => (3, std::ptr::null_mut(), Buffer::EMPTY),
             Some(MultipartEvent::End) => (4, std::ptr::null_mut(), Buffer::EMPTY),
         };

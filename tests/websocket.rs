@@ -1966,3 +1966,100 @@ async fn a_frame_sink_gives_back_the_memory_a_large_frame_needed() {
     drop(sink);
     let _ = drain.await;
 }
+
+/// RFC 9110 §15.2: "A client MUST be able to parse one or more 1xx responses
+/// received prior to a final response, even if the client does not expect
+/// one." The 101 of a handshake may follow a 103.
+#[tokio::test]
+async fn a_handshake_reads_past_interim_responses() {
+    use soyokaze::versions::connection::{AnyConnection, Transport};
+    use soyokaze::versions::h1::H1Connection;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while !seen.ends_with(b"\r\n\r\n") {
+            assert_ne!(server_pipe.read_buf(&mut seen).await.expect("the request did not arrive"), 0);
+        }
+
+        let head = String::from_utf8(seen).expect("the request is not text");
+        let key = head.lines().find_map(|line| line.split_once(": ").filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))).expect("the request carries no key").1;
+        let answer = format!(
+            "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            websocket::Upgrade::accept_key(key)
+        );
+        server_pipe.write_all(answer.as_bytes()).await.expect("the answer did not go out");
+        server_pipe
+    });
+
+    let connection = AnyConnection::H1(H1Connection::new(Box::new(client_pipe) as Box<dyn Transport>, Role::UserAgent, id(), limits()));
+    connection.open_websocket("example.test", "/", limits()).await.expect("an interim response failed the handshake");
+    server.await.expect("the server failed");
+}
+
+/// `Limits::receive_timeout` is how long a message head may take to arrive,
+/// the answer to an extended CONNECT (RFC 8441 §4) included: a server that
+/// allows one and never answers it is given up on.
+#[tokio::test]
+async fn an_extended_connect_nobody_answers_times_out() {
+    use soyokaze::tunnel::Tunnel;
+    use soyokaze::versions::connection::AnyConnection;
+    use soyokaze::versions::h2::H2Connection;
+    use tokio::io::AsyncWriteExt;
+
+    // SETTINGS with SETTINGS_ENABLE_CONNECT_PROTOCOL (0x8) of 1.
+    let settings = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 1];
+    let limits = Limits { receive_timeout: 0.2, ..limits() };
+
+    for tunnel in [false, true] {
+        let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+        server_pipe.write_all(&settings).await.expect("the settings did not go out");
+        let connection = AnyConnection::H2(H2Connection::new(client_pipe, Role::UserAgent, id(), limits));
+
+        let opening = async {
+            if tunnel {
+                let request = Tunnel::request("example", "example.test", "/", Version::V2_0).expect("the request was refused");
+                connection.open_tunnel(request, 1.0).await.map(drop)
+            } else {
+                connection.open_websocket("example.test", "/", limits).await.map(drop)
+            }
+        };
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(3), opening).await.expect("the opening waited for ever");
+        assert!(matches!(opened, Err(Error::Timeout(_))), "{:?}", opened.err());
+    }
+}
+
+/// A transport that takes every write but never finishes shutting down, as
+/// TLS does while its peer does not read (its close_notify cannot go out).
+struct NeverShuts;
+
+impl tokio::io::AsyncRead for NeverShuts {
+    fn poll_read(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, _: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl tokio::io::AsyncWrite for NeverShuts {
+    fn poll_write(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, data: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// RFC 6455 §7.1.1: a server may close the connection "by whatever means
+/// necessary" when the peer does not cooperate. One that stops reading must
+/// not hold a socket that is being closed for longer than the write timeout.
+#[tokio::test(start_paused = true)]
+async fn closing_does_not_wait_forever_on_a_transport_that_never_shuts_down() {
+    let mut socket = WebSocketConnection::new(NeverShuts, Role::Origin, id(), limits());
+    let closing = tokio::time::timeout(std::time::Duration::from_secs(60), socket.close(CloseCode::Normal, "")).await;
+    assert!(closing.is_ok(), "the close is still waiting on the transport");
+}

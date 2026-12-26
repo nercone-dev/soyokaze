@@ -797,6 +797,20 @@ pub extern "C" fn soyokaze_h2_frame_payload(frame: Option<&Frame>) -> Buffer {
     })
 }
 
+impl FrameHeader {
+    /// How many octets of `data` decoding its first frame takes: the whole
+    /// frame when it is there, and otherwise only the header, which is
+    /// enough to refuse the frame or to ask for more.
+    pub fn span(data: &[u8]) -> usize {
+        let Some(octets) = data.first_chunk::<{ Self::SIZE }>() else {
+            return data.len();
+        };
+
+        let whole = Self::SIZE + Self::decode(octets).0 as usize;
+        if whole <= data.len() { whole } else { Self::SIZE }
+    }
+}
+
 /// Decodes one frame off a stream of octets.
 ///
 /// Writes the frame through `out` and how many octets it took through `read`.
@@ -819,13 +833,27 @@ pub unsafe extern "C" fn soyokaze_h2_frame_decode(data: *const u8, data_len: usi
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
-        let mut buffer = bytes::BytesMut::from(data);
-        let before = buffer.len();
+        // One frame is copied at a time, not everything after it, so that
+        // walking a run of frames costs what the run is long.
+        let mut taken = 0;
+        let outcome = loop {
+            let rest = &data[taken..];
+            let mut buffer = bytes::BytesMut::from(&rest[..FrameHeader::span(rest)]);
+            let before = buffer.len();
 
-        let outcome = Frame::parse(&mut buffer, max_frame_size);
+            let outcome = Frame::parse(&mut buffer, max_frame_size);
+            let step = before - buffer.len();
+            taken += step;
+
+            // A frame taken with nothing to show for it was of an unknown
+            // type, and the next one may be here too.
+            if step == 0 || !matches!(outcome, Ok(None)) {
+                break outcome;
+            }
+        };
 
         if let Some(read) = read {
-            read.write(before - buffer.len());
+            read.write(taken);
         }
 
         match outcome {
@@ -836,7 +864,7 @@ pub unsafe extern "C" fn soyokaze_h2_frame_decode(data: *const u8, data_len: usi
 
                 Status::Ok
             }
-            Ok(None) => Status::Closed,
+            Ok(None) => ErrorHandle::incomplete(error),
             Err(failure) => ErrorHandle::fail(error, &failure),
         }
     })

@@ -278,7 +278,7 @@ pub unsafe extern "C" fn soyokaze_compression_encode(compression: i32, data: *co
         match compression.encode(data) {
             Ok(encoded) => {
                 if let Some(out) = out {
-                    out.write(Buffer::new(encoded.to_vec()));
+                    out.write(Buffer::of(encoded));
                 }
 
                 Status::Ok
@@ -309,7 +309,7 @@ pub unsafe extern "C" fn soyokaze_compression_encode_with(compression: i32, data
         match compression.encode_with(data, &settings) {
             Ok(encoded) => {
                 if let Some(out) = out {
-                    out.write(Buffer::new(encoded.to_vec()));
+                    out.write(Buffer::of(encoded));
                 }
 
                 Status::Ok
@@ -338,7 +338,7 @@ pub unsafe extern "C" fn soyokaze_compression_decode(compression: i32, data: *co
         match compression.decode(data, max) {
             Ok(decoded) => {
                 if let Some(out) = out {
-                    out.write(Buffer::new(decoded.to_vec()));
+                    out.write(Buffer::of(decoded));
                 }
 
                 Status::Ok

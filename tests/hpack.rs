@@ -606,3 +606,23 @@ fn a_field_held_among_many_of_its_name_is_sent_as_an_index() {
     assert_eq!(block.first().map(|first| first & 0x80), Some(0x80), "{block:?} is not an indexed representation");
     assert_eq!(decoder.decode(&block), Ok(vec![wanted]));
 }
+
+/// RFC 7541 §4.4: inserting an entry larger than the table empties it, so an
+/// encoder that did would send every other field in full for ever after.
+#[test]
+fn a_field_larger_than_the_table_leaves_the_other_entries_in_it() {
+    let mut encoder = Encoder::new();
+    let mut decoder = Decoder::new();
+    let fields = [HeaderField::new("x-frame-options", "DENY"), HeaderField::new("content-security-policy", "a".repeat(5000))];
+
+    let first = encoder.encode(&fields);
+    assert_eq!(decoder.decode(&first).expect("the block did not decode"), fields);
+    assert_eq!(encoder.dynamic_table().len(), 1, "the small field was not kept");
+
+    let second = encoder.encode(&fields);
+    // §6.1: an indexed field is one octet with the top bit set.
+    assert!(second[0] & 0x80 != 0, "the small field was sent in full again");
+    // §6.2.2: a literal without indexing begins with 0000.
+    assert_eq!(second[1] >> 4, 0, "the large field was sent for indexing");
+    assert_eq!(decoder.decode(&second).expect("the block did not decode"), fields);
+}

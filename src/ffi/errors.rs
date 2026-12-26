@@ -216,6 +216,19 @@ impl ErrorHandle {
         status
     }
 
+    /// Answers [`Status::Closed`] for input that ends before what it holds
+    /// does, by a call that only looks at octets already in hand.
+    ///
+    /// That asks for more input rather than reporting a failure, so there is
+    /// no handle to free: null is written through `error`.
+    pub fn incomplete(error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+        if let Some(error) = error {
+            error.write(std::ptr::null_mut());
+        }
+
+        Status::Closed
+    }
+
     /// Finishes a call that produces a value: writes it through `out` and
     /// returns [`Status::Ok`], or reports the failure through `error`.
     ///

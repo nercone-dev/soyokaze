@@ -792,9 +792,17 @@ impl TargetForm {
     /// checked, since a browser sends a stray one as typed and the query is
     /// the application's to decode; a path is what a server routes on.
     pub fn is_origin(target: &str) -> bool {
-        let (path, query) = match target.split_once('?') {
+        target.starts_with('/') && Self::is_path_query(target)
+    }
+
+    /// Whether `text` is a well-formed `path-abempty [ "?" query ]`, what
+    /// follows the authority of an absolute-form target (RFC 3986 §3,
+    /// RFC 9110 §4.2.1): the grammar and the exceptions of
+    /// [`TargetForm::is_origin`], with a path that may also be empty.
+    pub fn is_path_query(text: &str) -> bool {
+        let (path, query) = match text.split_once('?') {
             Some((path, query)) => (path, Some(query)),
-            None => (target, None),
+            None => (text, None),
         };
 
         let path = path.as_bytes();
@@ -804,7 +812,7 @@ impl TargetForm {
             .filter(|(_, octet)| **octet == b'%')
             .all(|(at, _)| path.get(at + 1..at + 3).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)));
 
-        path.first() == Some(&b'/')
+        path.first().is_none_or(|first| *first == b'/')
             && escaped
             && Scan::all_in_class(path, Octets::TABLE, Octets::PATH)
             && query.is_none_or(|query| Scan::all_in_class(query.as_bytes(), Octets::TABLE, Octets::QUERY))
@@ -839,11 +847,12 @@ impl Routing {
     ///
     /// RFC 9112 §3.2: an HTTP/1.1 request carries exactly one `Host`, any
     /// request carries at most one, and its value is empty or an authority.
-    /// The target must be in a form its method allows — an origin-form one
-    /// well formed, as [`TargetForm::is_origin`] says — and when it is in the
-    /// absolute form its authority replaces whatever `Host` said (RFC 9112
-    /// §3.2.2), so the rest of the server reads one host whichever it looks
-    /// at.
+    /// The target must be in a form its method allows, with a well-formed
+    /// path and query in the origin and absolute forms
+    /// ([`TargetForm::is_origin`], [`TargetForm::is_path_query`]); and when it
+    /// is in the absolute form its authority replaces whatever `Host` said
+    /// (RFC 9112 §3.2.2), so the rest of the server reads one host whichever
+    /// it looks at.
     ///
     /// # Errors
     ///
@@ -871,6 +880,14 @@ impl Routing {
             TargetForm::Absolute => TargetForm::authority(target),
             _ => None,
         };
+
+        // An absolute-form target names the same path and query an
+        // origin-form one does, and is held to the same grammar.
+        if let Some(authority) = authority
+            && !target.split_once("://").is_some_and(|(_, rest)| TargetForm::is_path_query(&rest[authority.len()..]))
+        {
+            return Err(Error::Protocol(format!("request target {target:?} does not carry a well-formed path and query")));
+        }
 
         let headers = &mut message.headers;
 
@@ -2053,7 +2070,9 @@ where
     /// octets it has not taken, so a reader that stops stops the transport,
     /// and TCP's own flow control stops the peer. A reader that lets go of
     /// the body has the rest read and dropped, so that the connection can
-    /// carry the next message.
+    /// carry the next message: up to [`Limits::inline_body_size`] octets of
+    /// it, for up to [`Limits::read_timeout`] in all. Past either the
+    /// connection is given up, rather than spent on a body nobody reads.
     ///
     /// Returns whether the connection can go on: `false` when the body was
     /// not read to its end, which leaves no telling where the next message
@@ -2074,7 +2093,7 @@ where
         let mut marked = Vec::new();
         let mut discarded: u64 = 0;
 
-        loop {
+        let ended = loop {
             // The reader marks the signal only on its first take after
             // `take_consumed`, so that is called before each look: a mark
             // that something else waiting on the signal (`cut_off`) took is
@@ -2088,56 +2107,77 @@ where
                 signal.take(&mut marked);
             }
 
-            // The reader ended the body short — it arrived too slowly (see
-            // `IncomingBody::pace`) — so reading past the rest at the same
-            // pace would hold the connection just as long: give it up.
-            if feed.ended() {
-                return Ok(false);
+            if feed.abandoned() {
+                break false;
             }
 
-            // A read under way is given up too if the reader ends the body
-            // meanwhile, rather than holding the connection until the read
-            // times out; nothing more is read from it either way.
+            // A read under way stops once the reader lets go. Nothing is
+            // lost by it: `piece` and `trailers` consume only after their
+            // last wait.
             let piece = tokio::select! {
                 biased;
-                piece = self.piece(&mut framing, &mut budget, &mut received, &limits) => piece,
-                () = Self::cut_off(feed, &signal) => return Ok(false),
+                piece = self.piece(&mut framing, &mut budget, &mut received, &limits) => piece?,
+                () = Self::cut_off(feed, &signal) => break false,
             };
 
             match piece {
-                Ok(Some(piece)) => {
-                    // A body nobody reads any more is read past so the
-                    // connection can carry the next message — but only so
-                    // far: past `inline_body_size` the connection is given
-                    // up instead, rather than spend a large download or
-                    // upload on nobody.
+                Some(piece) => {
                     let length = piece.len() as u64;
                     if !feed.push(piece) {
-                        discarded += length;
-                        if discarded > limits.inline_body_size {
-                            return Ok(false);
-                        }
+                        discarded = length;
+                        break false;
                     }
                 }
-                Ok(None) => break,
-                Err(error) => return Err(error),
+                None => break true,
+            }
+        };
+
+        if ended {
+            let trailers = match length {
+                BodyLength::Chunked => tokio::select! {
+                    trailers = self.trailers(&mut budget, &limits) => Some(trailers?),
+                    () = Self::cut_off(feed, &signal) => None,
+                },
+                _ => Some(None),
+            };
+
+            if let Some(trailers) = trailers {
+                feed.finish(trailers);
+                return Ok(length != BodyLength::Close);
             }
         }
 
-        let trailers = match length {
-            BodyLength::Chunked => tokio::select! {
-                trailers = self.trailers(&mut budget, &limits) => trailers?,
-                () = Self::cut_off(feed, &signal) => return Ok(false),
-            },
-            _ => None,
+        // The reader ended the body short — it arrived too slowly (see
+        // `IncomingBody::pace`) — so reading past the rest at the same pace
+        // would hold the connection just as long: give it up.
+        if feed.ended() {
+            return Ok(false);
+        }
+
+        // Nobody waits for the rest any more, so no reader holds the peer to
+        // a rate: one deadline does, or a peer sending an octet just before
+        // each read gives up would keep the transport open for days, even
+        // past the end of the connection.
+        let discarding = async {
+            while let Some(piece) = self.piece(&mut framing, &mut budget, &mut received, &limits).await? {
+                discarded += piece.len() as u64;
+                if discarded > limits.inline_body_size {
+                    return Ok(false);
+                }
+            }
+
+            if length == BodyLength::Chunked {
+                self.trailers(&mut budget, &limits).await?;
+            }
+            Ok(length != BodyLength::Close)
         };
 
-        feed.finish(trailers);
-        Ok(length != BodyLength::Close)
+        sync::Timeout::within(limits.read_timeout, discarding).await.unwrap_or(Ok(false))
     }
 
-    /// Waits until the reader has ended `feed` short, as it does when the
-    /// body arrives too slowly (see [`IncomingBody::pace`]).
+    /// Waits until the reader has let go of `feed`: dropped it, or ended it
+    /// short, as it does when the body arrives too slowly (see
+    /// [`IncomingBody::pace`]).
     ///
     /// The reader marks the signal as it lets go of the body, whatever it
     /// took before, so this is woken for it.
@@ -2146,7 +2186,7 @@ where
     pub async fn cut_off(feed: &BodyFeed, signal: &BodySignal) {
         let mut marked = Vec::new();
 
-        while !feed.ended() {
+        while !feed.abandoned() {
             signal.marked().await;
             signal.take(&mut marked);
         }
@@ -2173,12 +2213,17 @@ impl<R> Lent<R> {
         self.returned.notify_one();
     }
 
+    /// The input, if it is already back.
+    pub fn try_take_back(&self) -> Option<(H1Input<R>, bool)> {
+        Lock::on(&self.slot).take()
+    }
+
     /// Waits for the input to come back.
     pub async fn take_back(&self) -> (H1Input<R>, bool) {
         loop {
             let returned = self.returned.notified();
 
-            if let Some(back) = Lock::on(&self.slot).take() {
+            if let Some(back) = self.try_take_back() {
                 return back;
             }
 
@@ -2328,6 +2373,14 @@ pub struct H1Connection<T> {
     /// A body was not read to its end, so nothing more can be read: what
     /// follows in the transport may be the rest of that body.
     broken: bool,
+    /// Octets of a message have been consumed and the rest of it has not:
+    /// set for as long as one is being read, so that it stays set when the
+    /// receive is dropped part way.
+    receiving: bool,
+    /// Octets of a message may have gone out and the rest of it has not: set
+    /// for as long as one is being written, and left set when that fails or
+    /// is dropped part way.
+    sending: bool,
     /// A `101 (Switching Protocols)` or a `2xx` to `CONNECT` went out or
     /// came in, so the transport now carries another protocol or a tunnel
     /// (RFC 9110 §7.8, §9.3.6): nothing more is read or written as HTTP/1.x,
@@ -2381,6 +2434,8 @@ where
             streamed: None,
             closing: false,
             broken: false,
+            receiving: false,
+            sending: false,
             switched: false,
             request_finalizer: crate::finalizer::RequestFinalizer::default(),
             response_finalizer: crate::finalizer::ResponseFinalizer::new(None),
@@ -2545,19 +2600,44 @@ where
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] while a body is still being read from the
-    /// connection, since what follows it is not the other protocol's yet.
+    /// connection, or when one was not read to its end, since what follows is
+    /// not the other protocol's then. [`H1Connection::recover`] waits for the
+    /// body.
     pub fn upgrade(self) -> Result<(T, Buffer), Error> {
-        let input = self.input.ok_or_else(|| Error::Protocol("a body is still being read from the connection".into()))?;
+        let returned = || self.lent.try_take_back().filter(|(_, usable)| *usable).map(|(input, _)| input);
+        let input = self.input.or_else(returned).ok_or_else(|| Error::Protocol("a body is still being read from the connection".into()))?;
         Ok((input.reader.unsplit(self.writer), input.buffer))
     }
 
-    /// The reading half, once it is back from a body that was being read.
+    /// Waits for the reading half to come back from a body that was being
+    /// read, which it does once that body has ended.
     ///
-    /// Waits for that body to end. A body that could not be read to its end
-    /// leaves no telling where the next message begins, so the connection is
-    /// then marked for closing, and nothing more is read from it, at either
-    /// end: a client that read on would take the rest of a body for the next
-    /// response, which a server could fill with a response of its choosing.
+    /// A body that could not be read to its end leaves no telling where the
+    /// next message begins, so the connection is then marked for closing, and
+    /// nothing more is read from it, at either end: a client that read on
+    /// would take the rest of a body for the next response, which a server
+    /// could fill with a response of its choosing. The same goes for a
+    /// message whose receive was dropped part way.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] when nothing more can be read.
+    pub async fn recover(&mut self) -> Result<(), Error> {
+        if self.input.is_none() {
+            let (input, usable) = self.lent.take_back().await;
+            self.input = Some(input);
+
+            if !usable {
+                self.closing = true;
+                self.broken = true;
+            }
+        }
+
+        if self.broken { Err(Error::Closed) } else { Ok(()) }
+    }
+
+    /// The reading half, once it is back from a body that was being read; see
+    /// [`H1Connection::recover`].
     ///
     /// Nothing more is read either once the connection has switched
     /// protocols — what follows is the other protocol's — or, on a server,
@@ -2569,17 +2649,9 @@ where
     ///
     /// Returns [`Error::Closed`] when the connection cannot go on.
     pub async fn reclaim(&mut self) -> Result<&mut H1Input<ReadHalf<T>>, Error> {
-        if self.input.is_none() {
-            let (input, usable) = self.lent.take_back().await;
-            self.input = Some(input);
+        self.recover().await?;
 
-            if !usable {
-                self.closing = true;
-                self.broken = true;
-            }
-        }
-
-        if self.broken || self.switched || (self.closing && self.role.is_server()) {
+        if self.switched || (self.closing && self.role.is_server()) {
             return Err(Error::Closed);
         }
 
@@ -2628,30 +2700,36 @@ where
 
     /// Writes octets without flushing.
     ///
+    /// [`Limits::write_timeout`] is how long the peer may take nothing, so it
+    /// starts again each time some of the octets are taken: a large body goes
+    /// out whole to a peer that is slow but keeps reading.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Timeout`] past [`Limits::write_timeout`], and
     /// [`Error::IO`] when the transport fails.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), Error> {
-        sync::Timeout::within(self.limits.write_timeout, self.writer.write_all(data)).await??;
+        let mut rest = data;
+
+        while !rest.is_empty() {
+            let written = sync::Timeout::within(self.limits.write_timeout, self.writer.write(rest)).await??;
+            if written == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+            }
+            rest = &rest[written..];
+        }
+
         Ok(())
     }
 
-    /// Writes octets and flushes, both under one deadline.
+    /// Writes octets and flushes.
     ///
     /// # Errors
     ///
     /// As [`H1Connection::write`].
     pub async fn write_flushed(&mut self, data: &[u8]) -> Result<(), Error> {
-        let transport = &mut self.writer;
-
-        sync::Timeout::within(self.limits.write_timeout, async move {
-            transport.write_all(data).await?;
-            transport.flush().await
-        })
-        .await??;
-
-        Ok(())
+        self.write(data).await?;
+        self.flush().await
     }
 
     /// Flushes whatever the transport has buffered.
@@ -2726,7 +2804,8 @@ where
     /// or not.
     ///
     /// A message that carries `Connection: close` marks the connection for
-    /// closing, as RFC 9112 §9.6 asks of both ends, and a final message sent
+    /// closing, as RFC 9112 §9.6 asks of both ends, and so does an answer
+    /// refusing a `CONNECT`, as RFC 9931 §8 asks. A final message sent
     /// on a connection that is closing says `close`, beside whatever else
     /// its `Connection` lists. A response to an HTTP/1.0 request on a
     /// connection that is staying up says `keep-alive`, without which the
@@ -2741,8 +2820,9 @@ where
     /// # Errors
     ///
     /// Returns [`Error::Closed`] for a request on a client connection that is
-    /// closing and for any message once the connection has switched
-    /// protocols, [`Error::Invalid`] for a request [`Routing::address`]
+    /// closing or that has received octets nothing asked for, and for any
+    /// message once the connection has switched protocols or an earlier
+    /// message was cut off part way, [`Error::Invalid`] for a request [`Routing::address`]
     /// refuses, [`Error::Limit`] when more than [`H1Connection::pipeline_depth`]
     /// requests are already awaiting a response or when an HTTP/1.0 request's
     /// stream of unknown length, which has to be measured before it is sent,
@@ -2759,13 +2839,14 @@ where
         // RFC 9112 §9.6: a client that sent or received `close` sends no
         // further request on the connection, and one whose last body was cut
         // off cannot have its answer told apart from what is left of it.
-        if message.method.is_some() && self.role.is_client() && self.closing {
+        if message.method.is_some() && self.role.is_client() && (self.closing || self.receiving || self.unasked()) {
             return Err(Error::Closed);
         }
 
         // RFC 9110 §7.8, §9.3.6: past a switch, the octets are the other
-        // protocol's or the tunnel's.
-        if self.switched {
+        // protocol's or the tunnel's. Past a message that was cut off, they
+        // would be read as the rest of it.
+        if self.switched || self.sending {
             return Err(Error::Closed);
         }
 
@@ -2832,7 +2913,14 @@ where
             body = None;
         }
 
-        self.closing = self.closing || !Persistence::keep_alive(Some(&message.headers), Version::V1_1) || framing.delimiting;
+        // RFC 9931 §8: "proxy servers MUST close the underlying connection
+        // when rejecting a CONNECT request without processing any further
+        // requests on that connection". A client that did not wait for the
+        // answer has already sent what it meant for the tunnel, and read on
+        // that would be taken for its next request.
+        let rejecting = answering == Some(Method::CONNECT) && !message.is_informational() && !message.opens_tunnel(answering);
+
+        self.closing = self.closing || self.receiving || !Persistence::keep_alive(Some(&message.headers), Version::V1_1) || framing.delimiting || rejecting;
         let closing = self.closing;
         // HTTP/1.0 closes after every message unless it says otherwise
         // (RFC 9112 §9.3), in either direction.
@@ -2872,6 +2960,7 @@ where
 
         if expecting && let Some(method) = message.method {
             self.closing = true;
+            self.sending = true;
             let written = self.write_flushed(&out).await;
             out.clear();
             if let Err(error) = written {
@@ -2952,6 +3041,7 @@ where
         // whatever comes next, so the connection cannot carry another.
         // `closing` itself was settled above, for the head.
         self.closing = true;
+        self.sending = true;
 
         let sent = match stream {
             Some(reader) => {
@@ -2984,6 +3074,7 @@ where
 
         sent?;
         self.closing = closing;
+        self.sending = false;
 
         // RFC 9110 §15.2.2 and §9.3.6: the transport now carries what the
         // upgrade or the tunnel put on it.
@@ -3006,6 +3097,29 @@ where
         }
 
         Ok(())
+    }
+
+    /// Whether a client holds octets that arrived with no request
+    /// outstanding, and marks the connection for closing when it does.
+    ///
+    /// RFC 9112 §9.2: such octets are never a response, so a request sent now
+    /// must not be answered with them, and the client "SHOULD close the
+    /// connection, since message delimitation is now ambiguous, unless the
+    /// data consists only of one or more CRLF", which are dropped here. Only
+    /// what has already been read is looked at; [`H1Connection::quiet`] asks
+    /// the transport too.
+    pub fn unasked(&mut self) -> bool {
+        let Some(input) = self.input.as_mut().filter(|_| self.pending.is_empty()) else {
+            return false;
+        };
+
+        while input.buffer.as_slice().starts_with(b"\r\n") {
+            input.buffer.consume(2);
+        }
+
+        let unasked = !input.buffer.is_empty();
+        self.closing = self.closing || unasked;
+        unasked
     }
 
     /// The response a server sends in place of `message`, which is the
@@ -3174,10 +3288,21 @@ where
     /// [`H1Connection::receive_message`], reading the next message off the
     /// wire whatever has been stashed for the next receive.
     ///
+    /// Dropped before the message has begun, this loses nothing and may be
+    /// called again. Dropped part way through one, it leaves the connection
+    /// fit only to be closed, and every later receive fails with
+    /// [`Error::Closed`]: what is left of the message must not be read as the
+    /// next.
+    ///
     /// # Errors
     ///
     /// As [`H1Connection::receive_message`].
     pub async fn receive_from_wire(&mut self) -> Result<Message, Error> {
+        if self.receiving {
+            self.closing = true;
+            self.broken = true;
+        }
+
         let received = async {
             let mut head = self.read_head().await?;
             let (length, budget) = self.admit(&mut head).await?;
@@ -3185,6 +3310,7 @@ where
             Ok::<Message, Refused>(head.message)
         }
         .await;
+        self.receiving = false;
 
         let refused = match received {
             Ok(message) => return Ok(message),
@@ -3250,6 +3376,7 @@ where
             let line = &input.buffer.as_slice()[..length];
             let parsed = StartLine::parse_bytes(line).map_err(|error| Refused::new(error, StartLine::error_status_bytes(line)));
             input.buffer.consume(length + 2);
+            self.receiving = true;
             let mut message = parsed?;
 
             if server && !message.is_request() {
@@ -3546,7 +3673,7 @@ where
     }
 
     fn reusable(&self) -> bool {
-        !self.closing && !self.broken && !self.switched
+        !self.closing && !self.broken && !self.receiving && !self.sending && !self.switched
     }
 
     fn security(&self) -> Security {
@@ -3580,7 +3707,13 @@ where
     }
 
     async fn close(&mut self) {
-        let _ = self.writer.flush().await;
-        let _ = self.writer.shutdown().await;
+        // A TLS transport owes the peer a `close_notify`, which waits for
+        // room in the socket: a peer that reads nothing would hold it, and
+        // whatever waits for this to finish, for as long as it liked.
+        let closing = async {
+            let _ = self.writer.flush().await;
+            let _ = self.writer.shutdown().await;
+        };
+        let _ = sync::Timeout::within(self.limits.write_timeout, closing).await;
     }
 }

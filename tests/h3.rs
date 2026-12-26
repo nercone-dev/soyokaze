@@ -1637,6 +1637,8 @@ struct Wire {
     /// QUIC stack that has let the stream go may (RFC 9000 §3.5 lets it
     /// discard whatever else arrives).
     gone_after_stop: bool,
+    /// Streams whose octets the peer has not acknowledged.
+    unacknowledged: std::collections::HashSet<u64>,
 }
 
 impl quic::QUICTransport for Wire {
@@ -1684,6 +1686,10 @@ impl quic::QUICTransport for Wire {
 
     fn stopped(&mut self, stream_id: u64) -> Option<u64> {
         self.stopped_by_peer.get(&stream_id).copied()
+    }
+
+    fn delivered(&mut self, stream_id: u64) -> bool {
+        !self.unacknowledged.contains(&stream_id)
     }
 
     fn close(&mut self, code: u64, _reason: &[u8]) -> Result<(), Error> {
@@ -3727,4 +3733,362 @@ fn the_message_limit_is_independent_of_read_boundaries_and_includes_trailers() {
             }
         }
     }
+}
+
+// ------------------------------------------------------- the life of a stream
+
+/// A worker reading `octets` of a stream, as one read pass would.
+fn arrive(worker: &mut H3Worker, wire: &mut Wire, stream_id: u64, octets: Vec<u8>, fin: bool) {
+    wire.reads.entry(stream_id).or_default().push_back(Ok((octets, fin)));
+    let mut read = vec![0u8; 65_536];
+    worker.drain_reads(wire, &[stream_id], &mut read).expect("the connection failed");
+    worker.deliver_ready();
+}
+
+fn request_wire() -> Vec<u8> {
+    let (block, _) = section(&mut Encoder::new(), 0, &request_fields());
+    Frame::Headers(block.into()).encode()
+}
+
+/// Runs what the handles asked for, taking whatever they have queued.
+async fn run(worker: &mut H3Worker, wire: &mut Wire) {
+    tokio::task::yield_now().await;
+    worker.run_commands(wire).expect("a command failed the connection");
+}
+
+fn get(target: &str) -> Message {
+    let mut request = Message::request(Method::GET, target.to_owned(), Version::V3_0);
+    request.headers.set("host", "example.test");
+    request
+}
+
+/// RFC 9114 §5.2: a server closing refuses every request it did not process,
+/// in whatever order the streams are found, and keeps none of them, or it
+/// would wait on them for as long as the peer stayed.
+#[test]
+fn every_request_past_a_goaway_is_let_go() {
+    let mut worker = worker();
+    let mut wire = Wire::default();
+    for stream_id in (0..40).map(|number| number * 4) {
+        arrive(&mut worker, &mut wire, stream_id, request_wire(), true);
+    }
+
+    for stream_id in [36, 8, 152, 0, 40].into_iter().chain((0..40).map(|number| number * 4)) {
+        worker.reject(&mut wire, stream_id).expect("the streams were refused as a flood");
+    }
+    assert_eq!(worker.session().stream_count(), 0);
+}
+
+/// Resetting a stream fails the request waiting on it, as
+/// [`H3Connection::reset`] says.
+#[tokio::test]
+async fn a_reset_fails_the_request_waiting_on_the_stream() {
+    let (connection, mut worker) = H3Connection::pair(client());
+    let mut wire = Wire::default();
+
+    let requesting = connection.clone();
+    let asked = tokio::spawn(async move { requesting.request(get("/")).await });
+    run(&mut worker, &mut wire).await;
+
+    connection.reset(StreamID(0), h3::Code::REQUEST_CANCELLED).await;
+    run(&mut worker, &mut wire).await;
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), asked).await.expect("the request still waits").unwrap();
+    assert!(matches!(outcome, Err(Error::Stream { id: StreamID(0), .. })), "{outcome:?}");
+}
+
+/// RFC 9114 §4.1.1: a client that no longer wants a response cancels the
+/// request, in both directions. One whose caller stopped waiting is one.
+#[tokio::test]
+async fn a_request_nobody_waits_for_is_cancelled() {
+    let (connection, mut worker) = H3Connection::pair(client());
+    let mut wire = Wire::default();
+
+    let requesting = connection.clone();
+    let asked = tokio::spawn(async move { requesting.request(get("/")).await });
+    run(&mut worker, &mut wire).await;
+    assert_eq!(worker.session().stream_count(), 1);
+
+    asked.abort();
+    let _ = asked.await;
+    run(&mut worker, &mut wire).await;
+
+    assert_eq!(wire.resets, [(0, h3::Code::REQUEST_CANCELLED)]);
+    assert_eq!(wire.stopped, [(0, h3::Code::REQUEST_CANCELLED)]);
+    assert_eq!(worker.session().stream_count(), 0);
+
+    // Given up before it was sent at all: nothing of it is.
+    let sent = wire.sent.len();
+    let requesting = connection.clone();
+    let asked = tokio::spawn(async move { requesting.request(get("/")).await });
+    tokio::task::yield_now().await;
+    asked.abort();
+    let _ = asked.await;
+    worker.run_commands(&mut wire).unwrap();
+    assert_eq!(wire.sent.len(), sent, "a request nobody waited for was sent");
+}
+
+/// A response whose body is let go of is one the client no longer wants
+/// (RFC 9114 §4.1.1), so the server is not left to send the rest of it.
+#[tokio::test]
+async fn letting_go_of_a_response_body_cancels_the_request() {
+    let (connection, mut worker) = H3Connection::pair(client());
+    let mut wire = Wire::default();
+
+    let asked = tokio::spawn(async move { connection.request(get("/")).await });
+    run(&mut worker, &mut wire).await;
+    arrive(&mut worker, &mut wire, 0, response_wire(&[], b"part"), false);
+
+    drop(asked.await.unwrap().expect("no response"));
+    worker.take_marked(&mut wire);
+    assert_eq!(wire.stopped, [(0, h3::Code::REQUEST_CANCELLED)]);
+    assert_eq!(worker.session().stream_count(), 0);
+}
+
+/// RFC 9114 §4.1: a server that has sent its response without needing the
+/// rest of the request MAY ask the client to stop sending it, with
+/// H3_NO_ERROR — and not before the response is complete.
+#[tokio::test]
+async fn an_unread_request_body_is_stopped_once_the_response_is_complete() {
+    use soyokaze::versions::h3::H3Command;
+
+    let (connection, mut worker) = H3Connection::pair(server());
+    let mut wire = Wire::default();
+    arrive(&mut worker, &mut wire, 0, request_wire(), false);
+
+    drop(connection.receive_message().await.expect("no request"));
+    worker.take_marked(&mut wire);
+    assert!(wire.stopped.is_empty(), "the client was stopped before it was answered");
+
+    let mut response = Message::response(204, Version::V3_0);
+    response.stream_id = Some(StreamID(0));
+    worker.execute(&mut wire, H3Command::Send(response)).unwrap();
+
+    assert_eq!(wire.stopped, [(0, h3::Code::NO_ERROR)]);
+    assert!(wire.resets.is_empty(), "the response was reset with it");
+    assert_eq!(worker.session().stream_count(), 0);
+}
+
+/// RFC 9114 §5.2: requests at or above the identifier in a server's GOAWAY
+/// were not processed, and may be retried; those below it still may be.
+#[tokio::test]
+async fn a_goaway_fails_the_requests_it_left_unprocessed() {
+    let (connection, mut worker) = H3Connection::pair(client());
+    let mut wire = Wire::default();
+
+    let mut asked = Vec::new();
+    for target in ["/first", "/second"] {
+        let connection = connection.clone();
+        asked.push(tokio::spawn(async move { connection.request(get(target)).await }));
+        run(&mut worker, &mut wire).await;
+    }
+
+    worker.feed_uni_kind(&mut wire, StreamKind::Control, &Frame::GoAway { id: 4 }.encode()).unwrap();
+
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), asked.remove(1)).await.expect("the request still waits").unwrap();
+    assert!(matches!(second, Err(Error::Stream { id: StreamID(4), code, .. }) if code == h3::Code::REQUEST_REJECTED), "{second:?}");
+    assert_eq!(worker.session().stream_count(), 1, "a request the server may still answer was given up");
+}
+
+/// RFC 9114 §4.1 allows any number of interim responses, each of which costs
+/// this end work and advances nothing, so they draw on a budget that what
+/// does advance a stream buys back.
+#[test]
+fn interim_responses_are_bounded_by_what_advances_a_stream() {
+    let (block, _) = section(&mut Encoder::new(), 0, &[HeaderField::new(":status", "103")]);
+    let interim = Frame::Headers(block.into()).encode();
+
+    let mut session = H3Session::new(Role::UserAgent, id(), Limits { max_idle_frames: 5, ..limits() });
+    let stream_id = session.open();
+    session.encode_message(stream_id, &mut get("/")).unwrap();
+    for _ in 0..5 {
+        session.on_stream_bytes(stream_id, &interim, false).expect("an interim response within the budget was refused");
+    }
+    let refused = session.on_stream_bytes(stream_id, &interim, false);
+    assert!(matches!(refused, Err(Error::Limit(_))), "{refused:?}");
+
+    // One interim response to every final one, for as long as it likes.
+    let mut session = H3Session::new(Role::UserAgent, id(), Limits { max_idle_frames: 5, ..limits() });
+    for _ in 0..100 {
+        let stream_id = session.open();
+        session.encode_message(stream_id, &mut get("/")).unwrap();
+        session.on_stream_bytes(stream_id, &interim, false).expect("early hints on every response were refused");
+        session.on_stream_bytes(stream_id, &response_wire(&[], b""), true).unwrap();
+    }
+}
+
+/// What a tunnel's reader has not taken counts against the connection's
+/// buffer like any other unread data, and the stream is read no further
+/// than it may hold, so QUIC's flow control slows the peer (RFC 9000 §4.1).
+#[tokio::test]
+async fn a_tunnel_nobody_reads_is_counted_and_not_read_on() {
+    use tokio::io::AsyncReadExt;
+
+    let session = H3Session::new(Role::Origin, id(), Limits { stream_chunk_size: 1000, ..limits() });
+    let (connection, mut worker) = H3Connection::pair(session);
+    let mut wire = Wire::default();
+    let (block, _) = section(&mut Encoder::new(), 0, &connect_fields());
+    arrive(&mut worker, &mut wire, 0, Frame::Headers(block.into()).encode(), false);
+
+    let mut tunnel = connection.tunnel(StreamID(0)).unwrap();
+    run(&mut worker, &mut wire).await;
+
+    let piece = Frame::Data(vec![7u8; 1000].into()).encode();
+    wire.reads.insert(0, std::iter::repeat_with(|| Ok((piece.clone(), false))).take(10).collect());
+    let mut read = vec![0u8; 65_536];
+    worker.drain_reads(&mut wire, &[0], &mut read).unwrap();
+
+    assert_eq!(wire.reads[&0].len(), 8, "the stream was read past what its reader may leave waiting");
+    assert_eq!(worker.session().buffered(), 2000);
+
+    let mut taken = [0u8; 1000];
+    tunnel.read_exact(&mut taken).await.unwrap();
+    assert_eq!(worker.session().buffered(), 1000);
+    drop(tunnel);
+    assert_eq!(worker.session().buffered(), 0, "octets nobody will read still count");
+}
+
+/// A backlog of nothing would never carry anything; it is read as one.
+#[test]
+fn a_tunnel_backlog_of_zero_is_read_as_one() {
+    let (connection, _worker) = H3Connection::pair(H3Session::new(Role::Origin, id(), Limits { tunnel_backlog: 0, ..limits() }));
+    assert!(connection.tunnel(StreamID(0)).is_ok());
+}
+
+/// RFC 9114 §4.1.2: a body that runs past its Content-Length is malformed.
+/// Its reader is told that, not merely that the connection has gone.
+#[tokio::test]
+async fn a_bodys_reader_learns_why_its_stream_was_refused() {
+    let (connection, mut worker) = H3Connection::pair(server());
+    let mut wire = Wire::default();
+    let mut fields = request_fields();
+    fields.push(HeaderField::new("content-length", "3"));
+    let (block, _) = section(&mut Encoder::new(), 0, &fields);
+    arrive(&mut worker, &mut wire, 0, Frame::Headers(block.into()).encode(), false);
+    let mut request = connection.receive_message().await.unwrap();
+
+    arrive(&mut worker, &mut wire, 0, Frame::Data(b"four".to_vec().into()).encode(), false);
+    let refused = request.next_body_piece().await;
+    assert!(matches!(refused, Err(Error::Stream { code, .. }) if code == h3::Code::MESSAGE_ERROR), "{refused:?}");
+}
+
+/// RFC 9114 §4.2.2: a section past the peer's
+/// SETTINGS_MAX_FIELD_SECTION_SIZE should not be sent. A message refused for
+/// its trailers is refused before its header section is encoded, or the
+/// QPACK encoder would wait on a section never sent (RFC 9204 §2.1.1).
+#[test]
+fn trailers_the_peer_would_refuse_leave_the_compression_state_alone() {
+    let mut session = H3Session::new(Role::Origin, id(), limits());
+    session.on_control_bytes(&Frame::Settings(Settings { max_field_section_size: Some(200), ..Settings::default() }.parameters()).encode()).unwrap();
+
+    let answer = |stream_id: StreamID| {
+        let mut response = Message::response(200, Version::V3_0);
+        response.stream_id = Some(stream_id);
+        response.headers.set("x-kept", "in the table");
+        response
+    };
+    requested(&mut session, StreamID(0), "GET");
+    session.encode_message(StreamID(0), &mut answer(StreamID(0))).unwrap();
+    session.on_decoder_bytes(&DecoderInstruction::InsertCountIncrement { increment: 1 }.encode()).unwrap();
+
+    requested(&mut session, StreamID(4), "GET");
+    let mut refused = answer(StreamID(4));
+    let mut trailers = Headers::new();
+    trailers.set("x-large", "x".repeat(500));
+    refused.trailers = Some(trailers);
+    refused.body = Some(Body::Data(bytes::Bytes::from_static(b"body")));
+    let mut out = BytesMut::new();
+    assert!(session.encode_message_into(StreamID(4), &mut refused, &mut out).is_err());
+    assert!(out.is_empty());
+    assert_eq!(session.encoder().outstanding(), 0, "a section never sent is waited on");
+}
+
+/// A stream that finishes gives one back to the budget for those that end
+/// early, so a connection that serves more than it has cancelled goes on.
+#[test]
+fn finished_streams_buy_back_premature_resets() {
+    let (_connection, mut worker) = H3Connection::pair(H3Session::new(Role::Origin, id(), Limits { max_premature_resets: 2, ..limits() }));
+    let mut wire = Wire::default();
+    let mut read = vec![0u8; 65_536];
+
+    for round in 0..20u64 {
+        let (cancelled, served) = (round * 8, round * 8 + 4);
+
+        arrive(&mut worker, &mut wire, cancelled, request_wire(), false);
+        wire.reads.insert(cancelled, [Err(h3::Code::REQUEST_CANCELLED)].into());
+        worker.drain_reads(&mut wire, &[cancelled], &mut read).expect("a client that cancels now and then was cut off");
+
+        arrive(&mut worker, &mut wire, served, request_wire(), true);
+        let mut response = Message::response(204, Version::V3_0);
+        response.stream_id = Some(StreamID(served));
+        worker.execute(&mut wire, h3::H3Command::Send(response)).unwrap();
+    }
+}
+
+/// RFC 9114 §4.1: a server sends one final response on a stream. A second
+/// is the caller's mistake, and nothing of it follows the first.
+#[tokio::test]
+async fn a_second_final_response_is_refused() {
+    let (connection, mut worker) = H3Connection::pair(server());
+    let mut wire = Wire::default();
+    arrive(&mut worker, &mut wire, 0, request_wire(), false);
+    connection.receive_message().await.unwrap();
+
+    for status in [103, 200, 200] {
+        let mut response = Message::response(status, Version::V3_0);
+        response.stream_id = Some(StreamID(0));
+        worker.execute(&mut wire, h3::H3Command::Send(response)).unwrap();
+    }
+
+    assert_eq!(wire.sent.iter().filter(|(stream_id, ..)| *stream_id == 0).count(), 2);
+    assert!(matches!(connection.receive_message().await, Err(Error::Stream { id: StreamID(0), .. })));
+}
+
+/// RFC 9000 §10.2: nothing but the close is sent once a connection closes, so
+/// a server waits for its responses to be acknowledged first — but not for a
+/// peer that takes nothing.
+#[tokio::test]
+async fn a_close_waits_for_what_was_sent_to_be_acknowledged() {
+    for patience in [30.0, 0.05] {
+        let (_connection, mut worker) = H3Connection::pair(H3Session::new(Role::Origin, id(), Limits { write_timeout: patience, ..limits() }));
+        let mut wire = Wire::default();
+        wire.unacknowledged.insert(0);
+        arrive(&mut worker, &mut wire, 0, request_wire(), true);
+
+        worker.execute(&mut wire, h3::H3Command::Close).unwrap();
+        let mut response = Message::response(200, Version::V3_0);
+        response.stream_id = Some(StreamID(0));
+        worker.execute(&mut wire, h3::H3Command::Send(response)).unwrap();
+        worker.wind_down(&mut wire);
+        assert_eq!(wire.closed, None, "the connection closed over a response still on its way");
+
+        match patience > 1.0 {
+            true => wire.unacknowledged.clear(),
+            false => tokio::time::sleep(std::time::Duration::from_millis(80)).await,
+        }
+        worker.wind_down(&mut wire);
+        assert_eq!(wire.closed, Some(h3::Code::NO_ERROR));
+    }
+}
+
+/// RFC 9000 §2.1: opening a stream opens every lower one of its kind, and
+/// each counts against MAX_STREAMS (§4.6) until it closes. A stream given up
+/// before anything went out on it is opened for a reset to close.
+#[tokio::test]
+async fn a_stream_given_up_unsent_is_still_closed() {
+    let (connection, mut worker) = H3Connection::pair(client());
+    let mut wire = Wire { blocked: true, ..Wire::default() };
+
+    let asked = tokio::spawn(async move { connection.request(get("/")).await });
+    run(&mut worker, &mut wire).await;
+    asked.abort();
+    let _ = asked.await;
+    run(&mut worker, &mut wire).await;
+    assert!(wire.resets.is_empty(), "a stream the peer has not allowed was reset");
+
+    wire.blocked = false;
+    worker.session_mut().open();
+    worker.reset_stream(&mut wire, 4, &Error::stream(StreamID(4), h3::Code::REQUEST_CANCELLED, "given up"));
+    assert_eq!(wire.sent, [(0, vec![], false), (4, vec![], false)]);
+    assert_eq!(wire.resets, [(0, h3::Code::REQUEST_CANCELLED), (4, h3::Code::REQUEST_CANCELLED)]);
 }

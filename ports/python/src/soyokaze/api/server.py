@@ -29,13 +29,13 @@ from types import TracebackType
 from typing import Any, Awaitable, Callable, List, Optional, Sequence, Tuple, Type, Union
 
 from .. import ffi
-from ..errors import Error, InvalidError
+from ..errors import Error, InvalidError, Status
 from ..ffi import library
 from ..hsts import HSTSPolicy
 from ..tls import ECHKeys, Identity, TLSConfig
 from ..proxyprotocol import ProxyProtocol
 from ..types import ExtensionMethod, Limits, Message, Method, Port, Request, Response, TransportKind, Version
-from ..runtime import Handle, Runtime
+from ..runtime import Handle, Runtime, Threads
 from ..websocket import CloseCode, WebSocketConnection
 from ..connectudp import UDPProxyRequest, UDPTemplate
 from .client import Connection
@@ -49,9 +49,13 @@ class ServerLimits:
     one address (an IPv6 address counting as its /64); zero lifts either
     limit. Rates are not limited until ``max_connection_rate`` is given. ``max_connection_rate`` is a list of
     ``(period_seconds, count)`` pairs, every one of which must be satisfied.
+    ``max_pending_handshakes_per_ip`` is how many handshakes one address may
+    have under way on one port, the rest waiting their turn; zero, the default,
+    is a quarter of ``message.max_pending_handshakes`` while
+    ``max_connections_per_ip`` is set, and unbounded otherwise.
     """
 
-    def __init__(self, message: Optional[Limits] = None, backlog: Optional[int] = None, max_connections: Optional[int] = None, max_connections_per_ip: Optional[int] = None, max_connection_rate: Optional[Sequence[Tuple[float, int]]] = None, max_connection_history: Optional[int] = None, worker_stack_size: Optional[int] = None) -> None:
+    def __init__(self, message: Optional[Limits] = None, backlog: Optional[int] = None, max_connections: Optional[int] = None, max_connections_per_ip: Optional[int] = None, max_connection_rate: Optional[Sequence[Tuple[float, int]]] = None, max_connection_history: Optional[int] = None, worker_stack_size: Optional[int] = None, max_pending_handshakes_per_ip: Optional[int] = None) -> None:
         defaults = library.soyokaze_server_limits_default()
         self.message: Limits = message if message is not None else Limits()
         self.backlog: int = backlog if backlog is not None else defaults.backlog
@@ -60,6 +64,7 @@ class ServerLimits:
         self.max_connection_rate: Sequence[Tuple[float, int]] = max_connection_rate if max_connection_rate is not None else []
         self.max_connection_history: int = max_connection_history if max_connection_history is not None else defaults.max_connection_history
         self.worker_stack_size: int = worker_stack_size if worker_stack_size is not None else defaults.worker_stack_size
+        self.max_pending_handshakes_per_ip: int = max_pending_handshakes_per_ip if max_pending_handshakes_per_ip is not None else defaults.max_pending_handshakes_per_ip
 
     @classmethod
     def compact(cls) -> "ServerLimits":
@@ -70,7 +75,7 @@ class ServerLimits:
         values and why.
         """
         defaults = library.soyokaze_server_limits_compact()
-        return cls(Limits.taken(defaults.message), defaults.backlog, defaults.max_connections, defaults.max_connections_per_ip, None, defaults.max_connection_history, defaults.worker_stack_size)
+        return cls(Limits.taken(defaults.message), defaults.backlog, defaults.max_connections, defaults.max_connections_per_ip, None, defaults.max_connection_history, defaults.worker_stack_size, defaults.max_pending_handshakes_per_ip)
 
     def gate(self) -> Gate:
         """The admission gate these limits describe.
@@ -93,6 +98,7 @@ class ServerLimits:
         struct.max_connections_per_ip = self.max_connections_per_ip
         struct.max_connection_history = self.max_connection_history
         struct.worker_stack_size = self.worker_stack_size
+        struct.max_pending_handshakes_per_ip = self.max_pending_handshakes_per_ip
 
         if self.max_connection_rate:
             rates = (ffi.Rate * len(self.max_connection_rate))(*[ffi.Rate(period, count) for period, count in self.max_connection_rate])
@@ -438,10 +444,16 @@ class ServerHandle:
     """
 
     def __init__(self, handle: Optional[int], runtime: Runtime, callbacks: Tuple[Any, ...], token: Optional[int] = None) -> None:
-        self.handle: Optional[int] = handle
+        self.native: Handle = Handle(handle, None, "server handle")
+        """The server, which only :meth:`stop` lets go of; never freed otherwise."""
         self.runtime: Runtime = runtime
         self.callbacks: Tuple[Any, ...] = callbacks
         self.token: Optional[int] = token
+
+    @property
+    def handle(self) -> Optional[int]:
+        """The native pointer, or ``None`` once a :meth:`close` was asked for."""
+        return None if self.native.writers else self.native.pointer
 
     async def __aenter__(self) -> "ServerHandle":
         return self
@@ -490,31 +502,43 @@ class ServerHandle:
 
         The event loop keeps running throughout, which is what lets a
         coroutine handler still in flight finish rather than deadlock against
-        the close waiting for it.
+        the close waiting for it. The close is made on a thread of its own,
+        so it does not wait for the calls that are waiting for it. Giving up
+        on a close that has begun leaves it to finish by itself; one that has
+        not is never made, and can be asked for again.
         """
-        if not self.handle:
+        if not self.native:
             return
 
-        handle, self.handle = self.handle, None
-        token, self.token = self.token, None
-        await Handle.offload(lambda: ServerHandle.stop(self.runtime, handle, token, timeout), shared=(self.runtime.native,))
+        closer = Threads.single()
+        try:
+            await Handle.offload(lambda: self.stop(timeout), exclusive=self.native, shared=(self.runtime.native,), threads=closer)
+        finally:
+            closer.shutdown(wait=False)
 
-    @classmethod
-    def stop(cls, runtime: Runtime, handle: int, token: Optional[int], timeout: Optional[float]) -> None:
-        """Closes ``handle`` on the calling thread, then gives up its callbacks.
+    def stop(self, timeout: Optional[float]) -> None:
+        """Closes the server on the calling thread, then gives up its callbacks.
 
         Blocks until the close returns, so it is made on a worker thread,
-        with ``runtime`` held by the caller. The callbacks are given up only
+        with the runtime held by the caller. The callbacks are given up only
         once the close has wholly returned, rather than when an awaiting task
         resumes — which a cancellation can make happen first, while the
-        server is still answering requests through them.
+        server is still answering requests through them. A close that is
+        refused leaves the server as it was, to be closed again.
         """
-        try:
-            status = library.soyokaze_server_handle_close(runtime.native.current(), handle, ffi.Double.optional(timeout))
-            if status != 0:
-                raise InvalidError("the server could not be closed")
-        finally:
-            Callbacks.retire(token)
+        if not self.native:
+            return
+
+        # Whatever can refuse the arguments does so before the handle is taken.
+        wait, runtime = ffi.Double.optional(timeout), self.runtime.native.current()
+        pointer = self.native.consume()
+        status = library.soyokaze_server_handle_close(runtime, pointer, wait)
+        if status in (Status.INVALID, Status.RUNTIME):
+            self.native.pointer = pointer
+        Error.raise_for(status, Error.out())
+
+        token, self.token = self.token, None
+        Callbacks.retire(token)
 
     def discard(self) -> None:
         """Closes a server that nobody received, on the calling thread.
@@ -525,14 +549,9 @@ class ServerHandle:
         server is wound down here instead of being left running with no
         handle anybody holds. Blocks like :meth:`stop`, on a worker thread.
         """
-        if not self.handle:
-            return
-
-        handle, self.handle = self.handle, None
-        token, self.token = self.token, None
         self.runtime.native.reserve(False)
         try:
-            ServerHandle.stop(self.runtime, handle, token, None)
+            self.stop(None)
         finally:
             self.runtime.native.settle(False)
 
@@ -1036,7 +1055,7 @@ class Server:
             Callbacks.retire(token)
             raise
 
-    async def run(self, handler: Union[Handler, Callable[[Request], Union[Response, Awaitable[Response]]]], ports: Sequence[Port], workers: int = 0) -> Cluster:
+    async def run(self, handler: Union[Handler, Callable[[Request], Union[Response, Awaitable[Response]]]], ports: Sequence[Port], workers: int = 0, blocking_threads: int = 0) -> Cluster:
         """Runs the server across several threads, each with its own runtime.
 
         The multi-worker counterpart of :meth:`serve`; a ``workers`` of zero
@@ -1044,6 +1063,8 @@ class Server:
         ready, so a bind failure surfaces here. Every worker's callbacks reach
         the one event loop this was awaited from, as in :meth:`serve`, and an
         empty ``ports`` raises :class:`InvalidError` as it does there.
+        ``blocking_threads`` is for each worker what it is for a
+        :class:`Runtime <soyokaze.runtime.Runtime>`.
         """
         loop = asyncio.get_running_loop()
         handler = self.handler_of(handler)
@@ -1062,7 +1083,7 @@ class Server:
             # As in serve: wrapped on the worker, and closed by
             # `Cluster.discard` when nobody is left to receive it.
             out, error = ctypes.c_void_p(), Error.out()
-            status = library.soyokaze_server_run(self.native.current(), ctypes.byref(struct), array, count, workers, ctypes.byref(out), ctypes.byref(error))
+            status = library.soyokaze_server_run_with(self.native.current(), ctypes.byref(struct), array, count, workers, blocking_threads, ctypes.byref(out), ctypes.byref(error))
             if status != 0:
                 Callbacks.retire(token)
                 Error.raise_for(status, error)

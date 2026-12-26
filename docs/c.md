@@ -116,6 +116,24 @@ soyokaze_runtime_t *runtime = soyokaze_runtime_new(0);   /* 0: one worker per co
 Calls that wait on a peer take the runtime as their first argument and block the
 calling thread until they finish.
 
+A runtime also has threads for work that blocks, 512 at most unless
+`soyokaze_runtime_new_with(workers, blocking_threads)` says otherwise. Each server
+callback holds one until it returns, `on_websocket` and `on_connection` for as long
+as the socket or connection lives. Files are read and host names resolved on the same
+threads, so one in eight (and at least one) is kept from callbacks. With the default,
+448 callbacks run at once, and **the next one waits until one returns**. A server
+that holds many WebSockets or answers slowly needs a higher ceiling:
+threads are started only as they are needed, so a high one costs nothing until it is
+reached. `soyokaze_server_run_with` sets it for each worker of a cluster.
+
+**A runtime does not survive `fork()`.** The child has a copy of its memory but none
+of its threads, so any call on it, or on a client, server, connection or socket made
+with it, waits forever, and so does freeing it. Fork before the library is used, or
+make new objects in the child and leave the inherited ones alone. A
+`soyokaze_raw_socket_t` is only a descriptor: open the ports with
+`soyokaze_server_open`, fork, and have each child serve them with a server and a
+runtime of its own (`soyokaze_server_adopt`).
+
 ## A server
 
 ```c
@@ -152,7 +170,11 @@ reason as the configuration structs: a field added later keeps its default.
 `soyokaze_server_handle_close(runtime, handle, timeout_seconds)` stops the server
 (0 takes `shutdown_timeout`, 30 s by default; negative waits as long as it
 takes), and `soyokaze_server_run` is the multi-worker form returning a
-`soyokaze_cluster_t`. A callback that runs long can poll for the close with a
+`soyokaze_cluster_t`. A close whose timeout passes returns while callbacks may
+still be running. None starts afterwards, so once
+`soyokaze_callback_count_in_flight` reads zero on the count taken from
+`soyokaze_server_handle_callbacks` (or `soyokaze_cluster_callbacks`) before the
+close, what the callbacks use may be freed. A callback that runs long can poll for the close with a
 `soyokaze_shutdown_t` from `soyokaze_server_handle_signal` (or
 `soyokaze_cluster_signal`): `soyokaze_shutdown_signalled` turns true when
 closing starts, and the handle outlives the server's own.
@@ -326,8 +348,9 @@ finished), the connection ID, client address, version, stream (-1 for none),
 method (-1 for none), target, status (0 for none), body octets each way
 (`response_bytes` -1 for none), duration in seconds and error text. It is
 called on the connection's own thread, from many threads at once, and must
-return quickly and never block. The callback and its context must stay valid
-until the last server handle or cluster that uses the config has been closed.
+return quickly and never block. It counts among the server's callbacks: the
+callback and its context must stay valid until every server handle or cluster
+that uses the config has been closed and its callback count reads zero.
 
 ## A client
 

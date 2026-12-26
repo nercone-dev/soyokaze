@@ -44,6 +44,17 @@ else awaiting is held up.
   `Threads.offload(call, *arguments)` awaits a blocking call of your own on those
   threads, and `Runtime.resolved(value, loop)` waits on `loop` for what a
   handler produced when it is awaitable.
+- A call that waits holds one of `Threads`' 1024 threads, a WebSocket with nothing to
+  read included; past that, calls queue. `Threads.configure(workers)` before the
+  first awaited call sets another number.
+- **`os.fork` starts over.** A child has none of its parent's threads, so it gets
+  a default runtime and pool of its own on first use, and a client, server,
+  connection or message made before the fork raises `InvalidError` there. Make new
+  ones in the child. `multiprocessing` with the `fork` start method is the same case.
+- An encoder, a decoder, a hash, a multipart parser or a cookie shared between threads
+  is used by one of them at a time, and the others wait. A `Message` is not guarded so:
+  keep one to a single thread, or to the event loop.
+- An integer that does not fit the C type it crosses as raises `InvalidError`.
 
 ## Serving
 
@@ -85,6 +96,15 @@ asyncio.run(main())
   turns true when closing starts, for a long-running handler to poll.
 - The server binds `127.0.0.1` unless `ServerConfig(address=...)` says
   otherwise; `"::"` serves every interface.
+- Each call of a handler holds one of the runtime's threads for blocking work until
+  it returns, a coroutine's included, and a WebSocket's or an `on_connection`'s for
+  as long as it lives. `Runtime(blocking_threads=...)`, passed to `serve`, and
+  `run(..., blocking_threads=...)`, for each worker, set how many there are, 512 by
+  default. One in eight is kept for reading files and resolving names, so 448 calls
+  run at once and the next waits.
+- A close whose timeout passes returns while handlers may still be running, but none
+  is called afterwards. Cancelling `close` does not stop
+  one that has begun; one that has not is never made, and can be asked for again.
 - `await Server().run(handler, ports, workers=0)` runs several worker threads
   (0 means one per core) and returns a `Cluster`. Every worker's callbacks reach
   the **one** event loop `run` was awaited from, so a CPU-bound Python handler is

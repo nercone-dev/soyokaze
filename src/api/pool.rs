@@ -13,7 +13,9 @@
 //! ([`H2Connection::reserve`]), to every request while the connection has
 //! streams to spare, below the peer's
 //! `SETTINGS_MAX_CONCURRENT_STREAMS` (RFC 9113 §6.5.2), and stops lending it
-//! once the peer sends GOAWAY (§6.8). Requests past the ceiling get a
+//! once the peer sends GOAWAY (§6.8), a request on it times out
+//! ([`Pool::retire`]), or it has answered nothing for
+//! [`PoolLimits::idle_timeout`]. Requests past the ceiling get a
 //! connection of their own, as RFC 9113 §9.1 lets a client open more than
 //! one connection to an origin when it needs them.
 //!
@@ -77,11 +79,26 @@ struct Idle {
 }
 
 /// An HTTP/2 connection the pool lends to several requests at once.
+///
+/// Which requests are still on it is the connection's to know, not counted
+/// here: a request may be dropped at any await, and then nobody tells the
+/// pool.
 struct Shared {
-    /// The pool's own handle, idle since `since` when nothing is lent.
+    /// The pool's own handle, with when it was last given back or, while
+    /// `waiting`, when the first request since then took one.
     idle: Idle,
-    /// How many handles are out with a request.
-    lent: usize,
+    /// Whether a handle has been lent since one was last given back.
+    waiting: bool,
+}
+
+impl Shared {
+    /// How many streams the connection holds open.
+    fn streams(&self) -> usize {
+        match &self.idle.connection {
+            AnyConnection::H2(connection) => connection.open_streams(),
+            _ => 0,
+        }
+    }
 }
 
 /// What a [`Pool`] keeps behind its lock.
@@ -120,16 +137,19 @@ impl Pool {
     }
 
     /// How many connections are idle in the pool, shared HTTP/2 connections
-    /// with no request on them included.
+    /// with no stream open on them included.
     pub fn idle(&self) -> usize {
         let shelves = Lock::on(&self.shelves);
-        shelves.count + shelves.shared.values().filter(|shared| shared.lent == 0).count()
+        shelves.count + shelves.shared.values().filter(|shared| shared.streams() == 0).count()
     }
 
-    /// How many requests hold a handle on the shared HTTP/2 connection for
-    /// `origin`; zero when there is none.
+    /// How many requests the shared HTTP/2 connection for `origin` is
+    /// carrying, those whose response body is still arriving included; zero
+    /// when there is none. Read as [`H2Connection::open_streams`] is.
+    ///
+    /// [`H2Connection::open_streams`]: crate::versions::h2::H2Connection::open_streams
     pub fn lent(&self, origin: &str) -> usize {
-        Lock::on(&self.shelves).shared.get(origin).map_or(0, |shared| shared.lent)
+        Lock::on(&self.shelves).shared.get(origin).map_or(0, Shared::streams)
     }
 
     /// Takes the connection returned most recently for `origin`, if one is
@@ -152,25 +172,21 @@ impl Pool {
             let mut found = None;
 
             if let Some(shared) = shelves.shared.get_mut(origin) {
-                let usable = shared.idle.connection.reusable() && (shared.lent > 0 || self.fresh(&shared.idle, now));
+                let usable = self.fresh(&shared.idle, now);
                 let reserved = match &shared.idle.connection {
                     AnyConnection::H2(connection) if usable => connection.reserve(),
                     _ => None,
                 };
 
                 if let Some(handle) = reserved {
-                    shared.lent += 1;
+                    if !std::mem::replace(&mut shared.waiting, true) {
+                        shared.idle.since = now;
+                    }
                     return Some(AnyConnection::H2(handle));
                 }
 
-                // Gone for good: no new stream may open on it. Requests
-                // still on it keep it alive through their handles; only
-                // one nobody holds is closed.
-                if !usable
-                    && let Some(shared) = shelves.shared.remove(origin)
-                    && shared.lent == 0
-                {
-                    stale.push(shared.idle.connection);
+                if !usable {
+                    stale.extend(shelves.shared.remove(origin).map(|shared| shared.idle.connection));
                 }
             }
 
@@ -205,7 +221,12 @@ impl Pool {
     /// 8446 §6.1) — on a task of their own, so nothing waits on a peer under
     /// the pool's lock. Outside a runtime they are dropped, which closes the
     /// transport without it.
-    pub fn discard(connections: Vec<AnyConnection>) {
+    ///
+    /// An HTTP/2 handle is dropped wherever this is called: its connection
+    /// closes itself, and properly, once the last handle has gone and its
+    /// streams are done, so requests others still have on it are not cut off.
+    pub fn discard(mut connections: Vec<AnyConnection>) {
+        connections.retain(|connection| !matches!(connection, AnyConnection::H2(_)));
         if connections.is_empty() {
             return;
         }
@@ -220,7 +241,29 @@ impl Pool {
         }
     }
 
-    /// Puts a connection back for `origin`, to be handed out again.
+    /// Lets go of a connection for `origin` that a request timed out on
+    /// waiting for its response, and stops lending it if it is the shared
+    /// one.
+    ///
+    /// The peer may be slow, or gone without a word: a transport whose path
+    /// has died reports nothing for many minutes, and every request sent
+    /// over it meanwhile would time out too. The next request dials instead.
+    /// Requests already on a shared connection go on, and one that is
+    /// answered shows the peer is there: [`Pool::put`] takes it back.
+    pub fn retire(&self, origin: &str, connection: AnyConnection) {
+        let mut retired = Vec::with_capacity(2);
+        {
+            let shelves = &mut *Lock::on(&self.shelves);
+            if shelves.shared.get(origin).is_some_and(|shared| shared.idle.connection.same(&connection)) {
+                retired.extend(shelves.shared.remove(origin).map(|shared| shared.idle.connection));
+            }
+        }
+        retired.push(connection);
+        Self::discard(retired);
+    }
+
+    /// Puts a connection back for `origin`, to be handed out again. For one
+    /// a request timed out on there is [`Pool::retire`].
     ///
     /// A connection that cannot carry another request is dropped, which
     /// closes it, and so is one the pool is turned off for. Past
@@ -237,10 +280,8 @@ impl Pool {
             if let Some(shared) = shelves.shared.get_mut(origin)
                 && shared.idle.connection.same(&connection)
             {
-                shared.lent = shared.lent.saturating_sub(1);
-                if shared.lent == 0 {
-                    shared.idle.since = Instant::now();
-                }
+                shared.waiting = false;
+                shared.idle.since = Instant::now();
                 return;
             }
         }
@@ -256,7 +297,7 @@ impl Pool {
             let shelves = &mut *guard;
 
             if matches!(connection, AnyConnection::H2(_)) && !shelves.shared.contains_key(origin) && shelves.shared.len() < self.limits.total {
-                shelves.shared.insert(origin.to_owned(), Shared { idle: Idle { connection, since: Instant::now() }, lent: 0 });
+                shelves.shared.insert(origin.to_owned(), Shared { idle: Idle { connection, since: Instant::now() }, waiting: false });
                 let sweep = !shelves.sweeping && Timeout::armed(self.limits.idle_timeout);
                 shelves.sweeping |= sweep;
                 drop(guard);
@@ -266,6 +307,12 @@ impl Pool {
                 return;
             }
             let shelf = shelves.origins.entry(origin.to_owned()).or_default();
+            // A handle on a connection shelved already adds nothing: it is
+            // one another request gave back after the connection stopped
+            // being the shared one.
+            if shelf.iter().any(|idle| idle.connection.same(&connection)) {
+                return;
+            }
             shelf.push_back(Idle { connection, since: Instant::now() });
 
             let mut added: isize = 1;
@@ -316,8 +363,21 @@ impl Pool {
             (std::mem::take(&mut shelves.origins), std::mem::take(&mut shelves.shared))
         };
 
-        let unused = shared.into_values().filter(|shared| shared.lent == 0).map(|shared| shared.idle.connection);
-        Self::discard(origins.into_values().flatten().map(|idle| idle.connection).chain(unused).collect());
+        let shared = shared.into_values().map(|shared| shared.idle);
+        Self::discard(origins.into_values().flatten().chain(shared).map(|idle| idle.connection).collect());
+    }
+
+    /// Closes every idle connection for `origin`, as [`Pool::clear`] does
+    /// for every origin.
+    pub fn forget(&self, origin: &str) {
+        let (shelf, shared) = {
+            let mut shelves = Lock::on(&self.shelves);
+            let shelf = shelves.origins.remove(origin).unwrap_or_default();
+            shelves.count -= shelf.len();
+            (shelf, shelves.shared.remove(origin))
+        };
+
+        Self::discard(shelf.into_iter().chain(shared.map(|shared| shared.idle)).map(|idle| idle.connection).collect());
     }
 
     /// Closes every connection that has been idle past
@@ -342,17 +402,7 @@ impl Pool {
 
             shelves.count -= removed;
 
-            // A shared connection is pruned once it cannot open a stream,
-            // or nothing has been lent on it for the idle timeout; only
-            // one nobody holds a handle on is closed.
-            let pruned: Vec<String> = shelves.shared.iter().filter(|(_, shared)| !shared.idle.connection.reusable() || (shared.lent == 0 && !self.fresh(&shared.idle, now))).map(|(origin, _)| origin.clone()).collect();
-            for origin in pruned {
-                if let Some(shared) = shelves.shared.remove(&origin)
-                    && shared.lent == 0
-                {
-                    stale.push(shared.idle.connection);
-                }
-            }
+            stale.extend(shelves.shared.extract_if(|_, shared| !self.fresh(&shared.idle, now)).map(|(_, shared)| shared.idle.connection));
 
             shelves.count + shelves.shared.len()
         };
@@ -390,7 +440,20 @@ impl Pool {
             return;
         };
 
-        let pool: Weak<Self> = Arc::downgrade(self);
+        /// Says nobody is sweeping any more when the task ends other than by
+        /// itself: a runtime shutting down drops it, and the pool may go on
+        /// being used on another.
+        struct Sweeper(Weak<Pool>);
+
+        impl Drop for Sweeper {
+            fn drop(&mut self) {
+                if let Some(pool) = self.0.upgrade() {
+                    Lock::on(&pool.shelves).sweeping = false;
+                }
+            }
+        }
+
+        let mut sweeper = Sweeper(Arc::downgrade(self));
         // Half the timeout, so a connection outlives it by at most half again.
         let period = (period / 2).max(Duration::from_millis(10));
 
@@ -398,7 +461,7 @@ impl Pool {
             loop {
                 tokio::time::sleep(period).await;
 
-                let Some(pool) = pool.upgrade() else {
+                let Some(pool) = sweeper.0.upgrade() else {
                     return;
                 };
 
@@ -408,6 +471,8 @@ impl Pool {
                     // task still; only an empty pool lets it go.
                     if shelves.count == 0 && shelves.shared.is_empty() {
                         shelves.sweeping = false;
+                        // Another may start as soon as the lock is let go of.
+                        drop(std::mem::take(&mut sweeper.0));
                         return;
                     }
                 }

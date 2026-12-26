@@ -229,8 +229,12 @@ impl Buffer {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Timeout`] when nothing arrives in time, and
-    /// [`Error::IO`] when the transport fails.
+    /// Returns [`Error::Timeout`] when nothing arrives in time,
+    /// [`Error::Closed`] when the transport ends without saying it is done
+    /// ([`UnexpectedEof`], which a TLS stream reports for an end with no
+    /// closure alert), and [`Error::IO`] when it fails.
+    ///
+    /// [`UnexpectedEof`]: std::io::ErrorKind::UnexpectedEof
     pub async fn fill<T>(&mut self, transport: &mut T, timeout: f64) -> Result<bool, Error>
     where
         T: AsyncRead + Unpin,
@@ -239,7 +243,10 @@ impl Buffer {
             return Ok(false);
         }
 
-        let read = Timeout::within(timeout, std::future::poll_fn(|context| self.poll_read(transport, context))).await??;
+        let read = match Timeout::within(timeout, std::future::poll_fn(|context| self.poll_read(transport, context))).await? {
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Err(Error::Closed),
+            read => read?,
+        };
         if read == 0 {
             self.eof = true;
             return Ok(false);

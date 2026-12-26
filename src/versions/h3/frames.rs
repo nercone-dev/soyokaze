@@ -387,9 +387,15 @@ impl Frame {
     /// block encoded into a buffer it reuses between messages.
     pub fn write(kind: FrameType, payload: &[u8], out: &mut BytesMut) {
         out.reserve(payload.len() + 2 * Varint::len(Varint::MAXIMUM));
-        Varint::encode(out, kind.code());
-        Varint::encode(out, payload.len() as u64);
+        Self::write_header(kind, payload.len(), out);
         out.extend_from_slice(payload);
+    }
+
+    /// Appends the type and length of a frame of `kind` whose `length`
+    /// payload octets follow by another way.
+    pub fn write_header(kind: FrameType, length: usize, out: &mut BytesMut) {
+        Varint::encode(out, kind.code());
+        Varint::encode(out, length as u64);
     }
 
     /// The whole frame as its own buffer.

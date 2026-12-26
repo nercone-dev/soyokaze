@@ -114,6 +114,12 @@ transition to trailers. It stops on a pending read and leaves validation to
 the consuming parser. The read buffer limits each poll to the current step of
 its ramp even when an earlier message left it with spare capacity.
 
+Opening another protocol goes through `AnyConnection::request_switch` in every version
+(`open_tunnel`, `open_websocket_with`, soyox's proxy): it reads past interim responses,
+takes a `101` as the answer, and holds the wait to `receive_timeout`.
+`AnyConnection::request` was not made to return a `101`, since to an ordinary request it
+is no answer.
+
 ### HTTP/2 (`versions::h2`, `h2/frames.rs`)
 
 Three parts:
@@ -150,6 +156,26 @@ peer shrinks its own view (§6.9.2). Outgoing DATA and field-block frames are he
 `h2_max_send_frame_size` (16 384) even when the peer allows 16 MiB, since a frame is
 written whole before any other stream's.
 
+Output is held to two marks. DATA is framed only up to `output_high_water`
+(`H2Session::output_full`); reading stops at about twice that
+(`H2Session::output_choked`), which only answers to what was read can reach. One mark
+for both was a deadlock: a long body keeps the output at the mark for as long as it
+lasts, so a connection that was sending read nothing, neither the peer's RST_STREAM and
+PING nor, when both ends were sending, the octets the other end was waiting to have
+taken. For the same reason the driver's `select!` is not biased: with a peer that takes
+output as fast as it is written the write is always ready, and tried first every time it
+would starve the rest.
+
+A stream is given up when whoever asked for it stops waiting. A request's future dropped
+before its response sends `Command::Withdraw`, which names the request by a ticket,
+since the future may be dropped before it has learnt the stream's identifier; commands
+arrive in order, so the request is always taken in first. A response dropped part way
+(the send deadline) and an `H2Tunnel` dropped without a shutdown reset their stream too.
+Without this a timed-out request held one of the peer's
+`SETTINGS_MAX_CONCURRENT_STREAMS` for the life of a pooled connection. `Command::Request`
+is separate from `Command::Head`, rather than `Head` having more fields, because `Head`
+is public and built by literal.
+
 Streams that have closed but whose body a reader has not finished are kept in the
 stream map until it has; `H2Session::open_streams` counts only those not closed, as
 RFC 9113 §5.1.2 counts, so they do not hold back new streams.
@@ -158,11 +184,16 @@ The HPACK encoder's dynamic table is a `codecs::table::Table::indexed`: beside t
 entries it keeps, per name mark and per name-and-value mark, the insertion numbers
 of the entries carrying them. Entries leave oldest first, so the evicted one is the
 front of each list it is on and upkeep is constant per insertion and eviction. The
+index is made once a table holds more than `Table::WALKED` entries (32): below that,
+comparing every mark is cheaper than hashing one value, and most tables are small. The
 alternative of keeping the table small was rejected because `max_encoder_table_size`
 is the user's choice, and at 64 KiB a table holds up to 2048 entries, each compared
-for every field encoded. Decoders never search, so their tables are not indexed; the
-QPACK encoder still walks its table, since its search also has to respect the peer's
-acknowledged insert count.
+for every field encoded. The QPACK encoder's is indexed too. It may refer only to
+entries the peer has acknowledged, and the insertion numbers the index keeps are what
+RFC 9204 counts those by, so `Table::find_below` passes over the rest. Decoders never
+search, so their tables are not indexed. A field larger than the whole table is sent without
+indexing over HTTP/2: RFC 7541 §4.4 has its insertion empty the table, so one long
+`content-security-policy` per response left nothing indexed.
 
 ### HTTP/3 and QUIC (`versions::h3`, `versions::quic`)
 
@@ -186,7 +217,7 @@ application protocol runs on top. `quiche` is a state machine over buffers; ever
 around it (UDP sockets, routing each datagram to its connection by destination CID,
 timers, handshake deadline, address validation, Version Negotiation, Retry, Stateless
 Reset) is this crate's, in `quic/endpoint.rs`, `token.rs`, `reset.rs`, `initial.rs`
-and `udp.rs` (Linux UDP segmentation offload). Each connection runs in a task of its
+and `udp.rs` (UDP segmentation offload on Linux, and source addresses). Each connection runs in a task of its
 own, so connections spread over the runtime's threads, and the listener does nothing
 per datagram but parse a header and look up a table.
 
@@ -217,6 +248,58 @@ Decisions in the HTTP/3 and QUIC layers, and why:
   worker opens request streams only through it, so neither `H3Connection::open`
   nor a message without a stream reaches the network. The handle also checks the
   shared `going_away` flag first, to fail without a round trip to the worker.
+- **A stream ends on both sides, or the peer never gets it back.** QUIC grants a
+  peer another stream only as one closes (RFC 9000 §4.6), a bidirectional stream
+  closes only once both sides have ended, and `quiche` keeps one the peer stopped
+  until the application has learnt of the stop. So a stream the peer resets is
+  reset by this end as well, unless its response has gone out in full, and
+  `QUICTransport::next_stopped` reports every stop, on streams nothing is being
+  sent on too. It takes streams off `quiche`'s list of writable ones
+  (`stream_writable_next`) rather than copying the list on each pass; nothing
+  else here uses that list. A client that gives up a request before QUIC let it
+  open the stream (MAX_STREAMS) still opens it, to reset it: opening a later
+  stream opens every earlier one (§2.1), and one skipped would count against the
+  limit for good.
+- **A request belongs to whoever waits for it.** `H3Connection::request` sends
+  one command (`H3Command::Request`) that opens the stream, registers the
+  responder and sends the head, and holds a guard that withdraws it
+  (`H3Command::Withdraw`) if the future is dropped, by the ticket it was sent
+  under since the sender does not know the stream yet. It is HTTP/2's
+  `Command::Request` over again. After the response its body answers for the
+  stream: let go of unread, it cancels the request on a client, and on a server
+  has the peer stopped with `H3_NO_ERROR` once the response is complete.
+- **Closing waits for acknowledgements.** `quiche` sends no stream data once
+  `close` has been called, neither what it still holds nor what was lost, so
+  "handed to QUIC" is not "sent". `H3Worker::wind_down` closes only when
+  `QUICTransport::delivered` says so of every stream this end finished or reset,
+  or when nothing has moved for `write_timeout`. `H3Connection::close` returns
+  then, after the driver has sent the close itself, so a server that drops its
+  runtime next loses nothing. While somebody still uses a stream
+  (`H3Worker::in_use`) it returns once the GOAWAY has gone out instead, as
+  HTTP/2's does: a caller that closes and then reads on would otherwise wait for
+  itself. `Exchange::run` relies on both, closing before and after its streams
+  finish. `quiche` has no way to ask about one side of a stream, so what is
+  asked is whether it still holds the stream (`stream_capacity`). Rejected:
+  returning at once and having the server sleep, which is either too short or a
+  delay for everybody.
+- **Commands held for want of room do not hold up the rest.** Those that frame
+  octets wait in order in the worker; a reset, a close or a new tunnel behind
+  them runs at once. No more than `command_backlog` are held, after which the
+  handles wait. A message handed over whole has `send_timeout` to be taken by
+  the peer, as a body sent a piece at a time has, and its stream is then reset.
+- **A tunnel's two directions report to its `H3Stream`.** Its writer fails once
+  the stream is reset or stopped, and its reader gets an error, not an end of
+  file, when it ended without a FIN (RFC 9114 §4.4). What the worker queues for
+  the reader is counted (`TunnelQueue`) with the connection's other unread data,
+  and past two `stream_chunk_size` the stream is read no further. The reader
+  wakes the worker once it has made room, since the peer may have nothing more
+  to send that would. Dropped before it was shut down, it resets the stream.
+- **Large payloads are not copied into the outbound buffer.** A body of
+  `BodyFeed::COPY_BELOW` octets or more waits as it was handed over, with only
+  its frame header in the buffer; `quiche` makes the one copy. `quiche` can take
+  a buffer without copying (`stream_send_zc`), but only on a connection made
+  with a buffer factory of ours, which would change the public
+  `QUICConnection` type.
 - **Greasing.** SETTINGS carries one reserved setting, `0x1f * N + 0x21` with a
   random `N` and value (RFC 9114 §7.2.4.1 SHOULD), unless `Limits::grease` is
   off. It is added where the frame is built (`H3Session::control_frame`) rather
@@ -261,6 +344,41 @@ Decisions in the HTTP/3 and QUIC layers, and why:
   transport parameters among them are held to the sizes the defaults take
   (`MAX_PARAMETER`, `MAX_UDP_PAYLOAD_CEILING`, `MAX_ACTIVE_CONNECTION_IDS`), for
   the budget described in "The 128-octet transport parameter budget" below.
+- **The path MTU is probed, not assumed.** Packets are 1200 octets until a probe of
+  `max_udp_payload` has been acknowledged (RFC 9000 §14.2). They used to be 1350 from
+  the end of the handshake, on the belief that every common path carries that; VPNs
+  with an MTU of 1280 do not, and there the handshake succeeded and every response
+  then hung. `quiche`'s own search (`discover_pmtu`) does the probing, and three
+  things it leaves out are made up for here:
+  it does not look again when a path comes to carry less, so
+  `QUICDriver::watch_path_mtu` has it do so after three probe timeouts with nothing
+  acknowledged (RFC 8899 §4.3); it searches only the path a connection began on, so
+  on a path a peer moved to `flush` keeps to 1200; and
+  `dgram_max_writable_len` answers for the size being probed, so
+  `QUICTransport::datagram_room` answers for the size known to work (a datagram
+  between the two would block the queue). Probes are not counted as congestion.
+  Rejected: 1200 always, which is as safe and costs an eighth more packets on every
+  ordinary path. This needs Don't Fragment set, which `UDPBatching::enable` does.
+- **A wildcard socket answers from the address it was reached at.** The kernel would
+  pick a source address by route, and a client discards packets from an address it
+  did not send to (RFC 9000 §9), so a host with several addresses could be reached
+  at only one of them. `UDPBatching` asks for each datagram's destination
+  (`IP_PKTINFO`, `IPV6_RECVPKTINFO`) and sends from it; the message rides on the
+  same `recvmsg` and `sendmsg`, so it costs no system call. A socket bound to one
+  address does without. Rejected: a socket per address, which has to follow the host's
+  addresses as they change.
+- **The listener yields every 64 datagrams.** Reading a socket that always has
+  something waiting never suspends, and a server worker is one thread, so a flood
+  that kept the queue full stopped every connection and timer on it for seconds.
+- **A refused QUIC connection is one packet.** `QUICIncoming::refuse` answers the
+  Initial with CONNECTION_REFUSED (RFC 9000 §5.2.2) and drops the connection before
+  any handshake. It used to be handshaken and then closed, in a task of its own with
+  no bound on how many, so refusing cost more than the flood it turned away. The
+  gate is asked after the listener hands the connection over, so `quiche`'s state for
+  it has been made; making the listener ask would put admission into the transport.
+- **The ID a client first sent to is retired, not freed**, once its handshake
+  completes. A late copy of its Initial, whose token was still valid, otherwise
+  opened a second connection that lived until its handshake timed out.
 
 ### Negotiation (`versions::negotiation`)
 
@@ -369,9 +487,27 @@ in. The decisions, with what was rejected:
   stream opens (the driver subtracts it after publishing `open`) or when an unused
   handle is dropped. Counting lent handles instead was tried first and
   double-counted a stream between being lent and being opened, so a second
-  connection was dialled at about half the limit. HTTP/3 connections are still
+  connection was dialled at about half the limit. A count of lent handles was
+  kept beside the reservations until it turned out that a request dropped before
+  its response never gave its handle back: the connection then counted as in use
+  for good and was never closed. The pool now counts nothing, and lets go of an
+  HTTP/2 connection by dropping its handle, since the connection closes itself
+  once its last handle and stream are gone. HTTP/3 connections are still
   pooled one request at a time; concurrent first requests each dial their own
   connection rather than wait for one being dialled.
+- **A connection that stops answering is retired, not probed.** A path that dies
+  silently leaves an HTTP/2 connection looking healthy until TCP gives up, many
+  minutes later, and every request to the origin would time out on it
+  meanwhile. So `Client` hands a connection a request timed out on to
+  `Pool::retire`, and the pool stops lending a shared one that has answered
+  nothing for `idle_timeout` since a request first waited on it, which catches
+  requests the caller dropped. Neither closes it: its other requests go on, and
+  one that is answered puts it back. The price is a new connection where a server
+  was only slow. Set aside: turning `keepalive_interval` on by default (a
+  PING on every idle connection wakes phones and servers for the sake of a rare
+  failure; it remains the way to notice a dead peer while a request waits); and
+  retiring on every cancelled request (a caller that cancels often, as a search
+  box does, would pay a handshake each time).
 - **Retries are off by default.** `RetryPolicy::max_retries` is 0, since a
   library that retries on its own hides load from the server that asked for it
   to stop; when on, only idempotent methods and replayable bodies are retried, on
@@ -382,7 +518,12 @@ in. The decisions, with what was rejected:
   by origin and never cross to another, a redirect's included. Digest is
   preferred over Basic, and the strongest Digest algorithm offered is used;
   RFC 7616 §3.7 leaves the choice among several challenges to the client. Basic
-  goes over TLS only unless `basic_over_plaintext`. What answered a challenge is
+  goes over TLS only unless `basic_over_plaintext`. Credentials sent unprompted
+  and refused by the same challenge are not sent again (RFC 9110 §15.5.2), which
+  would double every request and the count towards a lockout. A Digest challenge
+  with a new nonce is answered even without `stale=true`, which RFC 7616 §3.3
+  has mean refused credentials: a server that changes nonces without saying so
+  would otherwise fail a request at each change. What answered a challenge is
   sent pre-emptively to the whole origin (not path-scoped, which RFC 7617 §2.2
   allows a client to do but does not require).
 - **`Expect: 100-continue` waits on HTTP/1.1 only.** `H1Connection` writes the
@@ -444,16 +585,14 @@ in. The decisions, with what was rejected:
   more as it registers, since a stop that came in before it would not be
   brought up again; if a write already met that stop, the watch is told its
   code at once rather than dropped, so the send does not take it for a
-  cancellation and reset the stream. Only watched streams are asked: they are the bodies sent a
-  piece at a time, and any other stream with octets to send meets its stop on
-  the next write.
+  cancellation and reset the stream. `quiche` also reports stops on every other
+  stream (`QUICTransport::next_stopped`, see above); the watched ones are asked
+  as well for a transport that cannot.
   *Set aside:* resetting the stream when a write meets a `H3_NO_ERROR` stop (the
   old behaviour: it failed the response body, or the response itself if it had
-  not arrived, which RFC 9114 §4.1 forbids); walking quiche's `writable()` list,
-  which also returns stopped streams (it is not part of `QUICTransport`, it
-  returns every stream with credit too, and quiche advises against mixing it
-  with other writability checks); asking about every open request stream on
-  each read (streams that are not sending a piece at a time gain nothing);
+  not arrived, which RFC 9114 §4.1 forbids); walking quiche's `writable()` list
+  (it returns every stream with credit on every call, and allocates to do it);
+  asking about every open request stream on each read;
   leaving the idle case to `send_timeout` (30 minutes by default holds the
   source and its stream state long after the exchange ended).
   HTTP/1.1 still sends the whole request before reading. `H1Connection` runs one
@@ -481,6 +620,14 @@ in. The decisions, with what was rejected:
   internals would have to carry anyway), and handing them over only with the
   final response, which is what made `103 Early Hints` useless through a
   proxy.
+- **A read into memory stays in the message until it is whole.** `Body::read_in`
+  reads a stream where it is (`Source::Reading`, or `BodyStream::gathered` beside
+  a body arriving from a peer), so a cancelled `bytes()` loses nothing, and a
+  failed one leaves a stream that fails (`Source::Failed`). Taking the stream out
+  first left an empty body behind in both cases, which no caller could tell from
+  a body that was empty. *Set aside:* keeping the read's future in the message,
+  which would tie a later call to the first one's limit and hide what was read
+  from `chunk()`.
 - **Trailers end a stream.** A trailer section used to have to be on the
   message before it was sent, and a streamed body's is only known at its
   end, so a proxy could not forward one without holding the body.
@@ -570,7 +717,9 @@ its grace period ends, and an aborted task never runs code after the await
 it was dropped at, so the first version told those connections opened and
 never closed, and an open-connection gauge kept from the events drifted up
 on every restart. `Drop` runs exactly once, so the close is told once
-whichever way the task ends. The observer is called inside `catch_unwind`
+whichever way the task ends. `ObservedRequest` does the same for an exchange,
+which a panicking handler also leaves without reaching the code after it. The
+observer is called inside `catch_unwind`
 there: a drop during the unwinding from a handler's panic that panicked
 again would abort the process. Rejected: emitting the close from
 `ServerHandle::close` for the aborted tasks (the handle would need the
@@ -640,7 +789,7 @@ schedule inside a server library, with failure modes (a responder that is down)
 the application is better placed to handle. `reload` is the refresh path.
 
 **Forwarded and trusted proxies.** `TrustedProxies::resolve` walks
-`Forwarded` (or, absent that, `X-Forwarded-For`/`-Proto`/`-Host`) from the
+`X-Forwarded-For`/`-Proto`/`-Host` (or `Forwarded`, when `fields` says so) from the
 nearest hop outward and stops at the first hop that is not a trusted network:
 everything further out was written by a party the server does not trust. The
 server does not rewrite `request.client` from it. Rejected: an option that
@@ -649,14 +798,16 @@ makes the server rewrite the client address (a handler that logs
 misconfigures the list), and taking the left-most entry (the classic
 spoofable choice).
 
-**PROXY protocol.** Read in `Negotiation::accept`, inside the handshake
-timeout and before TLS or HTTP/2 sniffing, so a slow header costs the same as
+**PROXY protocol.** Read under the handshake timeout, before TLS or HTTP/2
+sniffing, so a slow header costs the same as
 a slow handshake. Octets read past the header are put back with `Rewind`. The
 header's source replaces the client address and the connection ID for
-everything after negotiation: requests, the observer, logs. Admission
-(`Gate::admit`) has already counted the load balancer's address by then, and
-cannot do otherwise, since the header arrives after the accept; behind a load
-balancer the per-address ceiling has to be raised, as the user docs say. QUIC ports do not read
+everything after it: admission, requests, the observer, logs. On such a port
+`Listener` reads the header in one handshake slot, with `Gate::admit` counting the
+total only, then takes the connection up again as if it had just arrived from the
+client named: `Permit::claim` checks the per-address limits, and it negotiates in
+that address's share of the slots. Counting the balancer's address, as an earlier
+version did, capped a whole site at one address's allowance. QUIC ports do not read
 one: the protocol is defined over streams, and QUIC load balancers forward the
 client's own address.
 
@@ -682,7 +833,10 @@ head of what is left is mid-line and not a delimiter (RFC 2046 §5.1.1), so the
 result never depends on how the body was split. The search for the end of a
 part's field section resumes where it stopped, as `EventStream` does for its
 lines, so a section arriving an octet at a time is scanned once rather than
-once per octet. `Request::form` does
+once per octet. A quoted `name` or `filename` is read the
+way both kinds of sender write one (`Parameters::quoted`): RFC 9110 §5.6.4 has a
+backslash escape a quote, while a browser writes a quote as `%22` and a backslash
+as itself, so `filename="C:\"` ends at its last quote. `Request::form` does
 hold the form, bounded by `MultipartLimits`; uploads larger than memory are
 what the parser is for.
 
@@ -702,6 +856,11 @@ any later field. `priority::Priority` is the two parameters plus `parse`,
 `of`, `merged` and `to_field`. `codecs::varint` is the QUIC variable-length
 integer (RFC 9000 §16), which HTTP/3 frames and capsules share.
 
+- **Keys are looked up, not compared with each other**, once a Dictionary or
+  Parameters has more than a few. Every request's `Priority` is parsed, and with
+  HPACK repeating it for an octet a time, a 64 KiB value of short keys compared
+  pairwise held a worker for a third of a second per request. A length limit on
+  `Priority` alone was set aside: the next field parsed would need its own.
 - **Parse failures are ignored, not errors.** RFC 9218 §4 says a parameter
   that is missing, mistyped or out of range is ignored. A value that is not a
   valid Dictionary is treated the same way, leaving the current priority, in
@@ -784,14 +943,24 @@ Four modules, each usable on its own:
   `ENHANCE_YOUR_CALM`. HTTP/3 has shown no such limit and is left as it was.
 - `capsule` is the Capsule Protocol (RFC 9297 §3): `Capsule`, a
   `CapsuleReader` that holds at most one capsule (`max_capsule_size`), and
-  the `Capsule-Protocol` field.
+  the `Capsule-Protocol` field. A capsule too long to hold is reported once
+  and then dropped as it arrives, and `HTTPDatagrams` reads on past it: §3.2
+  has unknown types skipped whatever their length, and §3.5 advises it for
+  a DATAGRAM. It used to fail the stream. A UDP payload past 65 527 octets
+  in such a capsule is therefore skipped, not answered with an abort (RFC
+  9298 §5), since its Context ID is never read.
+- **A capsule is finished by whoever sends next.** What the stream has not
+  taken of one is kept beside the writer, so a send that is cancelled part
+  way does not leave the next capsule inside it. `abort` ends a send that is
+  waiting on the peer, since a peer that stopped reading is a reason to abort.
 - `datagram::HTTPDatagrams` sends and receives HTTP Datagrams over a tunnel.
   Over HTTP/3 a datagram goes in a QUIC DATAGRAM frame (quarter stream ID,
   RFC 9297 §2.1) when both ends sent `SETTINGS_H3_DATAGRAM = 1` (§2.1.1
   forbids sending otherwise) and the datagram fits, and otherwise in a
   DATAGRAM capsule. Over HTTP/1.1 and HTTP/2 it is always a capsule.
   `send_or_drop` drops a datagram too big for a QUIC DATAGRAM frame instead
-  of falling back to a capsule, for a sender that would rather lose it.
+  of falling back to a capsule, and one past `max_datagram_size` instead of
+  failing, for a sender that would rather lose it.
   `abort` ends the stream with an error: `H3_DATAGRAM_ERROR` over HTTP/3,
   `PROTOCOL_ERROR` over HTTP/2, and over HTTP/1.1, which has no stream
   error, by shutting the connection's write side.
@@ -893,9 +1062,17 @@ Decisions:
 - **The forwarder resolves before it answers** (RFC 9298 §3.1), while the
   client can still be told, rather than answering 2xx and then closing a
   tunnel that never worked. All resolved addresses are checked against the
-  policy and the first permitted one is used, so a name that resolves to
-  both a public and an internal address cannot be used to reach the
-  internal one.
+  policy and only the permitted ones are tried, in order, so a name that
+  resolves to both a public and an internal address cannot be used to reach
+  the internal one. A name gets 10 s to resolve, and 64 resolve at once in a
+  process: the system's resolver holds a thread of the runtime's blocking
+  pool until it is done, and names whose servers never answer could
+  otherwise take every one.
+- **The two directions of a relay run side by side.** One loop for both, as
+  it was, waited for the client to read before it relayed what the client
+  had sent, so a client that wrote first and read later deadlocked until the
+  idle timeout. What the client is slow to take now waits in the target
+  socket's buffer, and the kernel drops the rest.
 - **Refusals carry `Proxy-Status`.** §3.1 says a proxy SHOULD use it
   (RFC 9209) when it cannot reach the target. The status follows RFC
   9209's recommendation for each error: `502` for `dns_error` and
@@ -1085,7 +1262,15 @@ the same machine (method in docs/performance.md). The changes that mattered:
   build still checks. Safe Rust has no way to skip the check, so keeping it was the
   only alternative; it was rejected for its cost on every field of every request.
 - **Fewer copies of large futures.** The boxing above also removed copies of the
-  exchange future as it moved through the spawn path.
+  exchange future as it moved through the spawn path. An `async fn` that takes a
+  future by value and awaits it holds room for it twice (as the argument and as what
+  it awaits), and each move copies all of it, so `Observation::scope` around an
+  exchange made every HTTP/2 stream's task 23 KB and copied that several times.
+  `Exchange::run` now boxes the exchange before anything wraps it, `relay` is handed a
+  pinned reference, and the sends few exchanges make (an interim response, the `400`
+  for what is no request) are boxed: 8 KB, moved once, for the same number of
+  allocations. `RUSTC_BOOTSTRAP=1 cargo rustc --example NAME -- -Zprint-type-sizes`
+  shows where a future's size comes from.
 
 What is left:
 
@@ -1183,6 +1368,17 @@ clamped where it is used rather than rejected, so no setting can fail a message.
   Rejected: pooling encoders across messages (state that outlives a message, for
   bodies that are mostly small), and lowering the defaults (would change what every
   existing user sends; `Limits::compact()` lowers them instead).
+
+**The DEFLATE backend is zlib-rs**, not flate2's default, miniz_oxide. miniz_oxide
+builds its decoding tables anew for every fixed-Huffman block, and an empty one is ten
+bits, so input made of them cost 1.2 s of CPU per MiB (Apple silicon, release build): a
+request body or a compressed WebSocket message could buy a worker's time some two
+hundred times more cheaply than with zlib-rs, where the same input takes 5 ms. Limiting
+the blocks was rejected, since no count tells hostile input from legal input that is
+merely odd. zlib-rs also compresses text at level 6 in under half the time, for output
+about 5 % larger. It is Rust like the crate it replaces; its one advisory
+(RUSTSEC-2024-0401) was fixed in 0.4.0. The C backends would bring a second language
+into parsing what peers send, and were not considered further.
 
 ## Extension methods
 

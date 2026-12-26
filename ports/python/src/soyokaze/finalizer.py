@@ -19,6 +19,7 @@ from .codecs.date import HTTPDate
 from .errors import InvalidError
 from .ffi import library
 from .hsts import HSTSPolicy
+from .runtime import Serialized
 from .types import Message, Role
 
 class DateCache:
@@ -74,7 +75,7 @@ class ResponseFinalizer:
         """
         library.soyokaze_response_finalizer_finalize(self.handle, int(role), secure, message.handle)
 
-class RequestFinalizer:
+class RequestFinalizer(Serialized):
     """What a client puts on a request before it goes out."""
 
     def __init__(self, authority: Optional[str]) -> None:

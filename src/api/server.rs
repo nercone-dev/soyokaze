@@ -41,7 +41,7 @@ use crate::versions::connection::{AnyConnection, Connection};
 use crate::versions::common::Error;
 use crate::api::cluster::Cluster;
 use crate::api::gate::{Gate, Permit};
-use crate::api::observer::{EventKind, Observation, Observer};
+use crate::api::observer::{Observation, ObservedRequest, Observer};
 use crate::versions::negotiation::{Incoming, Negotiation};
 #[cfg(feature = "http3")]
 use crate::versions::quic::{self, QUICIncomingStream};
@@ -528,6 +528,21 @@ impl Server {
     /// failure on any worker is returned here. On failure every thread
     /// already started is wound down first.
     pub fn run<H: Handler>(&self, handler: H, ports: &[Port], workers: usize) -> Result<Cluster, Error> {
+        self.run_with(handler, ports, workers, Self::BLOCKING_THREADS)
+    }
+
+    /// The most threads one worker's runtime starts for work that blocks
+    /// (`spawn_blocking`, reading files, resolving names) unless
+    /// [`Server::run_with`] says otherwise. Tokio's own default.
+    pub const BLOCKING_THREADS: usize = 512;
+
+    /// [`Server::run`], with at most `blocking_threads` threads on each
+    /// worker for work that blocks, at least one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::run`].
+    pub fn run_with<H: Handler>(&self, handler: H, ports: &[Port], workers: usize, blocking_threads: usize) -> Result<Cluster, Error> {
         Self::require_ports(ports)?;
         let workers = workers.max(1);
 
@@ -596,7 +611,7 @@ impl Server {
             let ready = ready.clone();
 
             let worker = move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(blocking_threads.max(1)).build() {
                     Ok(runtime) => runtime,
                     Err(error) => {
                         let _ = ready.send(Err(Error::IO(error)));
@@ -604,7 +619,7 @@ impl Server {
                     }
                 };
 
-                runtime.block_on(async move {
+                let deadline = runtime.block_on(async move {
                     let mut listeners = Vec::with_capacity(targets.len());
 
                     for ((target, socket), acceptor) in targets.iter().zip(sockets).zip(acceptors) {
@@ -612,14 +627,14 @@ impl Server {
                             Ok(listener) => listeners.push(listener),
                             Err(error) => {
                                 let _ = ready.send(Err(error));
-                                return;
+                                return None;
                             }
                         }
                     }
 
                     let handle = server.launch(handler, listeners, gate);
                     if ready.send(Ok(())).is_err() {
-                        return;
+                        return None;
                     }
                     drop(ready);
 
@@ -629,9 +644,19 @@ impl Server {
                         std::future::pending::<()>().await;
                     }
                     let timeout = *receiver.borrow_and_update();
+                    let deadline = sync::Timeout::duration(timeout.unwrap_or(handle.shutdown_timeout)).and_then(|wait| std::time::Instant::now().checked_add(wait));
 
                     handle.close(timeout).await;
+                    deadline
                 });
+
+                // Dropping a runtime waits, without a bound, for what still
+                // runs on its blocking threads. What is left of the timeout
+                // bounds that too.
+                match deadline {
+                    Some(deadline) => runtime.shutdown_timeout(deadline.saturating_duration_since(std::time::Instant::now())),
+                    None => drop(runtime),
+                }
             };
 
             match std::thread::Builder::new().name(format!("soyokaze-{index}")).stack_size(self.config.limits.worker_stack_size).spawn(worker) {
@@ -718,9 +743,9 @@ impl Server {
     /// Binds a Unix socket and gives it [`ServerConfig::uds_mode`].
     ///
     /// A socket file left behind by a server that is gone is replaced, but
-    /// only one that is provably stale: the path must be a socket itself
-    /// rather than a link to one, and connecting to it must be refused. A path
-    /// that is anything else, or a socket something still answers on, is left
+    /// only one that is provably stale ([`Server::stale`]): the path must be a
+    /// socket itself rather than a link to one, with no server holding it. A
+    /// path that is anything else, or a socket still held, is left
     /// alone and the bind fails, so a second server cannot take over the
     /// first one's socket and nothing that is not a socket is ever deleted.
     ///
@@ -746,8 +771,8 @@ impl Server {
         if self.config.uds_mode == 0 {
             return match std::os::unix::net::UnixListener::bind(path) {
                 Ok(listener) => Self::unblock(listener),
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && Self::stale(path) => {
-                    std::fs::remove_file(path)?;
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    Self::clear(path)?;
                     Self::unblock(std::os::unix::net::UnixListener::bind(path)?)
                 }
                 Err(error) => Err(error.into()),
@@ -760,12 +785,9 @@ impl Server {
 
         match directory.link(PrivateDirectory::ENTRY, path) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && Self::stale(path) => {
-                std::fs::remove_file(path)?;
-                directory.link(PrivateDirectory::ENTRY, path)?;
-            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(Error::IO(std::io::Error::new(std::io::ErrorKind::AddrInUse, error)));
+                Self::clear(path)?;
+                directory.link(PrivateDirectory::ENTRY, path)?;
             }
             Err(error) => return Err(error.into()),
         }
@@ -784,11 +806,59 @@ impl Server {
         Ok(listener)
     }
 
-    /// Whether a path is a Unix socket nothing is listening on any more.
+    /// Makes way at `path` by removing the stale socket there.
+    ///
+    /// Two servers starting at once may both find the path stale, and the
+    /// first may have bound its own socket there before the second removes
+    /// it. So what is at the path is moved aside first and removed only if it
+    /// is still the file that was found stale; anything else is put back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IO`] with [`std::io::ErrorKind::AddrInUse`] when what
+    /// is there is not stale, and otherwise when it cannot be moved.
+    pub fn clear(path: &std::path::Path) -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt;
+
+        // The modification time is set when a socket is bound and kept by a
+        // rename, so it tells apart two files given the same inode in turn.
+        let identity = |path: &std::path::Path| std::fs::symlink_metadata(path).map(|status| (status.dev(), status.ino(), status.mtime(), status.mtime_nsec()));
+        let used = || Error::IO(std::io::Error::new(std::io::ErrorKind::AddrInUse, "the path is in use"));
+
+        let found = match identity(path) {
+            Ok(found) => found,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if !Self::stale(path) {
+            return Err(used());
+        }
+
+        let aside = PrivateDirectory::beside(path)?;
+        let moved = aside.path().join(PrivateDirectory::ENTRY);
+        match std::fs::rename(path, &moved) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+
+        if identity(&moved)? != found {
+            aside.link(PrivateDirectory::ENTRY, path)?;
+            return Err(used());
+        }
+
+        Ok(())
+    }
+
+    /// Whether a path is a Unix socket no server holds any more.
     ///
     /// True only when the path itself, not a link, is a socket, and
-    /// connecting to it is refused, which is what a socket whose server has
-    /// exited answers.
+    /// connecting a datagram socket to it is refused. A socket still held is
+    /// never connected to by that: a stream one is of another type
+    /// (`EPROTOTYPE`, POSIX `connect`), whatever the state of its server. A
+    /// stream connection would say less: with the backlog full, macOS refuses
+    /// it as though nobody were there, and Linux waits for as long as the
+    /// server takes no connection.
     pub fn stale(path: &std::path::Path) -> bool {
         use std::os::unix::fs::FileTypeExt;
 
@@ -800,7 +870,7 @@ impl Server {
             return false;
         }
 
-        matches!(std::os::unix::net::UnixStream::connect(path), Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused)
+        matches!(std::os::unix::net::UnixDatagram::unbound().and_then(|probe| probe.connect(path)), Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused)
     }
 
     /// Creates and binds one socket on [`ServerConfig::address`].
@@ -964,14 +1034,26 @@ impl Server {
         let (negotiating, negotiated) = tokio::sync::mpsc::channel(negotiation.limits.max_pending_handshakes.max(1) as usize);
 
         let gate = self.config.gate();
+        let negotiation = Arc::new(negotiation);
+        let past_header = match negotiation.proxy_protocol {
+            Some(_) => Arc::new(Negotiation { proxy_protocol: None, ..(*negotiation).clone() }),
+            None => Arc::clone(&negotiation),
+        };
 
         Ok(Listener {
             socket,
             gate,
-            negotiation: Arc::new(negotiation),
+            negotiation,
+            past_header,
             negotiating,
             negotiated,
             negotiations: tokio::task::JoinSet::new(),
+            share: self.config.limits.handshake_share(),
+            queue: match self.config.limits.max_connections_per_ip {
+                0 => self.config.limits.message.max_pending_handshakes.max(1) as usize,
+                _ => usize::MAX,
+            },
+            peers: std::collections::HashMap::new(),
             backoff: self.config.accept_backoff,
             pause: None,
             resume: None,
@@ -1451,6 +1533,9 @@ pub enum Socket {
     },
 }
 
+/// How many Unix socket connections the process has accepted.
+static UNIX_CONNECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Socket {
     /// The address the socket is bound to.
     ///
@@ -1490,7 +1575,9 @@ impl Socket {
 
             Self::UDS(listener) => {
                 let (transport, _) = listener.accept().await?;
-                let id = ConnectionID(Bytes::from_static(b"unix"));
+                // The peer has no address to name the connection by, and an
+                // ID shared by all of them would tell none apart.
+                let id = ConnectionID(Bytes::from(format!("unix:{}", UNIX_CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
                 Ok(Incoming::Stream { transport: Box::new(transport), id, client: None })
             }
         }
@@ -1534,12 +1621,71 @@ pub struct Listener {
     socket: Socket,
     gate: Arc<Gate>,
     negotiation: Arc<Negotiation>,
-    negotiating: tokio::sync::mpsc::Sender<Result<Admitted, Error>>,
-    negotiated: tokio::sync::mpsc::Receiver<Result<Admitted, Error>>,
+    /// [`Listener::negotiation`] for a connection whose PROXY header has
+    /// been read; the same one on a port that reads none.
+    past_header: Arc<Negotiation>,
+    negotiating: tokio::sync::mpsc::Sender<Settled>,
+    negotiated: tokio::sync::mpsc::Receiver<Settled>,
     negotiations: tokio::task::JoinSet<()>,
+    /// How many handshakes one address may have under way;
+    /// [`ServerLimits::handshake_share`].
+    share: u32,
+    /// How many connections past its share one address may have waiting,
+    /// where [`ServerLimits::max_connections_per_ip`] does not bound them.
+    queue: usize,
+    /// The addresses with handshakes under way, as [`Gate::key`] groups them.
+    peers: std::collections::HashMap<IpAddr, Peer>,
     backoff: AcceptBackoff,
     pause: Option<f64>,
     resume: Option<tokio::time::Instant>,
+}
+
+/// One address's handshakes on a [`Listener`].
+#[derive(Default)]
+struct Peer {
+    /// How many are under way.
+    running: u32,
+    /// The connections past its share, which hold no slot; each keeps its
+    /// permit, so the [`Gate`] bounds them.
+    waiting: std::collections::VecDeque<(Incoming, Permit)>,
+}
+
+/// What came of a handshake slot, and the address it was held for.
+type Settled = (Option<IpAddr>, Progress);
+
+/// How far a connection got in one handshake slot.
+#[allow(clippy::large_enum_variant)]
+enum Progress {
+    /// Its PROXY header is read, so its client is known; it is still to be
+    /// negotiated.
+    Relayed(Incoming, Permit),
+    /// Negotiated.
+    Ready(Admitted),
+    /// Nowhere; the connection is gone.
+    Failed,
+}
+
+/// A handshake slot held by the task using it. Dropped without settling, by a
+/// panic, say, it settles as failed, so the listener always hears of it.
+struct Slot {
+    permit: Option<tokio::sync::mpsc::OwnedPermit<Settled>>,
+    peer: Option<IpAddr>,
+}
+
+impl Slot {
+    fn settle(mut self, progress: Progress) {
+        if let Some(permit) = self.permit.take() {
+            permit.send((self.peer, progress));
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            permit.send((self.peer, Progress::Failed));
+        }
+    }
 }
 
 impl Listener {
@@ -1581,7 +1727,8 @@ impl Listener {
         &self.negotiation
     }
 
-    /// How many handshakes are in flight.
+    /// How many handshakes are in flight, not counting the connections that
+    /// wait for one of their address's share.
     pub fn pending(&self) -> usize {
         self.negotiating.max_capacity() - self.negotiating.capacity()
     }
@@ -1608,7 +1755,14 @@ impl Listener {
     /// the listener's failure.
     ///
     /// The gate is consulted before a handshake slot is reserved, so a refused
-    /// connection cannot crowd out one that would be admitted.
+    /// connection cannot crowd out one that would be admitted. Nor can one
+    /// address crowd out the others with connections that never speak: past
+    /// its share of the slots ([`ServerLimits::handshake_share`]), its
+    /// connections wait for one of its own to finish.
+    ///
+    /// On a port that reads a PROXY header, only the total is checked at the
+    /// accept; the per-address limits and the share apply once the header has
+    /// named the client, to the client it names.
     ///
     /// A failed accept is not returned unless the endpoint has shut down:
     /// [`AcceptFailure::of`] decides whether to try again at once or to pause
@@ -1623,9 +1777,21 @@ impl Listener {
             tokio::select! {
                 biased;
 
-                Some(negotiated) = self.negotiated.recv() => {
-                    if let Ok(admitted) = negotiated {
-                        return Ok(admitted);
+                Some((peer, progress)) = self.negotiated.recv() => {
+                    self.release(peer);
+                    match progress {
+                        Progress::Ready(admitted) => return Ok(admitted),
+                        Progress::Relayed(incoming, permit) => {
+                            let claimed = match incoming.client() {
+                                Some(client) => permit.claim(client.ip(), std::time::Instant::now()),
+                                None => Some(permit),
+                            };
+                            match claimed {
+                                Some(permit) => self.negotiate(incoming, permit),
+                                None => self.negotiation.refuse(incoming),
+                            }
+                        }
+                        Progress::Failed => {}
                     }
                 }
 
@@ -1649,25 +1815,118 @@ impl Listener {
                         },
                     };
 
-                    let Some(permit) = self.gate.admit(incoming.client().map(|address| address.ip()), std::time::Instant::now()) else {
-                        self.negotiation.refuse(incoming);
-                        continue;
-                    };
+                    // Behind a load balancer the client is not known yet, and
+                    // the balancer's own address stands for all of them: only
+                    // the total is counted here.
+                    let relayed = self.negotiation.proxy_protocol.is_some();
+                    let address = incoming.client().map(|address| address.ip()).filter(|_| !relayed);
 
-                    let Ok(slot) = self.negotiating.clone().try_reserve_owned() else {
+                    let Some(permit) = self.gate.admit(address, std::time::Instant::now()) else {
                         self.negotiation.refuse(incoming);
                         continue;
                     };
 
                     while self.negotiations.try_join_next().is_some() {}
 
-                    let negotiation = Arc::clone(&self.negotiation);
-                    self.negotiations.spawn(async move {
-                        slot.send(negotiation.accept(incoming).await.map(|connection| Admitted { connection, permit }));
-                    });
+                    match relayed {
+                        true => self.relay(incoming, permit),
+                        false => self.negotiate(incoming, permit),
+                    }
                 }
             }
         }
+    }
+
+    /// Takes a handshake slot for `peer`, if one is free.
+    fn slot(&self, peer: Option<IpAddr>) -> Option<Slot> {
+        let permit = self.negotiating.clone().try_reserve_owned().ok()?;
+        Some(Slot { permit: Some(permit), peer })
+    }
+
+    /// Reads the PROXY header of a connection, which then comes back as
+    /// [`Progress::Relayed`].
+    fn relay(&mut self, incoming: Incoming, permit: Permit) {
+        let Some(slot) = self.slot(None) else {
+            return self.negotiation.refuse(incoming);
+        };
+
+        let negotiation = Arc::clone(&self.negotiation);
+        self.negotiations.spawn(async move {
+            let Some(proxy_protocol) = &negotiation.proxy_protocol else {
+                return;
+            };
+            let reading = std::pin::pin!(proxy_protocol.relayed(incoming));
+            if let Ok(Ok(incoming)) = sync::Timeout::within(negotiation.limits.handshake_timeout, reading).await {
+                slot.settle(Progress::Relayed(incoming, permit));
+            }
+        });
+    }
+
+    /// Negotiates a connection, once its address has fewer than its share of
+    /// handshakes under way.
+    ///
+    /// Waiting rather than refusing: a burst from one address, a crowd behind
+    /// one NAT, say, is served in turn, and only what is left of its own
+    /// share slows it down.
+    fn negotiate(&mut self, incoming: Incoming, permit: Permit) {
+        let key = incoming.client().map(|address| self.gate.key(address.ip()));
+
+        if let Some(key) = key {
+            let peer = self.peers.entry(key).or_default();
+            if peer.running >= self.share {
+                // Those waiting hold their place under `max_connections`, so
+                // where no per-address limit bounds them this does.
+                match peer.waiting.len() < self.queue {
+                    true => peer.waiting.push_back((incoming, permit)),
+                    false => self.negotiation.refuse(incoming),
+                }
+                return;
+            }
+            peer.running += 1;
+        }
+
+        match self.slot(key) {
+            Some(slot) => self.start(slot, incoming, permit),
+            None => {
+                self.negotiation.refuse(incoming);
+                self.release(key);
+            }
+        }
+    }
+
+    /// Takes one finished handshake off its address, handing its place to
+    /// the address's next waiting connection.
+    fn release(&mut self, key: Option<IpAddr>) {
+        let Some(key) = key else {
+            return;
+        };
+
+        if let Some((incoming, permit)) = self.peers.get_mut(&key).and_then(|peer| peer.waiting.pop_front()) {
+            return match self.slot(Some(key)) {
+                Some(slot) => self.start(slot, incoming, permit),
+                None => {
+                    self.negotiation.refuse(incoming);
+                    self.release(Some(key));
+                }
+            };
+        }
+
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.peers.entry(key) {
+            entry.get_mut().running -= 1;
+            if entry.get().running == 0 {
+                entry.remove();
+            }
+        }
+    }
+
+    /// Runs one handshake in `slot`.
+    fn start(&mut self, slot: Slot, incoming: Incoming, permit: Permit) {
+        let negotiation = Arc::clone(&self.past_header);
+        self.negotiations.spawn(async move {
+            if let Ok(connection) = negotiation.accept(incoming).await {
+                slot.settle(Progress::Ready(Admitted { connection, permit }));
+            }
+        });
     }
 
     /// Pauses accepting for the next step of [`ServerConfig::accept_backoff`].
@@ -1734,9 +1993,32 @@ pub struct ServerLimits {
     /// (commonly 2 MiB) is too tight for handlers with deeply nested futures,
     /// so workers get the same 8 MiB a main thread usually has.
     pub worker_stack_size: usize,
+    /// The number of [`Limits::max_pending_handshakes`] one address may hold
+    /// on one port at once; its connections past that wait their turn.
+    /// Without a [`ServerLimits::max_connections_per_ip`] to bound those, no
+    /// more than [`Limits::max_pending_handshakes`] wait.
+    ///
+    /// Zero, the default, is a quarter of them, so that no fewer than four
+    /// addresses that open connections and never speak could fill the port:
+    /// 64 of 256. It then applies only while
+    /// [`ServerLimits::max_connections_per_ip`] does, since a server that
+    /// does not limit addresses is most often behind a proxy, whose address
+    /// is everyone's. `u32::MAX` lets one address hold them all. An IPv6
+    /// address counts as its [`ServerConfig::ipv6_prefix`] network.
+    pub max_pending_handshakes_per_ip: u32,
 }
 
 impl ServerLimits {
+    /// The handshakes one address may have under way on one port, as
+    /// [`ServerLimits::max_pending_handshakes_per_ip`] says.
+    pub fn handshake_share(&self) -> u32 {
+        match (self.max_pending_handshakes_per_ip, self.max_connections_per_ip) {
+            (0, 0) => u32::MAX,
+            (0, _) => (self.message.max_pending_handshakes / 4).max(1),
+            (share, _) => share,
+        }
+    }
+
     /// The default for [`ServerLimits::max_connections`].
     ///
     /// The order of what other servers allow by default: HAProxy 1.x 2000,
@@ -1805,6 +2087,7 @@ impl Default for ServerLimits {
             max_connection_rate: Vec::new(),
             max_connection_history: 1024,
             worker_stack_size: 8 * 1024 * 1024,
+            max_pending_handshakes_per_ip: 0,
         }
     }
 }
@@ -1853,7 +2136,9 @@ pub trait Handler: Send + Sync + 'static {
     /// Answers one request.
     ///
     /// The response's version is replaced by the request's, so it needs no
-    /// setting. A refused WebSocket upgrade arrives here like any other
+    /// setting. A `1xx` is no answer (RFC 9110 §15.2) and is replaced with
+    /// `500`; [`Request::send_interim`] sends one ahead of the answer. A
+    /// refused WebSocket upgrade arrives here like any other
     /// request — over HTTP/2 and HTTP/3 as a `CONNECT`. A `2xx` to any
     /// `CONNECT` would open a tunnel this loop cannot run, so it is replaced
     /// with `501 Not Implemented`.
@@ -1968,6 +2253,10 @@ pub trait Handler: Send + Sync + 'static {
     /// while the connection keeps serving. HTTP/1.x carries one exchange at a
     /// time, so its requests are answered in turn.
     ///
+    /// No more requests are answered at once than
+    /// [`Limits::max_concurrent_streams`]; the next is taken once one is
+    /// done. A stream the peer resets still counts until its handler returns.
+    ///
     /// A failure confined to one stream ([`Error::Stream`], such as a peer
     /// resetting it) is skipped, since the connection's other streams are
     /// unaffected; any other failure ends the connection. It stops when the
@@ -2057,9 +2346,20 @@ impl Exchange {
         let mut shutdown = Shutdown::current();
         let observation = Observation::current();
         let mut streams = tokio::task::JoinSet::new();
+        let ceiling = connection.max_concurrent_streams().map_or(usize::MAX, |max| max.max(1) as usize);
 
-        loop {
+        'serving: loop {
             while streams.try_join_next().is_some() {}
+
+            // A stream the peer resets no longer counts against the ceiling
+            // it was given, but its handler runs on. Taking the next request
+            // only once there is room holds the work to that ceiling too,
+            // however fast the peer resets and opens (CVE-2023-44487).
+            while streams.len() >= ceiling {
+                if Shutdown::unless(&mut shutdown, streams.join_next()).await.is_none() {
+                    break 'serving;
+                }
+            }
 
             let message = match Shutdown::receive(&mut shutdown, &mut connection).await {
                 Some(Ok(message)) => message,
@@ -2076,21 +2376,22 @@ impl Exchange {
                 let handler = handler.clone();
                 let signal = shutdown.clone();
                 let observation = observation.clone();
+                // Boxed before anything wraps it: every future it is handed
+                // to by value holds room for it, some twice over, and copies
+                // it as it is moved — tokio when it is spawned, and again
+                // over the task's whole stage when it finishes. An exchange
+                // is several thousand octets; a box is a pointer.
+                let answering = Box::pin(Exchange::answer(handler, shared, message, signal));
                 let exchange = async move {
                     let mut guard = guard;
-                    Observation::scope(observation, Exchange::answer(handler, shared, message, signal)).await;
+                    Observation::scope(observation, answering).await;
                     if let Some(guard) = &mut guard {
                         guard.disarm();
                     }
                 };
-                // Boxed before it is spawned: tokio moves a task's
-                // future by value when it is spawned, and overwrites the
-                // task's whole stage when it finishes, so a task the size
-                // of an exchange costs several copies of that size on
-                // every stream. A box is a pointer to move.
                 match shutdown.clone() {
-                    Some(signal) => streams.spawn(Box::pin(signal.scope(exchange))),
-                    None => streams.spawn(Box::pin(exchange)),
+                    Some(signal) => streams.spawn(signal.scope(exchange)),
+                    None => streams.spawn(exchange),
                 };
                 continue;
             }
@@ -2151,22 +2452,25 @@ impl Exchange {
                 if connection.version().major() == 1 {
                     response.headers.set("connection", "close");
                 }
-                let _ = connection.send(response).await;
+                let _ = Box::pin(connection.send(response)).await;
                 return Self::Stop(Some(connection));
             }
         };
 
-        // Only read when the server has an observer: without one, no clock
+        let progress = match &mut request.body {
+            Some(Body::Stream(stream)) => stream.progress(),
+            _ => None,
+        };
+
+        // Only made when the server has an observer: without one, no clock
         // is read and nothing is counted.
-        let observation = Observation::current();
-        let target = observation.as_ref().map(|_| request.target.clone());
-        let began = observation.as_ref().map(|observation| {
-            let mut event = observation.event(EventKind::RequestStarted);
-            event.stream_id = stream_id;
-            event.method = Some(request.method);
-            event.target.clone_from(&target);
-            observation.emit(event);
-            std::time::Instant::now()
+        let observed = Observation::current().map(|observation| {
+            let held = match &request.body {
+                Some(Body::Data(data)) => data.len() as u64,
+                Some(Body::Text(text)) => text.len() as u64,
+                _ => 0,
+            };
+            ObservedRequest::open(observation, stream_id, request.method, request.target.clone(), held, progress.clone())
         });
 
         let method = request.method;
@@ -2175,39 +2479,20 @@ impl Exchange {
             // exchange can hold, and the rarest; in line, every exchange (and
             // on HTTP/2 and HTTP/3 every stream's task) would be sized for it.
             let exchange = Box::pin(Self::websocket(handler, connection, request, stream_id, shutdown)).await;
-            if let (Some(observation), Some(began)) = (&observation, began) {
-                let mut event = observation.event(EventKind::RequestFinished);
-                event.stream_id = stream_id;
-                event.method = Some(method);
-                event.target = target;
-                event.duration = began.elapsed().as_secs_f64();
-                observation.emit(event);
+            if let Some(observed) = observed {
+                observed.finish(None, None, None);
             }
             return exchange;
         }
 
         if request.is_udp_proxy() && handler.accept_udp_proxy(&request).await {
             let exchange = Box::pin(Self::udp_proxy(handler, connection, request, stream_id)).await;
-            if let (Some(observation), Some(began)) = (&observation, began) {
-                let mut event = observation.event(EventKind::RequestFinished);
-                event.stream_id = stream_id;
-                event.method = Some(method);
-                event.target = target;
-                event.duration = began.elapsed().as_secs_f64();
-                observation.emit(event);
+            if let Some(observed) = observed {
+                observed.finish(None, None, None);
             }
             return exchange;
         }
 
-        let progress = match &mut request.body {
-            Some(Body::Stream(stream)) => stream.progress(),
-            _ => None,
-        };
-        let held = match &request.body {
-            Some(Body::Data(data)) => data.len() as u64,
-            Some(Body::Text(text)) => text.len() as u64,
-            _ => 0,
-        };
         let expecting = progress.as_ref().filter(|_| crate::versions::h1::Expectation::requested(Some(&request.headers), request.version));
 
         // RFC 9110 §15.2: no 1xx goes to an HTTP/1.0 client, which has no
@@ -2221,10 +2506,14 @@ impl Exchange {
             Version::V1_0 => None,
         };
 
-        let answering = handler.on_request(request);
-        let answer = match &interims {
-            Some(interims) => Self::relay(&mut connection, stream_id, answering, interims, expecting).await,
-            None => answering.await,
+        // Pinned here, so that `relay` holds a reference to the handler's
+        // future rather than room for it twice.
+        let answer = {
+            let answering = std::pin::pin!(handler.on_request(request));
+            match &interims {
+                Some(interims) => Self::relay(&mut connection, stream_id, answering, interims, expecting).await,
+                None => answering.await,
+            }
         };
         // Gone before the final response is sent, so an interim sent too
         // late fails rather than following it.
@@ -2236,40 +2525,42 @@ impl Exchange {
             response = Message::from(Response::new(501));
         }
 
+        // An informational status is no answer: the client would go on
+        // waiting for the final one (RFC 9110 §15.2). A handler sends one
+        // through `Interim` instead.
+        if response.is_informational() {
+            response = Message::from(Response::new(500));
+        }
+
         response.version = connection.version();
         response.stream_id = stream_id;
 
         let closing = Shutdown::conclude(shutdown.as_ref(), &mut response);
 
-        let mut measured = None;
-        let sent = match &observation {
-            Some(_) => match Self::measure(&mut response, method).await {
-                Ok(measure) => {
-                    measured = Some(measure);
-                    connection.send(response).await
+        let sent = match observed {
+            Some(observed) => {
+                // What the connection would send in its place is settled
+                // first, so that is what is reported.
+                response = connection.owed(response);
+                response.settle_status();
+
+                match Self::measure(&mut response, method).await {
+                    Ok((status_code, bytes)) => {
+                        let sent = connection.send(response).await;
+                        match &sent {
+                            Ok(()) => observed.finish(status_code, bytes.measured(), None),
+                            Err(error) => observed.finish(None, None, Some(error.to_string())),
+                        }
+                        sent
+                    }
+                    Err(error) => {
+                        observed.finish(None, None, Some(error.to_string()));
+                        Err(error)
+                    }
                 }
-                Err(error) => Err(error),
-            },
+            }
             None => connection.send(response).await,
         };
-
-        if let (Some(observation), Some(began)) = (&observation, began) {
-            let mut event = observation.event(EventKind::RequestFinished);
-            event.stream_id = stream_id;
-            event.method = Some(method);
-            event.target = target;
-            event.request_bytes = progress.as_ref().map_or(held, crate::body::BodyProgress::received);
-            event.duration = began.elapsed().as_secs_f64();
-            match (&sent, measured) {
-                (Ok(()), Some((status_code, bytes))) => {
-                    event.status_code = status_code;
-                    event.response_bytes = bytes.measured();
-                }
-                (Err(error), _) => event.error = Some(error.to_string()),
-                (Ok(()), None) => {}
-            }
-            observation.emit(event);
-        }
 
         match sent {
             Ok(()) => {}
@@ -2277,7 +2568,13 @@ impl Exchange {
             // its body could not be read — and the stream was reset; the
             // connection and its other streams carry on.
             Err(Error::Stream { .. }) => {}
-            Err(_) => return Self::Stop(Some(connection)),
+            Err(_) => {
+                // Dropped armed: a stream whose response failed any other way
+                // is reset, or its peer would wait on it and it would hold
+                // one of the connection's streams.
+                drop(stream_id.and_then(|stream_id| connection.guard(stream_id)));
+                return Self::Stop(Some(connection));
+            }
         }
 
         if closing {
@@ -2299,6 +2596,9 @@ impl Exchange {
         let mut answering = std::pin::pin!(answering);
         let mut expecting = expecting;
 
+        // The sends are boxed: few exchanges have an interim response, and
+        // held in line every one would carry room for sending it.
+
         loop {
             tokio::select! {
                 biased;
@@ -2306,19 +2606,19 @@ impl Exchange {
                 response = &mut answering => {
                     // Posted ahead of the final response, so sent ahead of it.
                     while let Some((message, reply)) = interims.try_receive() {
-                        Self::send_interim(connection, stream_id, interims, message, reply).await;
+                        Box::pin(Self::send_interim(connection, stream_id, interims, message, reply)).await;
                     }
                     return response;
                 }
 
-                (message, reply) = interims.receive() => Self::send_interim(connection, stream_id, interims, message, reply).await,
+                (message, reply) = interims.receive() => Box::pin(Self::send_interim(connection, stream_id, interims, message, reply)).await,
 
                 () = async { if let Some(progress) = expecting { progress.wait_demand().await } }, if expecting.is_some() => {
                     expecting = None;
                     if !interims.mark_continued() {
                         let mut message = Message::response(crate::versions::h1::Expectation::STATUS, connection.version());
                         message.stream_id = stream_id;
-                        let _ = connection.send(message).await;
+                        let _ = Box::pin(connection.send(message)).await;
                     }
                 }
             }
@@ -2519,14 +2819,21 @@ impl Shutdown {
     /// message, so it is only fit to be closed. With no signal at all this is
     /// a plain receive.
     pub async fn receive(shutdown: &mut Option<Self>, connection: &mut AnyConnection) -> Option<Result<crate::types::Message, Error>> {
+        Self::unless(shutdown, connection.receive()).await
+    }
+
+    /// Waits for `work`, unless the server starts closing first: `None` when
+    /// it did, at once if it already had, and `work` was dropped. With no
+    /// signal at all this is `work` alone.
+    pub async fn unless<F: std::future::Future>(shutdown: &mut Option<Self>, work: F) -> Option<F::Output> {
         let Some(shutdown) = shutdown else {
-            return Some(connection.receive().await);
+            return Some(work.await);
         };
 
         tokio::select! {
             biased;
             _ = shutdown.wait() => None,
-            received = connection.receive() => Some(received),
+            done = work => Some(done),
         }
     }
 
@@ -2553,8 +2860,9 @@ impl Shutdown {
         tokio::select! {
             () = &mut running => CloseCode::Normal,
             () = shutdown.wait() => {
-                let _ = writer.send_close(CloseCode::GoingAway, "").await;
-                running.await;
+                // Together: the handler may be part way through a send, which
+                // holds the writer until the handler is polled again.
+                let _ = tokio::join!(writer.send_close(CloseCode::GoingAway, ""), running);
                 CloseCode::GoingAway
             }
         }
@@ -2600,6 +2908,11 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    /// How long [`ServerHandle::close`] waits for the connections it aborted
+    /// to stop. One that awaits stops at once; this only bounds the wait for
+    /// one that does not.
+    pub const ABORT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
     /// The first bound address, if any port has one.
     pub fn address(&self) -> Option<std::net::SocketAddr> {
         self.addresses.first().copied()
@@ -2630,6 +2943,11 @@ impl ServerHandle {
     /// zero, as with every timeout in the crate, waits as long as it takes —
     /// which with a handler that ignores [`Shutdown`] lasts as long as its
     /// peers keep their connections open.
+    ///
+    /// An aborted connection stops where it next awaits. One that is not
+    /// awaiting, because its handler or observer blocks the thread, is waited
+    /// for at most [`ServerHandle::ABORT_GRACE`] longer and then left to
+    /// stop by itself.
     pub async fn close(self, timeout: Option<f64>) {
         let timeout = timeout.unwrap_or(self.shutdown_timeout);
         self.shutdown.send_replace(true);
@@ -2646,7 +2964,7 @@ impl ServerHandle {
             Some(wait) => {
                 if tokio::time::timeout(wait, drain).await.is_err() {
                     tasks.abort_all();
-                    while tasks.join_next().await.is_some() {}
+                    let _ = tokio::time::timeout(Self::ABORT_GRACE, async { while tasks.join_next().await.is_some() {} }).await;
                 }
             }
             None => drain.await,

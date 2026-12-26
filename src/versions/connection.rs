@@ -77,6 +77,11 @@ pub trait Connection {
     async fn send(&mut self, message: Message) -> Result<(), Error>;
     /// Receives the next message.
     ///
+    /// A receive dropped before it finishes — by a `select!`, or a timeout
+    /// around it — may have consumed part of a message. Over HTTP/1.x the
+    /// connection is then fit only to be closed: [`Connection::reusable`]
+    /// says so and later receives fail with [`Error::Closed`].
+    ///
     /// # Errors
     ///
     /// Any [`Error`]; [`Error::Closed`] when the peer is done, and
@@ -176,6 +181,29 @@ impl AnyConnection {
         }
     }
 
+    /// Finishes with the body of `request`, which is about to be accepted
+    /// for another protocol, before the answer that says so goes out.
+    ///
+    /// Over HTTP/1.x the new protocol begins where the request ends (RFC 9110
+    /// §7.8), so a body still arriving is taken off `request` and read past,
+    /// within the ceilings of [`H1Input::feed`]. Over HTTP/2 and HTTP/3 the
+    /// body is where the tunnel's octets come from, and nothing is done.
+    ///
+    /// [`H1Input::feed`]: crate::versions::h1::H1Input::feed
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] when the body could not be read to its end,
+    /// so that no telling is left of where the new protocol begins.
+    pub async fn finish_request(&mut self, request: &mut Message) -> Result<(), Error> {
+        if let Self::H1(connection) = self {
+            drop(request.body.take_if(|body| matches!(body, crate::types::Body::Stream(_))));
+            connection.recover().await?;
+        }
+
+        Ok(())
+    }
+
     /// Hands back the byte stream underneath one exchange, for a protocol
     /// that takes the exchange over — a `CONNECT` tunnel, or a WebSocket.
     ///
@@ -226,6 +254,32 @@ impl AnyConnection {
             Self::H2(connection) => Some(Self::H2(connection.clone())),
             #[cfg(feature = "http3")]
             Self::H3(connection) => Some(Self::H3(connection.clone())),
+        }
+    }
+
+    /// How many streams the peer may have open at once, as this end
+    /// advertised it ([`Limits::max_concurrent_streams`]).
+    ///
+    /// `None` for HTTP/1.x, which has no streams.
+    ///
+    /// [`Limits::max_concurrent_streams`]: crate::types::Limits::max_concurrent_streams
+    pub fn max_concurrent_streams(&self) -> Option<u32> {
+        match self {
+            Self::H1(_) => None,
+            Self::H2(connection) => Some(connection.limits().max_concurrent_streams),
+            #[cfg(feature = "http3")]
+            Self::H3(connection) => Some(connection.limits().max_concurrent_streams),
+        }
+    }
+
+    /// The response that will go out in place of `response`: over HTTP/1.x
+    /// what [`H1Connection::owed`] makes of it, and otherwise itself.
+    pub fn owed(&mut self, response: Message) -> Message {
+        match self {
+            Self::H1(connection) => connection.owed(response),
+            Self::H2(_) => response,
+            #[cfg(feature = "http3")]
+            Self::H3(_) => response,
         }
     }
 

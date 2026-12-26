@@ -88,3 +88,14 @@ fn pairs_are_added_after_the_query_and_before_the_fragment() {
     let query = extended.split_once('?').map(|(_, query)| query).expect("a query");
     assert_eq!(Form::parse(query), vec![("x".to_owned(), "1".to_owned()), ("k".to_owned(), "v&w=z".to_owned()), ("k".to_owned(), String::new())]);
 }
+
+#[test]
+fn a_character_may_be_sent_partly_raw_and_partly_escaped() {
+    // WHATWG URL §5.1: the parser works on a byte sequence, percent-decodes
+    // it, and only then runs UTF-8 decode on the result.
+    assert_eq!(Form::parse_bytes(b"\xE3%81%82=%E3\x81%82+b&x"), [("\u{3042}".to_owned(), "\u{3042} b".to_owned()), ("x".to_owned(), String::new())]);
+    assert_eq!(Form::parse_bytes(b"a=\xFF%FF"), [("a".to_owned(), "\u{FFFD}\u{FFFD}".to_owned())]);
+
+    let form = soyokaze::multipart::Form::urlencoded(b"a=\xE3%81%82", &soyokaze::multipart::MultipartLimits::default()).expect("the form was refused");
+    assert_eq!(form.text("a"), Some("\u{3042}"));
+}

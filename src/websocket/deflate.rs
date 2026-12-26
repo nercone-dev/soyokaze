@@ -397,6 +397,12 @@ pub struct MessageInflater {
     /// block may refer back to.
     #[cfg(feature = "deflate")]
     history: Vec<u8>,
+    /// How many streams a `BFINAL` block has ended in the message being
+    /// decompressed, and how many octets it has taken in and produced.
+    #[cfg(feature = "deflate")]
+    restarts: u64,
+    #[cfg(feature = "deflate")]
+    handled: u64,
 }
 
 impl MessageInflater {
@@ -404,6 +410,19 @@ impl MessageInflater {
     /// (RFC 1951 §2, §3.2.5), and so the most of the window a restarted
     /// stream needs.
     pub const WINDOW: usize = 32 * 1024;
+    /// The least room a frame is decompressed into.
+    #[cfg(feature = "deflate")]
+    const SMALLEST: usize = 64;
+
+    /// How many streams a message may end with `BFINAL` blocks whatever its
+    /// size. RFC 7692 §7.2.3.4 sets no limit; a sender ends one, or one for
+    /// each part it wrote the message in.
+    pub const RESTARTS: u64 = 16;
+    /// How many octets of a message, compressed and decompressed together,
+    /// allow it to end one stream more. Each restart replays up to
+    /// [`MessageInflater::WINDOW`] octets, so this holds the replaying to 32
+    /// octets for each octet the message is worth.
+    pub const RESTART_COST: u64 = 1024;
 
     /// A decompressor, forgetting its window after every message when
     /// `no_context_takeover` is set (the peer does too).
@@ -414,6 +433,10 @@ impl MessageInflater {
             stream: None,
             #[cfg(feature = "deflate")]
             history: Vec::new(),
+            #[cfg(feature = "deflate")]
+            restarts: 0,
+            #[cfg(feature = "deflate")]
+            handled: 0,
         }
     }
 
@@ -431,7 +454,9 @@ impl MessageInflater {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Limit`] once the output would pass `max` octets,
+    /// Returns [`Error::Limit`] once the output would pass `max` octets, or
+    /// when the message ends more streams than [`MessageInflater::RESTARTS`]
+    /// and [`MessageInflater::RESTART_COST`] allow one of its size,
     /// [`Error::Protocol`] for data that is not DEFLATE, and
     /// [`Error::Invalid`] when this build has no DEFLATE (the `deflate`
     /// feature).
@@ -445,12 +470,19 @@ impl MessageInflater {
         #[cfg(feature = "deflate")]
         {
             let mut stream = self.stream.take().unwrap_or_else(|| flate2::Decompress::new(false));
-            let mut out = Vec::new();
-            let mut restarts: u64 = 0;
+            // A few times the input skips most of the growing without giving
+            // a short message much more room than it needs, which it keeps
+            // for as long as the application holds on to it.
+            let guess = input.len().saturating_mul(4).clamp(Self::SMALLEST, crate::codecs::compression::Compression::BUFFER);
+            let mut out = Vec::with_capacity(usize::try_from(max.saturating_add(1)).unwrap_or(usize::MAX).min(guess));
 
             let tail: &[u8] = if ends { &TAIL } else { &[] };
             for piece in [input, tail] {
-                self.feed(&mut stream, piece, max, &mut out, &mut restarts)?;
+                self.feed(&mut stream, piece, max, &mut out)?;
+            }
+
+            if ends {
+                (self.restarts, self.handled) = (0, 0);
             }
 
             if ends && self.no_context_takeover {
@@ -477,15 +509,15 @@ impl MessageInflater {
 
     /// Runs `input` through `stream` into `out`, which may grow to `max`.
     ///
-    /// Each stream a `BFINAL` block ends, and the restart that follows it,
-    /// is charged [`MessageInflater::WINDOW`] octets against `max`
-    /// (`restarts` counts them across the frame): restarting costs a reset
-    /// and replaying the window, work a peer could otherwise ask for
-    /// without end with two-octet empty streams that inflate to nothing.
-    /// A sender ends a stream at most a few times a message, so this never
-    /// touches one that is not abusing it.
+    /// The streams `BFINAL` blocks end are counted across the message and
+    /// held to what its size allows ([`MessageInflater::RESTARTS`],
+    /// [`MessageInflater::RESTART_COST`]): restarting costs a reset and
+    /// replaying the window, work a peer could otherwise ask for without end
+    /// with two-octet empty streams that inflate to nothing. They are not
+    /// charged against `max`, which is what a message may inflate to: one
+    /// that inflates to exactly that is allowed however its blocks end.
     #[cfg(feature = "deflate")]
-    fn feed(&self, stream: &mut flate2::Decompress, input: &[u8], max: u64, out: &mut Vec<u8>, restarts: &mut u64) -> Result<(), Error> {
+    fn feed(&mut self, stream: &mut flate2::Decompress, input: &[u8], max: u64, out: &mut Vec<u8>) -> Result<(), Error> {
         let too_large = || Error::Limit(format!("a decompressed message exceeds {max} octets"));
         let mut used = 0;
 
@@ -497,7 +529,7 @@ impl MessageInflater {
                 // Room for at most one octet past the ceiling, which is how
                 // passing it is noticed.
                 let room = (max - out.len() as u64).saturating_add(1);
-                out.reserve(usize::try_from(room).unwrap_or(usize::MAX).min(out.capacity().max(crate::codecs::compression::Compression::BUFFER)));
+                out.reserve(usize::try_from(room).unwrap_or(usize::MAX).min(out.capacity().max(Self::SMALLEST)));
             }
 
             let (taken, made) = (stream.total_in(), stream.total_out());
@@ -506,15 +538,16 @@ impl MessageInflater {
                 .map_err(|error| Error::Protocol(format!("permessage-deflate: {error}")))?;
             let (taken, made) = ((stream.total_in() - taken) as usize, stream.total_out() - made);
             used += taken;
+            self.handled = self.handled.saturating_add(taken as u64 + made);
 
             if out.len() as u64 > max {
                 return Err(too_large());
             }
 
             if status == flate2::Status::StreamEnd {
-                *restarts += 1;
-                if (out.len() as u64).saturating_add(restarts.saturating_mul(Self::WINDOW as u64)) > max {
-                    return Err(too_large());
+                self.restarts += 1;
+                if self.restarts > Self::RESTARTS + self.handled / Self::RESTART_COST {
+                    return Err(Error::Limit(format!("a message of {} octets ends {} DEFLATE streams", self.handled, self.restarts)));
                 }
                 stream.reset(false);
                 self.prime(stream, out)?;

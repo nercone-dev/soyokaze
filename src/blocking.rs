@@ -44,6 +44,16 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// How long dropping a runtime waits for work on its blocking pool, a
+    /// name lookup or a [`Server`] handler, that has not finished. What is
+    /// still running then goes on by itself.
+    ///
+    /// Tokio waits without end by default, and a lookup cannot be cancelled:
+    /// a resolver that does not answer would hold the thread dropping a
+    /// client. Five seconds is the first timeout of the common stub
+    /// resolvers (`resolv.conf(5)`).
+    pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
     /// Starts a runtime and the thread that drives it.
     ///
     /// # Errors
@@ -59,6 +69,7 @@ impl Runtime {
             runtime.block_on(async {
                 let _ = stopped.await;
             });
+            runtime.shutdown_timeout(Self::SHUTDOWN_TIMEOUT);
         })?;
 
         Ok(Self { handle, stop: Some(stop), thread: Some(thread) })

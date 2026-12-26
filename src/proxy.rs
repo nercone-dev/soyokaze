@@ -860,6 +860,27 @@ impl ProxyTunnel {
     /// carries the reply code and its RFC 1928 §6 meaning), or sends a
     /// malformed reply; [`Error::Closed`] when it closes mid-handshake.
     pub async fn socks5<T: AsyncRead + AsyncWrite + Unpin>(&self, io: &mut T, host: &str, port: u16, credentials: Option<&ProxyCredentials>) -> Result<(), Error> {
+        match self.socks5_connect(io, host, port, credentials).await? {
+            0x00 => Ok(()),
+            code => Err(Self::refused(code)),
+        }
+    }
+
+    /// The [`Error::Protocol`] for a SOCKS5 proxy that answered a `CONNECT`
+    /// with `code` (RFC 1928 §6).
+    pub fn refused(code: u8) -> Error {
+        Error::Protocol(format!("the SOCKS5 proxy refused the connection: {code:#04x} {}", Self::socks5_reply(code)))
+    }
+
+    /// [`ProxyTunnel::socks5`], returning the reply code (RFC 1928 §6) when
+    /// the proxy refuses the connection, for a caller that has another
+    /// address to try. The tunnel is open when it is zero; after any other
+    /// the proxy closes the connection.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProxyTunnel::socks5`], less the refusal.
+    pub async fn socks5_connect<T: AsyncRead + AsyncWrite + Unpin>(&self, io: &mut T, host: &str, port: u16, credentials: Option<&ProxyCredentials>) -> Result<u8, Error> {
         if port == 0 {
             return Err(Error::Invalid("the target port is 0".into()));
         }
@@ -939,7 +960,7 @@ impl ProxyTunnel {
         }
 
         if reply[1] != 0x00 {
-            return Err(Error::Protocol(format!("the SOCKS5 proxy refused the connection: {:#04x} {}", reply[1], Self::socks5_reply(reply[1]))));
+            return Ok(reply[1]);
         }
 
         if reply[2] != 0x00 {
@@ -961,7 +982,7 @@ impl ProxyTunnel {
         let mut bound = [0u8; 257];
         Self::read_exact(io, &mut bound[..length + 2]).await?;
 
-        Ok(())
+        Ok(0x00)
     }
 
     /// What a SOCKS5 reply code means (RFC 1928 §6).

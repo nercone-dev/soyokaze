@@ -5,7 +5,8 @@ use soyokaze::types::Limits;
 use soyokaze::hsts::HSTSPolicy;
 use soyokaze::types::{Body, ConnectionID, HeaderCase, Headers, Message, Method, Role, Version};
 use soyokaze::tls::Security;
-use soyokaze::versions::connection::Connection;
+use soyokaze::tunnel::Tunnel;
+use soyokaze::versions::connection::{AnyConnection, Connection, Transport};
 use soyokaze::versions::common::{self, Buffer};
 use soyokaze::versions::h1::{self, BodyLength, H1Connection};
 use soyokaze::Error;
@@ -3353,4 +3354,346 @@ async fn a_body_deadline_interrupts_a_wait_for_the_trailers() {
     let (usable, result) = tokio::time::timeout(Duration::from_secs(2), wait).await.unwrap();
     assert!(matches!(result, Some(Err(Error::Timeout(_)))));
     assert!(!usable.unwrap());
+}
+
+/// RFC 9112 §6 and §9.3: octets of one message are never the start of the
+/// next. A receive dropped part way through a message has consumed some of
+/// it, so what is left must not be read as a request.
+#[tokio::test]
+async fn a_receive_dropped_part_way_does_not_read_the_rest_as_a_request() {
+    let smuggled = b"GET /smuggled HTTP/1.1\r\nHost: example.test\r\n\r\n";
+
+    // Cut off in the body, and in the field section.
+    for (first, rest) in [
+        (format!("POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: {}\r\n\r\n", smuggled.len()), &smuggled[..]),
+        ("GET / HTTP/1.1\r\n".to_owned(), &smuggled[..]),
+    ] {
+        let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
+        let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+        client_pipe.write_all(first.as_bytes()).await.expect("the fixture did not write");
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(50), server.receive()).await;
+        assert!(cut.is_err(), "the message is not whole, so the receive must still wait");
+        assert!(!server.reusable(), "a connection part way through a message carries no other exchange: {first:?}");
+
+        client_pipe.write_all(rest).await.expect("the fixture did not write");
+        let next = server.receive().await;
+        assert!(matches!(next, Err(Error::Closed)), "the rest of a message was read as the next one: {next:?}");
+    }
+}
+
+/// A receive dropped while nothing of a message was consumed loses nothing:
+/// the next one reads the message whole.
+#[tokio::test]
+async fn a_receive_dropped_before_a_message_begins_can_be_repeated() {
+    let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+
+    for part in [&b""[..], b"GET /wh"] {
+        client_pipe.write_all(part).await.expect("the fixture did not write");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), server.receive()).await.is_err());
+        assert!(server.reusable());
+    }
+
+    client_pipe.write_all(b"ole HTTP/1.1\r\nHost: example.test\r\n\r\n").await.expect("the fixture did not write");
+    let request = server.receive().await.expect("the request was lost with the receive that was dropped");
+    assert_eq!(request.target.as_deref(), Some("/whole"));
+}
+
+/// `Limits::write_timeout` is how long one write may wait for the peer to
+/// accept more octets, so a peer that goes on accepting them is sent the whole
+/// body however long that takes, and one that stops is given up on.
+#[tokio::test]
+async fn a_large_body_goes_out_whole_to_a_peer_that_keeps_reading() {
+    let limits = Limits { write_timeout: 0.3, ..limits() };
+    let request = b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    let body = Bytes::from(vec![b'x'; 512 * 1024]);
+
+    let (mut client_pipe, server_pipe) = tokio::io::duplex(16 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits);
+    client_pipe.write_all(request).await.expect("the fixture did not write");
+    server.receive().await.expect("the request did not arrive");
+
+    let reader = tokio::spawn(async move {
+        let mut received = 0;
+        let mut room = vec![0; 16 * 1024];
+        while let Ok(count @ 1..) = client_pipe.read(&mut room).await {
+            received += count;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        received
+    });
+
+    let start = std::time::Instant::now();
+    let mut response = Message::response(200, Version::V1_1);
+    response.body = Some(Body::Data(body.clone()));
+    server.send(response).await.expect("a peer that kept reading was cut off");
+    assert!(start.elapsed() > std::time::Duration::from_millis(300), "the fixture read too fast to show anything");
+    drop(server);
+    assert!(reader.await.expect("the reader failed") > body.len());
+
+    let (mut client_pipe, server_pipe) = tokio::io::duplex(16 * 1024);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits);
+    client_pipe.write_all(request).await.expect("the fixture did not write");
+    server.receive().await.expect("the request did not arrive");
+
+    let mut response = Message::response(200, Version::V1_1);
+    response.body = Some(Body::Data(body));
+    assert!(matches!(server.send(response).await, Err(Error::Timeout(_))), "a peer that reads nothing must be given up on");
+}
+
+/// A transport that records when it is dropped, and whose shutdown, asked to,
+/// never finishes, as TLS's does while the peer leaves no room for the
+/// `close_notify`.
+struct Watched {
+    pipe: tokio::io::DuplexStream,
+    stuck: bool,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl tokio::io::AsyncRead for Watched {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, room: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.pipe).poll_read(context, room)
+    }
+}
+
+impl tokio::io::AsyncWrite for Watched {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, data: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.pipe).poll_write(context, data)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.pipe).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.stuck {
+            true => std::task::Poll::Pending,
+            false => std::pin::Pin::new(&mut self.pipe).poll_shutdown(context),
+        }
+    }
+}
+
+/// A peer that takes nothing cannot hold a connection that is closing past
+/// `Limits::write_timeout`.
+#[tokio::test]
+async fn closing_does_not_wait_forever_for_the_peer() {
+    let (_client_pipe, pipe) = tokio::io::duplex(1024);
+    let mut server = H1Connection::new(Watched { pipe, stuck: true, dropped: Default::default() }, Role::Origin, id(), Limits { write_timeout: 0.1, ..limits() });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), server.close()).await.expect("the close waited on a peer that takes nothing");
+}
+
+/// A body whose reader has let go is read past for `Limits::read_timeout` in
+/// all, not per read: a peer that trickles octets cannot keep the transport
+/// open after the connection has gone.
+#[tokio::test]
+async fn a_body_nobody_reads_does_not_outlive_its_deadline() {
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut client_pipe, pipe) = tokio::io::duplex(64 * 1024);
+    let mut server = H1Connection::new(Watched { pipe, stuck: false, dropped: dropped.clone() }, Role::Origin, id(), Limits { read_timeout: 0.3, ..limits() });
+
+    client_pipe.write_all(b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1000000\r\n\r\n").await.expect("the fixture did not write");
+    drop(server.receive().await.expect("the request did not arrive"));
+    server.close().await;
+    drop(server);
+
+    let start = std::time::Instant::now();
+    while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "a trickling peer kept the transport open");
+        let _ = client_pipe.write_all(b"x").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// RFC 9112 §9.3: the connection persists past a request whose content the
+/// server did not want, once all of that content has been read past.
+#[tokio::test]
+async fn a_short_body_nobody_reads_leaves_the_connection_usable() {
+    for framing in ["Content-Length: 100000", "Transfer-Encoding: chunked"] {
+        let (mut client_pipe, server_pipe) = tokio::io::duplex(1 << 20);
+        let mut server = H1Connection::new(server_pipe, Role::Origin, id(), Limits { inline_body_size: 80_000, ..limits() });
+
+        client_pipe.write_all(format!("POST / HTTP/1.1\r\nHost: example.test\r\n{framing}\r\n\r\n").as_bytes()).await.expect("the fixture did not write");
+        let mut request = server.receive().await.expect("the request did not arrive");
+
+        let (first, second) = (vec![b'x'; 40_000], vec![b'x'; 60_000]);
+        let part = |data: &[u8]| if framing.starts_with('T') { h1::Chunk::encode(data) } else { data.to_vec() };
+        client_pipe.write_all(&part(&first)).await.expect("the fixture did not write");
+        request.next_body_piece().await.expect("the body failed").expect("the body ended early");
+        drop(request);
+        server.send(Message::response(200, Version::V1_1)).await.expect("the response did not send");
+
+        client_pipe.write_all(&part(&second)).await.expect("the fixture did not write");
+        if framing.starts_with('T') {
+            client_pipe.write_all(b"0\r\nx-checksum: 1\r\n\r\n").await.expect("the fixture did not write");
+        }
+        client_pipe.write_all(b"GET /next HTTP/1.1\r\nHost: example.test\r\n\r\n").await.expect("the fixture did not write");
+
+        let next = server.receive().await.expect("the next request was not read");
+        assert_eq!(next.target.as_deref(), Some("/next"), "{framing}");
+    }
+}
+
+/// RFC 9931 §8: "proxy servers MUST close the underlying connection when
+/// rejecting a CONNECT request without processing any further requests on
+/// that connection. This requirement applies whether or not the request
+/// includes a "close" connection option."
+#[tokio::test]
+async fn a_rejected_connect_closes_the_connection() {
+    for status_code in [403, 407, 501] {
+        let (mut server, mut peer) = answering(b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\nGET /payload HTTP/1.1\r\nHost: a.test\r\n\r\n").await;
+
+        // An interim response decides nothing.
+        server.send(Message::response(103, Version::V1_1)).await.expect("the interim response did not send");
+        assert!(server.reusable());
+
+        server.send(Message::response(status_code, Version::V1_1)).await.expect("the refusal did not send");
+        assert!(!server.reusable(), "the connection outlived a {status_code} to CONNECT");
+        assert!(matches!(server.receive().await, Err(Error::Closed)), "what followed a refused CONNECT was read as a request");
+
+        // RFC 9112 §9.6: the last response says so.
+        drop(server);
+        let mut wire = String::new();
+        peer.read_to_string(&mut wire).await.expect("the wire did not read");
+        let (_, refusal) = wire.split_once("\r\n\r\n").expect("the interim response is not on the wire");
+        assert!(raw_options(refusal).contains(&"close".to_owned()), "{wire:?}");
+    }
+}
+
+/// RFC 9112 §9.2: "If a client receives data on a connection that doesn't
+/// have outstanding requests, the client MUST NOT consider that data to be a
+/// valid response", and CRLFs alone can be discarded.
+#[tokio::test]
+async fn a_response_nothing_asked_for_does_not_answer_the_next_request() {
+    let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits());
+    ask(&mut client, Method::GET).await;
+    server_pipe.write_all(&[&ok[..], b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"].concat()).await.expect("the fixture did not write");
+    client.receive().await.expect("the response did not arrive");
+
+    let second = client.send(Message::request(Method::GET, "/", Version::V1_1)).await;
+    assert!(matches!(second, Err(Error::Closed)), "a request went out to be answered by octets sent before it: {second:?}");
+    assert!(!client.reusable());
+
+    let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
+    let mut client = dialled(client_pipe, limits());
+    ask(&mut client, Method::GET).await;
+    server_pipe.write_all(&[&ok[..], b"\r\n\r\n"].concat()).await.expect("the fixture did not write");
+    client.receive().await.expect("the response did not arrive");
+
+    ask(&mut client, Method::GET).await;
+    server_pipe.write_all(ok).await.expect("the fixture did not write");
+    client.receive().await.expect("blank lines between responses were not discarded");
+}
+
+/// RFC 9112 §6.3: a peer told a length reads that many octets as the body, so
+/// nothing else may be written after a message that was cut off inside it.
+#[tokio::test]
+async fn nothing_follows_a_response_that_was_cut_off() {
+    let (mut client_pipe, server_pipe) = tokio::io::duplex(256);
+    let mut server = H1Connection::new(server_pipe, Role::Origin, id(), Limits { send_timeout: 0.1, ..limits() });
+    client_pipe.write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n").await.expect("the fixture did not write");
+    server.receive().await.expect("the request did not arrive");
+
+    let mut response = Message::response(200, Version::V1_1);
+    response.body = Some(Body::Data(Bytes::from(vec![b'a'; 1000])));
+    assert!(matches!(server.send(response).await, Err(Error::Timeout(_))));
+
+    let reader = tokio::spawn(async move {
+        let mut wire = Vec::new();
+        client_pipe.read_to_end(&mut wire).await.expect("the wire did not read");
+        wire
+    });
+    let second = server.send(Message::response(500, Version::V1_1)).await;
+    assert!(matches!(second, Err(Error::Closed)), "{second:?}");
+    drop(server);
+
+    let wire = reader.await.expect("the reader failed");
+    assert!(!wire.windows(4).any(|octets| octets == b" 500"), "a second response went out inside the first");
+}
+
+/// RFC 9110 §4.2.1 and RFC 3986 §3: what follows the authority of an
+/// absolute-form target is the same path and query an origin-form target
+/// carries, and neither holds a fragment, a `\` in the path, or a `%` that
+/// begins no escape (RFC 9112 §3.2.2, §3).
+#[tokio::test]
+async fn an_absolute_form_target_is_held_to_the_path_grammar() {
+    for (target, valid) in [("", true), ("/", true), ("?a=1", true), ("/a%20b?c[]={d}", true), ("/a#b", false), ("#b", false), ("?a#b", false), ("/a\\..\\b", false), ("/%zz", false)] {
+        let target = format!("http://example.test{target}");
+        let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
+        let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
+        client_pipe.write_all(format!("GET {target} HTTP/1.1\r\nHost: example.test\r\n\r\n").as_bytes()).await.expect("the fixture did not write");
+
+        assert_eq!(server.receive().await.is_ok(), valid, "{target:?}");
+        if !valid {
+            assert!(raw_head(&mut client_pipe).await.starts_with("HTTP/1.1 400 "), "RFC 9112 §3: an invalid target is answered with 400: {target:?}");
+        }
+    }
+}
+
+/// A connection over a boxed transport, as a tunnel takes it over.
+fn any(pipe: tokio::io::DuplexStream, role: Role) -> AnyConnection {
+    AnyConnection::H1(H1Connection::new(Box::new(pipe) as Box<dyn Transport>, role, id(), limits()))
+}
+
+/// RFC 9110 §15.2: "A client MUST be able to parse one or more 1xx responses
+/// received prior to a final response, even if the client does not expect
+/// one." §7.8: only a 101 switches, whatever version the answer names.
+#[tokio::test]
+async fn a_tunnel_opens_on_a_101_alone_after_any_interim_responses() {
+    let switching = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n";
+    let hints = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
+
+    for (answer, opens) in [
+        (switching.to_owned(), true),
+        (format!("HTTP/1.1 100 Continue\r\n\r\n{hints}{switching}"), true),
+        (format!("{}{switching}", hints.repeat(1000)), false),
+        ("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned(), false),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned(), false),
+    ] {
+        let (client_pipe, mut server_pipe) = tokio::io::duplex(1 << 20);
+        server_pipe.write_all(answer.as_bytes()).await.expect("the fixture did not write");
+
+        let request = Tunnel::request("example", "example.test", "/", Version::V1_1).expect("the request was refused");
+        let opened = any(client_pipe, Role::UserAgent).open_tunnel(request, 1.0).await;
+        assert_eq!(opened.is_ok(), opens, "{:?}", answer.lines().next());
+    }
+}
+
+/// RFC 9110 §7.8: the new protocol begins once the request message has been
+/// received in full, so the body of an upgrade request, read or not, is
+/// finished with before the 101, and the octets after it are the tunnel's.
+#[tokio::test]
+async fn a_tunnel_begins_where_the_body_of_its_request_ends() {
+    for read in [true, false] {
+        let (mut client_pipe, server_pipe) = tokio::io::duplex(1 << 20);
+        let mut connection = any(server_pipe, Role::Origin);
+
+        client_pipe.write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: example\r\nContent-Length: 70000\r\n\r\n").await.expect("the fixture did not write");
+        let mut request = connection.receive().await.expect("the request did not arrive");
+        client_pipe.write_all(&[&[b'x'; 70_000][..], b"tunnelled"].concat()).await.expect("the fixture did not write");
+        if read {
+            request.collect_body(u64::MAX).await.expect("the body did not arrive");
+        } else {
+            request.next_body_piece().await.expect("the body failed");
+        }
+
+        let response = Tunnel::response(&request).expect("the request asks for no tunnel");
+        let (mut transport, buffered) = connection.accept_tunnel(&mut request, response).await.expect("the tunnel was not handed over");
+
+        let mut octets = buffered.map(|buffer| buffer.as_slice().to_vec()).unwrap_or_default();
+        while octets.len() < b"tunnelled".len() {
+            transport.read_buf(&mut octets).await.expect("the tunnel did not read");
+        }
+        assert_eq!(octets, b"tunnelled");
+    }
 }

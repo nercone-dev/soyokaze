@@ -20,7 +20,11 @@
 //! the endpoint that issued it ever reads it. The Retry's source connection
 //! ID is bound so that the token is good only in an Initial sent to that ID
 //! — which is what a client answering the Retry does — so replaying it
-//! reaches the connection it already started rather than starting another.
+//! reaches the connection it already started rather than starting another; the
+//! listener keeps that ID reserved for longer than a token lives
+//! ([`QUICRoutes::retire`]).
+//!
+//! [`QUICRoutes::retire`]: crate::versions::quic::QUICRoutes::retire
 //! The original destination connection ID rides along because the server has
 //! to echo it in its transport parameters (RFC 9000 §7.3) and keeps no state
 //! of its own until the token comes back.

@@ -7,6 +7,7 @@ better number.
 """
 
 import itertools
+import os
 import threading
 
 from types import TracebackType
@@ -14,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple, Ty
 
 from .. import ffi
 from ..ffi import library
-from ..runtime import Handle
+from ..runtime import Handle, Threads
 
 if TYPE_CHECKING:
     from .server import Shutdown
@@ -137,10 +138,20 @@ class Callbacks:
         cls.prune()
 
     @classmethod
+    def renew(cls) -> None:
+        """Forgets, in a forked child, the servers left in its parent."""
+        cls.guard = threading.Lock()
+        cls.live = {}
+        cls.retired = []
+        cls.scheduled = False
+
+    @classmethod
     def held(cls) -> int:
         """How many servers' callbacks are held, live or retired."""
         with cls.guard:
             return len(cls.live) + len(cls.retired)
+
+os.register_at_fork(after_in_child=Callbacks.renew)
 
 class Cluster:
     """A server running across several threads, as :meth:`Server.run` returns it.
@@ -151,9 +162,15 @@ class Cluster:
     """
 
     def __init__(self, handle: Optional[int], callbacks: Tuple[Any, ...], token: Optional[int] = None) -> None:
-        self.handle: Optional[int] = handle
+        self.native: Handle = Handle(handle, None, "cluster")
+        """The cluster, which only :meth:`stop` lets go of; never freed otherwise."""
         self.callbacks: Tuple[Any, ...] = callbacks
         self.token: Optional[int] = token
+
+    @property
+    def handle(self) -> Optional[int]:
+        """The native pointer, or ``None`` once a :meth:`close` was asked for."""
+        return None if self.native.writers else self.native.pointer
 
     async def __aenter__(self) -> "Cluster":
         return self
@@ -209,28 +226,35 @@ class Cluster:
         (30 seconds by default), and zero waits as long as it takes. Leaving
         an ``async with`` block closes with ``None``.
 
-        The wait is made on a worker thread, so the event loop keeps running
-        and a coroutine handler still in flight can finish.
+        The wait is made on a thread of its own, so the event loop keeps
+        running and a coroutine handler still in flight can finish. Giving up
+        on a close that has begun leaves it to finish by itself; one that has
+        not is never made, and can be asked for again.
         """
-        if not self.handle:
+        if not self.native:
             return
 
-        handle, self.handle = self.handle, None
-        token, self.token = self.token, None
-        await Handle.offload(lambda: Cluster.stop(handle, token, timeout))
+        closer = Threads.single()
+        try:
+            await Handle.offload(lambda: self.stop(timeout), exclusive=self.native, threads=closer)
+        finally:
+            closer.shutdown(wait=False)
 
-    @classmethod
-    def stop(cls, handle: int, token: Optional[int], timeout: Optional[float]) -> None:
-        """Closes ``handle`` on the calling thread, then gives up its callbacks.
+    def stop(self, timeout: Optional[float]) -> None:
+        """Closes the cluster on the calling thread, then gives up its callbacks.
 
         As :meth:`ServerHandle.stop <soyokaze.api.server.ServerHandle.stop>`:
         blocks, so it is made on a worker thread, and the callbacks go only
         once the close has wholly returned.
         """
-        try:
-            library.soyokaze_cluster_close(handle, ffi.Double.optional(timeout))
-        finally:
-            Callbacks.retire(token)
+        if not self.native:
+            return
+
+        # Whatever can refuse the timeout does so before the handle is taken.
+        wait = ffi.Double.optional(timeout)
+        library.soyokaze_cluster_close(self.native.consume(), wait)
+        token, self.token = self.token, None
+        Callbacks.retire(token)
 
     def discard(self) -> None:
         """Closes a cluster that nobody received, on the calling thread.
@@ -238,9 +262,4 @@ class Cluster:
         The counterpart of :meth:`ServerHandle.discard
         <soyokaze.api.server.ServerHandle.discard>`, for :meth:`Server.run`.
         """
-        if not self.handle:
-            return
-
-        handle, self.handle = self.handle, None
-        token, self.token = self.token, None
-        Cluster.stop(handle, token, None)
+        self.stop(None)

@@ -505,6 +505,38 @@ pub extern "C" fn soyokaze_message_header_count(message: Option<&Message>) -> us
     })
 }
 
+/// Lists the message's fields, or with `trailers` its trailer fields, in
+/// order, in one call: a slice of each name and of each value as held, both
+/// borrowed from `message`, written into the `capacity` entries at `out`.
+///
+/// Returns how many fields the section holds, which may be more than
+/// `capacity`: the first `capacity` are then written, and a caller that wants
+/// the rest calls again with room for them. No entry past the last field is
+/// written.
+///
+/// # Safety
+///
+/// `out` must either be null or be writable for `capacity` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_message_fields(message: Option<&Message>, trailers: bool, out: *mut crate::ffi::codecs::fields::Field, capacity: usize) -> usize {
+    crate::ffi::Guard::run(move || {
+        let section = message.and_then(|message| if trailers { message.trailers.as_ref() } else { Some(&message.headers) });
+        let Some(section) = section else {
+            return 0;
+        };
+
+        if !out.is_null() {
+            for (index, (name, value)) in section.iter_bytes().take(capacity).enumerate() {
+                // SAFETY: `out` is not null, and the caller promises it is
+                // writable for `capacity` entries; `index` stays below it.
+                unsafe { out.add(index).write(crate::ffi::codecs::fields::Field { name: Slice::text(name), value: Slice::new(value) }) };
+            }
+        }
+
+        section.len()
+    })
+}
+
 /// The name of the field at `index`, borrowed from `message`.
 ///
 /// Absent when there is no such field. Names are stored lowercase.
@@ -1246,13 +1278,15 @@ pub unsafe extern "C" fn soyokaze_body_sender_send(sender: Option<&BodySender>, 
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
-        // A thread inside the runtime cannot block on it; refusing is better than
-        // the panic `blocking_send` would raise across the boundary.
-        if tokio::runtime::Handle::try_current().is_ok() {
-            return ErrorHandle::refuse(error, Status::Runtime);
-        }
+        let data = Bytes::copy_from_slice(data);
 
-        let result = sender.blocking_send(Bytes::copy_from_slice(data));
+        // A thread with a runtime's context may still be one that can wait: a
+        // callback's is. Only waiting tells, and `Runtime` refuses where it
+        // cannot, before the piece is counted against the body's length.
+        let result = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => Runtime::block_on_handle(&runtime, sender.send(data)),
+            Err(_) => sender.blocking_send(data),
+        };
         ErrorHandle::conclude(error, result)
     })
 }
@@ -1349,7 +1383,7 @@ pub extern "C" fn soyokaze_message_body(runtime: Option<&Runtime>, message: Opti
         };
 
         let result = runtime.block_on(body.bytes());
-        ErrorHandle::complete(out, error, result.map(|octets| Buffer::new(octets.to_vec())).map_err(Error::IO))
+        ErrorHandle::complete(out, error, result.map(Buffer::of).map_err(Error::IO))
     })
 }
 
@@ -1373,7 +1407,7 @@ pub extern "C" fn soyokaze_message_next_body_piece(runtime: Option<&Runtime>, me
         match runtime.block_on(message.next_body_piece()) {
             Ok(piece) => {
                 ended.write(piece.is_none());
-                out.write(piece.map_or(Buffer::EMPTY, |piece| Buffer::new(piece.to_vec())));
+                out.write(piece.map_or(Buffer::EMPTY, Buffer::of));
                 Status::Ok
             }
             Err(failure) => ErrorHandle::fail(error, &failure),

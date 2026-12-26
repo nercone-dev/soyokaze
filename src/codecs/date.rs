@@ -265,15 +265,15 @@ impl HTTPDate {
         let (hour, minute, second) = Self::time(parts.next()?)?;
         (parts.next()? == "GMT" && parts.next().is_none()).then_some(())?;
 
-        // RFC 9110 §5.6.7: a year more than 50 years in the future is the
-        // most recent past year with the same last two digits.
-        let current = Civil::from_unix(i64::try_from(now).unwrap_or(i64::MAX)).year;
-        let mut year = current - current % 100 + short;
-        if year > current + 50 {
-            year -= 100;
+        // RFC 9110 §5.6.7: a timestamp more than 50 years in the future is
+        // in the most recent past year with the same last two digits.
+        let current = Civil::from_unix(i64::try_from(now).unwrap_or(i64::MAX));
+        let mut date = Civil { year: current.year - current.year % 100 + short, month, day: u8::try_from(day).ok()?, hour, minute, second };
+        if date > (Civil { year: current.year + 50, ..current }) {
+            date.year -= 100;
         }
 
-        Some(Civil { year, month, day: u8::try_from(day).ok()?, hour, minute, second })
+        Some(date)
     }
 
     /// `day-name SP date3 SP time-of-day SP year`, `date3` being

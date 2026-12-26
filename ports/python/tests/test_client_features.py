@@ -68,9 +68,10 @@ def test_the_config_structs_have_the_layout_the_header_declares():
     assert ffi.Limits.disable_grease.offset == 364
     assert ffi.Limits.disable_content_codings.offset == 365
     assert ctypes.sizeof(ffi.Limits) == 368, "disable_content_codings took padding"
-    assert ctypes.sizeof(ffi.ServerLimits) == 416
+    assert ctypes.sizeof(ffi.ServerLimits) == 424
     assert ffi.ServerLimits.backlog.offset == 368
     assert ffi.ServerLimits.worker_stack_size.offset == 408
+    assert ffi.ServerLimits.max_pending_handshakes_per_ip.offset == 416
     assert ctypes.sizeof(ffi.H2Limits) == 224
     assert ffi.H2Limits.content_codings.offset == 216
     assert ctypes.sizeof(ffi.H1Limits) == 160

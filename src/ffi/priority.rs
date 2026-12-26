@@ -112,7 +112,11 @@ pub unsafe extern "C" fn soyokaze_connection_prioritize(runtime: Option<&Runtime
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
-        let result = runtime.block_on(connection.interrupt.guard(connection.connection.prioritize(StreamID(stream_id), priority.into())));
+        let ConnectionHandle { connection: Some(connection), interrupt } = connection else {
+            return ErrorHandle::refuse(error, Status::Invalid);
+        };
+
+        let result = runtime.block_on(interrupt.guard(connection.prioritize(StreamID(stream_id), priority.into())));
         ErrorHandle::complete(sent, error, result)
     })
 }

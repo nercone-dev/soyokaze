@@ -17,6 +17,7 @@ from .types import Limits, URL
 from .errors import Error, InvalidError
 from .ffi import library
 from .helpers.text import Token
+from .runtime import Serialized
 
 if TYPE_CHECKING:
     from .api.client import Client
@@ -123,7 +124,7 @@ class StoredCookie:
     def __repr__(self) -> str:
         return f"StoredCookie({self.name!r}, {self.value!r}, domain={self.domain!r}, path={self.path!r})"
 
-class Cookie:
+class Cookie(Serialized):
     """The contents of a ``Cookie`` field: the pairs a client sends back."""
 
     handle: Optional[int]
@@ -181,7 +182,7 @@ class Cookie:
     def __repr__(self) -> str:
         return f"Cookie({self.build()!r})"
 
-class SetCookie:
+class SetCookie(Serialized):
     """One ``Set-Cookie`` field: the cookie a server asks a client to keep."""
 
     handle: Optional[int]

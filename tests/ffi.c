@@ -460,7 +460,7 @@ OFFSET(soyokaze_handler_t, on_connection, 40);
 OFFSET(soyokaze_handler_t, accept_udp_proxy, 48);
 OFFSET(soyokaze_handler_t, on_udp_proxy, 56);
 OFFSET(soyokaze_handler_t, udp_proxy_template, 64);
-LAYOUT(soyokaze_server_limits_t, 416, 8);
+LAYOUT(soyokaze_server_limits_t, 424, 8);
 OFFSET(soyokaze_server_limits_t, message, 0);
 OFFSET(soyokaze_server_limits_t, backlog, 368);
 OFFSET(soyokaze_server_limits_t, max_connections, 372);
@@ -469,6 +469,7 @@ OFFSET(soyokaze_server_limits_t, max_connection_rate, 384);
 OFFSET(soyokaze_server_limits_t, rate_count, 392);
 OFFSET(soyokaze_server_limits_t, max_connection_history, 400);
 OFFSET(soyokaze_server_limits_t, worker_stack_size, 408);
+OFFSET(soyokaze_server_limits_t, max_pending_handshakes_per_ip, 416);
 LAYOUT(soyokaze_server_config_t, 232, 8);
 OFFSET(soyokaze_server_config_t, versions, 0);
 OFFSET(soyokaze_server_config_t, version_count, 8);
@@ -1468,6 +1469,61 @@ static void check_client_callbacks(soyokaze_runtime_t *runtime, uint16_t bound) 
     soyokaze_client_free(client);
 }
 
+/* What was added after 2.0.0, and what a decoder says of input cut short. */
+static void check_boundaries(soyokaze_runtime_t *runtime, uint16_t bound) {
+    /* No more octets is no failure: an uninitialised pointer becomes NULL,
+     * which may be freed. */
+    soyokaze_error_t *error = (soyokaze_error_t *)(uintptr_t)0x4141;
+    soyokaze_websocket_frame_head_t head;
+    size_t read = 1;
+    assert(soyokaze_websocket_frame_head((const uint8_t *)"\x81", 1, &head, &error) == SOYOKAZE_CLOSED);
+    assert(error == NULL);
+    error = (soyokaze_error_t *)(uintptr_t)0x4141;
+    soyokaze_h2_frame_t *frame = NULL;
+    assert(soyokaze_h2_frame_decode((const uint8_t *)"\0\0", 2, 16384, &frame, &read, &error) == SOYOKAZE_CLOSED);
+    assert(error == NULL && frame == NULL && read == 0);
+    soyokaze_error_free(error);
+
+    /* A whole field section at once, from a message only read. */
+    soyokaze_message_t *message = soyokaze_message_response(200, SOYOKAZE_HTTP_1_1);
+    assert(soyokaze_message_append_header(message, LIT("X-One"), LIT("1")));
+    assert(soyokaze_message_append_header(message, LIT("x-two"), OPAQUE, sizeof(OPAQUE)));
+    soyokaze_field_t fields[3];
+    memset(fields, 0, sizeof(fields));
+    assert(soyokaze_message_fields(message, false, fields, 3) == 2);
+    assert(same_slice(fields[0].name, "x-one") && same_slice(fields[0].value, "1"));
+    assert(fields[1].value.len == sizeof(OPAQUE) && memcmp(fields[1].value.data, OPAQUE, sizeof(OPAQUE)) == 0);
+    assert(fields[2].name.data == NULL);
+    assert(soyokaze_message_fields(message, false, NULL, 0) == 2);
+    assert(soyokaze_message_fields(message, true, fields, 3) == 0);
+    soyokaze_message_free(message);
+
+    /* An interrupter outlives the connection the handshake consumes. */
+    soyokaze_client_config_t config = soyokaze_client_config_default();
+    int32_t version = SOYOKAZE_HTTP_1_1;
+    config.versions = &version;
+    config.version_count = 1;
+    config.secure = false;
+    soyokaze_client_t *client = soyokaze_client_new(&config);
+    soyokaze_port_t port = {.kind = SOYOKAZE_PORT_TCP, .number = bound};
+    soyokaze_connection_t *connection = NULL;
+    assert(soyokaze_client_connect(runtime, client, LIT("127.0.0.1"), &port, &connection, &error) == SOYOKAZE_OK);
+    soyokaze_interrupter_t *interrupter = soyokaze_connection_interrupter(connection);
+    assert(interrupter != NULL && soyokaze_connection_interrupter(NULL) == NULL);
+    soyokaze_interrupter_raise(interrupter);
+    soyokaze_websocket_t *socket = NULL;
+    assert(soyokaze_connection_open_websocket(runtime, connection, LIT("x"), LIT("/"), NULL, &socket, NULL) == SOYOKAZE_CLOSED);
+    soyokaze_interrupter_raise(interrupter);
+    soyokaze_interrupter_raise(NULL);
+    soyokaze_interrupter_free(interrupter);
+    soyokaze_client_free(client);
+
+    soyokaze_runtime_t *small = soyokaze_runtime_new_with(1, 2);
+    assert(small != NULL);
+    soyokaze_runtime_free(small);
+    assert(soyokaze_server_run_with(NULL, NULL, NULL, 0, 1, 0, NULL, NULL) == SOYOKAZE_INVALID);
+}
+
 /* ------------------------------------------------- what a server offers */
 
 /* Forwarded (RFC 7239), the PROXY protocol, forms (RFC 7578) and multiple
@@ -2364,6 +2420,7 @@ int main(void) {
     soyokaze_message_free(response);
     soyokaze_client_free(client);
     check_client_callbacks(runtime, bound);
+    check_boundaries(runtime, bound);
     /* Without a runtime nothing could stop the server, so the handle is
      * left with the caller rather than freed with the server running. */
     assert(soyokaze_server_handle_close(NULL, handle, 5.0) == SOYOKAZE_INVALID);

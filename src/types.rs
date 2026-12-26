@@ -1190,6 +1190,9 @@ pub struct BodyStream {
     /// Where the octets read are counted, when someone asked; see
     /// [`BodyStream::tally`].
     tally: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// What a read of a [`Source::Incoming`] into memory had taken when it
+    /// was cut off; it comes before anything still to be read.
+    gathered: Gathered,
 }
 
 /// An abort must wake a parked reader independently of queue capacity
@@ -1208,14 +1211,23 @@ enum Source {
     Channel(tokio::sync::mpsc::Receiver<Bytes>, std::sync::Arc<ChannelAbort>, std::sync::Arc<std::sync::Mutex<SendBudget>>, std::sync::Arc<std::sync::OnceLock<Headers>>),
     /// A body arriving from a peer.
     Incoming(crate::body::IncomingBody),
+    /// One of the above, being read into memory: the reader doing it, with
+    /// what it has read so far, so that a read cut off part-way can be
+    /// carried on.
+    Reading(Box<BodyReader>),
+    /// A stream that failed while it was read into memory, and why. What it
+    /// had delivered is gone, so every later read has to fail too.
+    Failed(String),
 }
 
 impl Source {
     /// Tells the producer of a channel how many octets it may send in all;
     /// any other source is bounded where it is read.
-    fn hold_to(&self, length: u64) {
-        if let Self::Channel(_, _, budget, _) = self {
-            crate::helpers::sync::Lock::on(budget).limit = Some(length);
+    fn hold_to(&mut self, length: u64) {
+        match self {
+            Self::Channel(_, _, budget, _) => crate::helpers::sync::Lock::on(budget).limit = Some(length),
+            Self::Reading(reader) => reader.hold_to(length),
+            _ => {}
         }
     }
 }
@@ -1224,7 +1236,7 @@ impl BodyStream {
     /// A stream reading `reader` to its end, which is `length` octets long if
     /// that is known.
     pub fn new(reader: impl tokio::io::AsyncRead + Send + 'static, length: Option<u64>) -> Self {
-        Self { source: std::sync::Mutex::new(Source::Reader(Box::pin(reader))), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None }
+        Self { source: std::sync::Mutex::new(Source::Reader(Box::pin(reader))), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None, gathered: Gathered::Empty }
     }
 
     /// A stream fed through a channel, and the [`BodySender`] that feeds it.
@@ -1246,7 +1258,7 @@ impl BodyStream {
         let budget = std::sync::Arc::new(std::sync::Mutex::new(SendBudget::new(length)));
         let trailers = std::sync::Arc::new(std::sync::OnceLock::new());
         let source = Source::Channel(receiver, std::sync::Arc::clone(&aborted), std::sync::Arc::clone(&budget), std::sync::Arc::clone(&trailers));
-        let stream = Self { source: std::sync::Mutex::new(source), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None };
+        let stream = Self { source: std::sync::Mutex::new(source), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None, gathered: Gathered::Empty };
         (BodySender { sender, aborted: std::sync::Arc::downgrade(&aborted), budget, trailers }, stream)
     }
 
@@ -1257,7 +1269,7 @@ impl BodyStream {
     /// while the body is still arriving.
     pub fn incoming(body: crate::body::IncomingBody) -> Self {
         let length = body.length();
-        Self { source: std::sync::Mutex::new(Source::Incoming(body)), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None }
+        Self { source: std::sync::Mutex::new(Source::Incoming(body)), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None, gathered: Gathered::Empty }
     }
 
     /// Holds a body arriving from a peer to a deadline; see
@@ -1295,6 +1307,10 @@ impl BodyStream {
             return Ok(false);
         };
 
+        if !self.gathered.is_empty() {
+            return Err(Error::Protocol("part of the coded body has been read already".into()));
+        }
+
         body.decode(coding, max, piece)?;
         self.length = None;
         Ok(true)
@@ -1319,12 +1335,17 @@ impl BodyStream {
 
     /// The body arriving from a peer, when that is where this stream reads
     /// from: what reads it piece by piece and then finds its trailer section.
+    ///
+    /// A body that a cancelled read into memory has already taken octets of
+    /// is handed back as well, since they are not in the [`IncomingBody`].
+    ///
+    /// [`IncomingBody`]: crate::body::IncomingBody
     // As `Body::into_inline`: the stream handed back is the one given.
     #[allow(clippy::result_large_err)]
     pub fn into_incoming(self) -> Result<crate::body::IncomingBody, Self> {
         let source = self.source.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         match source {
-            Source::Incoming(body) => Ok(body),
+            Source::Incoming(body) if self.gathered.is_empty() => Ok(body),
             source => Err(Self { source: std::sync::Mutex::new(source), ..self }),
         }
     }
@@ -1350,11 +1371,10 @@ impl BodyStream {
     /// As [`BodyStream::file`], and [`std::io::ErrorKind::InvalidInput`] when
     /// the range reaches past the end of the file.
     pub async fn file_range(path: &str, start: u64, length: Option<u64>) -> Result<Self, std::io::Error> {
-        let file = Self::open_file(path).await?;
-        let size = file.metadata().await?.len();
-        let length = length.unwrap_or(size.saturating_sub(start));
+        let (file, metadata) = Self::open_measured(path).await?;
+        let length = length.unwrap_or(metadata.len().saturating_sub(start));
 
-        Self::open_range(file, start, length).await
+        Self::range_of(file, &metadata, start, length).await
     }
 
     /// Opens the regular file at `path` for reading, refusing anything else
@@ -1374,11 +1394,23 @@ impl BodyStream {
     /// Returns the I/O error from opening or inspecting the file, and
     /// [`std::io::ErrorKind::InvalidInput`] when `path` is not a regular file.
     pub async fn open_file(path: &str) -> Result<tokio::fs::File, std::io::Error> {
+        Self::open_measured(path).await.map(|(file, _)| file)
+    }
+
+    /// [`BodyStream::open_file`], with what was read of the open file to
+    /// check it, for a caller that needs its length or times as well: each
+    /// further look costs a trip to the blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// As [`BodyStream::open_file`].
+    pub async fn open_measured(path: &str) -> Result<(tokio::fs::File, std::fs::Metadata), std::io::Error> {
         use std::os::fd::AsRawFd;
 
         let file = tokio::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).await?;
 
-        if !file.metadata().await?.is_file() {
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
         }
 
@@ -1394,7 +1426,7 @@ impl BodyStream {
             return Err(std::io::Error::last_os_error());
         }
 
-        Ok(file)
+        Ok((file, metadata))
     }
 
     /// A stream over `length` octets from `start` of a file already open.
@@ -1409,10 +1441,20 @@ impl BodyStream {
     /// [`std::io::ErrorKind::InvalidInput`] when it is not a regular file or
     /// the range reaches past its end.
     pub async fn open_range(file: tokio::fs::File, start: u64, length: u64) -> Result<Self, std::io::Error> {
+        let metadata = file.metadata().await?;
+        Self::range_of(file, &metadata, start, length).await
+    }
+
+    /// [`BodyStream::open_range`], judged by `metadata` already read from
+    /// `file` rather than read again.
+    ///
+    /// # Errors
+    ///
+    /// As [`BodyStream::open_range`], less inspecting the file.
+    pub async fn range_of(file: tokio::fs::File, metadata: &std::fs::Metadata, start: u64, length: u64) -> Result<Self, std::io::Error> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
         let mut file = file;
-        let metadata = file.metadata().await?;
 
         if !metadata.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
@@ -1487,6 +1529,54 @@ impl BodyStream {
     /// Sets how the octets are encoded.
     pub fn set_encoder(&mut self, encoder: EncoderSettings) {
         self.encoder = encoder;
+    }
+
+    /// Reads the stream into memory, up to `max` octets, leaving what has
+    /// been read in the stream until all of it has: a call that is cancelled
+    /// is carried on by the next one.
+    ///
+    /// Returns the octets and the trailer section, if one came. After an
+    /// error every later read of the stream fails too.
+    async fn read_in(&mut self, max: u64) -> Result<(Bytes, Option<Headers>), Error> {
+        let read = self.gather(max).await;
+
+        if let Err(error) = &read {
+            self.fail(error);
+        }
+
+        read
+    }
+
+    /// Notes that the stream failed with `error`, letting go of its source
+    /// and of what it had delivered, so that every later read fails.
+    fn fail(&mut self, error: &Error) {
+        if !matches!(self.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner), Source::Failed(_)) {
+            *self = Self { source: std::sync::Mutex::new(Source::Failed(error.to_string())), ..Self::new(tokio::io::empty(), None) };
+        }
+    }
+
+    /// [`BodyStream::read_in`], before a failure is noted.
+    async fn gather(&mut self, max: u64) -> Result<(Bytes, Option<Headers>), Error> {
+        if let Source::Incoming(body) = self.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner)
+            && self.coding.is_none()
+        {
+            let trailers = body.gather(&mut self.gathered, max).await?;
+            return Ok((std::mem::take(&mut self.gathered).finish(), trailers));
+        }
+
+        if !matches!(self.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner), Source::Reading(_)) {
+            let stream = std::mem::replace(self, Self::new(tokio::io::empty(), None));
+            let (length, coding, encoder, tally) = (stream.length, stream.coding, stream.encoder, stream.tally.clone());
+            let reader = Box::new(BodyReader::new(stream, BodyReader::CHUNK_SIZE)?);
+            *self = Self { source: std::sync::Mutex::new(Source::Reading(reader)), length, coding, encoder, steady: false, tally, gathered: Gathered::default() };
+        }
+
+        let Source::Reading(reader) = self.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) else {
+            return Err(Error::Closed);
+        };
+        reader.chunk_size = BodyReader::CHUNK_SIZE;
+        let data = reader.gather(max).await?;
+        Ok((data, reader.trailers()))
     }
 
     /// Reads the whole stream into memory, coded if it is to be.
@@ -1708,6 +1798,9 @@ pub struct BodyReader {
     tally: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Whether [`BodyReader::trailers`] has handed the section over.
     trailed: bool,
+    /// What has been read, and coded, but not handed over: what
+    /// [`BodyReader::gather`] collects, which outlives a cancelled call.
+    gathered: Gathered,
 }
 
 impl BodyReader {
@@ -1722,11 +1815,39 @@ impl BodyReader {
     ///
     /// As [`Encoder::with_settings`](crate::codecs::compression::Encoder::with_settings).
     pub fn new(stream: BodyStream, chunk_size: usize) -> Result<Self, Error> {
-        let encoder = stream.coding.map(|coding| crate::codecs::compression::Encoder::with_settings(coding, &stream.encoder)).transpose()?;
-        let source = stream.source.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-
         let chunk_size = chunk_size.clamp(1, crate::versions::common::Buffer::MAXIMUM_CHUNK_SIZE);
-        Ok(Self { source, remaining: stream.length, encoder, unflushed: false, steady: stream.steady, chunk_size, buffer: bytes::BytesMut::new(), ended: false, tally: stream.tally, trailed: false })
+        let mut reader = match stream.source.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            // A read into memory that was cut off: what it took comes first.
+            Source::Reading(reader) => Self { chunk_size, tally: stream.tally, ..*reader },
+            source => Self {
+                source,
+                remaining: stream.length.map(|length| length.saturating_sub(stream.gathered.len() as u64)),
+                encoder: None,
+                unflushed: false,
+                steady: stream.steady,
+                chunk_size,
+                buffer: bytes::BytesMut::new(),
+                ended: false,
+                tally: stream.tally,
+                trailed: false,
+                gathered: stream.gathered,
+            },
+        };
+
+        if reader.encoder.is_none()
+            && let Some(coding) = stream.coding
+        {
+            let mut encoder = crate::codecs::compression::Encoder::with_settings(coding, &stream.encoder)?;
+            if !reader.gathered.is_empty() {
+                let mut out = Vec::new();
+                encoder.write(&std::mem::take(&mut reader.gathered).finish(), &mut out)?;
+                reader.gathered.push(Bytes::from(out));
+                reader.unflushed = true;
+            }
+            reader.encoder = Some(encoder);
+        }
+
+        Ok(reader)
     }
 
     /// The trailer section the body ended with, once [`BodyReader::next`]
@@ -1747,7 +1868,8 @@ impl BodyReader {
         match &self.source {
             Source::Incoming(body) => body.trailers(),
             Source::Channel(_, _, _, trailers) => trailers.get().cloned(),
-            Source::Reader(_) => None,
+            // Never a Reading here: BodyReader::new unwraps one.
+            Source::Reader(_) | Source::Reading(_) | Source::Failed(_) => None,
         }
         .filter(|trailers| !trailers.is_empty())
     }
@@ -1779,7 +1901,7 @@ impl BodyReader {
     /// `None` for a stream that was given no length, and for one being coded,
     /// whose coded length is not known until it has all been read.
     pub fn length(&self) -> Option<u64> {
-        self.remaining.filter(|_| self.encoder.is_none())
+        self.remaining.filter(|_| self.encoder.is_none()).map(|remaining| remaining + self.gathered.len() as u64)
     }
 
     /// Holds a stream that was given no length to `length` octets.
@@ -1793,7 +1915,7 @@ impl BodyReader {
     /// which is checked against `length` by whoever declared it.
     pub fn hold_to(&mut self, length: u64) {
         if self.remaining.is_none() && self.encoder.is_none() {
-            self.remaining = Some(length);
+            self.remaining = Some(length.saturating_sub(self.gathered.len() as u64));
             self.source.hold_to(length);
         }
     }
@@ -1826,24 +1948,30 @@ impl BodyReader {
         })
     }
 
+    /// Collects what is left in [`BodyReader::gathered`], where a call that
+    /// is cancelled leaves it for the next one, and takes it out at the end.
     async fn gather(&mut self, max: u64) -> Result<Bytes, Error> {
-        let mut collected = Gathered::default();
+        // A cancelled call may have been allowed more than this one is.
+        if self.gathered.len() as u64 > max {
+            return Err(Error::Limit(format!("a body to be measured runs past {max} octets")));
+        }
+
         loop {
             // For an uncoded reader one byte beyond the budget suffices
             // to distinguish EOF at the limit from an overrun.
-            let left = max.saturating_sub(collected.len() as u64);
+            let left = max.saturating_sub(self.gathered.len() as u64);
             if self.encoder.is_none() && left < self.chunk_size as u64 {
                 self.chunk_size = left as usize + 1;
             }
-            match self.next(true).await? {
+            match self.advance(true, false).await? {
                 Piece::Data(data) => {
                     if data.len() as u64 > left {
                         return Err(Error::Limit(format!("a body to be measured runs past {max} octets")));
                     }
-                    collected.push(data);
+                    self.gathered.push(data);
                 }
                 Piece::Pending => {}
-                Piece::End => return Ok(collected.finish()),
+                Piece::End => return Ok(std::mem::take(&mut self.gathered).finish()),
             }
         }
     }
@@ -1853,8 +1981,10 @@ impl BodyReader {
     /// With `wait` false, a source that has nothing ready gives
     /// [`Piece::Pending`] instead of being waited on — after any coded octets
     /// the encoder was holding have been flushed out as a piece of their own.
-    /// With `wait` true, or for a [`BodyStream::steady`] source, it is waited
-    /// on.
+    /// With `wait` true it is waited on, once those octets have been handed
+    /// over: what the source produced before it paused must not sit in the
+    /// encoder until it produces more. A [`BodyStream::steady`] source is
+    /// waited on at once.
     ///
     /// # Errors
     ///
@@ -1871,21 +2001,33 @@ impl BodyReader {
     /// A channel's [`BodySender`] is refused anything past the length, and
     /// a body arriving from a peer is bounded by the peer's own framing.
     pub async fn next(&mut self, wait: bool) -> Result<Piece, std::io::Error> {
-        let piece = self.produce(wait).await?;
+        if !self.gathered.is_empty() {
+            return Ok(Piece::Data(std::mem::take(&mut self.gathered).finish()));
+        }
+
+        self.advance(wait, true).await
+    }
+
+    /// [`BodyReader::next`], past what has been gathered. With `flush` false
+    /// the encoder is left to hold what it holds until the end, since
+    /// flushing it costs some compression and nobody is waiting for it.
+    async fn advance(&mut self, wait: bool, flush: bool) -> Result<Piece, std::io::Error> {
+        let piece = self.produce(wait, flush).await?;
         if let (Some(tally), Piece::Data(data)) = (&self.tally, &piece) {
             tally.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(piece)
     }
 
-    /// [`BodyReader::next`], before the piece is counted.
-    async fn produce(&mut self, wait: bool) -> Result<Piece, std::io::Error> {
+    /// [`BodyReader::advance`], before the piece is counted.
+    async fn produce(&mut self, wait: bool, flush: bool) -> Result<Piece, std::io::Error> {
         loop {
             if self.ended {
                 return Ok(Piece::End);
             }
 
-            let read = match wait || self.steady {
+            let owed = flush && self.unflushed && self.encoder.is_some();
+            let read = match self.steady || (wait && !owed) {
                 true => Some(self.read().await),
                 false => std::future::poll_fn(|context| match self.poll_read(context) {
                     std::task::Poll::Ready(read) => std::task::Poll::Ready(Some(read)),
@@ -1895,15 +2037,16 @@ impl BodyReader {
             };
 
             let Some(read) = read else {
-                if self.unflushed
-                    && let Some(encoder) = &mut self.encoder
-                {
+                if owed && let Some(encoder) = &mut self.encoder {
                     self.unflushed = false;
                     let mut out = Vec::new();
                     encoder.flush(&mut out).map_err(Self::invalid)?;
                     if !out.is_empty() {
                         return Ok(Piece::Data(Bytes::from(out)));
                     }
+                }
+                if wait {
+                    continue;
                 }
                 return Ok(Piece::Pending);
             };
@@ -1966,6 +2109,9 @@ impl BodyReader {
                     matches!(reader.as_mut().poll_read(&mut context, &mut window), Poll::Ready(Ok(())) if !window.filled().is_empty())
                 }
                 Source::Channel(_, _, budget, _) => crate::helpers::sync::Lock::on(budget).overspent(),
+                // Never what a reader reads from: BodyReader::new unwraps one.
+                Source::Reading(_) => false,
+                Source::Failed(reason) => return Poll::Ready(Err(Self::failed(reason))),
                 // A body arriving from a peer is read to its end, which its
                 // own framing bounds: it may still bring a trailer section
                 // (an HTTP/2 or HTTP/3 one after a Content-Length body), and
@@ -1994,18 +2140,22 @@ impl BodyReader {
 
         let read = match &mut self.source {
             Source::Reader(reader) => {
+                use bytes::BufMut;
+                use tokio::io::AsyncReadExt;
+
                 self.buffer.clear();
-                self.buffer.resize(room, 0);
+                self.buffer.reserve(room);
 
-                let mut window = tokio::io::ReadBuf::new(&mut self.buffer[..]);
-                let polled = reader.as_mut().poll_read(context, &mut window);
-                let filled = window.filled().len();
-                self.buffer.truncate(filled);
+                let mut window = (&mut self.buffer).limit(room);
+                let filled = std::task::ready!(std::future::Future::poll(std::pin::pin!(reader.read_buf(&mut window)), context))?;
 
-                match polled {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Ready(Ok(())) => (filled > 0).then(|| self.buffer.split().freeze()),
+                // A piece holds on to the buffer it was read into for as long
+                // as it is queued; a small one in a large buffer is copied
+                // out instead, and the buffer read into again.
+                match filled {
+                    0 => None,
+                    _ if filled < crate::body::BodyFeed::COPY_BELOW && filled < self.buffer.capacity() / 2 => Some(Bytes::copy_from_slice(&self.buffer)),
+                    _ => Some(self.buffer.split().freeze()),
                 }
             }
             // A loop rather than a recursive call, so that any number of
@@ -2038,6 +2188,9 @@ impl BodyReader {
                 Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(std::io::Error::other(error))),
                 Poll::Ready(None) => None,
             },
+            // Never what a reader reads from: BodyReader::new unwraps one.
+            Source::Reading(_) => None,
+            Source::Failed(reason) => return Poll::Ready(Err(Self::failed(reason))),
         };
 
         match (read, self.remaining) {
@@ -2054,6 +2207,11 @@ impl BodyReader {
                 format!("the stream ended {remaining} octets short of its length"),
             ))),
         }
+    }
+
+    /// The error for a stream that failed earlier.
+    fn failed(reason: &str) -> std::io::Error {
+        std::io::Error::other(format!("the body could not be read earlier: {reason}"))
     }
 
     /// Wraps a coding failure as an I/O error, since it ends the body the same way.
@@ -2700,10 +2858,13 @@ impl Message {
         // A body arriving from a peer brings its trailer section with it.
         self.collect_body(u64::MAX).await?;
 
-        if let Some(body) = self.body.take() {
-            self.body = Some(Body::Data(body.into_bytes().await?));
+        // Read before it is replaced, so that a call cut off part-way
+        // leaves the file to be read again.
+        if let Some(file @ Body::File(_)) = &mut self.body {
+            *file = Body::Data(file.bytes().await?);
         }
 
+        self.body = self.body.take().map(|body| body.into_inline().map_or_else(|body| body, Body::Data));
         Ok(())
     }
 
@@ -2736,10 +2897,10 @@ impl Message {
     ///
     /// Returns [`Error::IO`] when the file cannot be opened.
     pub async fn open_body(&mut self) -> Result<(), Error> {
-        if matches!(self.body, Some(Body::File(_)))
-            && let Some(body) = self.body.take()
-        {
-            self.body = Some(body.open().await?);
+        // The path stays in place until the file is open, so that neither a
+        // cancelled call nor a failed one leaves a message without content.
+        if let Some(Body::File(path)) = &self.body {
+            self.body = Some(Body::Stream(Box::pin(BodyStream::file(path)).await?));
         }
 
         Ok(())
@@ -2791,7 +2952,9 @@ impl Message {
     /// `Content-Length` is corrected where the message carries one, and a
     /// response whose coding was settled from `Accept-Encoding` is given
     /// `Vary: Accept-Encoding`, without which a shared cache would hand one
-    /// peer's coding to another. [`Message::compression`] ends up as the
+    /// peer's coding to another. A response's strong `ETag` is made weak and
+    /// its `Accept-Ranges` taken off, since both spoke of the octets before
+    /// they were coded (RFC 9110 §8.8.1, §14.3). [`Message::compression`] ends up as the
     /// coding that was applied, or `None` when none was.
     ///
     /// # Errors
@@ -2875,6 +3038,19 @@ impl Message {
 
         if varying && !covered {
             headers.append_lowercase("vary", "Accept-Encoding");
+        }
+
+        // RFC 9110 §8.8.1: a strong validator changes with any octet of the
+        // content, and a coding changes them all. Left strong, it would let a
+        // client resume the coded body with a range of the uncoded one
+        // (§13.1.5), which is also what the ranges on offer are of.
+        if self.status_code.is_some() {
+            let headers = &mut self.headers;
+            let weakened = headers.get_bytes("etag").filter(|tag| !tag.starts_with(b"W/")).map(|tag| [b"W/", tag].concat());
+            if let Some(tag) = weakened {
+                headers.set("etag", tag);
+            }
+            headers.remove("accept-ranges");
         }
 
         Ok(())
@@ -3059,35 +3235,53 @@ impl Body {
     /// A body arriving from a peer comes a piece at a time, as it arrives;
     /// once it has ended, the trailer section it ended with is put in
     /// `trailers` and `body` is left empty. Any other body is taken whole, as
-    /// one piece, and an empty one gives no piece at all. Cancelling a wait
-    /// for an incoming piece leaves that body available for the next call.
+    /// one piece, and an empty one gives no piece at all. A call that is
+    /// cancelled loses nothing: the next one carries on where it was.
     ///
     /// # Errors
     ///
-    /// The error a body arriving from a peer ended with if it ended short
-    /// (once; `None` follows), and [`Error::IO`] when a file or a stream
-    /// cannot be read.
+    /// The error a body arriving from a peer ended with if it ended short,
+    /// and [`Error::IO`] when a file or a stream cannot be read. `None` is
+    /// only ever the end of a whole body, so a call after an error fails
+    /// again.
     pub async fn next_piece(body: &mut Option<Self>, trailers: &mut Option<Headers>) -> Result<Option<Bytes>, Error> {
         // Borrow the incoming reader across the wait. Taking it out here
         // would abandon the whole stream if a select! arm lost the race.
         if let Some(Self::Stream(stream)) = body
             && let Source::Incoming(incoming) = stream.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            let result = incoming.next().await;
-            if matches!(result, Some(Ok(_))) {
-                return result.transpose();
+            // What a read into memory had taken when it was cut off.
+            if !stream.gathered.is_empty() {
+                return Ok(Some(std::mem::take(&mut stream.gathered).finish()));
             }
-            if result.is_none() && let Some(received) = incoming.trailers() {
-                *trailers = Some(received);
-            }
-            *body = None;
-            return result.transpose();
+
+            return match incoming.next().await {
+                Some(Ok(piece)) => Ok(Some(piece)),
+                Some(Err(error)) => {
+                    stream.fail(&error);
+                    Err(error)
+                }
+                None => {
+                    if let Some(received) = incoming.trailers() {
+                        *trailers = Some(received);
+                    }
+                    *body = None;
+                    Ok(None)
+                }
+            };
         }
 
-        let Some(taken) = body.take() else {
-            return Ok(None);
-        };
-        let data = taken.into_bytes().await?;
+        // Read where it is, and only then taken, for the same reason.
+        if let Some(held) = body {
+            if let Some(received) = held.read_in(u64::MAX).await? {
+                *trailers = Some(received);
+            }
+            if matches!(held, Self::File(_)) {
+                *held = Self::Data(held.bytes().await?);
+            }
+        }
+
+        let data = body.take().and_then(|held| held.into_inline().ok()).unwrap_or_default();
         Ok((!data.is_empty()).then_some(data))
     }
 
@@ -3096,31 +3290,22 @@ impl Body {
     ///
     /// Any other body is left as it is. This holds the whole body in memory;
     /// it is what [`Request::bytes`] and [`Response::bytes`] do for a body
-    /// still arriving.
+    /// still arriving. A call that is cancelled loses nothing: what it had
+    /// read stays in the body, and the next call carries on from there.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Limit`] once more than `max` octets have arrived, and
-    /// the error the stream ended with if it ended short. The body is left
-    /// empty after an error.
+    /// the error the stream ended with if it ended short. What had been read
+    /// is let go then, and every later read of the body fails with
+    /// [`Error::IO`], so that a body cut short is never taken for an empty
+    /// one.
     pub async fn read_in(&mut self, max: u64) -> Result<Option<Headers>, Error> {
-        if !matches!(self, Self::Stream(_)) {
-            return Ok(None);
-        }
-
-        let Self::Stream(stream) = std::mem::replace(self, Self::Data(Bytes::new())) else {
+        let Self::Stream(stream) = self else {
             return Ok(None);
         };
 
-        let (data, trailers) = match stream.into_incoming() {
-            Ok(incoming) => incoming.gather(max).await?,
-            Err(stream) => Box::pin(async move {
-                let mut reader = BodyReader::new(stream, BodyReader::CHUNK_SIZE)?;
-                let data = reader.gather(max).await?;
-                Ok::<_, Error>((data, reader.trailers()))
-            }).await?,
-        };
-
+        let (data, trailers) = stream.read_in(max).await?;
         *self = Self::Data(data);
         Ok(trailers)
     }
@@ -4186,9 +4371,9 @@ pub struct Limits {
     pub max_encoder_table_size:     u64,
 
     // HTTP/2
-    /// The number of frames a peer may send without advancing a stream, per connection (mitigates PING and SETTINGS floods).
+    /// The number of frames a peer may send without advancing a stream, per connection (mitigates PING and SETTINGS floods). Over HTTP/3, the number of interim responses.
     pub max_idle_frames:            u32,
-    /// In bytes, how much payload buys back one frame of the [`Limits::max_idle_frames`] budget.
+    /// In bytes, how much payload buys back one frame of the [`Limits::max_idle_frames`] budget, over HTTP/2 and HTTP/3 alike.
     ///
     /// A frame of control traffic costs this end about as much as this many
     /// octets of body, so a peer has to move that much data for each frame it
@@ -4319,7 +4504,8 @@ pub struct Limits {
     /// In bytes, the largest HTTP Datagram payload sent or accepted (RFC 9297), whether it travels in a QUIC DATAGRAM frame or a DATAGRAM capsule.
     ///
     /// A larger one received is dropped, as RFC 9297 §5 permits for any
-    /// datagram; one this end is asked to send is refused.
+    /// datagram; one this end is asked to send is refused, except one a UDP
+    /// proxy relays from its target, which is dropped.
     pub max_datagram_size:        u64,
     /// The number of received HTTP Datagrams one stream may hold unread before newer ones are dropped.
     ///
@@ -4329,7 +4515,8 @@ pub struct Limits {
     /// In bytes, the longest capsule accepted on a stream that uses the Capsule Protocol (RFC 9297 §3.2), its type and length included.
     ///
     /// A capsule is read whole before it is acted on, so this bounds what one
-    /// stream holds; a longer one fails the stream.
+    /// stream holds; a longer one is skipped as it arrives, without being
+    /// buffered (RFC 9297 §3.5).
     pub max_capsule_size:         u64,
 
     // Client state

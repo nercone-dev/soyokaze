@@ -251,8 +251,11 @@ ended with is in `trailers`. A small body may arrive whole, with its trailer
 section already in `trailers`; one still arriving brings its own at its end.
 Code that passes a message on takes both, `body` and `trailers`.
 
-Cancelling a Rust `chunk()` call while it waits for incoming data leaves the
-reader in place. The next call resumes the same body. To collect a stream,
+Cancelling a Rust `chunk()`, `bytes()` or `text()` call loses nothing: what it
+had read stays in the message, and the next call carries on from there, so each
+can sit in a `select!` or under a timeout. A body that ended short fails that
+call and every later one; `None` and an empty result only ever mean that the
+whole body has been read. To collect a stream,
 `Body::read_in(max)` checks the limit as the pieces arrive and returns any
 trailers on success, including trailers set by a channel producer.
 
@@ -375,6 +378,11 @@ Codings: `zstd`, `br` (Brotli), `gzip`, `deflate`, and `Auto`.
 - **Sent:** set `response.compression` (or `with_compression`). `Auto` picks the
   best coding the request's `Accept-Encoding` allows and adds
   `Vary: Accept-Encoding`; an explicit coding is applied whatever the peer said.
+  A coded response's strong `ETag` is made weak (`W/`) and its `Accept-Ranges`
+  taken off: both describe the uncoded octets, and a client that resumed a coded
+  download with a range of those would end up with a damaged file. A body
+  produced over time is flushed out of the encoder whenever its source pauses,
+  so each event of a compressed event stream arrives when it is sent.
   Nothing is done to a body that already has a `Content-Encoding`, an empty body,
   a `1xx`/`204`/`304`, or a partial (`206`) response. A client request with `Auto`
   is sent as is, since there is no exchange to consult.

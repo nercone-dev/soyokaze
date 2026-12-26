@@ -12,7 +12,7 @@ use std::mem::MaybeUninit;
 
 use crate::api::cluster::Cluster;
 use crate::api::server::{Handler, Server, ServerHandle, Shutdown};
-use crate::ffi::{Double, Owned, SendPtr};
+use crate::ffi::{CallbackSlots, Double, Owned, SendPtr};
 use crate::ffi::types::Limits;
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::hsts::HSTSPolicy;
@@ -164,9 +164,32 @@ pub struct CallbackHandler {
     pub udp_proxy_template: crate::connectudp::UDPTemplate,
     /// The ceilings an accepted UDP proxying tunnel holds itself to.
     pub udp_proxy_limits: crate::types::Limits,
+    /// Which blocking threads the callbacks may hold.
+    pub slots: std::sync::Arc<CallbackSlots>,
 }
 
 impl CallbackHandler {
+    /// Runs `callback` on a blocking thread, once there is a slot for it, and
+    /// hands back what it returned.
+    ///
+    /// `None` when it was never called, since the server has closed and its
+    /// count is sealed or its runtime is shutting down; what `callback` holds
+    /// is then dropped.
+    pub async fn call<T: Send + 'static>(&self, callback: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let slot = self.slots.acquire().await?;
+        // Counted only once it has its slot, with nothing awaited between
+        // that and the queue: a callback waiting its turn goes with its
+        // connection when the server closes.
+        let counted = InFlight::enter(&self.callbacks)?;
+
+        tokio::task::spawn_blocking(move || {
+            let _held = (slot, counted);
+            callback()
+        })
+        .await
+        .ok()
+    }
+
     /// The handler a C caller's callbacks describe, or `None` when
     /// `callbacks` is null, names no `on_request`, or carries a
     /// `udp_proxy_template` that is not UTF-8 or not a template.
@@ -204,6 +227,7 @@ impl CallbackHandler {
             udp_proxy: callbacks.accept_udp_proxy.zip(callbacks.on_udp_proxy),
             udp_proxy_template,
             udp_proxy_limits: message,
+            slots: CallbackSlots::new(CallbackSlots::BLOCKING_THREADS),
         })
     }
 }
@@ -216,21 +240,30 @@ unsafe impl Send for CallbackHandler {}
 // back to the C caller's callbacks, which accept it from any thread.
 unsafe impl Sync for CallbackHandler {}
 
-/// How many callbacks of one server are queued or running.
+/// How many callbacks of one server, its observer's included, are queued or
+/// running.
 ///
-/// Every [`CallbackHandler`] counts into one, which the handle a server is
-/// served or run under shares, and which a caller can take a reference to
-/// that outlives the handle ([`soyokaze_server_handle_callbacks`],
-/// [`soyokaze_cluster_callbacks`]): a close under a deadline returns while
-/// callbacks may still run, and only once this server's count is zero can the
-/// caller free what they call into — without waiting for every other server
-/// in the process to go quiet too.
+/// Every [`CallbackHandler`] and [`CountedObserver`] counts into one, which
+/// the handle a server is served or run under shares, and which a caller can
+/// take a reference to that outlives the handle
+/// ([`soyokaze_server_handle_callbacks`], [`soyokaze_cluster_callbacks`]): a
+/// close under a deadline returns while callbacks may still run, and only
+/// once this server's count is zero can the caller free what they call into —
+/// without waiting for every other server in the process to go quiet too.
+///
+/// The close seals the count before it returns. From then on it only falls:
+/// a connection the close gave up on may still be part way through a step,
+/// and a callback it would have made next is not made. That is what makes a
+/// zero read after the close final.
 ///
 /// [`soyokaze_cluster_callbacks`]: crate::ffi::api::cluster::soyokaze_cluster_callbacks
 #[derive(Default)]
 pub struct CallbackCount(std::sync::atomic::AtomicUsize);
 
 impl CallbackCount {
+    /// The bit of the count that says it is sealed.
+    const SEALED: usize = 1 << (usize::BITS - 1);
+
     /// A count of zero.
     pub fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self::default())
@@ -238,7 +271,22 @@ impl CallbackCount {
 
     /// How many callbacks are counted now.
     pub fn get(&self) -> usize {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.0.load(std::sync::atomic::Ordering::SeqCst) & !Self::SEALED
+    }
+
+    /// Lets no further callback be counted, and so none be called.
+    pub fn seal(&self) {
+        self.0.fetch_or(Self::SEALED, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Seals the count and blocks the calling thread until it is zero: for a
+    /// server that failed to start, whose caller is never told of a count to
+    /// watch.
+    pub fn drain(&self) {
+        self.seal();
+        while self.get() != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Hands a reference to C, to be released with
@@ -268,11 +316,13 @@ impl InFlight {
     }
 
     /// Counts one more callback of the server `server` counts, until the
-    /// result is dropped.
-    pub fn enter(server: &std::sync::Arc<CallbackCount>) -> Self {
+    /// result is dropped. `None`, and the callback must not be called, once
+    /// the count is sealed.
+    pub fn enter(server: &std::sync::Arc<CallbackCount>) -> Option<Self> {
+        let open = |count: usize| (count & CallbackCount::SEALED == 0).then_some(count + 1);
+        server.0.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, open).ok()?;
         Self::count().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        server.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self(std::sync::Arc::clone(server))
+        Some(Self(std::sync::Arc::clone(server)))
     }
 }
 
@@ -408,18 +458,18 @@ impl Handler for CallbackHandler {
         // deadline while it ran — and what is dropped is then freed.
         let context = SendPtr(self.context);
         let request = Owned::new(Message::from(request));
-        let counted = InFlight::enter(&self.callbacks);
 
-        let answered = tokio::task::spawn_blocking(move || {
-            let (context, request, _counted) = (context, request, counted);
-            // SAFETY: `OnRequest` returns null or a message handle the library
-            // made, which the callback hands over, so it is owned by no one
-            // else.
-            unsafe { Owned::from_raw(callback(context.0, request.into_raw())) }
-        })
-        .await;
+        let answered = self
+            .call(move || {
+                let (context, request) = (context, request);
+                // SAFETY: `OnRequest` returns null or a message handle the
+                // library made, which the callback hands over, so it is owned
+                // by no one else.
+                unsafe { Owned::from_raw(callback(context.0, request.into_raw())) }
+            })
+            .await;
 
-        answered.ok().and_then(Owned::take).and_then(|message| Response::try_from(message).ok()).unwrap_or_else(|| Response::new(500))
+        answered.and_then(Owned::take).and_then(|message| Response::try_from(message).ok()).unwrap_or_else(|| Response::new(500))
     }
 
     /// Asks `accept_websocket` on a blocking thread, with a copy of the
@@ -438,10 +488,9 @@ impl Handler for CallbackHandler {
         copy.security = request.security.clone();
 
         let context = SendPtr(self.context);
-        let counted = InFlight::enter(&self.callbacks);
 
-        tokio::task::spawn_blocking(move || {
-            let (context, _counted) = (context, counted);
+        self.call(move || {
+            let context = context;
             accept(context.0, &mut copy as *mut Message as *const Message)
         })
         .await
@@ -462,10 +511,9 @@ impl Handler for CallbackHandler {
         let socket = unsafe { Owned::from_raw(WebSocket::into_raw(socket, handle)) };
         let request = Owned::new(Message::from(request));
         let context = SendPtr(self.context);
-        let counted = InFlight::enter(&self.callbacks);
 
-        let _ = tokio::task::spawn_blocking(move || {
-            let (context, socket, request, _counted) = (context, socket, request, counted);
+        self.call(move || {
+            let (context, socket, request) = (context, socket, request);
             callback(context.0, socket.into_raw(), request.into_raw())
         })
         .await;
@@ -489,10 +537,9 @@ impl Handler for CallbackHandler {
         copy.security = request.security.clone();
 
         let context = SendPtr(self.context);
-        let counted = InFlight::enter(&self.callbacks);
 
-        tokio::task::spawn_blocking(move || {
-            let (context, _counted) = (context, counted);
+        self.call(move || {
+            let context = context;
             accept(context.0, &mut copy as *mut Message as *const Message)
         })
         .await
@@ -520,10 +567,9 @@ impl Handler for CallbackHandler {
         // nothing else holds the pointer.
         let request = unsafe { Owned::from_raw(crate::ffi::connectudp::UDPRequest::into_raw(proxy, handle)) };
         let context = SendPtr(self.context);
-        let counted = InFlight::enter(&self.callbacks);
 
-        let _ = tokio::task::spawn_blocking(move || {
-            let (context, request, _counted) = (context, request, counted);
+        self.call(move || {
+            let (context, request) = (context, request);
             callback(context.0, request.into_raw())
         })
         .await;
@@ -542,10 +588,9 @@ impl Handler for CallbackHandler {
         // and nothing else holds the pointer.
         let connection = unsafe { Owned::from_raw(crate::ffi::api::client::ConnectionHandle::into_raw(connection)) };
         let context = SendPtr(self.context);
-        let counted = InFlight::enter(&self.callbacks);
 
-        let _ = tokio::task::spawn_blocking(move || {
-            let (context, connection, _counted) = (context, connection, counted);
+        self.call(move || {
+            let (context, connection) = (context, connection);
             callback(context.0, connection.into_raw())
         })
         .await;
@@ -640,6 +685,35 @@ impl crate::api::observer::Observer for CallbackObserver {
         };
 
         (self.on_event)(self.context, &flat);
+    }
+}
+
+/// An observer whose calls count among a server's callbacks, and stop once
+/// the count is sealed: what a server is served or run with in place of the
+/// observer it was configured with.
+pub struct CountedObserver {
+    /// Who is told.
+    pub observer: std::sync::Arc<dyn crate::api::observer::Observer>,
+    /// The count of the server it observes.
+    pub callbacks: std::sync::Arc<CallbackCount>,
+}
+
+impl CountedObserver {
+    /// A copy of `server` whose observer, if it has one, counts into
+    /// `callbacks`. The copy shares what a [`Server`]'s clones share, so
+    /// reloading either reaches both.
+    pub fn over(server: &Server, callbacks: &std::sync::Arc<CallbackCount>) -> Server {
+        let mut server = server.clone();
+        server.config.observer = server.config.observer.take().map(|observer| -> std::sync::Arc<dyn crate::api::observer::Observer> { std::sync::Arc::new(Self { observer, callbacks: std::sync::Arc::clone(callbacks) }) });
+        server
+    }
+}
+
+impl crate::api::observer::Observer for CountedObserver {
+    fn on_event(&self, event: &crate::api::observer::ServerEvent) {
+        if let Some(_counted) = InFlight::enter(&self.callbacks) {
+            self.observer.on_event(event);
+        }
     }
 }
 
@@ -799,6 +873,11 @@ pub struct ServerLimits {
     pub max_connection_history: usize,
     /// The stack size for a worker thread.
     pub worker_stack_size: usize,
+    /// The number of pending handshakes one address may hold on one port;
+    /// its connections past that wait. Zero is a quarter of
+    /// `message.max_pending_handshakes` while `max_connections_per_ip` is
+    /// set, and unbounded otherwise.
+    pub max_pending_handshakes_per_ip: u32,
 }
 
 impl ServerLimits {
@@ -823,6 +902,7 @@ impl ServerLimits {
             max_connection_rate: rate,
             max_connection_history: self.max_connection_history,
             worker_stack_size: self.worker_stack_size,
+            max_pending_handshakes_per_ip: self.max_pending_handshakes_per_ip,
         }
     }
 
@@ -840,6 +920,7 @@ impl ServerLimits {
             rate_count: 0,
             max_connection_history: limits.max_connection_history,
             worker_stack_size: limits.worker_stack_size,
+            max_pending_handshakes_per_ip: limits.max_pending_handshakes_per_ip,
         }
     }
 }
@@ -1221,7 +1302,9 @@ pub unsafe extern "C" fn soyokaze_server_serve(runtime: Option<&Runtime>, server
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
-        let result = runtime.block_on(server.serve(handler, &bound));
+        let handler = CallbackHandler { slots: std::sync::Arc::clone(&runtime.1), ..handler };
+
+        let result = runtime.block_on(CountedObserver::over(server, &callbacks).serve(handler, &bound));
         ErrorHandle::complete(out, error, result.map(|handle| Box::into_raw(Box::new(CountedServerHandle { handle, callbacks }))))
     })
 }
@@ -1262,8 +1345,9 @@ pub extern "C" fn soyokaze_server_handle_port_at(handle: Option<&CountedServerHa
 /// answers the exchange in progress and closes), waits for connections to
 /// finish, and releases the handle.
 ///
-/// Callbacks may still be running when this returns under a timeout; take
-/// [`soyokaze_server_handle_callbacks`] first to learn when they are done.
+/// Callbacks may still be running when this returns under a timeout, but
+/// none starts afterwards; take [`soyokaze_server_handle_callbacks`] first to
+/// learn when they are done.
 ///
 /// `timeout` bounds the wait in seconds; connections still running when it
 /// passes are aborted. Zero takes the server's `shutdown_timeout` (30 s by
@@ -1304,7 +1388,9 @@ pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: Option<&Runtime>,
                 return Status::Invalid;
             };
 
-            handle.handle.close(Double::optional(timeout)).await;
+            let CountedServerHandle { handle, callbacks } = handle;
+            handle.close(Double::optional(timeout)).await;
+            callbacks.seal();
             Status::Ok
         };
 
@@ -1333,6 +1419,22 @@ pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: Option<&Runtime>,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_server_run(server: Option<&Server>, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, workers: u32, out: Option<&mut MaybeUninit<*mut crate::ffi::api::cluster::CountedCluster>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
     crate::ffi::Guard::status(error, move |error| {
+        // SAFETY: the caller's promises are the ones
+        // `soyokaze_server_run_with` asks for.
+        unsafe { soyokaze_server_run_with(server, handler, ports, port_count, workers, 0, out, error) }
+    })
+}
+
+/// [`soyokaze_server_run`] with at most `blocking_threads` threads on each
+/// worker for callbacks, files and names, read as
+/// `soyokaze_runtime_new_with` reads it: zero takes 512.
+///
+/// # Safety
+///
+/// As [`soyokaze_server_run`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_server_run_with(server: Option<&Server>, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, workers: u32, blocking_threads: u32, out: Option<&mut MaybeUninit<*mut crate::ffi::api::cluster::CountedCluster>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+    crate::ffi::Guard::status(error, move |error| {
         let Some(server) = server else {
             return ErrorHandle::refuse(error, Status::Invalid);
         };
@@ -1359,7 +1461,15 @@ pub unsafe extern "C" fn soyokaze_server_run(server: Option<&Server>, handler: *
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
-        let result = server.run(handler, &bound, workers);
+        let threads = CallbackSlots::threads(blocking_threads);
+        let handler = CallbackHandler { slots: CallbackSlots::new(threads), ..handler };
+
+        let result = CountedObserver::over(server, &callbacks).run_with(handler, &bound, workers, threads);
+        if result.is_err() {
+            // A worker that did start may have answered requests before
+            // another failed to.
+            callbacks.drain();
+        }
         ErrorHandle::complete(out, error, result.map(|cluster| Box::into_raw(Box::new(crate::ffi::api::cluster::CountedCluster { cluster, callbacks }))))
     })
 }
@@ -1560,9 +1670,11 @@ pub unsafe extern "C" fn soyokaze_server_adopt(runtime: Option<&Runtime>, server
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
+        let handler = CallbackHandler { slots: std::sync::Arc::clone(&runtime.1), ..handler };
+
         let shared: Result<Vec<RawSocket>, _> = borrowed.iter().map(|socket| socket.share()).collect();
         let result = match shared {
-            Ok(shared) => runtime.block_on(server.adopt(handler, shared)),
+            Ok(shared) => runtime.block_on(CountedObserver::over(server, &callbacks).adopt(handler, shared)),
             Err(failure) => Err(failure),
         };
         ErrorHandle::complete(out, error, result.map(|handle| Box::into_raw(Box::new(CountedServerHandle { handle, callbacks }))))

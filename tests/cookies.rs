@@ -1116,3 +1116,50 @@ fn the_sorted_rule_search_finds_whole_lines_only() {
     assert!(!BundledSuffixes::contains("", "a"));
     assert!(BundledSuffixes::contains("only", "only"));
 }
+
+/// The list's own test data (`test_psl.txt`): `!city.kobe.jp` excepts the
+/// name from `*.kobe.jp`, so it is registrable itself.
+#[test]
+fn a_name_under_an_exception_rule_is_registrable_itself() {
+    use soyokaze::cookies::PublicSuffixes;
+    let list = cookies::PublicSuffixList::parse("jp\n*.kobe.jp\n!city.kobe.jp\n");
+    assert_eq!(list.registrable_domain("city.kobe.jp"), "city.kobe.jp");
+    assert_eq!(list.registrable_domain("www.city.kobe.jp"), "city.kobe.jp");
+    assert_eq!(list.registrable_domain("a.b.c.kobe.jp"), "b.c.kobe.jp");
+    assert_eq!(list.registrable_domain("192.0.2.1"), "192.0.2.1");
+}
+
+/// A full jar makes room once per response, not once per cookie: the suffix
+/// list is asked about each domain held a bounded number of times however
+/// many cookies the response sets.
+#[test]
+fn making_room_does_not_cost_a_walk_of_the_jar_for_every_cookie() {
+    struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl cookies::PublicSuffixes for Counting {
+        fn is_public_suffix(&self, domain: &str) -> bool {
+            !domain.contains('.')
+        }
+        fn registrable_domain<'a>(&self, domain: &'a str) -> &'a str {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            domain
+        }
+    }
+
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let limits = cookies::CookieLimits { max_cookies: 100, max_cookies_per_domain: 50 };
+    let jar = CookieJar::new().with_limits(limits).with_suffixes(std::sync::Arc::new(Counting(asked.clone())));
+    let now = Instant::now();
+    for host in 0..100 {
+        jar.learn(&url(&format!("https://host{host}.test/")), &["a=1"], now);
+    }
+
+    asked.store(0, std::sync::atomic::Ordering::Relaxed);
+    let values: Vec<String> = (0..40).map(|index| format!("n{index}=1")).collect();
+    jar.learn(&url("https://new.test/"), &values.iter().map(String::as_str).collect::<Vec<_>>(), now);
+
+    let asked = asked.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(asked <= 300, "the suffix list was asked {asked} times for 100 cookies held and 40 set");
+    let entries = jar.entries.lock().expect("poisoned");
+    assert_eq!(entries.len(), 100);
+    assert_eq!(entries.last().map(|stored| stored.name.as_str()), Some("n39"), "the newest cookie is kept");
+}

@@ -5,6 +5,8 @@
 //! carries. Both follow the WHATWG URL Standard (§1.3 and §5), which is what
 //! browsers send; it agrees with RFC 3986 §2.1 on what a triplet is.
 
+use crate::helpers::scan::Scan;
+
 /// Percent-encoding, as RFC 3986 §2.1 and the WHATWG URL Standard §1.3 define it.
 pub struct Percent;
 
@@ -52,7 +54,13 @@ impl Percent {
     /// A sequence that is not UTF-8 becomes U+FFFD, which is what the WHATWG
     /// form parser does with it.
     pub fn decode_text(input: &str) -> String {
-        String::from_utf8_lossy(&Self::decode(input.as_bytes())).into_owned()
+        Self::decode_lossy(input.as_bytes())
+    }
+
+    /// [`Percent::decode_text`] over octets, which need not be UTF-8
+    /// themselves: only what they decode to is read as text.
+    pub fn decode_lossy(input: &[u8]) -> String {
+        String::from_utf8(Self::decode(input)).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
     }
 
     /// Encodes every octet of `input` that `keep` does not accept as a `%XX`
@@ -99,12 +107,23 @@ impl Form {
     /// and each side is percent-decoded and read as UTF-8. Names may repeat,
     /// and every pair is kept. Nothing is ever refused.
     pub fn parse(input: &str) -> Vec<(String, String)> {
+        Self::parse_bytes(input.as_bytes())
+    }
+
+    /// [`Form::parse`] over octets, which is what the parser is defined on
+    /// (WHATWG URL Standard §5.1): each side is read as UTF-8 only once it has
+    /// been percent-decoded, so a character may be sent partly as raw octets
+    /// and partly as triplets.
+    pub fn parse_bytes(input: &[u8]) -> Vec<(String, String)> {
         input
-            .split('&')
+            .split(|octet| *octet == b'&')
             .filter(|piece| !piece.is_empty())
             .map(|piece| {
-                let (name, value) = piece.split_once('=').unwrap_or((piece, ""));
-                (Self::decode_part(name), Self::decode_part(value))
+                let (name, value) = match Scan::find(piece, b'=') {
+                    Some(at) => (&piece[..at], &piece[at + 1..]),
+                    None => (piece, &[][..]),
+                };
+                (Self::decode_octets(name), Self::decode_octets(value))
             })
             .collect()
     }
@@ -164,8 +183,18 @@ impl Form {
 
     /// One name or value, with `+` read as a space and then percent-decoded.
     pub fn decode_part(part: &str) -> String {
-        let spaced = part.replace('+', " ");
-        Percent::decode_text(&spaced)
+        Self::decode_octets(part.as_bytes())
+    }
+
+    /// [`Form::decode_part`] over octets.
+    pub fn decode_octets(part: &[u8]) -> String {
+        let mut spaced = part.to_vec();
+        for octet in &mut spaced {
+            if *octet == b'+' {
+                *octet = b' ';
+            }
+        }
+        Percent::decode_lossy(&spaced)
     }
 
     /// One name or value, percent-encoded with a space written as `+`.

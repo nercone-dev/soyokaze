@@ -20,25 +20,27 @@ like progress.
 
 | Attack | Defense | Where |
 |---|---|---|
-| Slow handshakes (slowloris at the TLS/preface stage) | `max_pending_handshakes` bounds concurrent negotiations; `handshake_timeout` (10 s) bounds each; the connection `Permit` is held from accept so the count includes connections still negotiating | `Negotiation`, `Listener::accept`, `Gate` |
-| Too many connections, or too many from one address | `Gate`: total, per address (IPv6 grouped by `/64`, NAT64 and IPv4-mapped addresses folded to their IPv4), rate windows. A refused connection costs an accept and nothing more. Each window's count is a binary search of the address's time-ordered history (`partition_point`), not a walk, since it runs under the one lock every accept takes | `api::gate` |
+| Slow handshakes (slowloris at the TLS/preface stage) | `max_pending_handshakes` bounds concurrent negotiations; `handshake_timeout` (10 s) bounds each; one address holds at most `max_pending_handshakes_per_ip` of the slots (a quarter by default) and its other connections wait, so 256 silent connections from one address, which its connection ceiling allows, do not stop the port; the connection `Permit` is held from accept so the count includes connections still negotiating | `Negotiation`, `Listener::accept`, `Gate` |
+| Too many connections, or too many from one address | `Gate`: total, per address (IPv6 grouped by `/64`, NAT64 and IPv4-mapped addresses folded to their IPv4), rate windows. A refused connection costs an accept and nothing more; over QUIC, one packet that says so (CONNECTION_REFUSED) and no handshake. Each window's count is a binary search of the address's time-ordered history (`partition_point`), not a walk, since it runs under the one lock every accept takes | `api::gate` |
 | Out of descriptors | `AcceptBackoff` pauses accepting (10 ms doubling to 1 s) and recovers; it never ends the port | `api::server` |
-| Rapid reset (CVE-2023-44487) | `max_premature_resets` per connection. Over HTTP/2 it is a balance, not a lifetime total: each stream that finishes normally gives one back, so a peer can have at most as many streams reset as it has had served in full, plus the budget, and `max_requests_per_connection` bounds those. A lifetime total cut off long-lived connections (a browser tab, a gRPC channel) after a thousand ordinary cancels; a pure time-based refund was rejected because a flood paced just under it would never be cut off | `H2Session::spend_reset`, `H2Session::retire` |
-| MadeYouReset (CVE-2025-8671) | Resets this end is **made** to send draw on the same `max_premature_resets` budget as ones the peer sends, so provoking resets is as expensive as sending them. HTTP/3 counts the same way: every reset the worker sends over something the peer sent (a malformed message, a content-length mismatch, a field section the session refuses) goes through `H3Worker::reject_stream`, which spends the session's budget, so the two versions cannot drift apart again. A peer `RESET_STREAM` before the response also spends it | `H2Session::reject`, `H3Session::spend_reset`, `H3Worker::reject_stream` |
-| PING / SETTINGS / empty-frame floods (CVE-2019-9512, CVE-2019-9515 family) | `max_idle_frames`: frames that advance no stream are counted. The budget is refunded by data actually moved, `h2_progress_octets` octets per frame, so a one-octet DATA frame between every thousand PINGs cannot keep the flood alive; time refunds it slowly (`IDLE_REFUNDS_PER_SECOND`, 10 a second) so a quiet, PING-kept connection never exhausts it | `H2Session::idle`, `progress` |
+| Rapid reset (CVE-2023-44487) | `max_premature_resets` per connection. It is a balance, not a lifetime total: each stream that finishes normally gives one back, so a peer can have at most as many streams reset as it has had served in full, plus the budget, and `max_requests_per_connection` bounds those. That bounds the resets, not the work: a handler runs on after its stream is reset, so the connection takes no further request while `max_concurrent_streams` handlers run (`Exchange::run`). Handlers are not cancelled instead, since one dropped at any `.await` could leave its own state half changed. A lifetime total cut off long-lived connections (a browser tab, a gRPC channel) after a thousand ordinary cancels; a pure time-based refund was rejected because a flood paced just under it would never be cut off | `H2Session::spend_reset`, `H2Session::retire`, `H3Session::spend_reset`, `H3Session::retire` |
+| MadeYouReset (CVE-2025-8671) | Resets this end is **made** to send draw on the same `max_premature_resets` budget as ones the peer sends, so provoking resets is as expensive as sending them. HTTP/3 counts the same way: every reset the worker sends over something the peer sent (a malformed message, a content-length mismatch, a field section the session refuses) goes through `H3Worker::reject_stream`, which spends the session's budget, so the two versions cannot drift apart again. A peer `RESET_STREAM` or `STOP_SENDING` before the response also spends it | `H2Session::reject`, `H3Session::spend_reset`, `H3Worker::reject_stream` |
+| PING / SETTINGS / empty-frame floods (CVE-2019-9512, CVE-2019-9515 family) | `max_idle_frames`: frames that advance no stream are counted. The budget is refunded by data actually moved, `h2_progress_octets` octets per frame, so a one-octet DATA frame between every thousand PINGs cannot keep the flood alive; time refunds it slowly (`IDLE_REFUNDS_PER_SECOND`, 10 a second) so a quiet, PING-kept connection never exhausts it. HTTP/3 has none of these frames, and counts interim (1xx) responses, as HTTP/2 also does | `H2Session::idle`, `progress`, `H3Session::idle`, `progress` |
 | CONTINUATION flood (CVE-2024-27316 and kin) | A field block may span at most `max_headers_size / 9` CONTINUATION frames (a block may not spend more on framing than it may spend on fields); the octet ceiling alone does not bound them, since a CONTINUATION frame may be empty | `H2Session::max_continuations` |
 | Compression bombs | A coded body is decoded as it is read, a piece of at most `stream_chunk_size` at a time, so a reader that streams it never holds more than one piece. `max_decompressed_body_size` (64 MiB, the same as `max_message_body_size`) bounds what a gathering reader can be made to hold, so a coded body never costs more memory than a plain one could. It was 256 MiB; at deflate's 1032:1 ceiling that let some 256 KiB force a quarter of a gibibyte per request, for no use a plain body was not already denied. `max_encoder_table_size` bounds HPACK/QPACK memory whatever the peer allows | `IncomingBody::decode`, `Message::decompress`, `codecs` |
 | HPACK/QPACK abuse (endless integers, EOS in Huffman, blocked streams) | Prefixed integers have a bounded length; Huffman EOS and padding are validated; blocked QPACK streams are capped (`max_blocked_streams`) and time out (`qpack_block_timeout`) | `codecs::fields`, `huffman`, `qpack`; seeds in `fuzz/corpus/` |
-| Unbounded unread buffers | `max_connection_buffer_size`; flow-control credit returns only as bodies are read | `H2Session`, `IncomingBody` |
+| Unbounded unread buffers | `max_connection_buffer_size`; flow-control credit returns only as bodies are read. Over HTTP/3 what waits for a tunnel's reader counts too | `H2Session`, `IncomingBody`, `TunnelQueue` |
 | Unbounded streams | `max_concurrent_streams`, `max_peer_uni_streams`, `max_requests_per_connection` (HTTP/2 and HTTP/3; over HTTP/2 every stream the peer opens counts, refused or not) | `H2Limits`, `H3Limits`, `H2Session::wind_down` |
 | Field sections past `SETTINGS_MAX_HEADER_LIST_SIZE` | The setting is advisory (RFC 9113 §6.5.2), so a section that decodes past it costs its stream: it is decoded to its end with its fields dropped, keeping the HPACK tables in step, and a server answers 431 (§10.5.1). The hard ceiling is on the compressed block (`max_headers_size` octets, and `max_headers_size / 9` CONTINUATION frames), which has to be held whole; past it the connection fails. A section that decodes large from few octets costs no memory past the ceiling, and its references to the table are checked but not copied | `hpack::Decoder::decode`, `H2Session::too_large` |
 | Spoofed-source QUIC floods and reflection | Retry (address validation) on by default (`quic_retry`): costs one small packet and no state per datagram. The token is sealed with HMAC-SHA256 under a private key, binds the address *and port* and the Retry's source connection ID, expires after 10 s (`AddressTokens::LIFETIME`), and replaying it reaches the connection it already started instead of starting another | `quic/token.rs`, `quic/initial.rs` |
+| QUIC floods that keep a socket readable | The listener yields to the connections on its thread every `QUICListener::BATCH` (64) datagrams | `QUICListener::run` |
+| A QUIC peer that keeps changing its address | What `quiche` reports of paths is taken on every pass, since it queues it without bound | `QUICDriver::watch_paths` |
 | Orphaned QUIC packets | Stateless Reset tokens computed from the connection ID under a static key, so a reset can be sent for an ID the endpoint has forgotten | `quic/reset.rs` |
 | Unbounded client state | `max_cookies`, `max_cookies_per_domain`, `max_hsts_entries`, pool limits | `cookies`, `hsts`, `api::pool` |
 | Slow readers/writers | `read_timeout`, `write_timeout`, `receive_timeout`, `send_timeout` | `Limits` |
 | PRIORITY_UPDATE floods (RFC 9218) | HTTP/2: updates held for streams not yet open count with the open streams against `SETTINGS_MAX_CONCURRENT_STREAMS`, one entry per stream, and past it is `PROTOCOL_ERROR` (§7.1 MUST). HTTP/3: held only for request streams inside the QUIC stream limit, one per stream, and dropped beyond. A PRIORITY_UPDATE advances no stream, so on HTTP/2 it also counts toward `max_idle_frames` | `H2Session::priority_update`, `H3Session` early priorities |
 | Starvation by priority | `h2_fair_share`: one HTTP/2 frame in eight goes to the stream that has waited longest whatever its urgency, so a client sending only `u=0` cannot hold others back (RFC 9218 §10); tunnels always share (§11) | `H2Session::next_sender` |
-| Datagram and capsule memory | `max_capsule_size` bounds what one Capsule Protocol stream holds (a capsule is read whole); `max_datagram_size` drops larger datagrams; `max_queued_datagrams` drops the newest datagram once a stream holds that many unread, so a peer flooding QUIC datagrams costs bounded memory and stalls no other stream | `CapsuleReader`, `HTTPDatagrams`, `H3Worker` |
+| Datagram and capsule memory | `max_capsule_size` bounds what one Capsule Protocol stream holds (a capsule is read whole, and a longer one is dropped as it arrives); `max_datagram_size` drops larger datagrams; `max_queued_datagrams` drops the newest datagram once a stream holds that many unread, so a peer flooding QUIC datagrams costs bounded memory and stalls no other stream | `CapsuleReader`, `HTTPDatagrams`, `H3Worker` |
 | Slow bodies (slowloris / slow POST in the body) | `min_body_rate` after `body_rate_grace` (see below), the same for HTTP/1.x, HTTP/2 and HTTP/3. Over HTTP/1.x a body cut off closes the connection, and the read under way is abandoned at once (`H1Input::cut_off`) rather than when it times out | `Pace`, `IncomingBody::pace`, `H1Input::feed` |
 
 ### Slow bodies and message deadlines
@@ -65,6 +67,15 @@ the same way, and a version cannot be added without it.
   (server-sent events, streamed generation) are common; cutting those off by
   default would make callers turn the floor off to get correct behavior, which
   is the wrong way round.
+- **A body nobody reads has no reader to hold it to a rate.** Over HTTP/1.x what is left
+  of it is read past so the connection can carry the next message, up to
+  `inline_body_size` octets and for `read_timeout` **in all**, then the connection is
+  given up (`H1Input::feed`). It ran on `read_timeout` per read at first: one octet at a
+  time held the transport for days, on a task of its own that outlived the connection
+  and so its place under `max_connections`.
+- **`write_timeout` counts from the last progress**, on HTTP/1.x as on HTTP/2, and
+  bounds closing too: TLS's `close_notify` waits for room in the socket, which a peer
+  that reads nothing never makes.
 - **Tunnels are exempt.** `CONNECT` and WebSocket streams carry traffic whose
   pace is the application's, not the peer's attack surface.
 - **HTTP/1.x closes the connection** on a cut-off body, since the rest would
@@ -88,10 +99,12 @@ Considered and not taken:
 `Forwarded` (RFC 7239) and `X-Forwarded-*` are written by whoever sent the request,
 so they are believed only as far as `TrustedProxies` allows. They are read at all only
 when the peer itself is trusted; the list is then walked from the nearest hop, and the
-first hop whose address is not trusted is the client. A field that does not parse, or
-holds more than `max_hops` entries, is ignored as a whole and the peer is the answer:
-a trusted proxy writes it correctly, so a malformed one is not believed in part. An
-empty trust list believes nothing. This is the
+first hop whose address is not trusted is the client. Only the nearest `max_hops`
+entries are read. When the walk runs past them, or reaches an entry that does not
+parse, the client is not known (`None`), and never passed off as the proxy. Each entry
+is judged on its own and the list is split from its end (`Forwarded::split_last`):
+refusing a field for one bad octet anywhere in it let a client hide the address its
+proxy had added, by sending that octet. An empty trust list believes nothing. This is the
 "rightmost untrusted" rule; taking the leftmost entry, which many frameworks do, lets
 any client name its own address.
 
@@ -100,9 +113,9 @@ With `proxy_protocol` set, every stream connection must begin with a PROXY heade
 without a valid header is closed. With `sources` set, a connection from any other
 address is closed before anything is read, since its real peer would otherwise be
 answered as the address it claimed. Without `sources`, any peer is believed, which is
-safe only on a port nothing but the load balancer can reach. Admission
-(`Gate`) runs at accept, before the header, so per-address ceilings count the load
-balancer; raising them is the operator's decision, documented in docs/server.md.
+safe only on a port nothing but the load balancer can reach. At accept the `Gate`
+counts such a connection in total only; the per-address limits are checked once the
+header has named the client (`Permit::claim`), before anything is negotiated.
 
 ## Forms and interim responses
 
@@ -153,7 +166,9 @@ balancer; raising them is the operator's decision, documented in docs/server.md.
 - Session ticket keys rotate (48 h default), are shared across workers, and secret
   bytes are wiped with `OPENSSL_cleanse` rather than dropped.
 - Server names are verified on every client dial; the platform trust store is the
-  default and `roots` replaces it, never augments it silently.
+  default and `roots` replaces it, never augments it silently. An empty `roots`
+  is refused: read as "none given", a configuration that failed to load its CA
+  would trust every public one.
 - The platform trust store is `PlatformRoots` (`tls.rs`), not BoringSSL's
   `set_default_verify_paths`. That reads only its build's `OPENSSLDIR` file, which on
   macOS lacks roots the keychains trust (example.com failed with "unable to get local
@@ -164,7 +179,8 @@ balancer; raising them is the operator's decision, documented in docs/server.md.
   `PlatformRoots::FILES` plus `/etc/ssl/certs` and `/etc/pki/tls/certs`. The lists
   are `openssl-probe`'s (used by `rustls-native-certs`), which cover Go's
   `root_linux.go`; the environment rule and the trust-settings walk follow
-  `rustls-native-certs`. An empty store is an error. Loaded once per process.
+  `rustls-native-certs`. An empty store is an error. Loaded once per process, and
+  by a dial on Tokio's blocking pool, since the keychains take about 0.1 s.
 - Reading macOS trust settings: user over admin over system; empty settings mean
   "always trust"; `Deny` excludes; settings only for other policies (S/MIME, code
   signing) leave the decision to the next domain. `rustls-native-certs` treats that
@@ -185,6 +201,16 @@ balancer; raising them is the operator's decision, documented in docs/server.md.
 - **A client never sends 0-RTT**, whatever `TLSConfig::early_data` says
   (`TLSConfig::client_builder` turns it off). Resumed sessions are taken once each
   and kept per origin, at most two, and `Client::network_changed` drops them all.
+- **An end of the transport is not an end of the data.** `TLSStream`, which client
+  and server connections run over, fails a read with `UnexpectedEof` when the
+  transport ends without the peer's closure alert; BoringSSL's stream reports it
+  as an ordinary end, and an attacker on the path who closed the transport could
+  cut a response short unnoticed (RFC 9112 §9.8). `Buffer::fill` turns it into
+  `Error::Closed`, which is what every place that owes more octets already
+  reports, so only a body framed by the close changes: messages with a length or
+  chunks, idle closes and HTTP/2 behave as before. No opt-out: the octets are
+  handed over before the error, so a caller can accept them knowingly, where a
+  switch would accept every truncation unseen.
 - **Mutual TLS** checks a client certificate against `ClientAuth::roots` only,
   never the platform store; requiring one without roots is refused at build time.
 - An `Alt-Svc` alternative is checked against the **origin's** host name, never the
@@ -228,11 +254,12 @@ so that a server that has not decided never relays:
   networks win over everything. The list is in
   `UDPProxyPolicy::internal`; check it against the registries when they
   change.
-- The forwarder resolves the name once, takes the first permitted address
-  and `connect`s the socket to it. A name that resolves to both a public and
+- The forwarder resolves the name once, takes the first permitted address a
+  socket opens to and `connect`s the socket to it. A name that resolves to both a public and
   an internal address reaches only the public one. DNS rebinding cannot
   move a tunnel already open, and the kernel drops datagrams from any other
-  source.
+  source. At most 64 names resolve at once, for 10 s each, so names whose
+  servers do not answer cannot take the runtime's blocking threads.
 - A tunnel idle for `idle_timeout` (120 s by default) is closed, so
   abandoned tunnels do not hold sockets. A socket error that leaves the
   socket unusable closes the stream too. ICMP unreachable errors, which
@@ -269,7 +296,12 @@ be complete to be safe, and every environment has its own internal ranges
   and no link swapped in anywhere can turn the mode change onto another file. Default
   mode `0o660`.
 - A stale socket file is removed only when the path itself (not a link) is a socket
-  and connecting to it is refused.
+  and connecting to it is refused. The probe is a datagram socket, which a live stream
+  socket answers with `EPROTOTYPE` whatever its state: a stream one is refused on macOS,
+  and waits on Linux, while a live server's backlog is full. What is found stale is
+  moved aside and compared before it is removed, since another server starting at the
+  same moment may have replaced it. Rejected: a lock file beside the socket (left behind
+  like the socket is, and a server of an earlier version would not hold it).
 - A socket that is alone on its port never uses `SO_REUSEPORT`, since on Linux that
   would let any other process of the same user bind the same port and take a share of
   its connections.

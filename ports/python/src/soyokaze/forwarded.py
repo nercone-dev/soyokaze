@@ -27,7 +27,7 @@ class ForwardedClient:
     ``address`` and ``port`` are the client's, or the peer's own when no
     trusted proxy forwarded the request; ``None`` where it is not known (a
     Unix socket peer, an obfuscated node, a client beyond the hops read, or
-    a trusted proxy's fields that do not parse). ``proto`` and ``host`` are what
+    beyond an entry that does not parse). ``proto`` and ``host`` are what
     the nearest trusted proxy reported, and ``None`` when none did. ``hops``
     is how many trusted proxies the request passed through.
     """

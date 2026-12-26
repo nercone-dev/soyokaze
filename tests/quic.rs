@@ -1978,6 +1978,90 @@ mod udp_batching {
         });
     }
 
+    /// RFC 9000 §9 has a client discard an answer from an address it did not
+    /// send to, so a wildcard socket says where a datagram was sent, and
+    /// sends from where it is told, segmented runs included.
+    #[test]
+    fn a_wildcard_socket_answers_from_where_it_was_reached() {
+        let Some(address) = super::other_address() else {
+            return;
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+        runtime.block_on(async {
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no socket");
+            let server = tokio::net::UdpSocket::bind("0.0.0.0:0").await.expect("no socket");
+            let batching = UDPBatching::enable(&server);
+            assert!(batching.addressed());
+            let reached = std::net::SocketAddr::new(address, server.local_addr().unwrap().port());
+
+            client.send_to(b"hello", reached).await.expect("nothing went out");
+            let mut buffer = vec![0u8; 65535];
+            let arrival = batching.receive_to(&server, &mut buffer).await.expect("nothing arrived");
+            assert_eq!((arrival.len, arrival.from, arrival.to), (5, client.local_addr().unwrap(), Some(address)));
+
+            batching.send_from(&server, &run(), 100, Some(arrival.from), arrival.to).await.expect("the run did not go out");
+            for _ in 0..6 {
+                let (_, from) = tokio::time::timeout(std::time::Duration::from_secs(1), client.recv_from(&mut buffer)).await.expect("a datagram is missing").expect("no datagram");
+                assert_eq!(from, reached);
+            }
+
+            batching.try_send_from(&server, b"one", arrival.from, arrival.to).expect("the datagram did not go out");
+            assert_eq!(client.recv_from(&mut buffer).await.expect("no datagram"), (3, reached));
+        });
+
+        // A socket bound to one address has nothing to report or to pick.
+        runtime.block_on(async {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no socket");
+            assert!(!UDPBatching::enable(&socket).addressed());
+        });
+    }
+
+    /// One peer nothing can be sent to does not cost the rest segmentation:
+    /// Linux refuses port 0 with the error it refuses segmentation with.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_address_that_takes_nothing_does_not_turn_segmentation_off() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+        runtime.block_on(async {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no socket");
+            let batching = UDPBatching::enable(&socket);
+            assert!(batching.segmentation());
+            assert!(batching.send(&socket, &run(), 100, Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))).await.is_err());
+            assert!(batching.segmentation());
+        });
+    }
+
+    /// RFC 9000 §14: the Don't Fragment bit MUST be set if possible, which it
+    /// is on Linux and Apple's systems.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn an_endpoints_socket_does_not_fragment() {
+        use std::os::fd::AsRawFd;
+
+        #[cfg(target_os = "linux")]
+        let (v4, v6) = ((libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_PROBE), (libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_PROBE));
+        #[cfg(target_vendor = "apple")]
+        let (v4, v6) = ((libc::IP_DONTFRAG, 1), (libc::IPV6_DONTFRAG, 1));
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+        runtime.block_on(async {
+            for (address, level, (option, wanted)) in [("127.0.0.1:0", libc::IPPROTO_IP, v4), ("[::1]:0", libc::IPPROTO_IPV6, v6)] {
+                let Ok(socket) = tokio::net::UdpSocket::bind(address).await else {
+                    continue;
+                };
+                UDPBatching::enable(&socket);
+
+                let mut value = 0i32;
+                let mut length = std::mem::size_of::<i32>() as libc::socklen_t;
+                // SAFETY: `value` and `length` live for the call, sized as
+                // passed, and the descriptor is the open socket's own.
+                let read = unsafe { libc::getsockopt(socket.as_raw_fd(), level, option, (&mut value as *mut i32).cast(), &mut length) };
+                assert_eq!((read, value), (0, wanted), "{address}");
+            }
+        });
+    }
+
     mod runs {
         //! `UDPRun` gathers only what one segmented send may carry. Linux
         //! `udp(7)`, `UDP_SEGMENT`: every datagram of the send is the
@@ -2385,4 +2469,984 @@ fn a_datagram_is_delivered_by_its_connection_id() {
     assert!(routes.deliver(b"routed", datagram));
     assert_eq!(receiver.try_recv().map(|datagram| datagram.data).ok().as_deref(), Some(&b"octets"[..]));
     assert!(!routes.deliver(b"elsewhere", || panic!("a datagram for no connection was built")));
+}
+
+mod path_mtu {
+    //! RFC 9000 §14.2: an endpoint finds out what a path carries by probing
+    //! it, and until then sends nothing larger than 1200 octets, which every
+    //! QUIC path carries. RFC 8899 §4.3: it notices when the path carries
+    //! less than it did.
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use soyokaze::types::{Body, ConnectionID, Message, Method, Port, Version};
+    use soyokaze::versions::quic::QUICConfig;
+    use soyokaze::{Client, ClientConfig, Handler, Identity, Request, Response, Server, ServerConfig};
+
+    const BODY: usize = 400_000;
+
+    #[derive(Clone)]
+    struct Large;
+
+    impl Handler for Large {
+        async fn on_request(&self, _request: Request) -> Response {
+            Response::new(200).with_body(Bytes::from(vec![7u8; BODY]))
+        }
+    }
+
+    /// A path between a client and a server that drops UDP payloads longer
+    /// than it carries, as a router does when they may not be fragmented.
+    #[derive(Clone)]
+    struct Path {
+        carries: Arc<AtomicUsize>,
+        largest: Arc<AtomicUsize>,
+        /// Set to have the client appear at another address.
+        rebind: Arc<AtomicBool>,
+    }
+
+    impl Path {
+        /// The path, and the port the client dials to go through it.
+        async fn to(server: std::net::SocketAddr, carries: usize) -> (Self, u16) {
+            let path = Self { carries: Arc::new(AtomicUsize::new(carries)), largest: Arc::default(), rebind: Arc::default() };
+            let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no socket");
+            let port = front.local_addr().unwrap().port();
+            tokio::spawn(path.clone().run(front, server));
+            (path, port)
+        }
+
+        async fn behind(server: std::net::SocketAddr) -> tokio::net::UdpSocket {
+            let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no socket");
+            back.connect(server).await.expect("no route");
+            back
+        }
+
+        async fn run(self, front: tokio::net::UdpSocket, server: std::net::SocketAddr) {
+            let mut back = Self::behind(server).await;
+            let mut client = None;
+            let (mut out, mut home) = (vec![0u8; 65535], vec![0u8; 65535]);
+
+            loop {
+                tokio::select! {
+                    Ok((len, from)) = front.recv_from(&mut out) => {
+                        client = Some(from);
+                        if self.rebind.swap(false, Ordering::Relaxed) {
+                            back = Self::behind(server).await;
+                        }
+                        if len <= self.carries.load(Ordering::Relaxed) {
+                            let _ = back.send(&out[..len]).await;
+                        }
+                    }
+                    Ok(len) = back.recv(&mut home) => {
+                        if len <= self.carries.load(Ordering::Relaxed) && let Some(client) = client {
+                            self.largest.fetch_max(len, Ordering::Relaxed);
+                            let _ = front.send_to(&home[..len], client).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// How many octets of a large body come back over `path` for each change
+    /// made to it, one exchange after another on one connection.
+    async fn exchanges(carries: usize, changes: &[&dyn Fn(&Path)]) -> usize {
+        let certificate = super::certificate();
+        let server = Server::new(ServerConfig { versions: vec![Version::V3_0], identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)), ..ServerConfig::default() });
+        let handle = server.serve(Large, &[Port::QUIC(0)]).await.expect("the QUIC port did not bind");
+        let (path, port) = Path::to(handle.address().unwrap(), carries).await;
+
+        let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![certificate.der]), ..ClientConfig::default() });
+        let mut connection = client.connect_quic("localhost", port, ConnectionID(Bytes::from_static(b"path")), "localhost").await.expect("no connection");
+
+        for change in changes {
+            change(&path);
+            let exchange = async {
+                let mut response = client.request(&mut connection, Message::request(Method::GET, "/", Version::V3_0)).await.expect("no response");
+                response.collect_body(BODY as u64).await.expect("the body was cut off");
+                response.body.as_ref().and_then(Body::inline).map_or(0, |body| body.len())
+            };
+            let read = tokio::time::timeout(Duration::from_secs(20), exchange).await.expect("the path swallowed the response");
+            assert_eq!(read, BODY);
+        }
+
+        handle.close(Some(0.1)).await;
+        path.largest.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_that_carries_full_packets_gets_them() {
+        assert_eq!(exchanges(1500, &[&|_| ()]).await, QUICConfig::MAX_UDP_PAYLOAD);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_that_carries_less_still_works() {
+        for carries in [1300, 1252, 1200] {
+            exchanges(carries, &[&|_| ()]).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_that_comes_to_carry_less_is_noticed() {
+        exchanges(1500, &[&|_| (), &|path| path.carries.store(1232, Ordering::Relaxed)]).await;
+    }
+
+    /// A datagram travels in one packet (RFC 9221 §5), so the largest one
+    /// offered has to fit what the path is known to carry; one that did not
+    /// would hold up every datagram behind it.
+    #[test]
+    fn a_datagram_fits_a_packet_before_the_path_is_known() {
+        use soyokaze::versions::quic::{QUICServerTLS, QUICTransport};
+
+        let certificate = super::certificate();
+        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+        let mut config = QUICConfig::default().quiche(tls.context().expect("no TLS context")).expect("no server config");
+        let mut dialling = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("no client config");
+        dialling.set_application_protos(&[b"h3"]).expect("no ALPN");
+        dialling.verify_peer(false);
+        dialling.enable_dgram(true, 8, 8);
+
+        let (server, client) = (std::net::SocketAddr::from(([127, 0, 0, 1], 1)), std::net::SocketAddr::from(([127, 0, 0, 1], 2)));
+        let mut near = quiche::accept(&quiche::ConnectionId::from_ref(&[1; 12]), None, server, client, &mut config).expect("no server connection");
+        let mut far = quiche::connect(None, &quiche::ConnectionId::from_ref(&[2; 16]), client, server, &mut dialling).expect("no client connection");
+
+        let mut buffer = [0u8; QUICConfig::MAX_UDP_PAYLOAD];
+        for _ in 0..8 {
+            while let Ok((len, _)) = far.send(&mut buffer) {
+                let _ = near.recv(&mut buffer[..len], quiche::RecvInfo { from: client, to: server });
+            }
+            while let Ok((len, _)) = near.send(&mut buffer) {
+                // The probes are lost.
+                if len <= QUICConfig::MIN_UDP_PAYLOAD {
+                    let _ = far.recv(&mut buffer[..len], quiche::RecvInfo { from: server, to: client });
+                }
+            }
+        }
+        assert!(near.is_established() && near.pmtu().is_none(), "the path is still being probed");
+
+        let room = near.datagram_room().expect("the client takes datagrams");
+        assert!(room > 1100, "a 1200-octet packet has room for more than {room}");
+        assert!(near.send_datagram(&vec![7; room]).expect("the connection failed"));
+        while let Ok((len, _)) = near.send(&mut buffer) {
+            let _ = far.recv(&mut buffer[..len], quiche::RecvInfo { from: server, to: client });
+        }
+        assert_eq!(far.dgram_recv(&mut buffer), Ok(room));
+    }
+
+    /// RFC 9000 §14.2 holds for every path, one the peer moved to included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_moves_to_a_path_that_carries_less_is_reached() {
+        let moved = |path: &Path| {
+            path.carries.store(1232, Ordering::Relaxed);
+            path.rebind.store(true, Ordering::Relaxed);
+        };
+        exchanges(1500, &[&|_| (), &moved]).await;
+    }
+}
+
+/// Another address of this host than loopback's first, or `None` where it
+/// has none. Connecting a UDP socket sends nothing; it only picks a route.
+fn other_address() -> Option<std::net::IpAddr> {
+    let second = std::net::IpAddr::from([127, 0, 0, 2]);
+    if std::net::UdpSocket::bind((second, 0)).is_ok() {
+        return Some(second);
+    }
+
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    Some(socket.local_addr().ok()?.ip()).filter(|address| !address.is_loopback())
+}
+
+/// RFC 9000 §9: a client MUST discard packets from a server address it does
+/// not know, so an answer has to leave from the address the client sent to,
+/// whichever of the host's that was. `quiche` discards them as asked.
+#[test]
+fn a_wildcard_listener_answers_from_the_address_it_was_reached_at() {
+    let Some(address) = other_address() else {
+        return;
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+    runtime.block_on(async {
+        for (bound, address_validation) in [("0.0.0.0:0", true), ("0.0.0.0:0", false), ("[::]:0", true)] {
+            let certificate = certificate();
+            let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+            let Ok(udp) = std::net::UdpSocket::bind(bound) else {
+                continue;
+            };
+            let config = QUICConfig { address_validation, ..QUICConfig::default() };
+            let (mut incoming, local) = QUICListener::bind(udp, &config, &tls).expect("the listener did not bind");
+            let accepting = tokio::spawn(async move {
+                let arrived = incoming.recv().await.expect("no connection arrived");
+                let reached = arrived.local_addr();
+                arrived.start(Idle::default());
+                (incoming, reached)
+            });
+
+            // Bound to loopback, so that the route back prefers another
+            // source address than the one the client sent to.
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
+            let server = std::net::SocketAddr::new(address, local.port());
+            let (mut conn, initial) = client_initial(server, socket.local_addr().unwrap());
+            if socket.send_to(&initial, server).await.is_err() {
+                continue;
+            }
+
+            let mut buffer = vec![0u8; 65535];
+            for _ in 0..100 {
+                if conn.is_established() {
+                    break;
+                }
+                if let Ok(Ok((len, from))) = tokio::time::timeout(std::time::Duration::from_millis(50), socket.recv_from(&mut buffer)).await {
+                    assert_eq!(from, server, "{bound}: the answer left from another address");
+                    let _ = conn.recv(&mut buffer[..len], quiche::RecvInfo { from, to: socket.local_addr().unwrap() });
+                }
+                while let Ok((len, info)) = conn.send(&mut buffer) {
+                    socket.send_to(&buffer[..len], info.to).await.expect("a packet did not go out");
+                }
+            }
+            assert!(conn.is_established(), "{bound}: the handshake did not complete");
+
+            let (_incoming, reached) = accepting.await.expect("the acceptor panicked");
+            assert_eq!(reached.ip().to_canonical(), address, "{bound}: the connection knows where it was reached");
+        }
+    });
+}
+
+/// `quiche` queues what it learns of paths until it is told of it, so a peer
+/// that keeps moving must not make the queue grow.
+#[test]
+fn what_happens_to_paths_is_not_left_to_pile_up() {
+    #[derive(Default)]
+    struct Paths(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl QUICApplication for Paths {
+        fn on_conn_established(&mut self, _qconn: &mut QUICConnection, _handshake: &QUICHandshake) -> QUICOutcome<()> {
+            Ok(())
+        }
+
+        fn should_act(&self) -> bool {
+            true
+        }
+
+        async fn wait_for_data(&mut self, _qconn: &mut QUICConnection) -> QUICOutcome<()> {
+            std::future::pending().await
+        }
+
+        fn process_reads(&mut self, qconn: &mut QUICConnection) -> QUICOutcome<()> {
+            let queued = std::iter::from_fn(|| qconn.path_event_next()).count();
+            self.0.fetch_add(queued, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn process_writes(&mut self, _qconn: &mut QUICConnection) -> QUICOutcome<()> {
+            Ok(())
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+    runtime.block_on(async {
+        let (address, mut incoming) = quic_listener(QUICConfig::default());
+        let paths = Paths::default();
+        let left = std::sync::Arc::clone(&paths.0);
+        let accepting = tokio::spawn(async move {
+            incoming.recv().await.expect("no connection arrived").start(paths);
+            incoming
+        });
+
+        let mut socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
+        let local = socket.local_addr().unwrap();
+        let (mut conn, initial) = client_initial(address, local);
+        socket.send_to(&initial, address).await.expect("the Initial did not go out");
+
+        let mut buffer = vec![0u8; 65535];
+        for step in 0..60 {
+            // From another address each time once connected, as a NAT that
+            // keeps rebinding shows a client; `quiche` need not know.
+            if step > 10 {
+                assert!(conn.is_established(), "the handshake did not complete");
+                socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
+                let _ = conn.send_ack_eliciting();
+            }
+            while let Ok((len, _)) = conn.send(&mut buffer) {
+                socket.send_to(&buffer[..len], address).await.expect("a packet did not go out");
+            }
+            while let Ok(Ok((len, from))) = tokio::time::timeout(std::time::Duration::from_millis(5), socket.recv_from(&mut buffer)).await {
+                let _ = conn.recv(&mut buffer[..len], quiche::RecvInfo { from, to: local });
+            }
+        }
+
+        let _incoming = accepting.await.expect("the acceptor panicked");
+        assert_eq!(left.load(std::sync::atomic::Ordering::Relaxed), 0, "path events were left in the queue");
+    });
+}
+
+/// RFC 9000 §8.1.4: a server limits what replaying a token gains. A copy of
+/// the Initial that opened a connection, arriving once its handshake is
+/// over, opens no other.
+#[test]
+fn a_replayed_initial_opens_no_second_connection() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+    runtime.block_on(async {
+        for address_validation in [true, false] {
+            let (address, mut incoming) = quic_listener(QUICConfig { address_validation, ..QUICConfig::default() });
+            let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(connection) = incoming.recv().await {
+                    connection.start(Idle::default());
+                    let _ = arrived.send(());
+                }
+            });
+
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
+            let local = socket.local_addr().unwrap();
+            let (mut conn, mut opening) = client_initial(address, local);
+            socket.send_to(&opening, address).await.expect("the Initial did not go out");
+
+            let mut buffer = vec![0u8; 65535];
+            for _ in 0..20 {
+                if let Ok(Ok((len, from))) = tokio::time::timeout(std::time::Duration::from_millis(20), socket.recv_from(&mut buffer)).await {
+                    let _ = conn.recv(&mut buffer[..len], quiche::RecvInfo { from, to: local });
+                }
+                while let Ok((len, _)) = conn.send(&mut buffer) {
+                    let retried = soyokaze::versions::quic::InitialHeader::parse(&buffer[..len]).is_some_and(|header| !header.token.is_empty());
+                    if retried && soyokaze::versions::quic::InitialHeader::parse(&opening).is_some_and(|header| header.token.is_empty()) {
+                        opening = buffer[..len].to_vec();
+                    }
+                    socket.send_to(&buffer[..len], address).await.expect("a packet did not go out");
+                }
+            }
+            assert!(conn.is_established(), "the handshake did not complete");
+            assert!(arrivals.try_recv().is_ok());
+
+            socket.send_to(&opening, address).await.expect("the replay did not go out");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(arrivals.try_recv().is_err(), "address validation {address_validation}: a replay opened a connection");
+        }
+    });
+}
+
+/// Nothing can be sent to port 0, so a datagram that claims to come from it
+/// starts nothing; an answer to it would fail in a way a kernel also reports
+/// a segmented send it cannot do.
+#[test]
+fn a_datagram_from_port_0_starts_nothing() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+    runtime.block_on(async {
+        let certificate = certificate();
+        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("no UDP socket");
+        let server = udp.local_addr().unwrap();
+        let config = QUICConfig { address_validation: false, ..QUICConfig::default() };
+        let (mut listener, mut incoming) = QUICListener::new(udp, &config, &tls).expect("no listener");
+
+        let client = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        listener.route(&client_initial(server, client).1, client);
+        assert!(incoming.try_recv().is_err());
+
+        let client = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        listener.route(&client_initial(server, client).1, client);
+        assert!(incoming.try_recv().is_ok(), "the same datagram from any other port opens a connection");
+    });
+}
+
+/// RFC 9000 §5.2.2: a server that refuses a connection says so with an
+/// Initial carrying CONNECTION_REFUSED (0x02). Refusing has to cost less than
+/// serving, so it runs nothing and keeps nothing however many are refused.
+#[test]
+fn a_server_that_is_full_refuses_without_a_handshake() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+    runtime.block_on(async {
+        let certificate = certificate();
+        let limits = soyokaze::ServerLimits { max_connections: 1, ..soyokaze::ServerLimits::default() };
+        let server = Server::new(ServerConfig { versions: vec![Version::V3_0], identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)), limits, ..ServerConfig::default() });
+        let handle = server.serve(Echo, &[Port::QUIC(0)]).await.expect("the QUIC port did not bind");
+        let address = handle.address().unwrap();
+
+        let client = quic_client(certificate.der);
+        let _only = client.connect_quic("localhost", address.port(), ConnectionID(Bytes::from_static(b"only")), "localhost").await.expect("the first connection was refused");
+        let before = tokio::runtime::Handle::current().metrics().num_alive_tasks();
+
+        for _ in 0..50 {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
+            let local = socket.local_addr().unwrap();
+            let (mut conn, initial) = client_initial(address, local);
+            socket.send_to(&initial, address).await.expect("the Initial did not go out");
+
+            let mut buffer = vec![0u8; 65535];
+            while conn.peer_error().is_none() {
+                let (len, from) = tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_from(&mut buffer)).await.expect("the refusal never came").expect("no refusal");
+                let _ = conn.recv(&mut buffer[..len], quiche::RecvInfo { from, to: local });
+                while let Ok((len, _)) = conn.send(&mut buffer) {
+                    socket.send_to(&buffer[..len], address).await.expect("a packet did not go out");
+                }
+            }
+
+            let error = conn.peer_error().unwrap();
+            assert_eq!((error.is_app, error.error_code), (false, 0x02));
+            assert!(!conn.is_established(), "a refused connection went through a handshake");
+        }
+
+        let after = tokio::runtime::Handle::current().metrics().num_alive_tasks();
+        assert!(after <= before, "50 refusals left {} tasks behind", after - before);
+        handle.close(Some(0.1)).await;
+    });
+}
+
+/// HTTP/3 exchanges over real QUIC connections, where what matters is what
+/// QUIC does with a stream: when it lets go of one, and what still arrives.
+mod exchanges {
+    use super::*;
+
+    use std::time::Duration;
+
+    use soyokaze::types::{Role, StreamID};
+    use soyokaze::versions::connection::{AnyConnection, Stream};
+    use soyokaze::versions::h3::{Code, H3Connection, H3Session, H3Stream};
+    use soyokaze::versions::quic::QUICIncomingStream;
+    use soyokaze::Error;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("no runtime")
+    }
+
+    /// `future`, which has to finish: what it waits for is the test.
+    async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), future).await.unwrap_or_else(|_| panic!("{what} never came"))
+    }
+
+    async fn serving(incoming: &mut QUICIncomingStream, limits: Limits) -> H3Connection {
+        let arrived = soon("a connection", incoming.recv()).await.expect("no connection arrived");
+        let (connection, worker) = H3Connection::pair(H3Session::new(Role::Origin, ConnectionID(Bytes::from_static(b"server")), limits));
+        arrived.start(worker);
+        connection
+    }
+
+    /// Both ends of one connection, and the listener that has to outlive it.
+    async fn connected(limits: Limits) -> (H3Connection, H3Connection, QUICIncomingStream) {
+        let certificate = certificate();
+        let roots = certificate.der.clone();
+        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("no UDP socket");
+        let (mut incoming, address) = QUICListener::bind(udp, &QUICConfig::default(), &tls).expect("the listener did not bind");
+
+        let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![roots]), ..ClientConfig::default() });
+        let dialled = client.connect_quic("localhost", address.port(), ConnectionID(Bytes::from_static(b"client")), "localhost");
+        let (server, client) = tokio::join!(serving(&mut incoming, limits), dialled);
+        let AnyConnection::H3(client) = client.expect("the dial failed") else {
+            panic!("the dial did not settle on HTTP/3");
+        };
+        (server, client, incoming)
+    }
+
+    fn get(target: &str) -> Message {
+        let mut request = Message::request(Method::GET, target.to_owned(), Version::V3_0);
+        request.headers.set("host", "localhost");
+        request.security.secure = true;
+        request
+    }
+
+    fn answer(request: &Message, status: u16, body: Option<Vec<u8>>) -> Message {
+        let mut response = Message::response(status, Version::V3_0);
+        response.stream_id = request.stream_id;
+        response.body = body.map(|body| Body::Data(body.into()));
+        response
+    }
+
+    /// Answers the next request with `204`, passing over failed streams.
+    async fn answer_next(server: &H3Connection) {
+        loop {
+            match server.receive_message().await {
+                Ok(request) => return server.send_message(answer(&request, 204, None)).await.expect("the answer was refused"),
+                Err(Error::Stream { .. }) => {}
+                Err(error) => panic!("the connection failed: {error}"),
+            }
+        }
+    }
+
+    /// One more exchange on a connection, which shows it still works.
+    async fn still_works(server: &H3Connection, client: &H3Connection) {
+        let (response, ()) = soon("an answer on the same connection", async { tokio::join!(client.request(get("/after")), answer_next(server)) }).await;
+        assert_eq!(response.expect("the connection no longer works").status_code, Some(204));
+    }
+
+    async fn tunnelled(server: &H3Connection, client: &H3Connection) -> (H3Stream, H3Stream) {
+        let accepting = async {
+            let request = server.receive_message().await.expect("no CONNECT");
+            server.send_message(answer(&request, 200, None)).await.unwrap();
+            server.tunnel(request.stream_id.unwrap()).expect("no tunnel at the server")
+        };
+        let opening = async {
+            let response = client.request(Message::request(Method::CONNECT, "example.test:443", Version::V3_0)).await.expect("the CONNECT failed");
+            client.tunnel(response.stream_id.unwrap()).expect("no tunnel at the client")
+        };
+        soon("a tunnel", async { tokio::join!(accepting, opening) }).await
+    }
+
+    /// RFC 9000 §4.6: a peer is allowed another stream as one closes, and a
+    /// bidirectional stream closes only once both sides have. So a server
+    /// ends its own side of a stream the client gave up, or a client that
+    /// cancels now and then runs out of streams.
+    #[test]
+    fn a_cancelled_request_gives_its_stream_back() {
+        for (sent, stopped) in [(true, false), (true, true), (false, true)] {
+            runtime().block_on(async move {
+                let certificate = certificate();
+                let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+                let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let config = QUICConfig { address_validation: false, max_streams_bidi: Some(8), ..QUICConfig::default() };
+                let (mut incoming, address) = QUICListener::bind(udp, &config, &tls).unwrap();
+
+                let (mut peer, socket) = Peer::connect(address, 100_000);
+                let (server, ()) = tokio::join!(serving(&mut incoming, Limits::default()), async { while !peer.is_established() { Peer::pump(&mut peer, &socket).await } });
+                let receiving = tokio::spawn(async move { while !matches!(server.receive_message().await, Err(Error::Closed)) {} });
+
+                for number in 0..40u64 {
+                    let stream_id = number * 4;
+                    peer.stream_send(stream_id, &Peer::request(), false).unwrap_or_else(|error| panic!("stream {number} could not be opened: {error}"));
+                    if sent {
+                        Peer::pump(&mut peer, &socket).await;
+                    }
+                    peer.stream_shutdown(stream_id, quiche::Shutdown::Write, Code::REQUEST_CANCELLED).unwrap();
+                    if stopped {
+                        peer.stream_shutdown(stream_id, quiche::Shutdown::Read, Code::REQUEST_CANCELLED).unwrap();
+                    }
+                    for _ in 0..5 {
+                        Peer::pump(&mut peer, &socket).await;
+                    }
+                }
+                receiving.abort();
+            });
+        }
+    }
+
+    /// A client that speaks QUIC through `quiche` directly, to do what this
+    /// crate's own client never would.
+    struct Peer;
+
+    impl Peer {
+        fn connect(address: std::net::SocketAddr, stream_credit: u64) -> (quiche::Connection, tokio::net::UdpSocket) {
+            Self::connect_with(address, stream_credit, 10_000_000)
+        }
+
+        /// [`Peer::connect`], giving the connection as a whole `credit`.
+        fn connect_with(address: std::net::SocketAddr, stream_credit: u64, credit: u64) -> (quiche::Connection, tokio::net::UdpSocket) {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let socket = tokio::net::UdpSocket::from_std(socket).unwrap();
+
+            let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+            config.set_application_protos(&[b"h3"]).unwrap();
+            config.verify_peer(false);
+            config.set_max_idle_timeout(30_000);
+            config.set_initial_max_data(credit);
+            config.set_initial_max_stream_data_bidi_local(stream_credit);
+            config.set_initial_max_stream_data_uni(100_000);
+            config.set_initial_max_streams_uni(3);
+            let peer = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x33; 16]), socket.local_addr().unwrap(), address, &mut config).unwrap();
+            (peer, socket)
+        }
+
+        /// The octets of a request that has not ended.
+        fn request() -> Vec<u8> {
+            use soyokaze::codecs::{fields::HeaderField, qpack::Encoder};
+
+            let fields = [(":method", "POST"), (":scheme", "https"), (":authority", "localhost"), (":path", "/")].map(|(name, value)| HeaderField::new(name, value));
+            soyokaze::versions::h3::Frame::Headers(Encoder::new().encode(0, &fields).into()).encode()
+        }
+
+        /// Sends what there is to send, and takes in what arrives within a
+        /// few milliseconds.
+        async fn pump(peer: &mut quiche::Connection, socket: &tokio::net::UdpSocket) {
+            let local = socket.local_addr().unwrap();
+            let mut buffer = vec![0u8; 65_535];
+
+            loop {
+                while let Ok((len, info)) = peer.send(&mut buffer) {
+                    socket.send_to(&buffer[..len], info.to).await.unwrap();
+                }
+                let Ok(Ok((len, from))) = tokio::time::timeout(Duration::from_millis(5), socket.recv_from(&mut buffer)).await else {
+                    return;
+                };
+                let _ = peer.recv(&mut buffer[..len], quiche::RecvInfo { from, to: local });
+            }
+        }
+    }
+
+    /// RFC 9114 §4.1.1: a client that stops waiting for a response cancels
+    /// its request, so the streams a server allows are not used up by
+    /// requests nobody waits for.
+    #[test]
+    fn requests_that_time_out_do_not_use_up_a_connection() {
+        runtime().block_on(async {
+            let (server, client, _incoming) = connected(Limits::default()).await;
+
+            let serving = tokio::spawn(async move {
+                let mut cancelled = 0;
+                loop {
+                    match server.receive_message().await {
+                        Ok(request) if request.target.as_deref() == Some("/last") => {
+                            server.send_message(answer(&request, 204, None)).await.unwrap();
+                            return cancelled;
+                        }
+                        Ok(_) => {}
+                        Err(Error::Stream { code, .. }) if code == Code::REQUEST_CANCELLED => cancelled += 1,
+                        Err(error) => panic!("the connection failed: {error}"),
+                    }
+                }
+            });
+
+            for _ in 0..120 {
+                let _ = tokio::time::timeout(Duration::from_millis(3), client.request(get("/never"))).await;
+            }
+            let last = soon("the last answer", client.request(get("/last"))).await;
+            assert_eq!(last.expect("the connection is of no more use").status_code, Some(204));
+            assert!(serving.await.unwrap() > 0, "the server was never told");
+        });
+    }
+
+    /// A tunnel its peer aborted (RFC 9114 §4.4) takes nothing more. What is
+    /// written to it fails, and does not hold up the other streams.
+    #[test]
+    fn an_aborted_tunnel_costs_only_its_stream() {
+        runtime().block_on(async {
+            let (server, client, _incoming) = connected(Limits { max_connection_buffer_size: 1 << 20, ..Limits::default() }).await;
+            let (mut writer, reader) = tunnelled(&server, &client).await;
+            drop(reader);
+
+            let piece = vec![0u8; 65_536];
+            let refused = soon("the end of the tunnel", async {
+                loop {
+                    if let Err(error) = writer.write_all(&piece).await {
+                        return error;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(refused.kind(), std::io::ErrorKind::BrokenPipe);
+
+            let read = soon("the reset", writer.read(&mut [0u8; 16])).await;
+            assert_eq!(read.expect_err("a reset was read as the end of the tunnel").kind(), std::io::ErrorKind::ConnectionReset);
+            still_works(&server, &client).await;
+        });
+    }
+
+    /// RFC 9000 §3.1: nothing is sent on a stream after its reset. Writes
+    /// queued before one are dropped with it, and the connection goes on.
+    #[test]
+    fn a_tunnel_reset_with_writes_queued_costs_only_its_stream() {
+        runtime().block_on(async {
+            let (server, client, _incoming) = connected(Limits::default()).await;
+            let (mut tunnel, _reader) = tunnelled(&server, &client).await;
+
+            for _ in 0..16 {
+                tunnel.write_all(&[0u8; 1000]).await.unwrap();
+            }
+            tunnel.reset(Code::CONNECT_ERROR).await;
+            still_works(&server, &client).await;
+        });
+    }
+
+    /// QUIC flow control slows a peer its reader has fallen behind (RFC 9000
+    /// §4.1), and the reader has to get the rest once it catches up, though
+    /// the peer, which has sent everything, says nothing more.
+    #[test]
+    fn a_tunnels_reader_that_fell_behind_catches_up() {
+        for backlog in [1, 32] {
+            runtime().block_on(async move {
+                let (server, client, _incoming) = connected(Limits { tunnel_backlog: backlog, ..Limits::default() }).await;
+                let (mut reader, mut writer) = tunnelled(&server, &client).await;
+
+                let total = 600_000;
+                for _ in 0..total / 1000 {
+                    writer.write_all(&[7u8; 1000]).await.unwrap();
+                    tokio::time::sleep(Duration::from_micros(50)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+
+                let mut octets = vec![0u8; total];
+                soon("the rest of the octets", reader.read_exact(&mut octets)).await.unwrap();
+            });
+        }
+    }
+
+    /// Either side of a tunnel may end first (RFC 9114 §4.4), and what the
+    /// other then sends, its last octets with its FIN included, still
+    /// arrives, even once the connection has been asked to close.
+    #[test]
+    fn a_half_closed_tunnel_carries_on_to_its_end() {
+        runtime().block_on(async {
+            let (mut server, client, _incoming) = connected(Limits::default()).await;
+            let (mut sending, mut asking) = tunnelled(&server, &client).await;
+
+            asking.shutdown().await.unwrap();
+            let mut nothing = Vec::new();
+            soon("the client's end", sending.read_to_end(&mut nothing)).await.unwrap();
+
+            sending.write_all(b"head ").await.unwrap();
+            soon("the close", server.close()).await;
+            sending.write_all(b"tail").await.unwrap();
+            sending.shutdown().await.unwrap();
+
+            let mut told = Vec::new();
+            soon("the server's end", asking.read_to_end(&mut told)).await.expect("the tunnel was cut off");
+            assert_eq!(told, b"head tail");
+        });
+    }
+
+    /// RFC 9000 §10.2: a connection that closes sends nothing more, so what
+    /// it still owed is lost. [`Connection::close`] returns once there is
+    /// nothing left to lose, whatever happens to the runtime after it.
+    #[test]
+    fn a_response_sent_before_a_close_arrives_whole() {
+        for size in [100, 3_000_000] {
+            let client_runtime = runtime();
+            let server_runtime = runtime();
+            let (server, client, incoming) = server_runtime.block_on(async {
+                let certificate = certificate();
+                let roots = certificate.der.clone();
+                let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+                let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let (mut incoming, address) = QUICListener::bind(udp, &QUICConfig::default(), &tls).unwrap();
+
+                let asking = client_runtime.spawn(async move {
+                    let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![roots]), ..ClientConfig::default() });
+                    let mut connection = client.connect_quic("localhost", address.port(), ConnectionID(Bytes::from_static(b"client")), "localhost").await.expect("the dial failed");
+                    let mut response = connection.request(get("/"), 0).await?;
+                    response.collect_body(1 << 24).await?;
+                    Ok::<_, Error>(response.body.as_ref().and_then(Body::len))
+                });
+                (serving(&mut incoming, Limits::default()).await, asking, incoming)
+            });
+
+            server_runtime.block_on(async move {
+                let mut server = server;
+                let request = soon("the request", server.receive_message()).await.unwrap();
+                server.send_message(answer(&request, 200, Some(vec![b'x'; size]))).await.unwrap();
+                soon("the close", server.close()).await;
+            });
+            drop(incoming);
+            server_runtime.shutdown_background();
+
+            let received = client_runtime.block_on(client).unwrap();
+            assert_eq!(received.expect("the response was cut off"), Some(size));
+        }
+    }
+
+    /// The same for a server told to close while a request is being answered.
+    #[test]
+    fn a_closing_server_finishes_the_answer_it_is_giving() {
+        struct Slow(std::sync::mpsc::SyncSender<()>);
+
+        impl Handler for Slow {
+            async fn on_request(&self, _request: Request) -> Response {
+                let _ = self.0.try_send(());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                soyokaze::PlainTextResponse::new("x".repeat(200_000))
+            }
+        }
+
+        let certificate = certificate();
+        let server = Server::new(ServerConfig { versions: vec![Version::V3_0], identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)), ..ServerConfig::default() });
+        let (asked, being_asked) = std::sync::mpsc::sync_channel(1);
+        let cluster = server.run(Slow(asked), &[Port::QUIC(0)], 1).expect("the QUIC port did not open");
+        let port = cluster.address().unwrap().port();
+
+        let runtime = runtime();
+        let client = runtime.spawn(async move {
+            let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![certificate.der]), ..ClientConfig::default() });
+            let mut connection = client.connect_quic("localhost", port, ConnectionID(Bytes::from_static(b"client")), "localhost").await?;
+            let mut response = connection.request(get("/"), 0).await?;
+            response.collect_body(1 << 24).await?;
+            Ok::<_, Error>(response.body.as_ref().and_then(Body::len))
+        });
+
+        being_asked.recv_timeout(Duration::from_secs(10)).expect("the server was never asked");
+        let closing = std::time::Instant::now();
+        cluster.close(Some(10.0));
+        assert!(closing.elapsed() < Duration::from_secs(5), "the close waited out its timeout");
+        assert_eq!(runtime.block_on(client).unwrap().expect("the answer was cut off"), Some(200_000));
+    }
+
+    /// A peer that grants no credit (RFC 9000 §4.1) has the responses it
+    /// asked for held only so long, and cannot hold up a reset meanwhile.
+    #[test]
+    fn a_peer_that_takes_nothing_neither_holds_a_response_for_good_nor_blocks_a_reset() {
+        runtime().block_on(async {
+            let certificate = certificate();
+            let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (mut incoming, address) = QUICListener::bind(udp, &QUICConfig { address_validation: false, ..QUICConfig::default() }, &tls).unwrap();
+
+            let (mut peer, socket) = Peer::connect(address, 10);
+            let limits = Limits { max_connection_buffer_size: 100_000, send_timeout: 1.0, ..Limits::default() };
+            let (server, ()) = tokio::join!(serving(&mut incoming, limits), async { while !peer.is_established() { Peer::pump(&mut peer, &socket).await } });
+
+            for stream_id in [0, 4, 8] {
+                peer.stream_send(stream_id, &Peer::request(), true).unwrap();
+            }
+            Peer::pump(&mut peer, &socket).await;
+            for _ in 0..3 {
+                let request = soon("a request", server.receive_message()).await.unwrap();
+                server.send_message(answer(&request, 200, Some(vec![b'x'; 200_000]))).await.unwrap();
+            }
+            server.reset(StreamID(4), Code::INTERNAL_ERROR).await;
+
+            let mut resets = std::collections::BTreeMap::new();
+            let mut buffer = [0u8; 100];
+            soon("the resets", async {
+                while resets.len() < 3 {
+                    Peer::pump(&mut peer, &socket).await;
+                    for stream_id in [0, 4, 8] {
+                        if let Err(quiche::Error::StreamReset(code)) = peer.stream_recv(stream_id, &mut buffer) {
+                            resets.insert(stream_id, (code, resets.len()));
+                        }
+                    }
+                }
+            })
+            .await;
+            assert_eq!(resets[&4], (Code::INTERNAL_ERROR, 0), "the reset waited for the responses before it");
+            assert_eq!(resets[&0].0, Code::REQUEST_CANCELLED);
+        });
+    }
+
+    /// A server and a peer that has opened a `CONNECT` on stream 4 beside a
+    /// request on stream 0 whose answer of `body` octets it has no credit for.
+    async fn crowded(limits: Limits, body: usize, stream_credit: u64, credit: u64) -> (H3Connection, quiche::Connection, tokio::net::UdpSocket, QUICIncomingStream) {
+        use soyokaze::codecs::{fields::HeaderField, qpack::Encoder};
+
+        let certificate = certificate();
+        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut incoming, address) = QUICListener::bind(udp, &QUICConfig { address_validation: false, ..QUICConfig::default() }, &tls).unwrap();
+        let (mut peer, socket) = Peer::connect_with(address, stream_credit, credit);
+        let (server, ()) = tokio::join!(serving(&mut incoming, limits), async {
+            while !peer.is_established() {
+                Peer::pump(&mut peer, &socket).await;
+            }
+        });
+
+        peer.stream_send(0, &Peer::request(), true).unwrap();
+        let request = pumping(&mut peer, &socket, server.receive_message()).await.unwrap();
+        server.send_message(answer(&request, 200, Some(vec![1; body]))).await.unwrap();
+        for _ in 0..3 {
+            Peer::pump(&mut peer, &socket).await;
+        }
+
+        let fields = [(":method", "CONNECT"), (":authority", "localhost:1")].map(|(name, value)| HeaderField::new(name, value));
+        let connect = soyokaze::versions::h3::Frame::Headers(Encoder::new().encode(4, &fields).into()).encode();
+        peer.stream_send(4, &connect, false).unwrap();
+        let request = pumping(&mut peer, &socket, server.receive_message()).await.unwrap();
+        server.send_message(answer(&request, 200, None)).await.unwrap();
+        (server, peer, socket, incoming)
+    }
+
+    /// `future`'s outcome, with the peer kept going meanwhile.
+    async fn pumping<T>(peer: &mut quiche::Connection, socket: &tokio::net::UdpSocket, future: impl Future<Output = T>) -> T {
+        let pumped = async {
+            loop {
+                Peer::pump(peer, socket).await;
+            }
+        };
+        tokio::select! {
+            outcome = soon("the server", future) => outcome,
+            () = pumped => unreachable!("the peer is kept going for good"),
+        }
+    }
+
+    /// RFC 9000 §3.2: a reset ends the receiving side, whatever has become
+    /// of the sending one, and its reader is told.
+    #[test]
+    fn a_reset_reaches_the_reader_of_a_tunnel_this_end_has_finished() {
+        runtime().block_on(async {
+            let (server, client, _incoming) = connected(Limits::default()).await;
+            let (mut ours, mut theirs) = tunnelled(&server, &client).await;
+            ours.shutdown().await.unwrap();
+            assert_eq!(soon("the end", theirs.read(&mut [0u8; 16])).await.unwrap(), 0);
+
+            theirs.reset(Code::CONNECT_ERROR).await;
+            let read = soon("the reset", ours.read(&mut [0u8; 16])).await;
+            assert_eq!(read.expect_err("a reset was read as the end of the tunnel").kind(), std::io::ErrorKind::ConnectionReset);
+        });
+    }
+
+    /// RFC 9114 §4.1: the field section comes before any DATA; what comes
+    /// out of order is a connection error of type `H3_FRAME_UNEXPECTED`.
+    #[test]
+    fn a_tunnels_octets_wait_for_the_field_section_that_opens_it() {
+        runtime().block_on(async {
+            let limits = Limits { max_connection_buffer_size: 100_000, ..Limits::default() };
+            let (server, mut peer, socket, _incoming) = crowded(limits, 300_000, 10_000, 10_000_000).await;
+            let mut tunnel = server.tunnel(StreamID(4)).unwrap();
+            tunnel.write_all(b"hello").await.unwrap();
+            for _ in 0..3 {
+                Peer::pump(&mut peer, &socket).await;
+            }
+
+            // Frees the room the field section was held for.
+            server.reset(StreamID(0), Code::REQUEST_CANCELLED).await;
+            let (mut received, mut buffer) = (Vec::new(), [0u8; 1000]);
+            for _ in 0..200 {
+                Peer::pump(&mut peer, &socket).await;
+                while let Ok((read, _)) = peer.stream_recv(4, &mut buffer) {
+                    received.extend_from_slice(&buffer[..read]);
+                }
+                if received.ends_with(b"hello") {
+                    break;
+                }
+            }
+            // §7.2.1 and §7.2.2: HEADERS is type 0x01, DATA 0x00.
+            assert_eq!(received.first(), Some(&0x01), "{received:?}");
+            assert!(received.ends_with(b"\x00\x05hello"), "{received:?}");
+        });
+    }
+
+    /// The send deadline is for one message, not for what a tunnel it
+    /// opened goes on to carry.
+    #[test]
+    fn a_busy_tunnel_outlives_the_deadline_of_the_answer_that_opened_it() {
+        runtime().block_on(async {
+            let limits = Limits { send_timeout: 0.5, ..Limits::default() };
+            let (server, mut peer, socket, _incoming) = crowded(limits, 100_000, 1_000_000, 30_000).await;
+            let mut tunnel = server.tunnel(StreamID(4)).unwrap();
+            let writing = tokio::spawn(async move { while tunnel.write_all(&[5u8; 60_000]).await.is_ok() {} });
+
+            let (mut carried, mut buffer) = (0, vec![0u8; 100_000]);
+            let began = std::time::Instant::now();
+            while began.elapsed() < Duration::from_millis(1500) {
+                Peer::pump(&mut peer, &socket).await;
+                for stream_id in [0, 4] {
+                    while let Ok((read, _)) = peer.stream_recv(stream_id, &mut buffer) {
+                        carried += if stream_id == 4 { read } else { 0 };
+                    }
+                }
+                assert!(!writing.is_finished(), "the tunnel was cut off after {:?} and {carried} octets", began.elapsed());
+            }
+            assert!(carried > 0, "nothing came through");
+            writing.abort();
+        });
+    }
+
+    /// RFC 9000 §4.1 has a sender that is blocked say so, not repeat it: a
+    /// connection waiting for credit exchanges next to nothing.
+    #[test]
+    fn a_connection_out_of_credit_stays_quiet() {
+        runtime().block_on(async {
+            let (_server, mut peer, socket, _incoming) = crowded(Limits::default(), 100_000, 1_000_000, 30_000).await;
+            for _ in 0..20 {
+                Peer::pump(&mut peer, &socket).await;
+            }
+            let before = peer.stats().recv;
+            let began = std::time::Instant::now();
+            while began.elapsed() < Duration::from_millis(300) {
+                Peer::pump(&mut peer, &socket).await;
+            }
+            let packets = peer.stats().recv - before;
+            assert!(packets < 50, "{packets} packets arrived from a connection with nothing it may send");
+        });
+    }
 }

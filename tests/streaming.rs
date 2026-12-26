@@ -716,6 +716,60 @@ mod reader {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_coded_piece_does_not_wait_for_the_next_one() {
+        // HTML §9.2: an event stream delivers events as they happen, so an
+        // event must reach the peer while the source waits for the next. A
+        // connection asks without waiting first (HTTP/1.1) or waits at once
+        // (HTTP/2); neither may leave the event in the encoder.
+        for &coding in Compression::CODINGS {
+            for asks_first in [false, true] {
+                let (sender, mut stream) = BodyStream::channel(4, None);
+                stream.set_coding(Some(coding));
+                let mut reader = BodyReader::new(stream, 1024).expect("the reader did not build");
+                let mut decoder = soyokaze::codecs::compression::Decoder::new(coding, 1024).expect("no decoder");
+
+                for event in ["data: one\n\n", "data: two\n\n"] {
+                    if asks_first {
+                        while reader.next(false).await.expect("the read failed") != Piece::Pending {}
+                    }
+
+                    sender.send(event).await.expect("the reader is gone");
+                    let mut decoded = Vec::new();
+                    while decoded.len() < event.len() {
+                        let piece = tokio::time::timeout(std::time::Duration::from_secs(1), reader.next(true)).await;
+                        let Ok(Ok(Piece::Data(data))) = piece else { panic!("{coding}: the event stayed in the encoder: {piece:?}") };
+                        let mut window = [0u8; 64];
+                        let (_, written) = decoder.decode(&data, &mut window).expect("the piece did not decode");
+                        decoded.extend_from_slice(&window[..written]);
+                    }
+                    assert_eq!(decoded, event.as_bytes());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_coded_body_is_not_flushed_while_its_source_is_ready() {
+        // Flushing costs compression, so a source that has more at once is
+        // coded as one run whichever way it is asked.
+        let pieces: Vec<Bytes> = (0..200).map(|index| Bytes::from(format!("data: {index}\n\n"))).collect();
+        let (sender, mut stream) = BodyStream::channel(pieces.len(), None);
+        for piece in &pieces {
+            sender.send(piece.clone()).await.expect("the reader is gone");
+        }
+        drop(sender);
+        stream.set_coding(Some(Compression::Gzip));
+
+        let mut reader = BodyReader::new(stream, 1024).expect("the reader did not build");
+        let mut sent = 0;
+        while let Piece::Data(data) = reader.next(true).await.expect("the read failed") {
+            sent += data.len();
+        }
+        let whole = Compression::Gzip.encode(&pieces.concat()).expect("the body did not encode").len();
+        assert!(sent < whole * 2, "{sent} octets for what codes to {whole}");
+    }
+
     #[tokio::test]
     async fn an_abort_never_waits_for_room_and_fails_the_body() {
         let (sender, stream) = BodyStream::channel(1, None);
@@ -1068,7 +1122,27 @@ mod body_lifecycle {
         let mut body = Body::Stream(stream);
         let result = timeout(Duration::from_secs(1), body.read_in(3)).await.expect("waited for EOF past the limit");
         assert!(matches!(result, Err(Error::Limit(_))));
-        assert!(body.is_empty() && sender.is_closed());
+        assert!(sender.is_closed());
+        assert!(body.read_in(3).await.is_err(), "a body that was let go is not an empty one");
+    }
+
+    /// The limit of the call that finishes is the one it promises to keep.
+    #[tokio::test]
+    async fn a_read_carried_on_under_a_lower_limit_is_held_to_it() {
+        let (sender, channel) = BodyStream::channel(4, None);
+        sender.send(Bytes::from(vec![0; 80])).await.unwrap();
+        let (feed, incoming) = BodyFeed::channel(soyokaze::StreamID(1), BodySignal::new(), None);
+        assert!(feed.push(Bytes::from(vec![0; 80])));
+
+        let (mut channel, mut incoming) = (Body::Stream(channel), Body::Stream(BodyStream::incoming(incoming)));
+        for body in [&mut channel, &mut incoming] {
+            assert!(timeout(Duration::from_millis(20), body.read_in(100)).await.is_err(), "the body has not ended");
+        }
+        drop(sender);
+        feed.finish(None);
+        for body in [&mut channel, &mut incoming] {
+            assert!(matches!(body.read_in(50).await, Err(soyokaze::Error::Limit(_))));
+        }
     }
 
     #[tokio::test]
@@ -1083,6 +1157,128 @@ mod body_lifecycle {
         let mut body = Body::Stream(stream);
         assert_eq!(body.read_in(3).await.unwrap(), Some(trailers));
         assert_eq!(body.bytes().await.unwrap(), &b"abc"[..]);
+    }
+
+    /// RFC 9112 §8, RFC 9113 §8.1: a message that was cut short must not be
+    /// taken for a complete one. A cancelled read has taken octets the caller
+    /// never saw, so they, and the rest of the body, are still to be read.
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_read_of_the_whole_body_loses_none_of_it() {
+        const WAIT: Duration = Duration::from_secs(1);
+        let mut trailers = Headers::new();
+        trailers.append("x-end", "yes");
+
+        for by_piece in [false, true] {
+            // One arriving from a peer.
+            let (feed, incoming) = BodyFeed::channel(StreamID(1), BodySignal::new(), Some(9));
+            let mut request = soyokaze::Request::new(Method::POST, "/").with_body(Body::Stream(BodyStream::incoming(incoming)));
+            for piece in ["one", "two"] {
+                feed.push(Bytes::from_static(piece.as_bytes()));
+                assert!(timeout(WAIT, request.bytes()).await.is_err());
+            }
+            assert_eq!(request.body.as_ref().and_then(Body::len), Some(9), "the body is as long as it was");
+            feed.push(Bytes::from_static(b"end"));
+            feed.finish(Some(trailers.clone()));
+            assert_eq!(whole(&mut request, by_piece).await, "onetwoend");
+            assert_eq!(request.trailers.as_ref(), Some(&trailers));
+
+            // One the program produces, coded or not.
+            for coding in std::iter::once(None).chain(Compression::CODINGS.iter().copied().map(Some)) {
+                let (sender, mut stream) = BodyStream::channel(4, None);
+                stream.set_coding(coding);
+                let mut request = soyokaze::Request::new(Method::POST, "/").with_body(Body::Stream(stream));
+                for piece in ["one", "two"] {
+                    sender.send(piece).await.unwrap();
+                    assert!(timeout(WAIT, request.bytes()).await.is_err());
+                }
+                sender.send("end").await.unwrap();
+                sender.set_trailers(trailers.clone()).unwrap();
+                drop(sender);
+                if let Some(coding) = coding {
+                    let coded = request.bytes().await.unwrap();
+                    assert_eq!(coding.decode(&coded, 1024).unwrap(), &b"onetwoend"[..], "{coding}");
+                } else {
+                    assert_eq!(whole(&mut request, by_piece).await, "onetwoend");
+                }
+                assert_eq!(request.trailers.as_ref(), Some(&trailers));
+            }
+        }
+    }
+
+    async fn whole(request: &mut soyokaze::Request, by_piece: bool) -> String {
+        if !by_piece {
+            return request.text().await.unwrap();
+        }
+        let mut text = String::new();
+        while let Some(piece) = request.chunk().await.unwrap() {
+            text.push_str(std::str::from_utf8(&piece).unwrap());
+        }
+        text
+    }
+
+    /// A body whose read was cut off can still be sent on: what was read goes
+    /// first, inside the coding when there is one, and the length holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_partly_read_is_sent_whole() {
+        for coding in std::iter::once(None).chain(Compression::CODINGS.iter().copied().map(Some)) {
+            let (feed, incoming) = BodyFeed::channel(StreamID(1), BodySignal::new(), Some(6));
+            let mut message = soyokaze::Message::request(Method::POST, "/", Version::V1_1);
+            message.body = Some(Body::Stream(BodyStream::incoming(incoming)));
+            feed.push(Bytes::from_static(b"one"));
+            assert!(timeout(Duration::from_secs(1), message.collect_body(100)).await.is_err());
+            feed.push(Bytes::from_static(b"two"));
+            feed.finish(None);
+
+            message.compression = coding;
+            message.compress(None).unwrap();
+            let reader = message.take_stream(1024).unwrap().unwrap();
+            assert_eq!(reader.length(), coding.is_none().then_some(6));
+            let sent = reader.collect().await.unwrap();
+            assert_eq!(coding.map_or(sent.clone(), |coding| coding.decode(&sent, 100).unwrap()), &b"onetwo"[..], "{coding:?}");
+        }
+    }
+
+    /// A body that ended short is never reported as whole, however often it
+    /// is asked for (RFC 9112 §8: an incomplete message is not a complete one).
+    #[tokio::test]
+    async fn a_failed_body_fails_every_later_read() {
+        for by_piece in [false, true] {
+            for incoming in [false, true] {
+                let body = if incoming {
+                    let (feed, incoming) = BodyFeed::channel(StreamID(1), BodySignal::new(), None);
+                    feed.push(Bytes::from_static(b"one"));
+                    feed.fail(Error::Closed);
+                    BodyStream::incoming(incoming)
+                } else {
+                    BodyStream::new(&b"one"[..], Some(9))
+                };
+                let mut request = soyokaze::Request::new(Method::POST, "/").with_body(Body::Stream(body));
+
+                let mut failures = 0;
+                for _ in 0..5 {
+                    failures += match by_piece {
+                        true => u32::from(request.chunk().await.map(|piece| assert!(piece.is_some())).is_err()),
+                        false => u32::from(request.bytes().await.is_err()),
+                    };
+                }
+                assert!(failures >= 4, "{failures} of 5 reads failed");
+                assert!(request.text().await.is_err() && request.body.is_some());
+            }
+        }
+
+        let mut file = soyokaze::Request::new(Method::POST, "/").with_body(Body::File("/no/such/file".into()));
+        assert!(file.chunk().await.is_err() && file.chunk().await.is_err());
+    }
+
+    /// A small piece read from an `AsyncRead` is queued without the room it
+    /// was read into, which is a whole chunk.
+    #[tokio::test]
+    async fn a_small_piece_does_not_hold_the_chunk_it_was_read_into() {
+        let mut reader = BodyReader::new(BodyStream::new(&b"small"[..], None), 64 * 1024).unwrap();
+        let Piece::Data(piece) = reader.next(true).await.unwrap() else { panic!("no piece") };
+        assert_eq!(piece, &b"small"[..]);
+        let held = piece.try_into_mut().map_or(usize::MAX, |piece| piece.capacity());
+        assert!(held <= 4096, "five octets hold {held}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1187,7 +1383,7 @@ async fn collecting_an_already_finished_body_checks_the_limit_and_returns_credit
             let result = body.read_in(limit).await;
             if limit < expected.len() as u64 {
                 assert!(matches!(result, Err(soyokaze::Error::Limit(_))));
-                assert!(body.is_empty());
+                assert!(body.read_in(u64::MAX).await.is_err(), "a body that was let go is not an empty one");
             } else {
                 assert_eq!(result.unwrap(), Some(trailers));
                 assert_eq!(body.bytes().await.unwrap(), expected);

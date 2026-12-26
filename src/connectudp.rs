@@ -26,7 +26,7 @@ use crate::errors::Error;
 use crate::forwarded::IPNetwork;
 use crate::tunnel::Tunnel;
 use crate::codecs::structured::{BareItem, Item};
-use crate::helpers::sync::Timeout;
+use crate::helpers::sync::{Lock, Timeout};
 use crate::types::{Headers, Limits, Message, StreamID, Version};
 use crate::versions::connection::{AnyConnection, Connection};
 
@@ -533,14 +533,17 @@ impl UDPProxySession {
     }
 
     /// Sends one UDP payload, under Context ID 0, as a proxy relays one
-    /// from its target: when the tunnel uses QUIC DATAGRAM frames and the
-    /// payload will not fit one, it is dropped rather than sent in a
-    /// DATAGRAM capsule, as RFC 9298 §6.1 asks of a proxy. Returns whether
-    /// it was sent; see [`HTTPDatagrams::send_or_drop`].
+    /// from its target: one longer than [`Limits::max_datagram_size`] allows
+    /// is dropped, and so, when the tunnel uses QUIC DATAGRAM frames, is one
+    /// that will not fit a frame, rather than sent in a DATAGRAM capsule, as
+    /// RFC 9298 §6.1 asks of a proxy. Returns whether it was sent; see
+    /// [`HTTPDatagrams::send_or_drop`].
     ///
     /// # Errors
     ///
-    /// As [`UDPProxySession::send`].
+    /// Returns [`Error::Invalid`] for a payload longer than
+    /// [`ConnectUDP::MAX_PAYLOAD`], and otherwise as
+    /// [`HTTPDatagrams::send_or_drop`].
     pub async fn send_or_drop(&self, payload: &[u8]) -> Result<bool, Error> {
         self.datagrams.send_or_drop(Self::datagram(payload)?).await
     }
@@ -595,6 +598,12 @@ impl UDPProxySession {
     /// As [`HTTPDatagrams::close`].
     pub async fn close(&self) -> Result<(), Error> {
         self.datagrams.close().await
+    }
+
+    /// Ends the tunnel at once, whatever the peer is doing; see
+    /// [`HTTPDatagrams::abort`].
+    pub async fn abort(&self) {
+        self.datagrams.abort().await;
     }
 }
 
@@ -671,11 +680,16 @@ impl UDPProxyRequest {
         let mut response = Message::response(status, connection.version());
         response.headers = headers;
         response.stream_id = request.stream_id;
-        if connection.version().major() == 1 {
+        // Over HTTP/2 and HTTP/3 the refusal ends its own stream, and the
+        // connection carries others.
+        let closing = connection.version().major() == 1;
+        if closing {
             response.headers.set("connection", "close");
         }
         connection.send(response).await?;
-        connection.close().await;
+        if closing {
+            connection.close().await;
+        }
         Ok(())
     }
 }
@@ -843,19 +857,67 @@ impl UDPForwarder {
         Self { policy, idle_timeout: Self::IDLE_TIMEOUT }
     }
 
-    /// Resolves `target` and takes the first address `policy` permits.
+    /// How long, in seconds, a name is given to resolve: what a system's
+    /// resolver spends on two servers that do not answer, at the usual five
+    /// seconds each.
+    pub const RESOLVE_TIMEOUT: f64 = 10.0;
+
+    /// How many names every forwarder of the process resolves at once; one
+    /// more waits its turn, within [`UDPForwarder::RESOLVE_TIMEOUT`].
+    ///
+    /// The system's resolver holds a thread until it is done, whoever has
+    /// given up on it, and the runtime has a few hundred for everything that
+    /// blocks. Without a ceiling, clients naming hosts whose servers do not
+    /// answer could take them all.
+    pub const MAX_RESOLVING: usize = 64;
+
+    /// Resolves `target` and returns the addresses `policy` permits, in the
+    /// order the resolver prefers them.
     ///
     /// # Errors
     ///
     /// Returns [`Error::IO`] when the name does not resolve, or resolves to
-    /// no address, and [`Error::Invalid`] when no address it resolves to is
-    /// permitted.
-    pub async fn resolve(&self, target: &UDPTarget) -> Result<SocketAddr, Error> {
-        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((target.host.as_str(), target.port)).await?.collect();
-        if addresses.is_empty() {
+    /// no address, [`Error::Timeout`] when it takes longer than
+    /// [`UDPForwarder::RESOLVE_TIMEOUT`], and [`Error::Invalid`] when no
+    /// address it resolves to is permitted.
+    pub async fn addresses(&self, target: &UDPTarget) -> Result<Vec<SocketAddr>, Error> {
+        static RESOLVING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(UDPForwarder::MAX_RESOLVING);
+
+        let resolved = match target.host.parse::<IpAddr>() {
+            Ok(address) => vec![SocketAddr::new(address, target.port)],
+            Err(_) => {
+                let (host, port) = (target.host.clone(), target.port);
+                let lookup = async {
+                    let permit = RESOLVING.acquire().await;
+                    // On a task of its own, so the permit is held for as long
+                    // as the thread is, even once the wait is given up.
+                    let lookup = tokio::spawn(async move {
+                        let _permit = permit;
+                        tokio::net::lookup_host((host, port)).await.map(Vec::from_iter)
+                    });
+                    lookup.await.map_err(std::io::Error::other)?
+                };
+                Timeout::within(Self::RESOLVE_TIMEOUT, lookup).await??
+            }
+        };
+        if resolved.is_empty() {
             return Err(Error::IO(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} resolves to no address", target.host))));
         }
-        addresses.into_iter().find(|address| self.policy.permits(address.ip())).ok_or_else(|| Error::Invalid(format!("no address of {} is permitted", target.host)))
+
+        let permitted: Vec<SocketAddr> = resolved.into_iter().filter(|address| self.policy.permits(address.ip())).collect();
+        if permitted.is_empty() {
+            return Err(Error::Invalid(format!("no address of {} is permitted", target.host)));
+        }
+        Ok(permitted)
+    }
+
+    /// Resolves `target` and takes the first address `policy` permits.
+    ///
+    /// # Errors
+    ///
+    /// As [`UDPForwarder::addresses`].
+    pub async fn resolve(&self, target: &UDPTarget) -> Result<SocketAddr, Error> {
+        self.addresses(target).await.map(|addresses| addresses[0])
     }
 
     /// A UDP socket connected to `address`, that never has the IP layer
@@ -877,15 +939,32 @@ impl UDPForwarder {
         Ok(socket)
     }
 
-    /// Resolves `target` and opens a socket to the address
-    /// [`UDPForwarder::resolve`] picks.
+    /// A socket to the first of `addresses` one can be opened to: a name may
+    /// resolve to an address of a version this host has no route for.
     ///
     /// # Errors
     ///
-    /// As [`UDPForwarder::resolve`] and [`UDPForwarder::open`].
+    /// As [`UDPForwarder::open`] for the last address, and [`Error::Invalid`]
+    /// when there is none.
+    pub async fn open_any(addresses: &[SocketAddr]) -> Result<tokio::net::UdpSocket, Error> {
+        let mut outcome = Err(Error::Invalid("there is no address to open a socket to".into()));
+        for address in addresses {
+            outcome = Self::open(*address).await;
+            if outcome.is_ok() {
+                break;
+            }
+        }
+        outcome
+    }
+
+    /// Resolves `target` and opens a socket to the first address
+    /// [`UDPForwarder::addresses`] gives that one can be opened to.
+    ///
+    /// # Errors
+    ///
+    /// As [`UDPForwarder::addresses`] and [`UDPForwarder::open_any`].
     pub async fn connect(&self, target: &UDPTarget) -> Result<tokio::net::UdpSocket, Error> {
-        let address = self.resolve(target).await?;
-        Self::open(address).await
+        Self::open_any(&self.addresses(target).await?).await
     }
 
     /// Has the kernel send `socket`'s datagrams whole or not at all: never
@@ -969,7 +1048,8 @@ impl UDPForwarder {
     /// [`UDPForwarder::proxy_status`] when the name will not resolve
     /// (`dns_error`) or the policy permits none of its addresses
     /// (`destination_ip_prohibited`, as RFC 9298 §7 suggests; `502` is what
-    /// RFC 9209 recommends for both), and with `500` (`proxy_internal_error`)
+    /// RFC 9209 recommends for both), with `504` when it takes too long to
+    /// resolve (`dns_timeout`), and with `500` (`proxy_internal_error`)
     /// when no socket can be opened. Otherwise accepts and relays until
     /// either side ends, the socket fails, or the relay goes idle.
     ///
@@ -977,15 +1057,19 @@ impl UDPForwarder {
     ///
     /// As [`UDPProxyRequest::accept`] and [`UDPForwarder::forward`].
     pub async fn serve(&self, request: UDPProxyRequest) -> Result<(), Error> {
-        let address = match self.resolve(request.target()).await {
-            Ok(address) => address,
+        let addresses = match self.addresses(request.target()).await {
+            Ok(addresses) => addresses,
             Err(error) => {
-                let kind = if matches!(error, Error::Invalid(_)) { "destination_ip_prohibited" } else { "dns_error" };
+                let (status, kind) = match error {
+                    Error::Invalid(_) => (502, "destination_ip_prohibited"),
+                    Error::Timeout(_) => (504, "dns_timeout"),
+                    _ => (502, "dns_error"),
+                };
                 let headers = Self::proxy_status(request.request(), kind);
-                return request.refuse_with(502, headers).await;
+                return request.refuse_with(status, headers).await;
             }
         };
-        let socket = match Self::open(address).await {
+        let socket = match Self::open_any(&addresses).await {
             Ok(socket) => socket,
             Err(_) => {
                 let headers = Self::proxy_status(request.request(), "proxy_internal_error");
@@ -1026,54 +1110,72 @@ impl UDPForwarder {
     /// from the target that will not fit a QUIC DATAGRAM frame on a tunnel
     /// that uses them ([`UDPProxySession::send_or_drop`]).
     ///
+    /// The two directions run side by side, so a client that is slow to read
+    /// what comes from the target does not hold up what it sends there. What
+    /// the target sends meanwhile waits in the socket's receive buffer, and
+    /// past that the kernel drops it, as UDP loses what a path cannot carry.
+    ///
+    /// The end waits for what the client is part way through reading, for no
+    /// longer than the idle timeout; past that the stream is aborted.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::IO`] when the socket fails in a way
     /// [`UDPForwarder::transient`] does not forgive, and otherwise as
     /// [`UDPProxySession::receive`] and [`UDPProxySession::send_or_drop`].
     pub async fn forward(&self, session: &UDPProxySession, socket: &tokio::net::UdpSocket) -> Result<(), Error> {
-        let mut buffer = vec![0u8; Self::MAX_PAYLOAD];
         let idle = Timeout::duration(self.idle_timeout);
+        let relayed_at = std::sync::Mutex::new(tokio::time::Instant::now());
+        let relayed = || *Lock::on(&relayed_at) = tokio::time::Instant::now();
 
-        let relayed = async {
-            loop {
-                let step = async {
-                    tokio::select! {
-                        outbound = session.receive() => match outbound? {
-                            Some(payload) => match socket.send(&payload).await {
-                                Ok(_) => Ok(true),
-                                Err(error) if Self::transient(&error) => Ok(true),
-                                Err(error) => Err(Error::IO(error)),
-                            },
-                            None => Ok(false),
-                        },
-                        inbound = socket.recv(&mut buffer) => match inbound {
-                            Ok(len) => {
-                                session.send_or_drop(&buffer[..len]).await?;
-                                Ok(true)
-                            }
-                            Err(error) if Self::transient(&error) => Ok(true),
-                            Err(error) => Err(Error::IO(error)),
-                        },
-                    }
-                };
-
-                let more = match idle {
-                    Some(idle) => match tokio::time::timeout(idle, step).await {
-                        Ok(more) => more?,
-                        Err(_) => false,
-                    },
-                    None => step.await?,
-                };
-
-                if !more {
-                    return Ok::<(), Error>(());
+        let to_target = async {
+            while let Some(payload) = session.receive().await? {
+                match socket.send(&payload).await {
+                    Err(error) if !Self::transient(&error) => return Err(Error::IO(error)),
+                    _ => relayed(),
                 }
             }
-        }
-        .await;
+            Ok(())
+        };
 
-        let _ = session.close().await;
-        relayed
+        let to_client = async {
+            let mut buffer = vec![0u8; Self::MAX_PAYLOAD];
+            loop {
+                match socket.recv(&mut buffer).await {
+                    Ok(len) => {
+                        session.send_or_drop(&buffer[..len]).await?;
+                        relayed();
+                    }
+                    Err(error) if Self::transient(&error) => relayed(),
+                    Err(error) => return Err(Error::IO(error)),
+                }
+            }
+        };
+
+        let idled = async {
+            // One timer that is set again only when it fires, rather than
+            // one per datagram.
+            loop {
+                let since = *Lock::on(&relayed_at);
+                let Some(deadline) = idle.and_then(|idle| since.checked_add(idle)) else {
+                    return std::future::pending().await;
+                };
+                if deadline <= tokio::time::Instant::now() {
+                    return;
+                }
+                tokio::time::sleep_until(deadline).await;
+            }
+        };
+
+        let outcome = tokio::select! {
+            ended = to_target => ended,
+            ended = to_client => ended,
+            () = idled => Ok(()),
+        };
+
+        if Timeout::within(self.idle_timeout, session.close()).await.is_err() {
+            session.abort().await;
+        }
+        outcome
     }
 }

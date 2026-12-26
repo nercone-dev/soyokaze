@@ -82,24 +82,28 @@ impl Capsule {
 /// Takes capsules off a stream as its octets arrive.
 ///
 /// Holds the octets of at most one capsule, up to the ceiling it was made
-/// with: a capsule's value is acted on whole, so a capsule longer than that
-/// fails the stream rather than being buffered.
+/// with: a capsule's value is acted on whole, so one longer than that is
+/// reported and then skipped as it arrives, rather than buffered.
 #[derive(Debug)]
 pub struct CapsuleReader {
     buffer: BytesMut,
     max_capsule_size: u64,
+    /// How many octets of a capsule too long to hold are still to arrive.
+    skipping: u64,
 }
 
 impl CapsuleReader {
     /// A reader that refuses a capsule longer than `max_capsule_size`
     /// octets, its type and length included.
     pub fn new(max_capsule_size: u64) -> Self {
-        Self { buffer: BytesMut::new(), max_capsule_size }
+        Self { buffer: BytesMut::new(), max_capsule_size, skipping: 0 }
     }
 
     /// Takes in octets from the stream.
     pub fn feed(&mut self, octets: &[u8]) {
-        self.buffer.extend_from_slice(octets);
+        let skipped = usize::try_from(self.skipping).unwrap_or(usize::MAX).min(octets.len());
+        self.skipping -= skipped as u64;
+        self.buffer.extend_from_slice(&octets[skipped..]);
     }
 
     /// How many octets are held that make up no whole capsule yet.
@@ -114,7 +118,11 @@ impl CapsuleReader {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Limit`] for a capsule longer than the ceiling.
+    /// Returns [`Error::Limit`], once, for a capsule longer than the ceiling,
+    /// as soon as its length has arrived. The reader stays usable: its value
+    /// is dropped without being buffered, and the next call reads on past it,
+    /// which is what RFC 9297 §3.2 requires for a type the caller does not
+    /// know, and §3.5 advises for a DATAGRAM too long to use.
     pub fn next_capsule(&mut self) -> Result<Option<Capsule>, Error> {
         let (type_len, kind) = Varint::decode(&self.buffer);
         if type_len == 0 {
@@ -129,6 +137,10 @@ impl CapsuleReader {
         let header = (type_len + length_len) as u64;
         let total = header.saturating_add(length);
         if total > self.max_capsule_size {
+            self.buffer.advance(header as usize);
+            let arrived = usize::try_from(length).unwrap_or(usize::MAX).min(self.buffer.len());
+            self.buffer.advance(arrived);
+            self.skipping = length - arrived as u64;
             return Err(Error::Limit(format!("a capsule of {total} octets is longer than {}", self.max_capsule_size)));
         }
 
@@ -148,7 +160,7 @@ impl CapsuleReader {
     /// Returns [`Error::Protocol`] when it ended inside one: RFC 9297 §3.3
     /// makes that a malformed stream.
     pub fn finish(&self) -> Result<(), Error> {
-        if self.buffer.is_empty() {
+        if self.buffer.is_empty() && self.skipping == 0 {
             Ok(())
         } else {
             Err(Error::Protocol("the stream ended inside a capsule".into()))

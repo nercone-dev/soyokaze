@@ -24,7 +24,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use crate::errors::Error;
 use crate::forwarded::TrustedProxies;
 use crate::helpers::sync;
+use crate::types::ConnectionID;
 use crate::versions::connection::Transport;
+use crate::versions::negotiation::Incoming;
 
 /// What a PROXY header says: version, whether it relays a connection, and
 /// the addresses of the connection it relays.
@@ -42,6 +44,8 @@ pub struct ProxyHeader {
     /// The address and port the client connected to.
     pub destination: Option<SocketAddr>,
     /// Version 2's type-length-value records, as `(type, value)`, in order.
+    /// Empty for a header read that relays nothing, whose block is discarded
+    /// (§2.2).
     pub tlvs: Vec<(u8, Bytes)>,
 }
 
@@ -166,6 +170,12 @@ impl ProxyHeader {
             _ => return Err(Error::Protocol(format!("PROXY command {command} is not one this end knows"))),
         };
 
+        // §2.2: a receiver of LOCAL must accept the connection and discard the
+        // rest of the block, "including the family which is ignored".
+        if !relayed {
+            return Ok(Some((Self { version: 2, relayed, source: None, destination: None, tlvs: Vec::new() }, total)));
+        }
+
         let family = input[13] >> 4;
         let transport = input[13] & 0x0f;
         if transport > 2 {
@@ -239,7 +249,7 @@ impl ProxyHeader {
             }
         }
 
-        let header = Self { version: 2, relayed, source: source.filter(|_| relayed), destination: destination.filter(|_| relayed), tlvs };
+        let header = Self { version: 2, relayed, source, destination, tlvs };
         Ok(Some((header, total)))
     }
 
@@ -398,6 +408,30 @@ impl ProxyProtocol {
         };
 
         Ok((transport, client, header))
+    }
+
+    /// `incoming` past its header, with the client and the connection ID the
+    /// header gives it.
+    ///
+    /// A connection that is not a stream has no header to read, and comes
+    /// back as it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProxyProtocol::read`].
+    pub async fn relayed(&self, incoming: Incoming) -> Result<Incoming, Error> {
+        match incoming {
+            Incoming::Stream { transport, id, client } => {
+                let (transport, relayed, _) = self.read(transport, client).await?;
+                let id = match relayed {
+                    Some(address) if relayed != client => ConnectionID(Bytes::from(address.to_string())),
+                    _ => id,
+                };
+                Ok(Incoming::Stream { transport, id, client: relayed })
+            }
+            #[cfg(feature = "http3")]
+            incoming @ Incoming::QUIC(_) => Ok(incoming),
+        }
     }
 
     async fn read_header(&self, transport: Box<dyn Transport>) -> Result<(Box<dyn Transport>, ProxyHeader), Error> {

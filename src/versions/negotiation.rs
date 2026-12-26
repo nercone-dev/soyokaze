@@ -19,8 +19,6 @@ use crate::types::ALPN;
 use crate::types::{ConnectionID, Limits, Role, Version};
 #[cfg(feature = "tls")]
 use crate::tls::Security;
-#[cfg(feature = "http3")]
-use crate::versions::connection::Connection;
 use crate::versions::connection::{AnyConnection, Transport};
 use crate::versions::common::{Buffer, Error};
 use crate::versions::h1::H1Connection;
@@ -115,7 +113,7 @@ pub enum Incoming {
     Stream {
         /// The transport.
         transport: Box<dyn Transport>,
-        /// The peer's address, or `unix` for a Unix socket.
+        /// The peer's address, or `unix:` and a number for a Unix socket.
         id: ConnectionID,
         /// The address the peer connected from, when it has one.
         client: Option<std::net::SocketAddr>,
@@ -214,17 +212,13 @@ impl Negotiation {
     /// QUIC connection could be dropped as well — an unstarted
     /// [`QUICIncoming`] stops being routed when it is, and leaves nothing
     /// behind in the endpoint — but its client would then hear nothing, and
-    /// wait out its whole handshake deadline before giving up. It is
-    /// assembled and closed instead, on a task of its own so the caller waits
-    /// for none of it, which tells the client at once. The handshake that
-    /// takes is the price, and admission saves the serving rather than the
-    /// handshake on a QUIC port for that reason.
+    /// wait out its whole handshake deadline before giving up. It is told with
+    /// one packet instead ([`QUICIncoming::refuse`]), which runs no handshake
+    /// and keeps nothing.
     pub fn refuse(&self, incoming: Incoming) {
         #[cfg(feature = "http3")]
-        if let Incoming::QUIC(incoming) = incoming
-            && let Ok(mut connection) = self.assemble_quic(incoming)
-        {
-            tokio::spawn(async move { connection.close().await });
+        if let Incoming::QUIC(incoming) = incoming {
+            incoming.refuse(QUICIncoming::CONNECTION_REFUSED);
         }
 
         #[cfg(not(feature = "http3"))]
@@ -306,7 +300,7 @@ impl Negotiation {
     /// As [`Negotiation::assemble`].
     #[cfg(feature = "tls")]
     pub async fn assemble_secure(&self, acceptor: &crate::tls::Acceptor, transport: Box<dyn Transport>, id: ConnectionID, client: Option<std::net::SocketAddr>) -> Result<AnyConnection, Error> {
-        let stream = tokio_boring::accept(acceptor, transport).await.map_err(|err| Error::TLS(err.to_string()))?;
+        let stream = crate::tls::TLSStream::accept(acceptor, transport).await?;
         let version = ALPN::negotiated(stream.ssl().selected_alpn_protocol(), &self.versions)?;
         let security = Security::of(stream.ssl());
 

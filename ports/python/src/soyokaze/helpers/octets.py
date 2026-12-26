@@ -11,11 +11,12 @@ from typing import Optional, Union
 
 from .. import ffi
 from ..ffi import library
+from ..runtime import Serialized
 
 INLINE: int = library.soyokaze_octets_inline()
 """How many octets fit inside an :class:`Octets` before it allocates."""
 
-class Octets:
+class Octets(Serialized):
     """Octets held inline when they are few and behind a pointer when they are not."""
 
     handle: Optional[int]
@@ -80,13 +81,13 @@ class Octets:
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, Octets):
-            return bool(library.soyokaze_octets_equals(self.handle, other.handle))
+            return self.as_bytes() == other.as_bytes()
         if isinstance(other, (str, bytes)):
             return self.as_bytes() == ffi.Library.encoded(other)
         return NotImplemented
 
     def __lt__(self, other: "Octets") -> bool:
-        return bool(library.soyokaze_octets_compare(self.handle, other.handle) < 0)
+        return self.as_bytes() < other.as_bytes()
 
     def __hash__(self) -> int:
         return hash(self.as_bytes())

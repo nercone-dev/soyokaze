@@ -11,11 +11,11 @@
 //! A datagram may be lost, reordered or duplicated (§5); nothing here tries
 //! to stop that. What is bounded is what one stream holds: a datagram longer
 //! than [`Limits::max_datagram_size`] is dropped on arrival and refused on
-//! sending, and a capsule longer than [`Limits::max_capsule_size`] fails the
-//! stream.
+//! sending, and a capsule longer than [`Limits::max_capsule_size`] is skipped
+//! without being buffered.
 
-use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use bytes::{Buf, Bytes, BytesMut};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 use crate::capsule::{Capsule, CapsuleReader};
 use crate::errors::Error;
@@ -28,7 +28,10 @@ use crate::versions::connection::{AnyConnection, Transport};
 /// holds a lock of its own.
 pub struct HTTPDatagrams {
     reading: tokio::sync::Mutex<Reading>,
-    writing: tokio::sync::Mutex<WriteHalf<Box<dyn Transport>>>,
+    writing: tokio::sync::Mutex<Writing>,
+    /// Closed once the stream is aborted, to end a write that is waiting on
+    /// the peer. It never holds a permit.
+    aborted: tokio::sync::Semaphore,
     /// The HTTP/2 connection and stream the tunnel runs over, for
     /// [`HTTPDatagrams::abort`] to reset the stream through.
     h2: Option<(crate::versions::h2::H2Connection, StreamID)>,
@@ -48,6 +51,29 @@ pub struct HTTPDatagrams {
     /// the worker by different queues, and the datagram could overtake it.
     closed: std::sync::atomic::AtomicBool,
     max_datagram_size: u64,
+}
+
+/// The sending side of [`HTTPDatagrams`].
+struct Writing {
+    stream: WriteHalf<Box<dyn Transport>>,
+    /// What the stream has not taken yet of the capsule being sent.
+    ///
+    /// Kept here rather than in the send that queued it: one abandoned part
+    /// way would leave the peer waiting for the rest of its capsule, and
+    /// reading the next one as that.
+    capsule: BytesMut,
+}
+
+impl Writing {
+    /// Writes out what is left of the last capsule. Safe to cancel.
+    async fn finish(&mut self) -> std::io::Result<()> {
+        while self.capsule.has_remaining() {
+            if self.stream.write_buf(&mut self.capsule).await? == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+        }
+        self.stream.flush().await
+    }
 }
 
 /// The receiving side of [`HTTPDatagrams`].
@@ -78,7 +104,10 @@ impl HTTPDatagrams {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Closed`] when an HTTP/3 connection has gone.
+    /// Returns [`Error::Closed`] when an HTTP/3 connection has gone, and
+    /// [`Error::Timeout`] when its peer has not sent the SETTINGS every HTTP/3
+    /// connection opens with (RFC 9114 §6.2.1) within
+    /// [`Limits::handshake_timeout`].
     pub async fn open(transport: Box<dyn Transport>, buffered: Option<crate::versions::common::Buffer>, shared: Option<AnyConnection>, stream_id: Option<StreamID>, limits: &Limits) -> Result<Self, Error> {
         let mut capsules = CapsuleReader::new(limits.max_capsule_size);
         if let Some(buffered) = buffered {
@@ -95,7 +124,8 @@ impl HTTPDatagrams {
             #[cfg(feature = "http3")]
             (Some(AnyConnection::H3(connection)), Some(stream_id)) => {
                 receiver = Some(connection.datagrams(stream_id).await?);
-                frames = connection.settings_local().h3_datagram && connection.settings_remote().await?.h3_datagram;
+                let settings = crate::helpers::sync::Timeout::within(limits.handshake_timeout, connection.settings_remote()).await??;
+                frames = connection.settings_local().h3_datagram && settings.h3_datagram;
                 h3 = Some((connection, stream_id));
             }
             _ => {}
@@ -110,7 +140,8 @@ impl HTTPDatagrams {
                 quic: receiver,
                 read: vec![0; Self::READ_SIZE],
             }),
-            writing: tokio::sync::Mutex::new(writer),
+            writing: tokio::sync::Mutex::new(Writing { stream: writer, capsule: BytesMut::new() }),
+            aborted: tokio::sync::Semaphore::new(0),
             h2,
             #[cfg(feature = "http3")]
             h3,
@@ -137,6 +168,9 @@ impl HTTPDatagrams {
     /// them and it fits a packet, and may then be dropped on the way, as §5
     /// allows; otherwise in a DATAGRAM capsule on the stream, which arrives.
     ///
+    /// Safe to cancel: a capsule the stream has taken part of is finished by
+    /// whatever is sent next, or by [`HTTPDatagrams::close`].
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] for a payload longer than
@@ -153,17 +187,23 @@ impl HTTPDatagrams {
         self.send_capsule(payload).await
     }
 
-    /// Sends one datagram, as [`HTTPDatagrams::send`] does, except that
-    /// when QUIC DATAGRAM frames are in use ([`HTTPDatagrams::unreliable`])
-    /// one that does not fit a frame is dropped rather than sent in a
-    /// capsule: what a UDP proxy owes the payloads it relays from its
-    /// target (RFC 9298 §6.1). Returns whether it was sent.
+    /// Sends one datagram, as [`HTTPDatagrams::send`] does, except that one
+    /// that does not fit is dropped: one longer than
+    /// [`Limits::max_datagram_size`], and, when QUIC DATAGRAM frames are in
+    /// use ([`HTTPDatagrams::unreliable`]), one that does not fit a frame,
+    /// rather than sending it in a capsule. It is what a UDP proxy owes the
+    /// payloads it relays from its target (RFC 9298 §6.1), which chooses
+    /// their length and must not be able to fail the tunnel with one. Returns
+    /// whether it was sent.
     ///
     /// # Errors
     ///
-    /// As [`HTTPDatagrams::send`].
+    /// As [`HTTPDatagrams::send`], but never [`Error::Invalid`].
     pub async fn send_or_drop(&self, payload: Bytes) -> Result<bool, Error> {
-        self.check(&payload)?;
+        match self.check(&payload) {
+            Err(Error::Invalid(_)) => return Ok(false),
+            checked => checked?,
+        }
         if self.send_frame(&payload).await? {
             return Ok(true);
         }
@@ -203,13 +243,25 @@ impl HTTPDatagrams {
 
     /// Sends `payload` in a DATAGRAM capsule on the stream.
     async fn send_capsule(&self, payload: Bytes) -> Result<(), Error> {
-        let mut capsule = BytesMut::new();
-        Capsule::datagram(payload).encode_into(&mut capsule)?;
+        self.unless_aborted(async {
+            let mut writing = self.writing.lock().await;
+            if !writing.capsule.is_empty() {
+                writing.finish().await?;
+            }
+            Capsule::datagram(payload).encode_into(&mut writing.capsule)?;
+            Ok(writing.finish().await?)
+        })
+        .await
+    }
 
-        let mut writer = self.writing.lock().await;
-        writer.write_all(&capsule).await?;
-        writer.flush().await?;
-        Ok(())
+    /// Runs `write` until the stream is aborted, which ends it with
+    /// [`Error::Closed`].
+    async fn unless_aborted(&self, write: impl Future<Output = Result<(), Error>>) -> Result<(), Error> {
+        tokio::select! {
+            biased;
+            written = write => written,
+            _ = self.aborted.acquire() => Err(Error::Closed),
+        }
     }
 
     /// The next datagram, by whichever way it came, or `None` once the
@@ -217,20 +269,27 @@ impl HTTPDatagrams {
     ///
     /// Capsules of a type other than DATAGRAM are dropped, as RFC 9297 §3.2
     /// requires of unknown ones, and so are datagrams longer than
-    /// [`Limits::max_datagram_size`]. Safe to cancel: nothing taken off the
-    /// stream is lost when the wait is abandoned.
+    /// [`Limits::max_datagram_size`] and capsules of any type longer than
+    /// [`Limits::max_capsule_size`] (§3.5). Safe to cancel: nothing taken off
+    /// the stream is lost when the wait is abandoned.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Limit`] for a capsule longer than
-    /// [`Limits::max_capsule_size`], [`Error::Protocol`] for a stream that
-    /// ends inside a capsule, and [`Error::IO`] when the tunnel has failed.
+    /// Returns [`Error::Protocol`] for a stream that ends inside a capsule,
+    /// and [`Error::IO`] when the tunnel has failed.
     pub async fn receive(&self) -> Result<Option<Bytes>, Error> {
         let mut reading = self.reading.lock().await;
         let Reading { stream, capsules, ended, read, #[cfg(feature = "http3")] quic } = &mut *reading;
 
         loop {
-            while let Some(capsule) = capsules.next_capsule()? {
+            loop {
+                let capsule = match capsules.next_capsule() {
+                    Ok(Some(capsule)) => capsule,
+                    Ok(None) => break,
+                    // Too long to hold: the reader skips it.
+                    Err(Error::Limit(_)) => continue,
+                    Err(error) => return Err(error),
+                };
                 if capsule.kind == Capsule::DATAGRAM && capsule.value.len() as u64 <= self.max_datagram_size {
                     return Ok(Some(capsule.value));
                 }
@@ -267,9 +326,11 @@ impl HTTPDatagrams {
     /// it carries: resets it with `PROTOCOL_ERROR` over HTTP/2 and
     /// `H3_DATAGRAM_ERROR` over HTTP/3 (RFC 9297 §5.2), and over HTTP/1.1,
     /// where the connection is the stream, shuts the connection down.
-    /// Nothing is reported: the stream is gone either way.
+    /// Nothing is reported: the stream is gone either way. It waits for no
+    /// peer: a send that does is ended with [`Error::Closed`].
     pub async fn abort(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.aborted.close();
         if let Some((connection, stream_id)) = &self.h2 {
             return connection.reset(*stream_id, crate::versions::h2::Code::PROTOCOL_ERROR).await;
         }
@@ -277,18 +338,33 @@ impl HTTPDatagrams {
         if let Some((connection, stream_id)) = &self.h3 {
             return connection.reset(*stream_id, crate::versions::h3::Code::DATAGRAM_ERROR).await;
         }
-        let _ = self.writing.lock().await.shutdown().await;
+        // Tried once, not waited for: a peer that reads nothing would hold up
+        // whatever a secure transport has to say before it closes.
+        let mut writing = self.writing.lock().await;
+        std::future::poll_fn(|context| {
+            let _ = std::pin::Pin::new(&mut writing.stream).poll_shutdown(context);
+            std::task::Poll::Ready(())
+        })
+        .await;
     }
 
     /// Ends the tunnel's stream in this direction, telling the peer no more
     /// datagrams will come.
     ///
+    /// A capsule the stream has taken part of is finished first, which waits
+    /// on the peer to read; [`HTTPDatagrams::abort`] does not wait.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::IO`] when the tunnel has failed.
+    /// Returns [`Error::IO`] when the tunnel has failed, and
+    /// [`Error::Closed`] when it is aborted meanwhile.
     pub async fn close(&self) -> Result<(), Error> {
         self.closed.store(true, std::sync::atomic::Ordering::Release);
-        self.writing.lock().await.shutdown().await?;
-        Ok(())
+        self.unless_aborted(async {
+            let mut writing = self.writing.lock().await;
+            writing.finish().await?;
+            Ok(writing.stream.shutdown().await?)
+        })
+        .await
     }
 }

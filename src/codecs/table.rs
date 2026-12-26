@@ -20,10 +20,11 @@ use crate::codecs::fields::{Entry, HeaderField, Mark, MarkMap};
 /// Entries are counted by offset from the newest, so an offset means
 /// something different once anything is inserted.
 ///
-/// A table made with [`Table::indexed`] also keeps a [`TableIndex`], so
-/// [`Table::find`] costs about the same however many entries the table
-/// holds; one made with [`Table::new`] is searched from end to end. Only an
-/// encoder searches its table, so only an encoder's needs the index.
+/// A table made with [`Table::indexed`] also keeps a [`TableIndex`] once it
+/// holds more than [`Table::WALKED`] entries, so [`Table::find`] costs about
+/// the same however many it holds; one made with [`Table::new`] is searched
+/// from end to end. Only an encoder searches its table, so only an encoder's
+/// needs the index.
 #[derive(Debug, Clone, Default)]
 pub struct Table {
     entries: VecDeque<Entry>,
@@ -32,7 +33,35 @@ pub struct Table {
     /// How many entries have ever been inserted, which numbers each entry
     /// for the index: the newest is `inserted - 1`.
     inserted: u64,
+    /// Whether the table is one to be indexed.
+    searched: bool,
     index: Option<TableIndex>,
+}
+
+/// The insertion numbers recorded under one mark, oldest first.
+///
+/// Most marks have one, so the first is held in line: a list of one costs no
+/// allocation, and every field inserted makes such a list.
+#[derive(Debug, Clone)]
+struct Numbers {
+    first: u64,
+    rest: VecDeque<u64>,
+}
+
+impl Numbers {
+    /// Adds `number` to the end of the list under `mark`.
+    fn push(map: &mut MarkMap<Self>, mark: Mark, number: u64) {
+        match map.entry(mark) {
+            std::collections::hash_map::Entry::Occupied(mut list) => list.get_mut().rest.push_back(number),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Self { first: number, rest: VecDeque::new() });
+            }
+        }
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        std::iter::once(self.first).chain(self.rest.iter().copied())
+    }
 }
 
 /// Where the entries of a [`Table`] are, by name and by name and value.
@@ -47,15 +76,15 @@ pub struct Table {
 /// confirms every candidate against the entry itself.
 #[derive(Debug, Clone, Default)]
 pub struct TableIndex {
-    by_name: MarkMap<VecDeque<u64>>,
-    by_field: MarkMap<VecDeque<u64>>,
+    by_name: MarkMap<Numbers>,
+    by_field: MarkMap<Numbers>,
 }
 
 impl TableIndex {
     /// Records the entry numbered `number`.
     pub fn insert(&mut self, entry: &Entry, number: u64) {
-        self.by_name.entry(entry.mark).or_default().push_back(number);
-        self.by_field.entry(Mark::of_field(entry.mark, entry.field.value.as_bytes())).or_default().push_back(number);
+        Numbers::push(&mut self.by_name, entry.mark, number);
+        Numbers::push(&mut self.by_field, Mark::of_field(entry.mark, entry.field.value.as_bytes()), number);
     }
 
     /// Forgets the entry numbered `number`, which must be the oldest the
@@ -68,28 +97,27 @@ impl TableIndex {
     /// Takes `number` off the front of the list under `mark`, dropping the
     /// list once it is empty so that names no longer in the table cost
     /// nothing.
-    fn forget(map: &mut MarkMap<VecDeque<u64>>, mark: Mark, number: u64) {
-        let Some(list) = map.get_mut(&mark) else {
+    fn forget(map: &mut MarkMap<Numbers>, mark: Mark, number: u64) {
+        let Some(list) = map.get_mut(&mark).filter(|list| list.first == number) else {
             return;
         };
 
-        if list.front() == Some(&number) {
-            list.pop_front();
-        }
-
-        if list.is_empty() {
-            map.remove(&mark);
+        match list.rest.pop_front() {
+            Some(next) => list.first = next,
+            None => {
+                map.remove(&mark);
+            }
         }
     }
 
     /// The insertion numbers recorded under a name's mark, oldest first.
     pub fn named(&self, mark: Mark) -> impl DoubleEndedIterator<Item = u64> + '_ {
-        self.by_name.get(&mark).into_iter().flatten().copied()
+        self.by_name.get(&mark).into_iter().flat_map(Numbers::iter)
     }
 
     /// The insertion numbers recorded under a field's mark, oldest first.
     pub fn valued(&self, mark: Mark) -> impl DoubleEndedIterator<Item = u64> + '_ {
-        self.by_field.get(&mark).into_iter().flatten().copied()
+        self.by_field.get(&mark).into_iter().flat_map(Numbers::iter)
     }
 
     /// Forgets every entry.
@@ -100,10 +128,15 @@ impl TableIndex {
 }
 
 impl Table {
+    /// How many entries a table is searched from end to end for, even one
+    /// made with [`Table::indexed`]: comparing that many marks costs less
+    /// than hashing a field's value, and less than keeping an index of them.
+    pub const WALKED: usize = 32;
+
     /// An empty table holding at most `capacity` octets, searched from end
     /// to end; see [`Table::indexed`].
     pub fn new(capacity: usize) -> Self {
-        Self { entries: VecDeque::new(), size: 0, capacity, inserted: 0, index: None }
+        Self { entries: VecDeque::new(), size: 0, capacity, inserted: 0, searched: false, index: None }
     }
 
     /// An empty table holding at most `capacity` octets, with a
@@ -113,7 +146,7 @@ impl Table {
     /// (RFC 7541 §4.1, RFC 9204 §3.2.1), so an encoder allowed a large table
     /// would otherwise compare every field it encodes with thousands of them.
     pub fn indexed(capacity: usize) -> Self {
-        Self { index: Some(TableIndex::default()), ..Self::new(capacity) }
+        Self { searched: true, ..Self::new(capacity) }
     }
 
     /// Whether a field could ever fit in the table as it is sized now.
@@ -141,6 +174,14 @@ impl Table {
 
         self.entries.push_front(entry);
         self.inserted += 1;
+
+        if self.searched && self.index.is_none() && self.entries.len() > Self::WALKED {
+            let mut index = TableIndex::default();
+            for (number, entry) in (self.inserted - self.entries.len() as u64..).zip(self.entries.iter().rev()) {
+                index.insert(entry, number);
+            }
+            self.index = Some(index);
+        }
         true
     }
 
@@ -159,10 +200,8 @@ impl Table {
             }
         }
 
-        if self.entries.is_empty()
-            && let Some(index) = &mut self.index
-        {
-            index.clear();
+        if self.entries.is_empty() {
+            self.index = None;
         }
     }
 
@@ -226,6 +265,62 @@ impl Table {
         }
 
         index.named(mark).rev().map(offset).find(|offset| self.entries.get(*offset).is_some_and(|entry| entry.named(mark, field))).map(|offset| (offset, false))
+    }
+
+    /// Finds the best entry inserted before the one numbered `below`, and
+    /// whether an exact copy of the field is held at all.
+    ///
+    /// Entries are numbered from zero in the order they were inserted, which
+    /// is how QPACK names them (RFC 9204 §3.2.4), and keep their number for
+    /// life. The entry returned is the newest matching name and value, its
+    /// flag set, and failing one, the newest matching the name; the second
+    /// answer counts entries at or above `below` too. An encoder that may
+    /// refer only to entries its peer is known to hold asks this rather than
+    /// [`Table::find`].
+    pub fn find_below(&self, field: &HeaderField, below: u64) -> (Option<(u64, bool)>, bool) {
+        let mark = Mark::of(&field.name);
+
+        if let Some(index) = &self.index {
+            return self.find_below_indexed(index, mark, field, below);
+        }
+
+        let mut name_only = None;
+        let mut held = false;
+
+        for (number, entry) in (0..self.inserted).rev().zip(&self.entries) {
+            if !entry.named(mark, field) {
+                continue;
+            }
+
+            if entry.valued(field) {
+                held = true;
+                if number < below {
+                    return (Some((number, true)), true);
+                }
+            } else if number < below {
+                name_only.get_or_insert(number);
+            }
+        }
+
+        (name_only.map(|number| (number, false)), held)
+    }
+
+    /// [`Table::find_below`] through the index.
+    fn find_below_indexed(&self, index: &TableIndex, mark: Mark, field: &HeaderField, below: u64) -> (Option<(u64, bool)>, bool) {
+        let entry = |number: u64| self.entries.get((self.inserted - 1 - number) as usize);
+        let mut held = false;
+
+        for number in index.valued(Mark::of_field(mark, field.value.as_bytes())).rev() {
+            if entry(number).is_some_and(|entry| entry.named(mark, field) && entry.valued(field)) {
+                held = true;
+                if number < below {
+                    return (Some((number, true)), true);
+                }
+            }
+        }
+
+        let named = index.named(mark).rev().find(|number| *number < below && entry(*number).is_some_and(|entry| entry.named(mark, field)));
+        (named.map(|number| (number, false)), held)
     }
 
     /// How many octets the entries account for, [`HeaderField::OVERHEAD`]

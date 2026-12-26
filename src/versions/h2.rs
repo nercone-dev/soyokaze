@@ -330,6 +330,26 @@ pub enum Command {
         /// shuts first.
         reply: oneshot::Sender<Settings>,
     },
+    /// Writes the field section of a request, as [`Command::Head`] does, on a
+    /// stream [`Command::Withdraw`] can give up.
+    Request {
+        /// The section, with a body already in hand if there is one.
+        head: Box<Head>,
+        /// What the stream is known by until its sender learns its
+        /// identifier. Zero for none.
+        ticket: u64,
+        /// Answered once the head's `data` and `trailers` have been framed,
+        /// for a sender that has something else to wait for meanwhile; its
+        /// `reply` is then answered once the section alone has been.
+        sent: Option<Reply>,
+    },
+    /// Gives up the request sent under [`Command::Request`]'s `ticket`: whoever
+    /// asked for it has stopped waiting, so its stream, if it still has one,
+    /// is reset with `CANCEL`.
+    Withdraw {
+        /// The ticket the request was sent under.
+        ticket: u64,
+    },
     /// Sends GOAWAY and shuts the connection down.
     Close {
         /// Answered once the connection has shut.
@@ -447,6 +467,12 @@ pub struct H2Stream {
     /// they arrive; see [`Head::interim`].
     interim: Option<crate::types::Interim>,
     outgoing: VecDeque<Outgoing>,
+    /// Whether the stream stands in [`H2Session`]'s line of senders.
+    queued: bool,
+    /// Whether this end's final response, or a tunnel's, has been sent.
+    answered: bool,
+    /// See [`Command::Request`]'s ticket.
+    ticket: u64,
     /// Told the stream's failure; see [`Command::Watch`].
     watch: Option<oneshot::Sender<Error>>,
 
@@ -484,6 +510,9 @@ impl H2Stream {
             informational: Vec::new(),
             interim: None,
             outgoing: VecDeque::new(),
+            queued: false,
+            answered: false,
+            ticket: 0,
             watch: None,
             stop_after_response: false,
             priority: Priority::DEFAULT,
@@ -613,6 +642,9 @@ pub struct H2Session {
     delivered_peer_stream_id: u64,
     goaway: Option<u32>,
     goaway_sent: bool,
+    /// The last stream the GOAWAY this end sent named, which a later one may
+    /// not raise (RFC 9113 §6.8).
+    goaway_last: u64,
 
     deliveries: VecDeque<Delivery>,
     undelivered: VecDeque<StreamID>,
@@ -718,6 +750,7 @@ impl H2Session {
             delivered_peer_stream_id: 0,
             goaway: None,
             goaway_sent: false,
+            goaway_last: 0,
             deliveries: VecDeque::new(),
             undelivered: VecDeque::new(),
             sending: VecDeque::new(),
@@ -818,11 +851,25 @@ impl H2Session {
         (&mut self.buffer, &self.out)
     }
 
+    /// Whether so much output is waiting that no more DATA should be framed
+    /// until the peer takes some.
+    pub fn output_full(&self) -> bool {
+        self.out.len() as u64 >= self.limits.output_high_water.max(1)
+    }
+
     /// Whether so much output is waiting that reading should stop until the
     /// peer takes some: a peer that floods PINGs and never reads the answers
     /// would otherwise grow the output without bound.
-    pub fn output_full(&self) -> bool {
-        self.out.len() as u64 >= self.limits.output_high_water.max(1)
+    ///
+    /// The mark is above what [`H2Session::send_queued`] fills the output to,
+    /// by as much again, so only answers to what was read reach it. Bodies
+    /// being sent keep the output at [`H2Session::output_full`] for as long
+    /// as they last, and must not stop the reading: the peer's RST_STREAM,
+    /// PING and WINDOW_UPDATE matter most then, and two peers both sending
+    /// and neither reading would wait on each other for good.
+    pub fn output_choked(&self) -> bool {
+        let filled = self.limits.output_high_water.max(1).saturating_add(self.send_frame_size() as u64);
+        self.out.len() as u64 >= filled.saturating_add(self.limits.output_high_water)
     }
 
     /// A snapshot of the session's state.
@@ -1442,18 +1489,25 @@ impl H2Session {
             return self.reject(stream_id, Code::FLOW_CONTROL_ERROR);
         }
 
-        if !stream.outgoing.is_empty() && !self.sending.contains(&stream_id) {
+        self.line_up(stream_id);
+        Ok(())
+    }
+
+    /// Puts a stream with something queued in line to send, once.
+    fn line_up(&mut self, stream_id: StreamID) {
+        if let Some(stream) = self.streams.get_mut(&stream_id)
+            && !stream.outgoing.is_empty()
+            && !std::mem::replace(&mut stream.queued, true)
+        {
             self.sending.push_back(stream_id);
         }
-
-        Ok(())
     }
 
     /// Puts every stream with something queued back in line to send, after
     /// the connection window or every stream's window has grown.
     fn wake_senders(&mut self) {
-        for (stream_id, stream) in self.streams.iter() {
-            if !stream.outgoing.is_empty() && !self.sending.contains(stream_id) {
+        for (stream_id, stream) in self.streams.iter_mut() {
+            if !stream.outgoing.is_empty() && !std::mem::replace(&mut stream.queued, true) {
                 self.sending.push_back(*stream_id);
             }
         }
@@ -1638,6 +1692,12 @@ impl H2Session {
         self.highest_peer_stream_id = stream_id.0;
         self.peer_streams = self.peer_streams.saturating_add(1);
 
+        // An update that came first stands (RFC 9218 §7). Those for streams
+        // the peer has now skipped will never apply: those streams are
+        // closed (RFC 9113 §5.1.1).
+        let early = self.early_priorities.iter().position(|(waiting, _)| *waiting == stream_id).map(|index| self.early_priorities.swap_remove(index).1);
+        self.early_priorities.retain(|(waiting, _)| waiting.0 > stream_id.0);
+
         // RFC 9113 §6.8: past the GOAWAY this end sent, a stream is not
         // processed, and the peer was told so; it may retry it elsewhere.
         // Its field section is still decoded, as for any stream refused.
@@ -1660,14 +1720,10 @@ impl H2Session {
         let send_window = self.settings_remote.initial_window_size as i64;
         let mut stream = H2Stream::new(stream_id, receive_window, send_window);
 
-        // An update that came first stands (RFC 9218 §7). Those for streams
-        // the peer has now skipped will never apply: those streams are
-        // closed (RFC 9113 §5.1.1).
-        if let Some(index) = self.early_priorities.iter().position(|(waiting, _)| *waiting == stream_id) {
-            stream.priority = self.early_priorities.swap_remove(index).1;
+        if let Some(priority) = early {
+            stream.priority = priority;
             stream.reprioritized = true;
         }
-        self.early_priorities.retain(|(waiting, _)| waiting.0 > stream_id.0);
 
         self.streams.insert(stream_id, stream);
         self.wind_down();
@@ -1691,9 +1747,7 @@ impl H2Session {
             return;
         }
 
-        self.goaway_sent = true;
-        let last_stream_id = StreamID(self.highest_peer_stream_id);
-        self.queue(&Frame::GoAway { last_stream_id, error_code: Code::NO_ERROR, debug_data: Vec::new() });
+        self.say_goodbye(self.highest_peer_stream_id, Code::NO_ERROR);
     }
 
     /// Takes in the peer's acknowledgement of this end's SETTINGS.
@@ -1712,10 +1766,20 @@ impl H2Session {
         self.settings_acked = true;
         let shrink = before - self.initial_receive_window();
 
-        if shrink > 0 {
-            for stream in self.streams.values_mut() {
-                stream.receive_window -= shrink;
-            }
+        if shrink <= 0 {
+            return;
+        }
+
+        for stream in self.streams.values_mut() {
+            stream.receive_window -= shrink;
+        }
+
+        // What the peer sent under the larger window may have been read
+        // already, and then nothing else would give it credit: it can send
+        // nothing whose reading would.
+        let streams: Vec<StreamID> = self.streams.keys().copied().collect();
+        for stream_id in streams {
+            self.replenish(Some(stream_id));
         }
     }
 
@@ -2103,6 +2167,12 @@ impl H2Session {
     /// Takes on a [`Command::Head`]: writes the field section, and queues the
     /// body octets and trailer section that came with it.
     pub fn head(&mut self, head: Head) {
+        self.request(head, 0, None);
+    }
+
+    /// Takes on a [`Command::Request`], as [`H2Session::head`] does a
+    /// [`Command::Head`].
+    pub fn request(&mut self, head: Head, ticket: u64, sent: Option<Reply>) {
         let Head { stream_id, method, fields, data, trailers, streamed, open, responder, interim, reply, reserved: _ } = head;
 
         // Checked before a stream is opened for it, so a request the peer
@@ -2125,6 +2195,16 @@ impl H2Session {
             let _ = reply.send(Err(self.closed(stream_id)));
             return;
         };
+
+        // RFC 9113 §8.1: one final response to a request, and nothing after
+        // it but its body and trailer section. A second would put HEADERS
+        // among the first's DATA, or after its END_STREAM (§5.1).
+        if stream.answered || !stream.state.sendable() {
+            let _ = reply.send(Err(Self::gone(stream_id)));
+            return;
+        }
+        stream.answered = method.is_none() && !fields.iter().any(|field| field.name == ":status" && field.value.as_bytes().starts_with(b"1"));
+        stream.ticket = ticket;
 
         // Recorded before anything is written, so that a response arriving
         // while the request body is still going out is read against the
@@ -2164,7 +2244,13 @@ impl H2Session {
             return;
         }
 
-        let mut reply = Some(reply);
+        let mut reply = Some(match sent {
+            Some(sent) => {
+                let _ = reply.send(Ok(stream_id));
+                sent
+            }
+            None => reply,
+        });
 
         if let Some(data) = data {
             let last = trailers.is_none();
@@ -2178,6 +2264,15 @@ impl H2Session {
 
         if let Some(reply) = reply {
             let _ = reply.send(Ok(stream_id));
+        }
+    }
+
+    /// Takes on a [`Command::Withdraw`].
+    pub fn withdraw(&mut self, ticket: u64) {
+        let withdrawn = self.streams.values().find(|stream| ticket != 0 && stream.ticket == ticket).map(|stream| stream.id);
+
+        if let Some(stream_id) = withdrawn {
+            self.reset(stream_id, Code::CANCEL);
         }
     }
 
@@ -2312,10 +2407,7 @@ impl H2Session {
         }
 
         stream.outgoing.push_back(outgoing);
-
-        if !self.sending.contains(&stream_id) {
-            self.sending.push_back(stream_id);
-        }
+        self.line_up(stream_id);
     }
 
     /// Frames what is queued to send, as far as flow control and
@@ -2339,6 +2431,7 @@ impl H2Session {
             let Some(stream) = self.streams.get_mut(&stream_id) else {
                 continue;
             };
+            stream.queued = false;
 
             let Some(outgoing) = stream.outgoing.front_mut() else {
                 continue;
@@ -2383,9 +2476,7 @@ impl H2Session {
                 }
             }
 
-            if self.streams.get(&stream_id).is_some_and(|stream| !stream.outgoing.is_empty()) {
-                self.sending.push_back(stream_id);
-            }
+            self.line_up(stream_id);
         }
     }
 
@@ -2513,6 +2604,8 @@ impl H2Session {
     ///
     /// As [`H2Session::spend_reset`].
     pub fn reject(&mut self, stream_id: StreamID, error_code: u32) -> Result<(), Error> {
+        let reason = format!("the peer broke the protocol on the stream, which was reset with error code {error_code:#x}");
+        self.tell_in_line(stream_id, Error::stream(stream_id, u64::from(error_code), reason));
         self.reset(stream_id, error_code);
         self.spend_reset()
     }
@@ -2524,6 +2617,7 @@ impl H2Session {
     ///
     /// As [`H2Session::spend_reset`].
     pub fn exceeded(&mut self, stream_id: StreamID, reason: String) -> Result<(), Error> {
+        self.tell_in_line(stream_id, Error::stream(stream_id, u64::from(Code::CANCEL), reason.clone()));
         self.cancel(stream_id, Code::CANCEL, || Error::Limit(reason.clone()));
         self.spend_reset()
     }
@@ -2597,10 +2691,10 @@ impl H2Session {
     }
 
     /// Tells a client receiving in line — not waiting on its own stream, and
-    /// not yet reading the stream's body — that the response it waits for
-    /// will not come, rather than leave it to wait out its deadline.
+    /// not yet given the response — that the response it waits for will not
+    /// come, rather than leave it to wait out its deadline.
     fn tell_in_line(&mut self, stream_id: StreamID, error: Error) {
-        let waiting = self.streams.get(&stream_id).is_some_and(|stream| stream.responder.is_none() && stream.feed.is_none());
+        let waiting = self.streams.get(&stream_id).is_some_and(|stream| stream.responder.is_none() && (stream.pending.is_some() || !stream.final_head));
 
         if self.role.is_client() && waiting {
             self.deliveries.push_back(Delivery::Failed(error));
@@ -2739,7 +2833,19 @@ impl H2Session {
         error
     }
 
+    /// Queues a GOAWAY naming `last_stream_id`, or the last stream an earlier
+    /// one named if that was lower: RFC 9113 §6.8 has the identifier never
+    /// rise, since the peer may already have retried what was above it.
+    fn say_goodbye(&mut self, last_stream_id: u64, error_code: u32) {
+        self.goaway_last = if self.goaway_sent { self.goaway_last.min(last_stream_id) } else { last_stream_id };
+        self.goaway_sent = true;
+        self.queue(&Frame::GoAway { last_stream_id: StreamID(self.goaway_last), error_code, debug_data: Vec::new() });
+    }
+
     /// Queues the GOAWAY a connection error calls for, and fails every stream.
+    ///
+    /// One goes out even after the GOAWAY of an orderly wind-down, which said
+    /// nothing of the error (RFC 9113 §6.8 allows several).
     ///
     /// RFC 9113 §5.4.1: GOAWAY goes out with the error code the failure
     /// calls for — the one [`H2Session::fault`] recorded, or the one the kind
@@ -2754,13 +2860,11 @@ impl H2Session {
         };
 
         let queued = match self.failure.take().or(implied) {
-            Some(error_code) if !self.goaway_sent => {
-                self.goaway_sent = true;
-                let goaway = Frame::GoAway { last_stream_id: StreamID(self.delivered_peer_stream_id), error_code, debug_data: Vec::new() };
-                self.queue(&goaway);
+            Some(error_code) => {
+                self.say_goodbye(self.delivered_peer_stream_id, error_code);
                 true
             }
-            _ => false,
+            None => false,
         };
 
         self.fail_all(|| Error::Closed);
@@ -2778,9 +2882,8 @@ impl H2Session {
             return;
         }
 
-        self.goaway_sent = true;
         let last_stream_id = StreamID(self.delivered_peer_stream_id);
-        self.queue(&Frame::GoAway { last_stream_id, error_code: Code::NO_ERROR, debug_data: Vec::new() });
+        self.say_goodbye(last_stream_id.0, Code::NO_ERROR);
 
         // A stream the peer opened that no receiver took was not processed,
         // and GOAWAY just said so: it is refused, so the peer retries it
@@ -3034,6 +3137,8 @@ struct Shared {
     /// Streams handles have reserved ([`H2Connection::reserve`]) that are
     /// not yet counted in `open`.
     reserved: crate::helpers::sync::Counter,
+    /// The last [`Command::Request`]'s ticket given out.
+    tickets: crate::helpers::sync::Counter,
 }
 
 impl<R, W> H2Driver<R, W>
@@ -3089,6 +3194,9 @@ where
         let mut read_armed = false;
         let mut write_armed = false;
         let mut pinged = false;
+        // Whether every handle has gone, and been acted on. The channel says
+        // it is closed as soon as the last one goes, before that.
+        let mut orphaned = false;
 
         loop {
             self.session.process()?;
@@ -3142,10 +3250,14 @@ where
                 }
             }
 
+            let reading = !self.session.output_choked() && !self.session.input().eof();
+            let writing = output || !flushed;
+
             // A deadline runs only while the connection is waiting on the
             // peer for something: an idle connection waits for its next
-            // request as long as whoever receives on it cares to.
-            let awaiting = self.session.awaiting_peer();
+            // request as long as whoever receives on it cares to. Input this
+            // end has stopped reading is not the peer's delay.
+            let awaiting = reading && self.session.awaiting_peer();
             if awaiting
                 && !read_armed
                 && let Some(wait) = sync::Timeout::duration(limits.read_timeout)
@@ -3164,20 +3276,29 @@ where
             }
             write_armed &= output;
 
-            let reading = !self.session.output_full() && !self.session.input().eof();
-            let writing = output || !flushed;
-
             let event = {
                 let (input, out) = self.session.io();
                 let (reader, writer) = (&mut self.reader, &mut self.writer);
 
+                // Not biased: a peer that takes a long body as fast as it is
+                // written leaves the write always ready, and a write always
+                // tried first would keep everything else waiting until the
+                // body had gone out.
+                let working = async {
+                    tokio::select! {
+                        written = Self::write_or_flush(writer, out), if writing => Event::Written(written),
+                        read = input.fill(reader, 0.0), if reading => Event::Read(read),
+                        command = self.commands.recv(), if !orphaned => Event::Command(command),
+                        () = self.signal.marked() => Event::Marked,
+                    }
+                };
+
+                // Biased: after the process was paused, input that arrived
+                // meanwhile and the deadline for it are both ready.
                 tokio::select! {
                     biased;
 
-                    written = Self::write_or_flush(writer, out), if writing => Event::Written(written),
-                    read = input.fill(reader, 0.0), if reading => Event::Read(read),
-                    command = self.commands.recv(), if !self.commands.is_closed() => Event::Command(command),
-                    () = self.signal.marked() => Event::Marked,
+                    event = working => event,
                     () = &mut read_deadline, if read_armed => Event::ReadTimeout,
                     () = &mut write_deadline, if write_armed => Event::WriteTimeout,
                     () = &mut keepalive, if keepalive_interval.is_some() => Event::Keepalive,
@@ -3235,7 +3356,7 @@ where
                 // Every handle has gone: nobody can open another exchange,
                 // so the connection goes away once its streams are done.
                 Event::Command(None) => {
-                    self.commands.close();
+                    orphaned = true;
                     self.session.taken(self.shared.taken.load());
                     self.session.go_away();
                 }
@@ -3291,6 +3412,10 @@ where
                 self.unreserved += u64::from(head.reserved);
                 self.session.head(*head);
             }
+            Command::Request { head, ticket, sent } => {
+                self.unreserved += u64::from(head.reserved);
+                self.session.request(*head, ticket, sent);
+            }
             Command::Data { stream_id, data, end_stream, reply } => self.session.data(stream_id, data, end_stream, reply),
             Command::Trailers { stream_id, fields, reply } => self.session.trailers(stream_id, fields, reply),
             Command::Watch { stream_id, gone } => self.session.watch(stream_id, gone),
@@ -3299,6 +3424,7 @@ where
                     self.session.reset(stream_id, code);
                 }
             }
+            Command::Withdraw { ticket } => self.session.withdraw(ticket),
             Command::Prioritize { stream_id, priority, reply } => {
                 let _ = reply.send(self.session.prioritize(stream_id, priority));
             }
@@ -3429,7 +3555,7 @@ impl H2Connection {
         let (commands, receiver) = mpsc::channel(limits.command_backlog.max(1) as usize);
         let (events, deliveries) = mpsc::unbounded_channel();
         let ceiling = u64::from(limits.max_concurrent_streams);
-        let shared = Arc::new(Shared { reusable: AtomicBool::new(true), released: crate::helpers::sync::Counter::new(0), taken: crate::helpers::sync::Counter::new(0), open: crate::helpers::sync::Counter::new(0), ceiling: crate::helpers::sync::Counter::new(ceiling), reserved: crate::helpers::sync::Counter::new(0) });
+        let shared = Arc::new(Shared { reusable: AtomicBool::new(true), released: crate::helpers::sync::Counter::new(0), taken: crate::helpers::sync::Counter::new(0), open: crate::helpers::sync::Counter::new(0), ceiling: crate::helpers::sync::Counter::new(ceiling), reserved: crate::helpers::sync::Counter::new(0), tickets: crate::helpers::sync::Counter::new(0) });
 
         let (reader, writer) = tokio::io::split(transport);
         let driver = H2Driver { session, reader, writer, commands: receiver, events, signal: signal.clone(), shared: shared.clone(), announcing: Vec::new(), unreserved: 0 };
@@ -3628,7 +3754,7 @@ impl H2Connection {
     pub async fn send_message(&self, message: Message) -> Result<(), Error> {
         let stream_id = message.stream_id;
 
-        match self.transmit(message, None).await {
+        match self.transmit(message).await {
             Ok(_) => Ok(()),
             Err(error @ (Error::Stream { .. } | Error::Closed)) => Err(error),
             // A response that could not be framed leaves its stream with no
@@ -3664,9 +3790,16 @@ impl H2Connection {
     ///
     /// As [`H2Connection::send_message`], and [`Error::Stream`] when the
     /// response failed or the peer refused the stream.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropped before the response, it resets the stream with `CANCEL`, so
+    /// the peer stops working on it and the stream is free for another.
     pub async fn request(&self, message: Message) -> Result<Message, Error> {
         let (responder, mut response) = oneshot::channel();
-        let (_, sending) = self.start(message, Some(responder)).await?;
+        let ticket = self.shared.tickets.add(1).wrapping_add(1);
+        let mut withdraw = self.withdraw(ticket);
+        let (_, sending) = self.start(message, Some(responder), ticket).await?;
 
         let response = match sending {
             None => response.await,
@@ -3692,6 +3825,8 @@ impl H2Connection {
             },
         };
 
+        // From here on the response's body answers for the stream.
+        withdraw.disarm();
         let mut message = response.map_err(|_| Error::Closed)??;
         self.stamp(&mut message)?;
         Ok(message)
@@ -3699,12 +3834,14 @@ impl H2Connection {
 
     /// Turns one stream into a plain byte stream: octets read come from
     /// `inbound`, the body of the message that opened it, and octets written
-    /// go out as DATA on it.
+    /// go out as DATA on it. A tunnel dropped before it was shut down resets
+    /// the stream with `CANCEL`.
     ///
     /// The connection and its other streams carry on, which is what a
     /// `CONNECT` tunnel — and so WebSocket over HTTP/2 (RFC 8441) — needs.
     pub fn tunnel(&self, stream_id: StreamID, inbound: Option<IncomingBody>) -> H2Tunnel {
-        H2Tunnel { connection: self.clone(), stream_id, inbound, pending: Bytes::new(), writing: None, finished: false }
+        let abandon = sync::SendOnDrop::new(self.commands.clone(), stream_id, |stream_id| Command::Reset { stream_id, code: Code::CANCEL });
+        H2Tunnel { connection: self.clone(), stream_id, inbound, pending: Bytes::new(), writing: None, finished: false, abandon }
     }
 
     /// A guard that resets `stream_id` with `INTERNAL_ERROR` when it is
@@ -3716,6 +3853,12 @@ impl H2Connection {
     /// connection.
     pub fn abandon(&self, stream_id: StreamID) -> sync::SendOnDrop<Command, StreamID> {
         sync::SendOnDrop::new(self.commands.clone(), stream_id, |stream_id| Command::Reset { stream_id, code: Code::INTERNAL_ERROR })
+    }
+
+    /// A guard that gives up the request sent under `ticket` when it is
+    /// dropped, unless it was disarmed; see [`Command::Withdraw`].
+    fn withdraw(&self, ticket: u64) -> sync::SendOnDrop<Command, u64> {
+        sync::SendOnDrop::new(self.commands.clone(), ticket, |ticket| Command::Withdraw { ticket })
     }
 
     /// [`Message::stamp`] and [`Message::decode_received`], the two steps
@@ -3775,9 +3918,26 @@ impl H2Connection {
         answer.await.map_err(|_| Error::Closed)?
     }
 
-    /// [`H2Connection::send_message`], with where a client wants the response.
-    async fn transmit(&self, message: Message, responder: Option<Responder>) -> Result<StreamID, Error> {
-        let (stream_id, sending) = self.start(message, responder).await?;
+    /// [`H2Connection::send_message`], leaving its errors as they are.
+    ///
+    /// Dropped part way, it resets the stream: what it had queued would
+    /// otherwise wait on the peer's credit for the life of the connection.
+    async fn transmit(&self, message: Message) -> Result<StreamID, Error> {
+        let (stream_id, sending) = match message.stream_id {
+            Some(stream_id) => {
+                let mut abandon = self.abandon(stream_id);
+                let started = self.start(message, None, 0).await;
+                abandon.disarm();
+                started?
+            }
+            None => {
+                let ticket = self.shared.tickets.add(1).wrapping_add(1);
+                let mut withdraw = self.withdraw(ticket);
+                let started = self.start(message, None, ticket).await;
+                withdraw.disarm();
+                started?
+            }
+        };
 
         if let Some(sending) = sending {
             sending.await?;
@@ -3787,9 +3947,10 @@ impl H2Connection {
     }
 
     /// Writes a message's field section, with whatever of its body is in
-    /// hand, and returns the stream it went out on and, for a streamed body,
-    /// the [`Sending`] that sends the rest.
-    async fn start(&self, message: Message, responder: Option<Responder>) -> Result<(StreamID, Option<Sending>), Error> {
+    /// hand, and returns the stream it went out on and the [`Sending`] that
+    /// sends the rest: a streamed body, or, with a `responder`, one in hand,
+    /// since the response may come before the peer has given credit for it.
+    async fn start(&self, message: Message, responder: Option<Responder>, ticket: u64) -> Result<(StreamID, Option<Sending>), Error> {
         let mut message = message;
         self.request_finalizer.finalize_with(self.role, self.limits.content_codings, &mut message);
         self.response_finalizer.finalize(self.role, self.security.secure, &mut message);
@@ -3831,6 +3992,14 @@ impl H2Connection {
         let streamed = reader.is_some();
         let (trailers, later) = if streamed { (None, trailers) } else { (trailers, None) };
 
+        let (sent, framed) = match responder.is_some() && data.is_some() {
+            true => {
+                let (sent, framed) = oneshot::channel();
+                (Some(sent), Some(framed))
+            }
+            false => (None, None),
+        };
+
         let head = Head {
             stream_id: message.stream_id,
             method: message.method.filter(|_| message.is_request()),
@@ -3845,9 +4014,21 @@ impl H2Connection {
             reply: oneshot::channel().0,
         };
 
-        let stream_id = self.call(|reply| Command::Head(Box::new(Head { reply, ..head }))).await?;
+        let stream_id = self.call(|reply| Command::Request { head: Box::new(Head { reply, ..head }), ticket, sent }).await?;
 
-        let sending = reader.map(|reader| -> Sending {
+        let sending = framed.map(|framed| -> Sending {
+            let abandon = self.abandon(stream_id);
+            let role = self.role;
+
+            Box::pin(async move {
+                let mut abandon = abandon;
+                Self::body_ended(role, framed.await.map_err(|_| Error::Closed)?)?;
+                abandon.disarm();
+                Ok(())
+            })
+        });
+
+        let sending = sending.or_else(|| reader.map(|reader| -> Sending {
             // Whatever ends the body other than its own end — the deadline
             // dropping the send, say, even before it was first polled —
             // resets the stream.
@@ -3861,9 +4042,23 @@ impl H2Connection {
                 abandon.disarm();
                 Ok(())
             })
-        });
+        }));
 
         Ok((stream_id, sending))
+    }
+
+    /// What the end of sending a body says of the send.
+    ///
+    /// RFC 9113 §8.1: a server that has answered without needing the rest of
+    /// the request asks for no more with NO_ERROR. That ends the body, not the
+    /// exchange; the response stands. Only a server may say so: a client that
+    /// resets a response midway has cut it short.
+    fn body_ended(role: Role, result: Result<StreamID, Error>) -> Result<(), Error> {
+        match result {
+            Ok(_) => Ok(()),
+            Err(Error::Stream { code, .. }) if role.is_client() && code == Code::NO_ERROR as u64 => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Sends a streamed body as DATA, a piece at a time, after its HEADERS.
@@ -3886,15 +4081,7 @@ impl H2Connection {
     async fn send_stream(commands: &mpsc::Sender<Command>, role: Role, stream_id: StreamID, reader: crate::types::BodyReader, trailers: Option<Vec<HeaderField>>, open: bool) -> Result<(), Error> {
         let mut reader = reader;
 
-        // RFC 9113 §8.1: a server that has answered without needing the rest
-        // of the request asks for no more with NO_ERROR. That ends the body,
-        // not the exchange; the response stands. Only a server may say so: a
-        // client that resets a response midway has cut it short.
-        let ended = |result: Result<StreamID, Error>| match result {
-            Ok(_) => Ok(()),
-            Err(Error::Stream { code, .. }) if role.is_client() && code == Code::NO_ERROR as u64 => Ok(()),
-            Err(error) => Err(error),
-        };
+        let ended = |result: Result<StreamID, Error>| Self::body_ended(role, result);
 
         // A stream reset while the source has nothing to give is not left
         // waiting on the source, which may never give anything again.
@@ -3999,6 +4186,8 @@ pub struct H2Tunnel {
     pending: Bytes,
     writing: Option<Writing>,
     finished: bool,
+    /// Resets the stream unless this end's side of it was ended.
+    abandon: sync::SendOnDrop<Command, StreamID>,
 }
 
 /// A write an [`H2Tunnel`] has handed to the connection and not yet seen framed.
@@ -4018,6 +4207,9 @@ impl H2Tunnel {
 
         let outcome = std::task::ready!(writing.as_mut().poll(context));
         self.writing = None;
+        if self.finished && outcome.is_ok() {
+            self.abandon.disarm();
+        }
         std::task::Poll::Ready(outcome.map(|_| ()).map_err(std::io::Error::other))
     }
 

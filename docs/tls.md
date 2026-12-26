@@ -130,7 +130,7 @@ let config = ClientConfig {
 };
 ```
 
-`roots` **replaces** the platform store. Server names are verified against the
+`roots` **replaces** the platform store, and an empty list is refused. Server names are verified against the
 certificate for every dial.
 
 ## Encrypted Client Hello

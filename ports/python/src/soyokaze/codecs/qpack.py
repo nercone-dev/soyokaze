@@ -19,6 +19,7 @@ from typing import Any, Callable, ClassVar, Iterable, List, Optional, Sequence, 
 from .. import ffi
 from ..errors import Error, InvalidError, ProtocolError
 from ..ffi import library
+from ..runtime import Serialized
 from .fields import Fields, HeaderField, StaticIndex
 
 class StaticTable:
@@ -57,7 +58,7 @@ class StaticTable:
             return None
         return out.value, exact.value
 
-class DynamicTable:
+class DynamicTable(Serialized):
     """The table an encoder and a decoder build up as they go.
 
     Indices are absolute — counted against how many entries have ever been
@@ -70,8 +71,17 @@ class DynamicTable:
 
     handle: int
 
-    def __init__(self, handle: int) -> None:
+    def __init__(self, handle: int, owner: Optional[Serialized] = None) -> None:
+        """A view of the table at ``handle``.
+
+        ``owner`` is the encoder or decoder it is part of: kept, so the table
+        is not freed under the view, and its lock taken, since its calls are
+        what change the table.
+        """
         self.handle = handle
+        self.owner: Optional[Serialized] = owner
+        if owner is not None:
+            self.lock = owner.lock
 
     def size(self) -> int:
         """How many octets the entries add up to."""
@@ -348,7 +358,7 @@ class Instructions:
         for instruction in instructions:
             instruction.release()
 
-class Encoder:
+class Encoder(Serialized):
     """A QPACK encoder with its dynamic table and instruction stream."""
 
     DEFAULT_CAPACITY_LIMIT: ClassVar[int] = library.soyokaze_qpack_default_capacity_limit()
@@ -425,7 +435,7 @@ class Encoder:
 
     def dynamic_table(self) -> DynamicTable:
         """The encoder's dynamic table."""
-        return DynamicTable(library.soyokaze_qpack_encoder_table(self.handle))
+        return DynamicTable(library.soyokaze_qpack_encoder_table(self.handle), self)
 
     def reference(self, field: HeaderField) -> Optional[Tuple[bool, int, bool]]:
         """What the encoder would reference a field by, across both tables.
@@ -491,7 +501,7 @@ class Encoder:
         """Forgets the outstanding sections of a stream that was reset."""
         library.soyokaze_qpack_encoder_cancel(self.handle, stream_id)
 
-class Decoder:
+class Decoder(Serialized):
     """A QPACK decoder with its dynamic table and instruction stream."""
 
     DEFAULT_MAX_CAPACITY: ClassVar[int] = library.soyokaze_qpack_default_max_capacity()
@@ -554,7 +564,7 @@ class Decoder:
 
     def dynamic_table(self) -> DynamicTable:
         """The decoder's dynamic table."""
-        return DynamicTable(library.soyokaze_qpack_decoder_table(self.handle))
+        return DynamicTable(library.soyokaze_qpack_decoder_table(self.handle), self)
 
     def resolve(self, from_static: bool, base: int, index: int) -> HeaderField:
         """The field a block's reference names, across both tables.

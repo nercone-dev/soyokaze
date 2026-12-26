@@ -1381,3 +1381,32 @@ mod compact {
         assert_eq!(ClientConfig::compact().pool.total, pool.total);
     }
 }
+
+#[test]
+fn a_coded_response_does_not_keep_the_validator_and_ranges_of_the_uncoded_one() {
+    // RFC 9110 §8.8.1: a strong validator changes whenever the content does,
+    // and §8.8.3 marks a weak one W/. §14.3: Accept-Ranges speaks of the
+    // representation being sent. A client that kept a strong tag could resume
+    // the coded body with a range of the uncoded one (§13.1.5).
+    let coded = |tag: &str| {
+        let mut response = Message::response(200, Version::V1_1);
+        response.headers.append("etag", tag);
+        response.headers.append("accept-ranges", "bytes");
+        response.body = Some(Body::Text("a".repeat(1000)));
+        response.compression = Some(Compression::Auto);
+        response
+    };
+
+    for (tag, weak) in [("\"a1\"", "W/\"a1\""), ("W/\"a1\"", "W/\"a1\"")] {
+        let mut response = coded(tag);
+        response.compress(Some(Compression::Gzip)).expect("compressing did not run");
+        assert_eq!(response.headers.get_all("etag").collect::<Vec<_>>(), [weak]);
+        assert!(!response.headers.contains("accept-ranges"));
+
+        // Sent as it is, it keeps both.
+        let mut response = coded(tag);
+        response.compress(None).expect("compressing did not run");
+        assert_eq!(response.headers.get("etag"), Some(tag));
+        assert_eq!(response.headers.get("accept-ranges"), Some("bytes"));
+    }
+}

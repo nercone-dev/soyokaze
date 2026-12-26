@@ -16,7 +16,7 @@ import os
 import pathlib
 import sys
 
-from typing import Any, ClassVar, List, Optional, Sequence, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
 
 from ctypes import CFUNCTYPE, POINTER, Structure, c_bool, c_char_p, c_double, c_float, c_int32, c_int64, c_size_t, c_ssize_t, c_uint8, c_uint16, c_uint32, c_uint64, c_void_p
 
@@ -24,7 +24,73 @@ from ctypes import CFUNCTYPE, POINTER, Structure, c_bool, c_char_p, c_double, c_
 # simple type, a pointer type, an array type or a ``Structure`` subclass —
 # and ctypes exposes no public base class that names them all as one type.
 
-class Slice(Structure):
+class Integer:
+    """Whether a Python int fits the C integer type it is stored in.
+
+    ctypes stores an int that does not fit modulo the type's width, without
+    a word: a port of 70000 becomes 4464, and a limit of -1 becomes the
+    largest one there is. Every value written to a struct (:class:`Record`) or
+    passed to a call (:meth:`Library.checked`) is checked here first, so one
+    out of range is refused rather than read as something else.
+    """
+
+    KINDS: ClassVar[Sequence[Any]] = (c_uint8, c_uint16, c_uint32, c_uint64, c_int32, c_int64, c_size_t, c_ssize_t)
+    """The integer types the ABI uses. ``Any``: ctypes exposes no common type for them."""
+
+    @classmethod
+    def fits(cls, kind: Any, value: int) -> bool:
+        """Whether ``value`` is within the range of the ctypes integer ``kind``.
+
+        ``kind`` is a ctypes type, ``Any`` because ctypes exposes no common
+        type for its integer types.
+        """
+        return cls.lowest(kind) <= value <= cls.highest(kind)
+
+    @classmethod
+    def lowest(cls, kind: Any) -> int:
+        """The least value ``kind`` holds."""
+        if kind is c_bool or kind(-1).value != -1:
+            return 0
+        return -(1 << (8 * ctypes.sizeof(kind) - 1))
+
+    @classmethod
+    def highest(cls, kind: Any) -> int:
+        """The greatest value ``kind`` holds."""
+        if kind is c_bool:
+            return 1
+        return int(kind(-1).value) if cls.lowest(kind) == 0 else -cls.lowest(kind) - 1
+
+    @classmethod
+    def check(cls, kind: Any, value: object, what: str) -> None:
+        """Raises :class:`InvalidError <soyokaze.errors.InvalidError>` for an
+        int that ``kind`` cannot hold; anything but an int is left for ctypes
+        to take or refuse."""
+        if isinstance(value, int) and not cls.fits(kind, value):
+            # Imported here: that module loads this one.
+            from .errors import InvalidError
+
+            raise InvalidError(f"{what} = {value} is out of range")
+
+class Record(Structure):
+    """A struct of the ABI, whose integer fields refuse a value they cannot
+    hold; see :class:`Integer`."""
+
+    # Any: as in ``Integer.KINDS``.
+    integers: ClassVar[Dict[str, Any]] = {}
+    """The integer fields and their types."""
+
+    def __init_subclass__(cls, **options: Any) -> None:
+        # Any: ``options`` are whatever class keywords ctypes takes.
+        super().__init_subclass__(**options)
+        cls.integers = {field[0]: field[1] for field in cls._fields_ if field[1] in Integer.KINDS}
+
+    def __setattr__(self, name: str, value: object) -> None:
+        kind = self.integers.get(name)
+        if kind is not None:
+            Integer.check(kind, value, name)
+        super().__setattr__(name, value)
+
+class Slice(Record):
     """A borrowed view of octets: ``soyokaze_slice_t``.
 
     A ``data`` of null means the value was absent, which is how a lookup that
@@ -64,7 +130,7 @@ class Slice(Structure):
         octets = self.bytes()
         return None if octets is None else octets.decode()
 
-class Buffer(Structure):
+class Buffer(Record):
     """Octets owned by the caller: ``soyokaze_buffer_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("data", POINTER(c_uint8)), ("len", c_size_t), ("capacity", c_size_t)]
@@ -89,17 +155,17 @@ class Buffer(Structure):
             return None
         return self.take()
 
-class Port(Structure):
+class Port(Record):
     """A port to dial or bind: ``soyokaze_port_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("kind", c_int32), ("number", c_uint16), ("path", c_char_p), ("path_len", c_size_t)]
 
-class EncoderSettings(Structure):
+class EncoderSettings(Record):
     """How hard, and with how much memory, each codec encodes: ``soyokaze_encoder_settings_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("zstd_level", c_int32), ("brotli_quality", c_int32), ("brotli_window", c_int32), ("deflate_level", c_int32)]
 
-class Limits(Structure):
+class Limits(Record):
     """What one connection may spend on the peer's behalf: ``soyokaze_limits_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -163,17 +229,17 @@ class Limits(Structure):
         ("disable_content_codings", c_bool),
     ]
 
-class ClientLimits(Structure):
+class ClientLimits(Record):
     """The limits a client adds on top: ``soyokaze_client_limits_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("message", Limits), ("connection_timeout", c_double)]
 
-class Rate(Structure):
+class Rate(Record):
     """One sliding-window rate limit: ``soyokaze_rate_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("period", c_double), ("count", c_uint32)]
 
-class ServerLimits(Structure):
+class ServerLimits(Record):
     """The limits a server adds on top: ``soyokaze_server_limits_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -185,9 +251,10 @@ class ServerLimits(Structure):
         ("rate_count", c_size_t),
         ("max_connection_history", c_size_t),
         ("worker_stack_size", c_size_t),
+        ("max_pending_handshakes_per_ip", c_uint32),
     ]
 
-class TLSConfig(Structure):
+class TLSConfig(Record):
     """The TLS details a context is built with: ``soyokaze_tls_config_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -201,17 +268,17 @@ class TLSConfig(Structure):
         ("minimum_version", c_uint16),
     ]
 
-class ECHEntry(Structure):
+class ECHEntry(Record):
     """One host's ECH configuration list: ``soyokaze_ech_entry_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("host", Slice), ("config_list", Slice)]
 
-class OriginPath(Structure):
+class OriginPath(Record):
     """An origin and the Unix socket that reaches it: ``soyokaze_origin_path_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("origin", Slice), ("path", Slice)]
 
-class OriginCredentials(Structure):
+class OriginCredentials(Record):
     """An origin and the credentials its challenges are answered with: ``soyokaze_origin_credentials_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("origin", Slice), ("username", Slice), ("password", Slice)]
@@ -222,7 +289,7 @@ RESOLVE: Any = CFUNCTYPE(c_int64, c_void_p, POINTER(c_uint8), c_size_t, c_uint16
 REDIRECT_POLICY: Any = CFUNCTYPE(c_bool, c_void_p, c_void_p, c_void_p, c_uint16, c_int32, c_uint32)
 INTERIM_CALLBACK: Any = CFUNCTYPE(None, c_void_p, c_void_p)
 
-class ClientConfig(Structure):
+class ClientConfig(Record):
     """How a client is configured: ``soyokaze_client_config_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -273,12 +340,12 @@ class ClientConfig(Structure):
         ("role", c_int32),
     ]
 
-class RequestOptions(Structure):
+class RequestOptions(Record):
     """Per-request settings: ``soyokaze_request_options_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("timeout", c_double), ("total_timeout", c_double)]
 
-class StoredCookie(Structure):
+class StoredCookie(Record):
     """A cookie as a jar holds it: ``soyokaze_stored_cookie_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -291,7 +358,7 @@ class StoredCookie(Structure):
         ("expires_in", c_double),
     ]
 
-class Security(Structure):
+class Security(Record):
     """What a connection turned out to be underneath: ``soyokaze_security_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -305,7 +372,7 @@ class Security(Structure):
         ("quic_version", c_int64),
     ]
 
-class WebSocketFrameHead(Structure):
+class WebSocketFrameHead(Record):
     """The head of a frame: ``soyokaze_websocket_frame_head_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -317,7 +384,7 @@ class WebSocketFrameHead(Structure):
         ("length", c_size_t),
     ]
 
-class WebSocketLimits(Structure):
+class WebSocketLimits(Record):
     """What one WebSocket connection may spend: ``soyokaze_websocket_limits_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -333,17 +400,17 @@ class WebSocketLimits(Structure):
         ("deflate_level", c_uint32),
     ]
 
-class HSTSPolicy(Structure):
+class HSTSPolicy(Record):
     """One Strict-Transport-Security policy: ``soyokaze_hsts_policy_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("max_age", c_int64), ("include_subdomains", c_bool), ("preload", c_bool)]
 
-class NamedIdentity(Structure):
+class NamedIdentity(Record):
     """An identity served for one server name: ``soyokaze_named_identity_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("name", Slice), ("identity", c_void_p)]
 
-class ProxyProtocol(Structure):
+class ProxyProtocol(Record):
     """How a server reads a PROXY protocol header: ``soyokaze_proxy_protocol_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -354,7 +421,7 @@ class ProxyProtocol(Structure):
         ("disable_v2", c_bool),
     ]
 
-class ServerEvent(Structure):
+class ServerEvent(Record):
     """What a server tells its observer: ``soyokaze_server_event_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -377,12 +444,12 @@ class ServerEvent(Structure):
 # does not expose as a type to annotate with.
 ON_EVENT: Any = CFUNCTYPE(None, c_void_p, POINTER(ServerEvent))
 
-class Observer(Structure):
+class Observer(Record):
     """A server's observer: ``soyokaze_observer_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("context", c_void_p), ("on_event", ON_EVENT)]
 
-class ServerConfig(Structure):
+class ServerConfig(Record):
     """How a server is configured: ``soyokaze_server_config_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -414,17 +481,17 @@ class ServerConfig(Structure):
         ("omit_server_header", c_bool),
     ]
 
-class Field(Structure):
+class Field(Record):
     """One field going into an encoder: ``soyokaze_field_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("name", Slice), ("value", Slice)]
 
-class HuffmanSymbol(Structure):
+class HuffmanSymbol(Record):
     """One Huffman code word: ``soyokaze_huffman_symbol_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("code", c_uint32), ("length", c_uint8)]
 
-class H1Limits(Structure):
+class H1Limits(Record):
     """What one HTTP/1.x connection may spend: ``soyokaze_h1_limits_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -453,7 +520,7 @@ class H1Limits(Structure):
         ("content_codings", c_bool),
     ]
 
-class H2Limits(Structure):
+class H2Limits(Record):
     """What one HTTP/2 connection may spend: ``soyokaze_h2_limits_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -492,7 +559,7 @@ class H2Limits(Structure):
         ("content_codings", c_bool),
     ]
 
-class H3Limits(Structure):
+class H3Limits(Record):
     """What one HTTP/3 connection may spend: ``soyokaze_h3_limits_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -532,17 +599,17 @@ class H3Limits(Structure):
         ("content_codings", c_bool),
     ]
 
-class H2FrameHeader(Structure):
+class H2FrameHeader(Record):
     """The head of an HTTP/2 frame: ``soyokaze_h2_frame_header_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("length", c_uint32), ("kind", c_int32), ("flags", c_uint8), ("stream_id", c_uint64)]
 
-class H2Parameter(Structure):
+class H2Parameter(Record):
     """One HTTP/2 settings parameter: ``soyokaze_h2_parameter_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("id", c_uint16), ("value", c_uint32)]
 
-class H2Settings(Structure):
+class H2Settings(Record):
     """The HTTP/2 connection parameters: ``soyokaze_h2_settings_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -556,12 +623,12 @@ class H2Settings(Structure):
         ("no_rfc7540_priorities", c_bool),
     ]
 
-class H3Parameter(Structure):
+class H3Parameter(Record):
     """One HTTP/3 settings parameter: ``soyokaze_h3_parameter_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("id", c_uint64), ("value", c_uint64)]
 
-class H3Settings(Structure):
+class H3Settings(Record):
     """The HTTP/3 connection parameters: ``soyokaze_h3_settings_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [
@@ -582,7 +649,7 @@ ON_CONNECTION: Any = CFUNCTYPE(None, c_void_p, c_void_p)
 ACCEPT_UDP_PROXY: Any = CFUNCTYPE(c_bool, c_void_p, c_void_p)
 ON_UDP_PROXY: Any = CFUNCTYPE(None, c_void_p, c_void_p)
 
-class HandlerCallbacks(Structure):
+class HandlerCallbacks(Record):
     """A server's handler as C sees it: ``soyokaze_handler_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("context", c_void_p), ("on_request", ON_REQUEST), ("accept_websocket", ACCEPT_WEBSOCKET), ("on_websocket", ON_WEBSOCKET), ("websocket_any_origin", c_bool), ("on_connection", ON_CONNECTION), ("accept_udp_proxy", ACCEPT_UDP_PROXY), ("on_udp_proxy", ON_UDP_PROXY), ("udp_proxy_template", Slice)]
@@ -590,44 +657,20 @@ class HandlerCallbacks(Structure):
     keepalive: "Optional[Slice]"
     """The slice the template field points into, kept alive with the struct."""
 
-class Priority(Structure):
+class Priority(Record):
     """A response's priority (RFC 9218): ``soyokaze_priority_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("urgency", c_uint8), ("incremental", c_bool)]
 
-class MultipartLimits(Structure):
+class MultipartLimits(Record):
     """What reading one form or multipart body may spend: ``soyokaze_multipart_limits_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("max_parts", c_uint32), ("max_header_size", c_uint32), ("max_part_size", c_uint64), ("max_size", c_uint64)]
 
-class MultipartEvent(Structure):
+class MultipartEvent(Record):
     """One thing a multipart parser read: ``soyokaze_multipart_event_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("kind", c_int32), ("headers", c_void_p), ("data", Buffer)]
-
-class Integer:
-    """Whether a Python int fits the C integer type it is stored in.
-
-    ctypes stores an int that does not fit modulo the type's width, without
-    a word: a port of 70000 becomes 4464, and a limit of -1 becomes the
-    largest one there is. Every value a configuration hands the library is
-    checked here first, so one out of range is refused rather than read as
-    something else.
-    """
-
-    @classmethod
-    def fits(cls, kind: Any, value: int) -> bool:
-        """Whether ``value`` is within the range of the ctypes integer ``kind``.
-
-        ``kind`` is a ctypes type, ``Any`` because ctypes exposes no common
-        type for its integer types.
-        """
-        bits = 8 * ctypes.sizeof(kind)
-        if kind is c_bool:
-            return value in (0, 1)
-        if kind(-1).value == -1:
-            return -(1 << (bits - 1)) <= value < (1 << (bits - 1))
-        return 0 <= value < (1 << bits)
 
 class Double:
     """How a number of seconds or a rate crosses the C ABI: the crate's
@@ -753,7 +796,36 @@ class Library:
         function = getattr(library, name)
         function.restype = restype
         function.argtypes = list(argtypes)
+
+        # A size right after octets or an array is that argument's length,
+        # which cannot be out of range.
+        lengths = {index for index in range(1, len(argtypes)) if argtypes[index] is c_size_t and (argtypes[index - 1] is c_char_p or hasattr(argtypes[index - 1], "contents"))}
+        checks = [(index, kind) for index, kind in enumerate(argtypes) if kind in Integer.KINDS and index not in lengths]
+        if checks:
+            function = cls.checked(function, checks)
+            setattr(library, name, function)
         return function
+
+    @classmethod
+    def checked(cls, function: Any, checks: Sequence[Tuple[int, Any]]) -> Any:
+        """``function``, refusing an int argument its type cannot hold.
+
+        Not done with a ``from_param`` of our own, which ctypes answers with
+        its ``ArgumentError`` whatever it raises. ``checks`` are the indexes
+        of the arguments to look at and their types; ``Any`` as in
+        :meth:`declare`.
+        """
+        ranges = [(index, kind, Integer.lowest(kind), Integer.highest(kind)) for index, kind in checks]
+
+        def call(*arguments: Any) -> Any:
+            for index, kind, lowest, highest in ranges:
+                value = arguments[index]
+                if isinstance(value, int) and not lowest <= value <= highest:
+                    Integer.check(kind, value, f"argument {index + 1}")
+            return function(*arguments)
+
+        call.__name__ = function.__name__
+        return call
 
     @classmethod
     def encoded(cls, text: Union[str, bytes, bytearray, memoryview]) -> bytes:
@@ -776,6 +848,7 @@ Library.declare("soyokaze_version", Slice)
 Library.declare("soyokaze_limits_default", Limits)
 Library.declare("soyokaze_limits_compact", Limits)
 Library.declare("soyokaze_runtime_new", c_void_p, c_uint32)
+Library.declare("soyokaze_runtime_new_with", c_void_p, c_uint32, c_uint32)
 Library.declare("soyokaze_runtime_free", None, c_void_p)
 
 # ------------------------------------------------------------------- errors
@@ -876,6 +949,7 @@ Library.declare("soyokaze_message_is_informational", c_bool, c_void_p)
 Library.declare("soyokaze_message_secure", c_bool, c_void_p)
 Library.declare("soyokaze_message_set_secure", c_bool, c_void_p, c_bool)
 Library.declare("soyokaze_message_header_count", c_size_t, c_void_p)
+Library.declare("soyokaze_message_fields", c_size_t, c_void_p, c_bool, POINTER(Field), c_size_t)
 Library.declare("soyokaze_message_header_name", Slice, c_void_p, c_size_t)
 Library.declare("soyokaze_message_header_value", Slice, c_void_p, c_size_t)
 Library.declare("soyokaze_message_header", Slice, c_void_p, c_char_p, c_size_t)
@@ -1133,6 +1207,9 @@ Library.declare("soyokaze_connection_receive", c_int32, c_void_p, c_void_p, POIN
 Library.declare("soyokaze_connection_open_websocket", c_int32, c_void_p, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t, c_void_p, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_connection_close", None, c_void_p, c_void_p)
 Library.declare("soyokaze_connection_interrupt", None, c_void_p)
+Library.declare("soyokaze_connection_interrupter", c_void_p, c_void_p)
+Library.declare("soyokaze_interrupter_raise", None, c_void_p)
+Library.declare("soyokaze_interrupter_free", None, c_void_p)
 Library.declare("soyokaze_connection_free", None, c_void_p)
 
 # ---------------------------------------------------------------- websocket
@@ -1209,6 +1286,7 @@ Library.declare("soyokaze_shutdown_signalled", c_bool, c_void_p)
 Library.declare("soyokaze_shutdown_free", None, c_void_p)
 Library.declare("soyokaze_server_config_default", ServerConfig)
 Library.declare("soyokaze_server_run", c_int32, c_void_p, POINTER(HandlerCallbacks), POINTER(Port), c_size_t, c_uint32, POINTER(c_void_p), POINTER(c_void_p))
+Library.declare("soyokaze_server_run_with", c_int32, c_void_p, POINTER(HandlerCallbacks), POINTER(Port), c_size_t, c_uint32, c_uint32, POINTER(c_void_p), POINTER(c_void_p))
 Library.declare("soyokaze_cluster_port", c_uint16, c_void_p)
 Library.declare("soyokaze_cluster_address_count", c_size_t, c_void_p)
 Library.declare("soyokaze_cluster_port_at", c_uint16, c_void_p, c_size_t)
@@ -1670,12 +1748,12 @@ Library.declare("soyokaze_qpack_decode", c_int32, c_void_p, c_uint64, c_char_p, 
 # Declared together, after the rest, as the header declares each in its own
 # section; the two structs they pass by value are here with them.
 
-class AltSvcLimits(Structure):
+class AltSvcLimits(Record):
     """The ceilings of an Alt-Svc cache: ``soyokaze_altsvc_limits_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("max_origins", c_size_t), ("max_per_origin", c_size_t)]
 
-class EventLimits(Structure):
+class EventLimits(Record):
     """How much one event stream may hold: ``soyokaze_event_limits_t``."""
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("max_line", c_size_t), ("max_event", c_size_t)]

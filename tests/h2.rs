@@ -4373,3 +4373,365 @@ async fn trailers_do_not_complete_a_short_streamed_body() {
     assert!(request.trailers.is_none());
     assert_eq!(server.receive_message().await.unwrap().stream_id, Some(StreamID(3)));
 }
+
+/// The peer of a connection under test, a frame at a time.
+struct RawPeer {
+    transport: tokio::io::DuplexStream,
+    received: BytesMut,
+    encoder: soyokaze::codecs::hpack::Encoder,
+}
+
+impl RawPeer {
+    fn new(transport: tokio::io::DuplexStream) -> Self {
+        Self { transport, received: BytesMut::new(), encoder: soyokaze::codecs::hpack::Encoder::new() }
+    }
+
+    async fn send(&mut self, frame: Frame) {
+        self.transport.write_all(&frame.encode()).await.expect("the connection took no more input");
+    }
+
+    /// Opens as a client with stream windows of `window` octets and a
+    /// connection window as large as RFC 9113 §6.9.1 allows.
+    async fn open(&mut self, window: u32) {
+        self.transport.write_all(h2::PREFACE).await.expect("the preface was not taken");
+        self.send(Frame::Settings { ack: false, params: vec![(Settings::INITIAL_WINDOW_SIZE, window)] }).await;
+        self.send(Frame::WindowUpdate { stream_id: StreamID(0), increment: Settings::MAXIMUM_WINDOW_SIZE - 65_535 }).await;
+    }
+
+    async fn headers(&mut self, stream_id: u64, end_stream: bool, fields: &[(&str, &str)]) {
+        let fields: Vec<HeaderField> = fields.iter().map(|(name, value)| HeaderField::new(*name, *value)).collect();
+        let block = self.encoder.encode(&fields).into();
+        self.send(Frame::Headers { stream_id: StreamID(stream_id), end_stream, end_headers: true, dependency: None, block }).await;
+    }
+
+    async fn request(&mut self, stream_id: u64, method: &str, end_stream: bool) {
+        self.headers(stream_id, end_stream, &[(":method", method), (":scheme", "http"), (":path", "/"), (":authority", "example.com")]).await;
+    }
+
+    /// The next frame, or `None` once the connection has closed.
+    async fn next(&mut self) -> Option<Frame> {
+        loop {
+            if self.received.starts_with(h2::PREFACE) {
+                bytes::Buf::advance(&mut self.received, h2::PREFACE.len());
+            }
+            if let Some(frame) = Frame::parse(&mut self.received, 1 << 24).expect("a malformed frame arrived") {
+                return Some(frame);
+            }
+            if tokio::io::AsyncReadExt::read_buf(&mut self.transport, &mut self.received).await.unwrap_or(0) == 0 {
+                return None;
+            }
+        }
+    }
+
+    /// Reads until `wanted` matches a frame, for at most five seconds.
+    async fn until(&mut self, wanted: impl Fn(&Frame) -> bool) -> Option<Frame> {
+        let waiting = async {
+            while let Some(frame) = self.next().await {
+                if wanted(&frame) {
+                    return Some(frame);
+                }
+            }
+            None
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await.ok().flatten()
+    }
+}
+
+fn answer(stream_id: u64, octets: usize) -> Message {
+    let mut response = Message::response(200, Version::V2_0);
+    response.stream_id = Some(StreamID(stream_id));
+    response.body = Some(Body::Data(Bytes::from(vec![0; octets])));
+    response
+}
+
+fn ask(method: Method) -> Message {
+    let mut request = Message::request(method, "/", Version::V2_0);
+    request.headers.append("host", "example.com");
+    request
+}
+
+async fn drain(message: Message) -> Result<usize, Error> {
+    let Some(Body::Stream(stream)) = message.body else {
+        return Ok(0);
+    };
+    let mut body = stream.into_incoming().expect("the body was not one still arriving");
+    let mut octets = 0;
+    while let Some(piece) = body.next().await {
+        octets += piece?.len();
+    }
+    Ok(octets)
+}
+
+/// RFC 9113 §6.4: after RST_STREAM nothing more may be sent on the stream;
+/// §6.7: PING answers SHOULD be given higher priority than any other frame.
+/// Both hold however much of a body is still to go out.
+#[tokio::test]
+async fn frames_are_read_while_a_long_body_is_being_sent() {
+    const BODY: usize = 32 << 20;
+    let (server, client) = tokio::io::duplex(1 << 16);
+    let mut server = H2Connection::new(server, Role::Origin, id(), limits());
+    let mut peer = RawPeer::new(client);
+
+    peer.open(Settings::MAXIMUM_WINDOW_SIZE).await;
+    peer.request(1, "GET", true).await;
+    server.receive().await.expect("the request did not arrive");
+    let sending = tokio::spawn(async move { server.send(answer(1, BODY)).await });
+
+    peer.until(|frame| matches!(frame, Frame::Data { .. })).await.expect("the body never began");
+    peer.send(Frame::Ping { ack: false, payload: [7; 8] }).await;
+
+    let mut octets = 0;
+    loop {
+        match peer.next().await.expect("the connection closed") {
+            Frame::Data { data, .. } => octets += data.len(),
+            Frame::Ping { ack: true, payload } => {
+                assert_eq!(payload, [7; 8]);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(octets < BODY / 4, "the PING waited for {octets} octets of body");
+
+    peer.send(Frame::RstStream { stream_id: StreamID(1), error_code: h2::Code::CANCEL }).await;
+    assert!(matches!(sending.await.expect("the send panicked"), Err(Error::Stream { .. })), "a reset stream went on being sent");
+}
+
+/// RFC 9113 §5.2.2 warns that an implementation that does not keep reading
+/// can deadlock: two peers with bodies for each other must both finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_peers_sending_long_bodies_at_once_both_finish() {
+    const BODY: usize = 4 << 20;
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let mut server = H2Connection::new(near, Role::Origin, id(), limits());
+    let client = H2Connection::new(far, Role::UserAgent, id(), limits());
+
+    tokio::spawn(async move {
+        while let Ok(request) = server.receive().await {
+            let mut answering = server.clone();
+            tokio::spawn(async move {
+                let stream_id = request.stream_id.expect("a request without a stream").0;
+                let (sent, read) = tokio::join!(answering.send(answer(stream_id, BODY)), drain(request));
+                sent.expect("the response was cut off");
+                assert_eq!(read.expect("the request was cut off"), BODY);
+            });
+        }
+    });
+
+    let exchanges: Vec<_> = (0..8)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let mut request = ask(Method::POST);
+                request.body = Some(Body::Data(Bytes::from(vec![0; BODY])));
+                drain(client.request(request).await?).await
+            })
+        })
+        .collect();
+
+    for exchange in exchanges {
+        assert_eq!(exchange.await.expect("the exchange panicked").expect("the exchange failed"), BODY);
+    }
+}
+
+/// RFC 9113 §6.8: an endpoint SHOULD send GOAWAY before it closes, and a
+/// connection nobody holds has nothing to stay open for.
+#[tokio::test]
+async fn dropping_the_last_handle_winds_the_connection_down_whatever_the_driver_is_doing() {
+    let (server, client) = tokio::io::duplex(1 << 16);
+    let server = H2Connection::new(server, Role::Origin, id(), limits());
+    let mut peer = RawPeer::new(client);
+    peer.open(65_535).await;
+    server.settings_remote().await.expect("the settings never arrived");
+
+    // A command just queued, so the driver is not waiting when the handle goes.
+    server.reset(StreamID(1), h2::Code::CANCEL).await;
+    drop(server);
+
+    let goaway = peer.until(|frame| matches!(frame, Frame::GoAway { .. })).await;
+    assert!(goaway.is_some(), "no GOAWAY was sent");
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(5), peer.next()).await.expect("the transport stayed open").is_none());
+}
+
+/// RFC 9113 §8.7 and §5.4.2: a request nobody waits for is cancelled, which
+/// also frees its place under SETTINGS_MAX_CONCURRENT_STREAMS (§5.1.2).
+#[tokio::test]
+async fn a_request_dropped_before_its_response_cancels_its_stream() {
+    for body in [None, Some(Body::Data(Bytes::from_static(b"in hand")))] {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let client = H2Connection::new(client, Role::UserAgent, id(), limits());
+        let mut peer = RawPeer::new(server);
+        peer.send(Frame::Settings { ack: false, params: vec![(Settings::MAX_CONCURRENT_STREAMS, 1)] }).await;
+        client.settings_remote().await.expect("the settings never arrived");
+
+        let mut request = ask(Method::POST);
+        request.body = body;
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), client.request(request)).await.is_err());
+
+        let reset = peer.until(|frame| matches!(frame, Frame::RstStream { .. })).await;
+        assert_eq!(reset, Some(Frame::RstStream { stream_id: StreamID(1), error_code: h2::Code::CANCEL }));
+
+        let next = tokio::spawn(async move { client.request(ask(Method::GET)).await });
+        peer.until(|frame| matches!(frame, Frame::Headers { stream_id: StreamID(3), .. })).await.expect("the stream was not freed");
+        peer.headers(3, true, &[(":status", "204")]).await;
+        assert_eq!(next.await.expect("the request panicked").expect("the request failed").status_code, Some(204));
+    }
+}
+
+/// RFC 9113 §8.1: a server may answer before the whole request has been
+/// sent, and the client MUST NOT discard that response.
+#[tokio::test]
+async fn a_response_is_returned_while_a_body_in_hand_waits_for_credit() {
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let client = H2Connection::new(client, Role::UserAgent, id(), limits());
+    let mut peer = RawPeer::new(server);
+    peer.send(Frame::Settings { ack: false, params: vec![(Settings::INITIAL_WINDOW_SIZE, 10)] }).await;
+    client.settings_remote().await.expect("the settings never arrived");
+
+    let mut request = ask(Method::POST);
+    request.body = Some(Body::Data(Bytes::from(vec![0; 1000])));
+    let asking = tokio::spawn(async move { client.request(request).await });
+
+    peer.until(|frame| matches!(frame, Frame::Data { .. })).await.expect("no body was sent");
+    peer.headers(1, true, &[(":status", "413")]).await;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), asking).await.expect("the response was held back");
+    assert_eq!(response.expect("the request panicked").expect("the request failed").status_code, Some(413));
+}
+
+#[tokio::test]
+async fn a_send_that_runs_out_of_time_resets_its_stream() {
+    let (server, client) = tokio::io::duplex(1 << 16);
+    let mut server = H2Connection::new(server, Role::Origin, id(), Limits { send_timeout: 0.1, ..limits() });
+    let mut peer = RawPeer::new(client);
+    peer.open(10).await;
+    peer.request(1, "GET", true).await;
+    server.receive().await.expect("the request did not arrive");
+
+    assert!(matches!(server.send(answer(1, 1000)).await, Err(Error::Timeout(_))));
+    assert!(peer.until(|frame| matches!(frame, Frame::RstStream { stream_id: StreamID(1), .. })).await.is_some());
+    assert!(server.status().await.expect("the connection closed").streams.is_empty(), "the stream still holds its place");
+}
+
+/// RFC 9113 §8.5: a tunnel that fails is ended with RST_STREAM.
+#[tokio::test]
+async fn a_tunnel_dropped_without_a_shutdown_resets_its_stream() {
+    let (server, client) = tokio::io::duplex(1 << 16);
+    let mut server = H2Connection::new(server, Role::Origin, id(), limits());
+    let mut peer = RawPeer::new(client);
+    peer.open(65_535).await;
+
+    for (stream_id, shut) in [(1, false), (3, true)] {
+        peer.headers(stream_id, false, &[(":method", "CONNECT"), (":authority", "example.com:443")]).await;
+        let request = server.receive().await.expect("the request did not arrive");
+        let mut response = Message::response(200, Version::V2_0);
+        response.stream_id = request.stream_id;
+        server.send(response).await.expect("the response was not sent");
+
+        let Some(Body::Stream(stream)) = request.body else { panic!("a tunnel has a body") };
+        let mut tunnel = server.tunnel(StreamID(stream_id), stream.into_incoming().ok());
+        if shut {
+            tunnel.shutdown().await.expect("the tunnel did not shut");
+        }
+        drop(tunnel);
+
+        let ended = peer.until(|frame| matches!(frame, Frame::RstStream { .. } | Frame::Data { end_stream: true, .. })).await;
+        assert_eq!(matches!(ended, Some(Frame::RstStream { error_code: h2::Code::CANCEL, .. })), !shut, "{ended:?}");
+    }
+}
+
+/// RFC 9113 §6.9.2: the peer moves its windows by the change when it applies
+/// SETTINGS, and can then send nothing until it is given credit.
+#[tokio::test]
+async fn a_smaller_window_taking_effect_after_the_body_was_read_gives_credit() {
+    let (server, client) = tokio::io::duplex(1 << 18);
+    let mut server = H2Connection::new(server, Role::Origin, id(), Limits { h2_initial_window_size: 1000, ..limits() });
+    let mut peer = RawPeer::new(client);
+    peer.open(65_535).await;
+    peer.request(1, "POST", false).await;
+
+    let request = server.receive().await.expect("the request did not arrive");
+    let Some(Body::Stream(stream)) = request.body else { panic!("the body was not streamed") };
+    let mut body = stream.into_incoming().expect("the body was not one still arriving");
+    for _ in 0..4 {
+        peer.send(Frame::Data { stream_id: StreamID(1), end_stream: false, data: Bytes::from(vec![0; 15_000]) }).await;
+    }
+    let mut read = 0;
+    while read < 60_000 {
+        read += body.next().await.expect("the body ended").expect("the body failed").len();
+    }
+
+    // The peer applies the window of 1000 now: it has 1000 - 60,000 left.
+    peer.send(Frame::Settings { ack: true, params: Vec::new() }).await;
+    let mut window = 1000 - 60_000i64;
+    while window <= 0 {
+        let credit = peer.until(|frame| matches!(frame, Frame::WindowUpdate { stream_id: StreamID(1), .. })).await;
+        let Some(Frame::WindowUpdate { increment, .. }) = credit else { panic!("the stream was left without credit at {window}") };
+        window += i64::from(increment);
+    }
+    assert!(window <= 1000, "more credit was given than the window allows");
+}
+
+#[tokio::test]
+async fn a_client_receiving_in_line_is_told_of_a_response_past_its_limits() {
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let mut client = H2Connection::new(client, Role::UserAgent, id(), Limits { max_header_count: 5, ..limits() });
+    let mut peer = RawPeer::new(server);
+    peer.send(Frame::Settings { ack: false, params: Vec::new() }).await;
+    client.send(ask(Method::GET)).await.expect("the request was not sent");
+    peer.headers(1, true, &[(":status", "200"), ("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("e", "5")]).await;
+
+    let told = tokio::time::timeout(std::time::Duration::from_secs(1), client.receive()).await.expect("the client was left waiting");
+    assert!(matches!(told, Err(Error::Stream { id: StreamID(1), .. })), "{told:?}");
+}
+
+/// RFC 9113 §5.1: nothing but PRIORITY, RST_STREAM and WINDOW_UPDATE may
+/// follow END_STREAM; §8.1: a request has one final response.
+#[tokio::test]
+async fn a_second_response_on_a_stream_is_refused_and_the_first_stands() {
+    let (server, client) = tokio::io::duplex(1 << 16);
+    let mut server = H2Connection::new(server, Role::Origin, id(), limits());
+    let mut peer = RawPeer::new(client);
+    peer.open(65_535).await;
+    peer.request(1, "POST", false).await;
+    let _request = server.receive().await.expect("the request did not arrive");
+
+    let mut interim = Message::response(103, Version::V2_0);
+    interim.stream_id = Some(StreamID(1));
+    server.send(interim).await.expect("an interim response was refused");
+    server.send(answer(1, 5)).await.expect("the response was refused");
+    assert!(server.send(answer(1, 5)).await.is_err());
+
+    peer.send(Frame::Ping { ack: false, payload: [0; 8] }).await;
+    let mut kinds = Vec::new();
+    loop {
+        match peer.next().await.expect("the connection closed") {
+            Frame::Ping { ack: true, .. } => break,
+            frame if matches!(frame, Frame::Headers { .. } | Frame::Data { .. } | Frame::RstStream { .. }) => kinds.push(frame.kind()),
+            _ => {}
+        }
+    }
+    assert_eq!(kinds, [FrameType::Headers, FrameType::Headers, FrameType::Data]);
+}
+
+/// RFC 9113 §5.4.1: a connection error is reported with GOAWAY, and §6.8
+/// allows one after the GOAWAY of a graceful shutdown, whose last stream
+/// identifier it MUST NOT exceed.
+#[tokio::test]
+async fn an_error_after_a_graceful_goaway_is_still_reported() {
+    let (server, client) = tokio::io::duplex(1 << 16);
+    let mut server = H2Connection::new(server, Role::Origin, id(), Limits { max_requests_per_connection: 1, ..limits() });
+    let mut peer = RawPeer::new(client);
+    peer.open(65_535).await;
+    peer.request(1, "GET", true).await;
+    server.receive().await.expect("the request did not arrive");
+    peer.send(Frame::PushPromise { stream_id: StreamID(1), promised_stream_id: StreamID(2), block: Bytes::new() }).await;
+
+    let mut said = Vec::new();
+    while let Some(frame) = peer.next().await {
+        if let Frame::GoAway { last_stream_id, error_code, .. } = frame {
+            said.push((last_stream_id.0, error_code));
+        }
+    }
+    assert_eq!(said.iter().map(|(_, code)| *code).collect::<Vec<_>>(), [h2::Code::NO_ERROR, h2::Code::PROTOCOL_ERROR]);
+    assert!(said[1].0 <= said[0].0, "the last stream identifier rose: {said:?}");
+}

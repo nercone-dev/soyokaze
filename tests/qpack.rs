@@ -1256,3 +1256,61 @@ fn an_insertion_keeps_an_obs_text_value_as_sent() {
     assert_eq!(entry.value.as_bytes(), b"\xff\xfe");
     assert_eq!(decoder.dynamic_table().size(), 3 + 2 + 32, "RFC 9204 §3.2.1: the size is the octets plus 32");
 }
+
+/// RFC 9204 §2.1.4 has an encoder refer only to entries the peer is known to
+/// hold unless it means to risk blocking. An indexed table finds the same
+/// ones a table walked from end to end does, evictions and repeated fields
+/// included, whatever the peer has acknowledged.
+#[test]
+fn an_indexed_table_finds_what_a_walk_does() {
+    let mut walked = DynamicTable::new(600);
+    let mut indexed = DynamicTable::indexed_by_field(600);
+    let mut state = 7u64;
+    let mut next = |below: u64| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (state >> 33) % below
+    };
+
+    for _ in 0..5_000 {
+        let probed = field(&format!("name-{}", next(4)), &format!("value-{}", next(5)));
+        let below = walked.oldest() + next(walked.len() as u64 + 2);
+        assert_eq!(indexed.probe(&probed, below), walked.probe(&probed, below), "{probed:?} below {below}");
+
+        if next(50) == 0 {
+            let capacity = 100 + next(600) as usize;
+            walked.set_capacity(capacity);
+            indexed.set_capacity(capacity);
+        }
+        assert_eq!(indexed.insert(probed.clone()), walked.insert(probed));
+    }
+}
+
+/// An instruction may arrive an octet at a time (RFC 9204 §4.3), and is
+/// decoded once it is whole: the lengths that have arrived say when.
+#[test]
+fn an_instruction_says_how_much_of_it_is_still_to_come() {
+    let instructions = [
+        EncoderInstruction::InsertWithLiteralName { name: vec![b'\\'; 300], value: vec![b'\\'; 700] },
+        EncoderInstruction::InsertWithNameReference { from_static: true, name_index: 90, value: vec![b'\\'; 700] },
+        EncoderInstruction::Duplicate { index: 5_000 },
+        EncoderInstruction::SetDynamicTableCapacity { capacity: 4_000 },
+    ];
+
+    for instruction in instructions {
+        let encoded = instruction.encode();
+        let mut decodes = 0;
+        let mut wanted = 0;
+
+        for arrived in 1..encoded.len() {
+            assert_eq!(EncoderInstruction::decode(&encoded[..arrived]), Err(Error::Incomplete));
+            if arrived < wanted {
+                continue;
+            }
+
+            decodes += 1;
+            wanted = EncoderInstruction::wanted(&encoded[..arrived]).unwrap();
+            assert!(wanted > arrived && wanted <= encoded.len(), "{wanted} of {} wanted with {arrived} in hand", encoded.len());
+        }
+        assert!(decodes < 10, "{instruction:?} was decoded {decodes} times");
+    }
+}

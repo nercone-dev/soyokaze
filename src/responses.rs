@@ -296,15 +296,9 @@ impl FileResponse {
 
         // Opened so that a FIFO or a device is refused at once, rather than
         // waited on (BodyStream::open_file).
-        let file = match BodyStream::open_file(&path).await {
-            Ok(file) => file,
+        let (file, metadata) = match BodyStream::open_measured(&path).await {
+            Ok(opened) => opened,
             Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => return Response::new(404),
-            Err(error) => return Response::new(Self::failure(&error)),
-        };
-
-        let metadata = match file.metadata().await {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return Response::new(404),
             Err(error) => return Response::new(Self::failure(&error)),
         };
 
@@ -413,7 +407,7 @@ impl FileResponse {
             None => (200, 0, size),
         };
 
-        match BodyStream::open_range(file, start, length).await {
+        match BodyStream::range_of(file, &metadata, start, length).await {
             Ok(stream) => Response { headers, body: Some(Body::Stream(stream)), ..Response::new(status_code) },
             Err(error) => Response::new(Self::failure(&error)),
         }

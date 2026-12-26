@@ -31,7 +31,7 @@ use std::sync::OnceLock;
 
 use bytes::BytesMut;
 
-use crate::codecs::fields::{self, HeaderField, Integer, Mark, StaticIndex, StringLiteral};
+use crate::codecs::fields::{self, HeaderField, Integer, StaticIndex, StringLiteral};
 use crate::codecs::huffman;
 use crate::codecs::table::Table;
 use crate::helpers::octets::Octets;
@@ -200,9 +200,17 @@ impl DynamicTable {
     /// it is willing to keep.
     pub const DEFAULT_CAPACITY: usize = 0;
 
-    /// An empty table holding at most `capacity` octets.
+    /// An empty table holding at most `capacity` octets, searched from end
+    /// to end; see [`DynamicTable::indexed_by_field`].
     pub fn new(capacity: usize) -> Self {
         Self { table: Table::new(capacity), inserted_count: 0 }
+    }
+
+    /// An empty table holding at most `capacity` octets that keeps an index
+    /// of its fields ([`Table::indexed`]), for an encoder, which searches it
+    /// for every field it encodes.
+    pub fn indexed_by_field(capacity: usize) -> Self {
+        Self { table: Table::indexed(capacity), inserted_count: 0 }
     }
 
     /// Inserts a field, evicting from the back to make room, and returns its
@@ -317,7 +325,7 @@ impl DynamicTable {
     }
 
     /// Finds the best reference below `below` and whether an exact copy exists
-    /// at all, in one walk.
+    /// at all.
     ///
     /// `below` is the peer's known received count: entries at or above it may
     /// not be referenced without blocking the peer. The returned reference is
@@ -326,30 +334,7 @@ impl DynamicTable {
     /// reports an exact match anywhere in the table, acknowledged or not,
     /// which is what decides whether inserting the field again is worth it.
     pub fn probe(&self, field: &HeaderField, below: u64) -> (Option<(u64, bool)>, bool) {
-        let mark = Mark::of(&field.name);
-        let mut name_only = None;
-        let mut anywhere = false;
-
-        for (offset, entry) in self.table.iter().enumerate() {
-            if !entry.named(mark, field) {
-                continue;
-            }
-
-            let Some(absolute) = self.inserted_count.checked_sub(offset as u64 + 1) else {
-                break;
-            };
-
-            if entry.valued(field) {
-                anywhere = true;
-                if absolute < below {
-                    return (Some((absolute, true)), true);
-                }
-            } else if absolute < below {
-                name_only.get_or_insert(absolute);
-            }
-        }
-
-        (name_only.map(|absolute| (absolute, false)), anywhere)
+        self.table.find_below(field, below)
     }
 
     /// Finds the best absolute index for a field in the dynamic table.
@@ -588,6 +573,48 @@ impl EncoderInstruction {
         let (consumed, index) = Integer::decode(input, 5)?;
         Ok((consumed, Self::Duplicate { index }))
     }
+
+    /// How many octets must have arrived before the instruction at the front
+    /// of `input` is worth decoding again, as far as its lengths that have
+    /// arrived say.
+    ///
+    /// For an instruction [`EncoderInstruction::decode`] answered
+    /// [`Error::Incomplete`]: its strings are not decoded, so a peer that
+    /// sends one a few octets at a time does not have it decoded from the
+    /// start every time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InstructionTooLarge`] when a length does not fit the
+    /// address space, and otherwise as [`Integer::decode`].
+    pub fn wanted(input: &[u8]) -> Result<usize, Error> {
+        let more = input.len() + 1;
+        let string = |start: usize, prefix_bits: u8| -> Result<usize, Error> {
+            let (prefix, length) = match input.get(start..).map(|rest| Integer::decode(rest, prefix_bits)) {
+                Some(Ok(decoded)) => decoded,
+                Some(Err(fields::Error::Incomplete)) | None => return Ok(more.max(start + 1)),
+                Some(Err(error)) => return Err(error.into()),
+            };
+
+            usize::try_from(length).ok().and_then(|length| length.checked_add(start + prefix)).ok_or(Error::InstructionTooLarge)
+        };
+
+        let first = *input.first().ok_or(Error::Incomplete)?;
+        let value = match first {
+            _ if first & 0x80 != 0 => match Integer::decode(input, 6) {
+                Ok((consumed, _)) => consumed,
+                Err(fields::Error::Incomplete) => return Ok(more),
+                Err(error) => return Err(error.into()),
+            },
+            _ if first & 0x40 != 0 => match string(0, 5)? {
+                name if name > input.len() => return Ok(name),
+                name => name,
+            },
+            _ => return Ok(more),
+        };
+
+        string(value, 7)
+    }
 }
 
 /// An instruction the decoder sends back on its unidirectional stream.
@@ -788,7 +815,7 @@ impl Encoder {
     /// settings raise [`DynamicTable::DEFAULT_CAPACITY`].
     pub fn new() -> Self {
         Self {
-            dynamic_table: DynamicTable::new(0),
+            dynamic_table: DynamicTable::indexed_by_field(0),
             known_received_count: 0,
             max_capacity: DynamicTable::DEFAULT_CAPACITY,
             capacity_limit: Self::DEFAULT_CAPACITY_LIMIT,
@@ -1299,6 +1326,9 @@ pub struct Decoder {
     idle_capacity: usize,
     stream_out: Vec<u8>,
     stream_recv: BytesMut,
+    /// How much of the encoder stream must be held before the instruction
+    /// at its front is decoded again; see [`EncoderInstruction::wanted`].
+    stream_wanted: usize,
 }
 
 impl Decoder {
@@ -1339,6 +1369,7 @@ impl Decoder {
             idle_capacity: Self::DEFAULT_IDLE_CAPACITY,
             stream_out: Vec::new(),
             stream_recv: BytesMut::new(),
+            stream_wanted: 0,
         }
     }
 
@@ -1386,6 +1417,9 @@ impl Decoder {
     /// [`EncoderInstruction::decode`] and [`Decoder::apply`].
     pub fn on_encoder_stream(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.stream_recv.extend_from_slice(bytes);
+        if self.stream_recv.len() < self.stream_wanted {
+            return self.check_instruction_size();
+        }
 
         // Whole instructions are taken off before the size is judged, so the
         // ceiling bounds one instruction still arriving rather than a burst of
@@ -1410,11 +1444,21 @@ impl Decoder {
 
         applied?;
 
-        if self.stream_recv.len() > self.max_instruction_size {
-            return Err(Error::InstructionTooLarge);
-        }
+        self.stream_wanted = match self.stream_recv.is_empty() {
+            true => 0,
+            false => EncoderInstruction::wanted(&self.stream_recv)?,
+        };
 
-        Ok(())
+        self.check_instruction_size()
+    }
+
+    /// Holds the instruction still arriving to
+    /// [`Decoder::set_max_instruction_size`].
+    fn check_instruction_size(&self) -> Result<(), Error> {
+        match self.stream_recv.len() > self.max_instruction_size {
+            true => Err(Error::InstructionTooLarge),
+            false => Ok(()),
+        }
     }
 
     /// The Insert Count Increment that tells the encoder of every insertion it

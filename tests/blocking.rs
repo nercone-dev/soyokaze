@@ -210,3 +210,27 @@ fn a_request_can_be_built_whole() {
     assert_eq!(builder.request().headers.get("priority"), Some("u=1"));
     assert!(builder.request().target.contains("a=1"));
 }
+
+/// A name lookup cannot be cancelled, and one that never answers must not
+/// hold the thread that drops the client for as long as it runs.
+#[test]
+fn dropping_a_client_does_not_wait_out_a_stuck_lookup() {
+    struct Stuck;
+    impl soyokaze::api::client::Resolver for Stuck {
+        fn resolve<'a>(&'a self, _host: &'a str, _port: u16) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, Error>> + Send + 'a>> {
+            Box::pin(async {
+                let _ = tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(60))).await;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    let mut config = ClientConfig { resolver: std::sync::Arc::new(Stuck), ..ClientConfig::default() };
+    config.limits.connection_timeout = 0.1;
+    let client = blocking::Client::new(config).expect("no runtime");
+    assert!(matches!(client.get("http://stuck.test/").send(), Err(Error::Timeout(_))));
+
+    let began = std::time::Instant::now();
+    drop(client);
+    assert!(began.elapsed() < std::time::Duration::from_secs(20), "the drop took {:?}", began.elapsed());
+}

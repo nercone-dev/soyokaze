@@ -17,6 +17,7 @@ from typing import ClassVar, Iterable, List, Optional, Tuple, Union
 from .. import ffi
 from ..errors import Error, InvalidError, ProtocolError
 from ..ffi import library
+from ..runtime import Serialized
 from .fields import Fields, HeaderField, StaticIndex
 
 class StaticTable:
@@ -55,7 +56,7 @@ class StaticTable:
             return None
         return out.value, exact.value
 
-class DynamicTable:
+class DynamicTable(Serialized):
     """The table an encoder and a decoder build up as they go.
 
     Borrowed from the encoder or decoder that owns it, and valid only until
@@ -67,8 +68,17 @@ class DynamicTable:
 
     handle: int
 
-    def __init__(self, handle: int) -> None:
+    def __init__(self, handle: int, owner: Optional[Serialized] = None) -> None:
+        """A view of the table at ``handle``.
+
+        ``owner`` is the encoder or decoder it is part of: kept, so the table
+        is not freed under the view, and its lock taken, since its calls are
+        what change the table.
+        """
         self.handle = handle
+        self.owner: Optional[Serialized] = owner
+        if owner is not None:
+            self.lock = owner.lock
 
     def size(self) -> int:
         """How many octets the entries add up to."""
@@ -104,7 +114,7 @@ class DynamicTable:
     def __len__(self) -> int:
         return self.len()
 
-class Encoder:
+class Encoder(Serialized):
     """An HPACK encoder with its dynamic table."""
 
     DEFAULT_CAPACITY_LIMIT: ClassVar[int] = library.soyokaze_hpack_default_capacity_limit()
@@ -138,7 +148,7 @@ class Encoder:
 
     def dynamic_table(self) -> DynamicTable:
         """The encoder's dynamic table."""
-        return DynamicTable(library.soyokaze_hpack_encoder_table(self.handle))
+        return DynamicTable(library.soyokaze_hpack_encoder_table(self.handle), self)
 
     def reference(self, field: HeaderField) -> Optional[Tuple[int, bool]]:
         """What the encoder would reference a field by, across both tables.
@@ -181,7 +191,7 @@ class Encoder:
         name, value = ffi.Library.encoded(field.name), ffi.Library.encoded(field.value)
         return library.soyokaze_hpack_encode_field(self.handle, name, len(name), value, len(value)).take()
 
-class Decoder:
+class Decoder(Serialized):
     """An HPACK decoder with its dynamic table."""
 
     DEFAULT_MAX_DECODED_SIZE: ClassVar[int] = library.soyokaze_hpack_default_max_decoded_size()
@@ -207,7 +217,7 @@ class Decoder:
 
     def dynamic_table(self) -> DynamicTable:
         """The decoder's dynamic table."""
-        return DynamicTable(library.soyokaze_hpack_decoder_table(self.handle))
+        return DynamicTable(library.soyokaze_hpack_decoder_table(self.handle), self)
 
     def resolve(self, index: int) -> HeaderField:
         """The field an index addresses, across both tables.
