@@ -3,7 +3,7 @@
 
 use std::net::IpAddr;
 
-use soyokaze::{Headers, Text};
+use soyokaze::{ForwardingFields, Headers, Text};
 
 use crate::config::{ForwardedMode, HeaderRulesSection};
 
@@ -30,12 +30,43 @@ impl HopByHop {
         headers.get_all("te").flat_map(|value| value.split(',')).any(|member| member.split(';').next().is_some_and(|name| name.trim().eq_ignore_ascii_case("trailers")))
     }
 
-    /// Removes the connection-specific fields: the fixed list, every field
-    /// `Connection` names (RFC 9110 §7.6.1: "the intermediary MUST ...
-    /// remove ... each connection option"), and any pseudo-field.
+    /// Removes the fields `Connection` names (RFC 9110 §7.6.1: "the
+    /// intermediary MUST ... remove any header or trailer field(s) from the
+    /// message with the same name as the connection-option"), and their
+    /// names from it. What it says of [`HopByHop::FIELDS`] stays, with those
+    /// fields, for whatever still has to read them.
+    ///
+    /// Done before soyox adds a field of its own to a request, or the client
+    /// could have that field removed by naming it.
+    pub fn remove_named(headers: &mut Headers) {
+        if !headers.contains("connection") {
+            return;
+        }
+        let options: Vec<String> = headers
+            .get_all_bytes("connection")
+            .flat_map(|value| value.split(|octet| *octet == b','))
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        let (kept, named): (Vec<String>, Vec<String>) = options.into_iter().partition(|name| Self::FIELDS.contains(&name.as_str()) || name == "close");
+        for name in &named {
+            headers.remove(name);
+        }
+        match kept.is_empty() {
+            true => headers.remove("connection"),
+            false => {
+                headers.set("connection", kept.join(", "));
+                true
+            }
+        };
+    }
+
+    /// Removes the connection-specific fields: those `Connection` names
+    /// ([`HopByHop::remove_named`]), the fixed list, and any pseudo-field.
     pub fn remove(headers: &mut Headers) {
-        let listed: Vec<String> = headers.get_all("connection").flat_map(|value| value.split(',')).map(|name| name.trim().to_ascii_lowercase()).filter(|name| !name.is_empty()).collect();
-        for name in listed.iter().map(String::as_str).chain(Self::FIELDS) {
+        Self::remove_named(headers);
+        for name in Self::FIELDS {
             while headers.remove(name) {}
         }
         let pseudo: Vec<String> = headers.iter().map(|(name, _)| name).filter(|name| name.starts_with(':')).map(str::to_owned).collect();
@@ -110,10 +141,31 @@ pub struct ForwardingFacts {
     /// Whether the peer is a trusted proxy, whose forwarding fields are kept
     /// and appended to rather than replaced.
     pub peer_trusted: bool,
+    /// Which fields the trusted proxies write. Such a proxy passes every
+    /// other through as its client sent it, so only these are vouched for.
+    pub fields: ForwardingFields,
+    /// The client, as the trusted proxies' fields give it.
+    pub client: Option<IpAddr>,
     /// The scheme the request arrived with at soyox.
     pub proto: &'static str,
     /// The host the request named.
     pub host: Option<String>,
+    /// The host the client named to the trusted proxies, when they said.
+    pub original_host: Option<String>,
+}
+
+impl ForwardingFacts {
+    /// Whether the forwarding fields of kind `fields` on the request are a
+    /// trusted proxy's.
+    pub fn vouches(&self, fields: ForwardingFields) -> bool {
+        self.peer_trusted && self.fields == fields
+    }
+
+    /// The client behind a trusted proxy, for a kind of field that proxy
+    /// does not write; `None` when the peer is the client.
+    pub fn behind(&self) -> Option<Option<IpAddr>> {
+        (self.peer_trusted && self.client != self.peer).then_some(self.client)
+    }
 }
 
 /// Writing the forwarding fields onto a request that leaves for an upstream.
@@ -122,36 +174,45 @@ pub struct Forwarding;
 impl Forwarding {
     /// Writes the fields `mode` asks for.
     ///
-    /// Fields from a peer that is not a trusted proxy are dropped first, so
-    /// a client cannot pass a forged address to the upstream; a trusted
-    /// peer's are kept and the peer appended, as RFC 7239 §4 and the
-    /// `X-Forwarded-For` convention have each hop do. Forwarding fields of a
-    /// kind the mode does not write are always dropped, so an upstream never
-    /// reads a field that nobody vouched for.
+    /// Fields that no trusted proxy wrote are dropped first, so a client
+    /// cannot pass a forged address to the upstream; those one did are kept
+    /// and the peer appended, as RFC 7239 §4 and the `X-Forwarded-For`
+    /// convention have each hop do. A kind the mode asks for but the trusted
+    /// proxies do not write is made from what theirs said of the client.
+    /// Forwarding fields of a kind the mode does not write are always
+    /// dropped, so an upstream never reads a field that nobody vouched for;
+    /// and so is a spelling with `_` for `-`, which upstreams that turn field
+    /// names into variables (CGI, WSGI) cannot tell from the real one.
     pub fn apply(mode: ForwardedMode, facts: &ForwardingFacts, headers: &mut Headers) {
         let legacy = matches!(mode, ForwardedMode::XForwarded | ForwardedMode::Both);
         let standard = matches!(mode, ForwardedMode::Forwarded | ForwardedMode::Both);
 
-        if !(legacy && facts.peer_trusted) {
+        let lookalikes: Vec<Text> = headers.fields().iter().map(|field| &field.name).filter(|name| name.contains('_') && Self::NAMES.contains(&name.replace('_', "-").as_str())).cloned().collect();
+        for name in &lookalikes {
+            headers.remove(name);
+        }
+        if !(legacy && facts.vouches(ForwardingFields::XForwarded)) {
             for name in ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"] {
                 while headers.remove(name) {}
             }
         }
-        if !(standard && facts.peer_trusted) {
+        if !(standard && facts.vouches(ForwardingFields::Forwarded)) {
             while headers.remove("forwarded") {}
         }
 
         if legacy {
-            let peer = facts.peer.map_or_else(|| "unknown".to_owned(), |peer| peer.to_string());
-            let joined = match Self::joined(headers, "x-forwarded-for") {
-                Some(previous) => format!("{previous}, {peer}"),
-                None => peer,
+            let address = |address: Option<IpAddr>| address.map_or_else(|| "unknown".to_owned(), |address| address.to_string());
+            let peer = address(facts.peer);
+            let joined = match (Self::joined(headers, "x-forwarded-for"), facts.behind()) {
+                (Some(previous), _) => format!("{previous}, {peer}"),
+                (None, Some(client)) if !facts.vouches(ForwardingFields::XForwarded) => format!("{}, {peer}", address(client)),
+                (None, _) => peer,
             };
             headers.set("x-forwarded-for", joined);
             if !headers.contains("x-forwarded-proto") {
                 headers.set("x-forwarded-proto", facts.proto);
             }
-            if let Some(host) = &facts.host
+            if let Some(host) = facts.original_host.as_ref().or(facts.host.as_ref())
                 && !headers.contains("x-forwarded-host")
             {
                 headers.set("x-forwarded-host", host.as_str());
@@ -160,11 +221,25 @@ impl Forwarding {
 
         if standard {
             let element = Self::element(facts);
-            let joined = match Self::joined(headers, "forwarded") {
-                Some(previous) => format!("{previous}, {element}"),
-                None => element,
+            let joined = match (Self::joined(headers, "forwarded"), facts.behind()) {
+                (Some(previous), _) => format!("{previous}, {element}"),
+                (None, Some(client)) if !facts.vouches(ForwardingFields::Forwarded) => format!("for={}, {element}", Self::node(client)),
+                (None, _) => element,
             };
             headers.set("forwarded", joined);
+        }
+    }
+
+    /// The forwarding fields, of both kinds.
+    pub const NAMES: [&'static str; 4] = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "forwarded"];
+
+    /// `address` as a `Forwarded` node (RFC 7239 §6): an IPv6 address is
+    /// written bracketed and quoted.
+    pub fn node(address: Option<IpAddr>) -> String {
+        match address {
+            Some(IpAddr::V6(address)) => format!("\"[{address}]\""),
+            Some(IpAddr::V4(address)) => address.to_string(),
+            None => "unknown".to_owned(),
         }
     }
 
@@ -176,15 +251,9 @@ impl Forwarding {
     }
 
     /// The `Forwarded` element for this hop (RFC 7239 §4): `for` the peer,
-    /// `proto` and `host`, each quoted where it is not a token (§6: an IPv6
-    /// address is written bracketed and quoted).
+    /// `proto` and `host`, each quoted where it is not a token.
     pub fn element(facts: &ForwardingFacts) -> String {
-        let node = match facts.peer {
-            Some(IpAddr::V6(address)) => format!("\"[{address}]\""),
-            Some(IpAddr::V4(address)) => address.to_string(),
-            None => "unknown".to_owned(),
-        };
-        let mut element = format!("for={node};proto={}", facts.proto);
+        let mut element = format!("for={};proto={}", Self::node(facts.peer), facts.proto);
         if let Some(host) = &facts.host {
             element.push_str(";host=");
             element.push_str(&Self::value(host));

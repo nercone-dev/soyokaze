@@ -70,6 +70,8 @@ impl Failure {
     pub const BAD_CONTENT_ENCODING: u8 = 61;
     /// `CURLE_FILESIZE_EXCEEDED`.
     pub const FILESIZE_EXCEEDED: u8 = 63;
+    /// `CURLE_SEND_FAIL_REWIND`.
+    pub const SEND_FAIL_REWIND: u8 = 65;
     /// `CURLE_LOGIN_DENIED`.
     pub const LOGIN_DENIED: u8 = 67;
     /// `CURLE_SSL_CACERT_BADFILE`.

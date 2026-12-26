@@ -109,6 +109,33 @@ fn body_size_limit() {
 }
 
 #[test]
+fn a_body_that_arrived_whole_is_limited_too() {
+    Harness::run(async {
+        let soyox = Harness::start(&site("", "max_body_size = \"4B\"")).await;
+        let address = soyox.addresses("web")[0];
+        // RFC 9110 §15.5.14; a chunked body declares no length (RFC 9112
+        // §7.1), however soon all of it is there.
+        for (body, status) in [("4\r\nfour\r\n0\r\n\r\n", 200), ("5\r\nfives\r\n0\r\n\r\n", 413)] {
+            let request = format!("POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
+            let answer = Harness::raw(address, request.as_bytes(), 5.0).await;
+            assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")), "{answer}");
+        }
+        soyox.shutdown(Some(1.0)).await;
+    });
+}
+
+#[test]
+fn the_servers_options_cover_what_no_route_takes() {
+    Harness::run(async {
+        let text = "[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[server.options]\naccess = { deny = [\"127.0.0.0/8\"] }\n[[server.route]]\nexact = \"/only\"\nmethods = [\"POST\"]\nrespond = { status = 200 }\n";
+        let soyox = Harness::start(text).await;
+        assert_eq!(get(&Harness::url(&soyox, "web", "/nothing"), &[]).await.status_code, 403, "not 404");
+        assert_eq!(get(&Harness::url(&soyox, "web", "/only"), &[]).await.status_code, 403, "not 405");
+        soyox.shutdown(Some(1.0)).await;
+    });
+}
+
+#[test]
 fn field_rules() {
     Harness::run(async {
         let soyox = Harness::start(&site("response_headers = { set = { \"x-frame-options\" = \"DENY\" }, add = { \"x-a\" = \"1\" } }", "response_headers = { add = { \"x-b\" = \"2\" } }")).await;

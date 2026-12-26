@@ -265,6 +265,18 @@ fn redirects_and_fixed_responses() {
 }
 
 #[test]
+fn a_redirect_from_an_absolute_form_target_is_one_url() {
+    Harness::run(async {
+        let text = "[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[[server.route]]\nprefix = \"/\"\nredirect = { status = 308, to = \"https://$host$request_uri\" }\n";
+        let soyox = Harness::start(text).await;
+        // RFC 9112 §3.2.2: a server MUST accept the absolute form.
+        let answer = Harness::raw(soyox.addresses("web")[0], b"GET http://site.test/a%20b?c=d HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n", 5.0).await;
+        assert!(answer.to_ascii_lowercase().contains("location: https://site.test/a%20b?c=d\r\n"), "{answer}");
+        soyox.shutdown(Some(1.0)).await;
+    });
+}
+
+#[test]
 fn request_ids_are_passed_through_only_when_well_formed() {
     Harness::run(async {
         let soyox = Harness::start(ROUTES).await;

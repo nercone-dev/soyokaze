@@ -97,8 +97,63 @@ fn forwarding_fields_from_trusted_proxies_are_extended() {
         let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/")).with_header("x-forwarded-for", "203.0.113.7").with_header("forwarded", "for=203.0.113.7;proto=https").with_header("host", "site.test");
         let echo = Harness::text(Harness::client().send(request).await.expect("response")).await;
         assert_eq!(field(&echo, "x-forwarded-for"), ["203.0.113.7, 127.0.0.1"]);
+        // The proxy writes X-Forwarded-For; the Forwarded it passed on is its
+        // client's own word. RFC 7239 §7.4: one is made from the other.
+        assert_eq!(field(&echo, "forwarded"), ["for=203.0.113.7, for=127.0.0.1;proto=http;host=site.test"]);
+        soyox.shutdown(Some(1.0)).await;
+        origin.close(Some(1.0)).await;
+    });
+}
+
+#[test]
+fn only_the_fields_trusted_proxies_write_are_believed() {
+    Harness::run(async {
+        let origin = Harness::echo().await;
+        let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "forwarded = \"both\"", "trusted_proxies = [\"127.0.0.1\"]\nforwarded_fields = \"forwarded\"")).await;
+        let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/"))
+            .with_header("forwarded", "for=203.0.113.7;proto=https;host=site.test")
+            .with_header("x-forwarded-for", "6.6.6.6")
+            .with_header("x-forwarded-proto", "gopher")
+            .with_header("x-forwarded-host", "forged.test");
+        let echo = Harness::text(Harness::client().send(request).await.expect("response")).await;
+        assert_eq!(field(&echo, "x-forwarded-for"), ["203.0.113.7, 127.0.0.1"]);
+        assert_eq!(field(&echo, "x-forwarded-proto"), ["https"]);
+        assert_eq!(field(&echo, "x-forwarded-host"), ["site.test"]);
         // RFC 7239 §4: each hop appends its element.
-        assert_eq!(field(&echo, "forwarded"), ["for=203.0.113.7;proto=https, for=127.0.0.1;proto=http;host=site.test"]);
+        assert!(field(&echo, "forwarded")[0].starts_with("for=203.0.113.7;proto=https;host=site.test, for=127.0.0.1;"), "{echo}");
+        soyox.shutdown(Some(1.0)).await;
+        origin.close(Some(1.0)).await;
+    });
+}
+
+#[test]
+fn a_forwarding_field_spelt_with_underscores_is_dropped() {
+    Harness::run(async {
+        let origin = Harness::echo().await;
+        let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "", "")).await;
+        // RFC 3875 §4.1.18: CGI writes both spellings as one variable.
+        let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/")).with_header("x_forwarded_for", "6.6.6.6").with_header("x-forwarded_proto", "https").with_header("x_other", "1");
+        let echo = Harness::text(Harness::client().send(request).await.expect("response")).await;
+        assert!(field(&echo, "x_forwarded_for").is_empty() && field(&echo, "x-forwarded_proto").is_empty(), "{echo}");
+        assert_eq!(field(&echo, "x_other"), ["1"]);
+        soyox.shutdown(Some(1.0)).await;
+        origin.close(Some(1.0)).await;
+    });
+}
+
+#[test]
+fn a_client_cannot_name_away_what_soyox_adds() {
+    Harness::run(async {
+        let origin = Harness::echo().await;
+        let text = format!("{}[server.route.options.request_headers]\nset = {{ x-verified = \"no\" }}\n", gateway(&[origin_url(&origin)], "", "", ""));
+        let soyox = Harness::start(&text).await;
+        // RFC 9110 §7.6.1: the options name fields of the message received,
+        // here two lines of them, one with an octet that is not UTF-8.
+        let request = b"GET / HTTP/1.1\r\nHost: x\r\nX-Verified: yes\r\nX-Hop: 1\r\nConnection: x-verified, x-request-id, close\r\nConnection: \xff, x-hop\r\n\r\n";
+        let echo = Harness::raw(soyox.addresses("web")[0], request, 5.0).await;
+        assert_eq!(field(&echo, "x-verified"), ["no"], "{echo}");
+        assert!(echo.lines().any(|line| line.starts_with("x-request-id: ")), "{echo}");
+        assert!(field(&echo, "x-hop").is_empty(), "{echo}");
         soyox.shutdown(Some(1.0)).await;
         origin.close(Some(1.0)).await;
     });
@@ -181,7 +236,7 @@ fn a_slow_upstream_is_504() {
             Response::new(200)
         })
         .await;
-        let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "timeouts = { response = \"300ms\" }", "")).await;
+        let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "timeouts = { response = \"1s\" }", "")).await;
         let started = std::time::Instant::now();
         let response = Harness::client().get(&Harness::url(&soyox, "web", "/")).await.expect("response");
         // RFC 9110 §15.6.5.
@@ -339,6 +394,110 @@ fn websockets_are_tunnelled() {
     });
 }
 
+/// An RFC 6455 §4.1 handshake for `/`, with `fields` besides.
+fn handshake(fields: &str) -> String {
+    format!("GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{fields}\r\n")
+}
+
+/// Whether each server of the only upstream is in rotation.
+fn rotation(soyox: &soyox::runtime::Runtime) -> Vec<bool> {
+    let group = Arc::clone(&soyox.state.current().upstreams[0]);
+    group.peers.iter().map(|peer| peer.available(group.now())).collect()
+}
+
+#[test]
+fn credentials_soyox_checked_do_not_go_upstream() {
+    Harness::run(async {
+        let origin = Harness::echo().await;
+        let users = Harness::directory("tunnel-auth").join("users");
+        let hash = soyox::auth::PasswordHash::generate("pw", soyox::auth::PasswordHash::MIN_ITERATIONS).expect("hash");
+        std::fs::write(&users, format!("alice:{}\n", hash.encode())).expect("users");
+        let text = format!("{}[server.route.options]\nauth = {{ users = \"{}\" }}\n", gateway(&[origin_url(&origin)], "", "", ""), users.display());
+        let soyox = Harness::start(&text).await;
+        let address = soyox.addresses("web")[0];
+        assert!(Harness::raw(address, handshake("").as_bytes(), 2.0).await.starts_with("HTTP/1.1 401 "));
+        let credentials = format!("Authorization: Basic {}\r\n", soyokaze::codecs::base64::Base64::encode(b"alice:pw"));
+        for request in [handshake(&credentials), format!("GET / HTTP/1.1\r\nHost: x\r\n{credentials}\r\n")] {
+            let echo = Harness::raw(address, request.as_bytes(), 2.0).await;
+            assert!(echo.starts_with("HTTP/1.1 200 ") && echo.contains("GET /\n"), "{echo}");
+            assert!(!echo.contains("authorization"), "{echo}");
+        }
+        soyox.shutdown(Some(1.0)).await;
+        origin.close(Some(1.0)).await;
+    });
+}
+
+#[test]
+fn a_refused_upgrade_leaves_the_connection_in_use() {
+    Harness::run(async {
+        let origin = Harness::origin(|_request: Request| async { Response::new(403) }).await;
+        let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "", "")).await;
+        // RFC 9112 §9.3: persistent unless a side says close.
+        let answers = Harness::raw(soyox.addresses("web")[0], handshake("").repeat(2).as_bytes(), 2.0).await;
+        assert_eq!(answers.matches("HTTP/1.1 403 ").count(), 2, "{answers}");
+        soyox.shutdown(Some(1.0)).await;
+        origin.close(Some(1.0)).await;
+    });
+}
+
+#[test]
+fn a_tunnel_that_could_not_be_opened_is_in_the_error_log() {
+    Harness::run(async {
+        let file = Harness::directory("tunnel-log").join("error.log");
+        let upstream = format!("127.0.0.1:{}", Harness::closed_port());
+        let text = format!("[log]\naccess = false\nerror = \"{}\"\n{}", file.display(), gateway(&[format!("http://{upstream}")], "", "", ""));
+        let metrics = Arc::new(soyox::metrics::Metrics::default());
+        let generation = soyox::generation::Generation::parse("test.toml", &text, &metrics).unwrap_or_else(|error| panic!("{error}"));
+        let soyox = soyox::runtime::Runtime::start(generation, metrics, None).await.expect("soyox starts");
+        assert!(Harness::raw(soyox.addresses("web")[0], handshake("").as_bytes(), 2.0).await.starts_with("HTTP/1.1 502 "));
+        soyox.shutdown(Some(1.0)).await;
+        let log = std::fs::read_to_string(&file).expect("a log");
+        assert!(log.contains("[warn] upstream \"app\"") && log.contains(&upstream), "{log}");
+    });
+}
+
+#[test]
+fn an_upgrade_no_tunnel_can_carry_is_a_plain_request() {
+    Harness::run(async {
+        let origin = Harness::echo().await;
+        // RFC 9110 §7.8: a server may ignore Upgrade. Upstream servers
+        // reached over HTTP/2 alone have no tunnel for it, and one with
+        // content is no RFC 6455 §4.1 handshake.
+        for (version, fields, body) in [("h2", "", 0), ("http/1.1", "Content-Length: 1\r\n", 1)] {
+            let soyox = Harness::start(&gateway(&[origin_url(&origin)], &format!("version = \"{version}\"\nmax_fails = 1"), "", "")).await;
+            let echo = Harness::raw(soyox.addresses("web")[0], format!("{}{}", handshake(fields), "x".repeat(body)).as_bytes(), 2.0).await;
+            assert!(echo.starts_with("HTTP/1.1 200 ") && echo.contains(&format!("body: {body}\n")), "{version}: {echo}");
+            assert!(field(&echo, "upgrade").is_empty(), "{version}: {echo}");
+            assert_eq!(rotation(&soyox), [true], "{version}");
+            soyox.shutdown(Some(1.0)).await;
+        }
+        origin.close(Some(1.0)).await;
+    });
+}
+
+#[test]
+fn a_slow_client_is_not_held_against_the_server() {
+    Harness::run(async {
+        let origin = Harness::origin(|mut request: Request| async move {
+            let _ = request.bytes().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Response::new(200)
+        })
+        .await;
+        let soyox = Harness::start(&gateway(&[origin_url(&origin)], "max_fails = 1\nfail_timeout = \"60s\"\ntimeouts = { response = \"1s\" }", "", "")).await;
+        let address = soyox.addresses("web")[0];
+        let upload = |length: usize, sent: usize| format!("POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{}", "x".repeat(sent));
+        let answer = Harness::raw(address, upload(1 << 20, 10).as_bytes(), 5.0).await;
+        assert!(answer.starts_with("HTTP/1.1 504 "), "{answer}");
+        assert_eq!(rotation(&soyox), [true], "the rest of the upload never came");
+        let answer = Harness::raw(address, upload(1 << 20, 1 << 20).as_bytes(), 5.0).await;
+        assert!(answer.starts_with("HTTP/1.1 504 "), "{answer}");
+        assert_eq!(rotation(&soyox), [false], "the server had the whole request and did not answer");
+        soyox.shutdown(Some(0.1)).await;
+        origin.close(Some(0.1)).await;
+    });
+}
+
 #[test]
 fn websockets_over_http2_are_tunnelled_to_http1() {
     Harness::run_local(async {
@@ -396,6 +555,25 @@ fn active_health_checks_take_failing_servers_out() {
         soyox.shutdown(Some(1.0)).await;
         sick.close(Some(1.0)).await;
         healthy.close(Some(1.0)).await;
+    });
+}
+
+#[test]
+fn a_server_that_does_not_answer_delays_no_others_health_check() {
+    Harness::run(async {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let silent = format!("http://{}", silent.local_addr().map(|address| (address, std::mem::forget(silent))).expect("address").0);
+        let (origin, checked) = counting().await;
+        let soyox = Harness::start(&gateway(&[silent.clone(), silent, origin_url(&origin)], "[upstream.health]\ninterval = \"50ms\"\ntimeout = \"5s\"", "", "")).await;
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while checked.load(Ordering::SeqCst) < 5 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a check every interval, whatever the others do");
+        soyox.shutdown(Some(0.1)).await;
+        origin.close(Some(1.0)).await;
     });
 }
 

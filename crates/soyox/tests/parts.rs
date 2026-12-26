@@ -28,7 +28,7 @@ fn durations_and_sizes() {
 
 #[test]
 fn templates() {
-    let values = Values { scheme: "https", host: "example.com", port: 8443, request_uri: "/a/b?c=d", request_id: "id", ..Values::default() };
+    let values = Values { scheme: "https", host: "example.com", port: 8443, path: "/a/b", query: Some("c=d"), request_id: "id", ..Values::default() };
     assert_eq!(Template::parse("$scheme://${host}:$port$request_uri").expect("template").render(&values), "https://example.com:8443/a/b?c=d");
     assert_eq!(Template::parse("$path$is_args$query").expect("template").render(&values), "/a/b?c=d");
     assert_eq!(Template::parse("cost: $$5").expect("template").render(&values), "cost: $5");
@@ -132,4 +132,46 @@ fn the_least_recently_used_bucket_is_forgotten_first() {
     assert_eq!(table.buckets.len(), 2);
     assert!(!table.take(a, 0.001, 1.0, 2, now), "a was remembered");
     assert!(table.buckets.len() <= 2 && table.recency.len() == table.buckets.len());
+}
+
+#[test]
+fn only_whole_segments_are_stripped() {
+    use soyox::matching::PathPattern;
+
+    let bare = PathPattern::Prefix("/public".to_owned());
+    for (path, rest) in [("/public", "/"), ("/public/", "/"), ("/public/a/b", "/a/b"), ("/publicadmin", "/publicadmin"), ("/public../admin", "/public../admin")] {
+        assert_eq!(bare.rest(path), rest, "{path}");
+    }
+    let slashed = PathPattern::Prefix("/api/".to_owned());
+    assert_eq!(slashed.rest("/api/v1"), "/v1");
+    assert_eq!(PathPattern::Prefix("/".to_owned()).rest("/a"), "/a");
+}
+
+#[test]
+fn requests_with_one_password_wait_for_one_check() {
+    // Slow enough a hash that checking each request's would keep the last
+    // waiting well past `MAX_WAIT`, on whatever machine this runs.
+    let started = Instant::now();
+    PasswordHash::derive(b"x", b"saltsalt", 100_000).expect("derives");
+    let requests = 80;
+    let target = BasicAuth::MAX_WAIT.as_secs_f64() * 2.0 * BasicAuth::MAX_CHECKS as f64 / f64::from(requests);
+    let iterations = (target / started.elapsed().as_secs_f64() * 100_000.0).clamp(20_000.0, f64::from(PasswordHash::MAX_ITERATIONS)) as u32;
+    let users = std::collections::HashMap::from([("alice".to_owned(), PasswordHash::generate("pw", iterations).expect("hash"))]);
+    let auth = std::sync::Arc::new(BasicAuth::new("test".to_owned(), users).expect("auth"));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("runtime");
+    runtime.block_on(async {
+        let mut checks = tokio::task::JoinSet::new();
+        for _ in 0..requests {
+            let auth = std::sync::Arc::clone(&auth);
+            checks.spawn(async move {
+                let mut headers = soyokaze::Headers::new();
+                headers.append("authorization", format!("Basic {}", soyokaze::codecs::base64::Base64::encode(b"alice:pw")));
+                auth.check(&headers).await
+            });
+        }
+        while let Some(admitted) = checks.join_next().await {
+            assert!(admitted.expect("the check panicked"), "a right password was refused");
+        }
+    });
 }

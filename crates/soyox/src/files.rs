@@ -29,6 +29,82 @@ pub enum TryEntry {
     Status(u16),
 }
 
+/// How the file system the root lies on compares names.
+///
+/// Routes compare paths octet for octet. A file system that takes `/ADMIN`
+/// for `/admin` (macOS by default, a case-folding directory on Linux), or
+/// two Unicode spellings of `é` for one name (macOS always), would serve a
+/// file by a path that slipped past the route written for it. So where names
+/// are not compared exactly, a path must name each entry the way it is
+/// stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameComparison {
+    /// Whether names differing only in case name one file.
+    pub case: bool,
+    /// Whether names differing only in Unicode normalization may.
+    pub forms: bool,
+    /// Whether resolving a path gives each name as it is stored, which
+    /// spares reading a directory to find out.
+    pub canonical: bool,
+}
+
+impl NameComparison {
+    /// Finds out how names are compared under `root`, by looking an entry of
+    /// it (or the root itself, when none has a letter) up with its case
+    /// swapped.
+    pub fn probe(root: &Path) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        let forms = cfg!(target_os = "macos");
+        let entries = std::fs::read_dir(root).into_iter().flatten().flatten().map(|entry| entry.path());
+        let found = entries.chain(std::iter::once(root.to_owned())).find_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            let swapped: String = name.chars().map(|character| if character.is_ascii_lowercase() { character.to_ascii_uppercase() } else { character.to_ascii_lowercase() }).collect();
+            let link = std::fs::symlink_metadata(&path).ok()?.is_symlink();
+            (swapped != name && !link).then(|| (path.with_file_name(swapped), path))
+        });
+        let Some((swapped, path)) = found else {
+            return Self { case: forms, forms, canonical: false };
+        };
+
+        let identity = |path: &Path| std::fs::symlink_metadata(path).ok().map(|metadata| (metadata.dev(), metadata.ino()));
+        let case = identity(&swapped).is_some_and(|other| Some(other) == identity(&path));
+        let canonical = case && std::fs::canonicalize(&swapped).is_ok_and(|resolved| resolved == path);
+        Self { case, forms, canonical }
+    }
+
+    /// Whether `name` could name an entry stored under another name.
+    pub fn folds(&self, name: &str) -> bool {
+        self.case || (self.forms && !name.is_ascii())
+    }
+
+    /// Whether every segment of `path` below `root` is the stored name of
+    /// the entry it reaches. Reads the file system, so it blocks.
+    pub fn exact(&self, root: &Path, path: &Path) -> bool {
+        let Ok(below) = path.strip_prefix(root) else {
+            return false;
+        };
+        let mut directory = root.to_owned();
+        for segment in below.iter() {
+            let entry = directory.join(segment);
+            if segment.to_str().is_none_or(|name| self.folds(name)) {
+                // A link resolves to its target's name, so its own is only
+                // found in the directory.
+                let plain = self.canonical && std::fs::symlink_metadata(&entry).is_ok_and(|metadata| !metadata.is_symlink());
+                let stored = match plain {
+                    true => std::fs::canonicalize(&entry).is_ok_and(|resolved| resolved.file_name() == Some(segment)),
+                    false => std::fs::read_dir(&directory).is_ok_and(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() == segment))),
+                };
+                if !stored {
+                    return false;
+                }
+            }
+            directory = entry;
+        }
+        true
+    }
+}
+
 /// What a path under the root turned out to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
@@ -45,6 +121,8 @@ pub enum Lookup {
 pub struct StaticFiles {
     /// The root, resolved.
     pub root: PathBuf,
+    /// How names are compared under it.
+    pub names: NameComparison,
     /// Whether the route's prefix is taken off before the lookup.
     pub strip_prefix: bool,
     /// Index file names.
@@ -116,6 +194,7 @@ impl StaticFiles {
         }
 
         Ok(Self {
+            names: NameComparison::probe(&root),
             root,
             strip_prefix: section.strip_prefix,
             index: section.index.clone(),
@@ -149,7 +228,7 @@ impl StaticFiles {
         if self.try_files.is_empty() {
             return match self.lookup(path).await {
                 Lookup::File(file) => self.file(request, &file).await,
-                Lookup::Directory(directory) => self.directory(request, path, &directory, values).await.unwrap_or_else(|| Response::new(404)),
+                Lookup::Directory(directory) => self.directory(path, &directory, values).await.unwrap_or_else(|| Response::new(404)),
                 Lookup::Missing => Response::new(404),
             };
         }
@@ -157,7 +236,7 @@ impl StaticFiles {
         // In `try_files`, `$path` and `$rest` are the path as it is looked
         // up: decoded, normalized, and with the prefix taken off when the
         // route strips it.
-        let lookup = Values { request_uri: path, rest: path, ..values.clone() };
+        let lookup = Values { path, query: None, rest: path, ..values.clone() };
         for entry in &self.try_files {
             let candidate = match entry {
                 TryEntry::Status(status) => return Response::new(*status),
@@ -169,7 +248,7 @@ impl StaticFiles {
             match self.lookup(&candidate).await {
                 Lookup::File(file) => return self.file(request, &file).await,
                 Lookup::Directory(directory) => {
-                    if let Some(response) = self.directory(request, &candidate, &directory, values).await {
+                    if let Some(response) = self.directory(&candidate, &directory, values).await {
                         return response;
                     }
                 }
@@ -179,8 +258,15 @@ impl StaticFiles {
         Response::new(404)
     }
 
-    /// What `path` names under the root, refusing dotfiles (unless allowed)
-    /// and anything that resolves outside the root (unless allowed).
+    /// What `path` names under the root, refusing dotfiles (unless allowed),
+    /// anything that resolves outside the root (unless allowed), and a path
+    /// that reaches an entry by another name than its own
+    /// ([`NameComparison`]).
+    ///
+    /// A path ending in `/` names a directory: the index file it holds, when
+    /// it holds one, or else the directory itself, but never a file of that
+    /// name. A file would otherwise answer to `/file/` too, which a route for
+    /// `/file` does not cover.
     pub async fn lookup(&self, path: &str) -> Lookup {
         let mut joined = self.root.clone();
         for segment in path.split('/').filter(|segment| !segment.is_empty()) {
@@ -190,42 +276,60 @@ impl StaticFiles {
             joined.push(segment);
         }
 
-        let Ok(resolved) = tokio::fs::canonicalize(&joined).await else {
-            return Lookup::Missing;
-        };
-        if !self.follow_symlinks_outside && !resolved.starts_with(&self.root) {
-            return Lookup::Missing;
-        }
-        match tokio::fs::metadata(&resolved).await {
-            Ok(metadata) if metadata.is_file() => Lookup::File(resolved),
-            Ok(metadata) if metadata.is_dir() => Lookup::Directory(resolved),
-            _ => Lookup::Missing,
-        }
+        let slashed = path.ends_with('/');
+        let index = if slashed { self.index.clone() } else { Vec::new() };
+        let (root, names, outside) = (self.root.clone(), self.names, self.follow_symlinks_outside);
+        // One trip to the blocking pool for the whole lookup, rather than one
+        // for each call to the file system.
+        let looking = tokio::task::spawn_blocking(move || {
+            let Some((resolved, metadata)) = Self::resolve(&root, &joined, outside) else {
+                return Lookup::Missing;
+            };
+            if joined.components().skip(root.components().count()).any(|segment| segment.as_os_str().to_str().is_none_or(|name| names.folds(name)))
+                && !(names.canonical && resolved == joined)
+                && !names.exact(&root, &joined)
+            {
+                return Lookup::Missing;
+            }
+            if metadata.is_file() && !slashed {
+                return Lookup::File(resolved);
+            }
+            if !metadata.is_dir() {
+                return Lookup::Missing;
+            }
+            let index = index.iter().find_map(|name| Self::resolve(&root, &resolved.join(name), outside).filter(|(_, metadata)| metadata.is_file()));
+            match index {
+                Some((file, _)) => Lookup::File(file),
+                None => Lookup::Directory(resolved),
+            }
+        });
+        looking.await.unwrap_or(Lookup::Missing)
     }
 
-    /// A directory: redirected to its slashed path, served by its index,
-    /// listed, or `None` when there is nothing to serve for it.
-    pub async fn directory(&self, request: &Request, path: &str, directory: &Path, values: &Values<'_>) -> Option<Response> {
+    /// `path` with its links followed, and what it is, unless it leads
+    /// outside `root` and may not. Blocks.
+    pub fn resolve(root: &Path, path: &Path, outside: bool) -> Option<(PathBuf, std::fs::Metadata)> {
+        let resolved = std::fs::canonicalize(path).ok()?;
+        if !outside && !resolved.starts_with(root) {
+            return None;
+        }
+        let metadata = std::fs::metadata(&resolved).ok()?;
+        Some((resolved, metadata))
+    }
+
+    /// A directory without an index: redirected to its slashed path, listed,
+    /// or `None` when there is nothing to serve for it.
+    pub async fn directory(&self, path: &str, directory: &Path, values: &Values<'_>) -> Option<Response> {
         if !path.ends_with('/') {
             // RFC 9110 §15.4.2: relative references in the index resolve
             // against the slashed path, so the client is sent there.
             // Built from the normalized path, encoded once: the raw path
             // would be encoded twice (`%20` as `%2520`), and a raw `//docs`
             // would make a protocol-relative reference to a host `docs`.
-            let query = values.query().map(|query| format!("?{query}")).unwrap_or_default();
-            let normalized = RequestPath::parse(values.path()).map(|path| path.normalized).unwrap_or_else(|_| "/".to_owned());
+            let query = values.query.map(|query| format!("?{query}")).unwrap_or_default();
+            let normalized = RequestPath::parse(values.path).map(|path| path.normalized).unwrap_or_else(|_| "/".to_owned());
             let location = format!("{}/{query}", RequestPath::encode(&normalized));
             return Some(Response::new(301).with_header("location", location));
-        }
-
-        for name in &self.index {
-            let candidate = directory.join(name);
-            if let Ok(resolved) = tokio::fs::canonicalize(&candidate).await
-                && (self.follow_symlinks_outside || resolved.starts_with(&self.root))
-                && tokio::fs::metadata(&resolved).await.is_ok_and(|metadata| metadata.is_file())
-            {
-                return Some(self.file(request, &resolved).await);
-            }
         }
 
         if self.listing {
@@ -245,21 +349,19 @@ impl StaticFiles {
         let mut chosen = None;
         if !self.precompressed.is_empty() {
             let accept = AcceptEncoding::of(&request.headers);
-            let mut best = 0.0;
-            for coding in &self.precompressed {
-                let quality = accept.quality(coding.as_str());
-                if quality <= best {
-                    continue;
-                }
-                let sibling = format!("{path}{}", Self::extension(*coding));
-                if let Ok(resolved) = tokio::fs::canonicalize(&sibling).await
-                    && (self.follow_symlinks_outside || resolved.starts_with(&self.root))
-                    && tokio::fs::metadata(&resolved).await.is_ok_and(|metadata| metadata.is_file())
-                    && let Some(resolved) = resolved.to_str()
-                {
-                    best = quality;
-                    chosen = Some((*coding, resolved.to_owned()));
-                }
+            let mut wanted: Vec<(Compression, f32)> = self.precompressed.iter().map(|coding| (*coding, accept.quality(coding.as_str()))).filter(|(_, quality)| *quality > 0.0).collect();
+            // Stable, so the configured order settles ties.
+            wanted.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+            if !wanted.is_empty() {
+                let (root, original, outside) = (self.root.clone(), path.to_owned(), self.follow_symlinks_outside);
+                let looking = tokio::task::spawn_blocking(move || {
+                    wanted.into_iter().find_map(|(coding, _)| {
+                        let sibling = format!("{original}{}", Self::extension(coding));
+                        let (resolved, metadata) = Self::resolve(&root, Path::new(&sibling), outside)?;
+                        Some((coding, resolved.to_str().filter(|_| metadata.is_file())?.to_owned()))
+                    })
+                });
+                chosen = looking.await.unwrap_or(None);
             }
         }
 

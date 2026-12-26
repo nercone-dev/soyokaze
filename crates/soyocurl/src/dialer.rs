@@ -221,7 +221,9 @@ impl ProxyChoice {
             Some(port) => port.parse::<u16>().map_err(|_| Failure::new(Failure::URL_MALFORMAT, "Unsupported proxy port"))?,
             None => default_port,
         };
+        let http = matches!(kind, ProxyKind::HTTP | ProxyKind::HTTP1_0);
         let user = match (&operation.proxy_user, userinfo) {
+            _ if http && !operation.proxy_basic => None,
             (Some(user), _) => Some(match user.split_once(':') {
                 Some((name, password)) => (name.to_string(), password.to_string()),
                 None => (user.clone(), String::new()),
@@ -572,17 +574,21 @@ impl<'a> Dialer<'a> {
         if versions.first() == Some(&Version::V3_0) && secure {
             self.trace.info(&format!("  Trying {} with QUIC...", Dialer::display(addresses[0])), self.transfer, None);
             let quic_id = self.client.id(host, &Port::QUIC(target_port));
-            let attempt = self.client.connect_quic_to(host, &addresses, quic_id, &authority).await;
+            let attempt = match self.operation.tls_max {
+                1..=3 => Err(Failure::new(Failure::SSL_CONNECT_ERROR, "QUIC needs at least TLS version 1.3")),
+                _ => match self.client.connect_quic_to(host, &addresses, quic_id, &authority).await {
+                    Ok(connection) => crate::tls::TLSSetup::check_pin(self.operation, connection).await,
+                    Err(error) => Err(Failure::new(Failure::QUIC_CONNECT_ERROR, format!("QUIC connection error: {}", error))),
+                },
+            };
             match attempt {
                 Ok(connection) => {
                     let now = started.elapsed().as_secs_f64();
                     self.trace.info(&format!("Connected to {} ({}) port {} using HTTP/3", host, addresses[0].ip(), target_port), self.transfer, None);
                     return Ok(Connected { connection, remote: Some(addresses[0]), local: None, namelookup, connect: now, appconnect: now, proxy_used: false, forwarding: None, connect_code: 0 });
                 }
-                Err(error) if self.operation.http == HTTPChoice::V3Only => {
-                    return Err(Failure::new(Failure::QUIC_CONNECT_ERROR, format!("QUIC connection error: {}", error)));
-                }
-                Err(error) => self.trace.info(&format!("QUIC failed ({}), falling back to TCP", error), self.transfer, None),
+                Err(failure) if self.operation.http == HTTPChoice::V3Only => return Err(failure),
+                Err(failure) => self.trace.info(&format!("QUIC failed ({}), falling back to TCP", failure.message), self.transfer, None),
             }
         }
 

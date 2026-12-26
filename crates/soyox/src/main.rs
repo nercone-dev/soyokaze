@@ -30,7 +30,8 @@ impl Command {
                                   read a password from standard input and print its hash
        soyox --version | --help
 
-signals: SIGHUP reloads the configuration; SIGTERM and SIGINT shut down gracefully
+signals: SIGHUP reloads the configuration; SIGTERM and SIGINT shut down gracefully,
+         and a second one at once
 ";
 
     /// Reads the arguments (without the program name).
@@ -130,6 +131,15 @@ signals: SIGHUP reloads the configuration; SIGTERM and SIGINT shut down graceful
         };
 
         runtime.block_on(async {
+            // Listened for before anything is served, so that a signal that
+            // comes early is acted on rather than taken by its default.
+            let mut signals = match Signals::listen() {
+                Ok(signals) => signals,
+                Err(error) => {
+                    eprintln!("soyox: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let running = match Runtime::start_file(path).await {
                 Ok(running) => running,
                 Err(error) => {
@@ -137,40 +147,64 @@ signals: SIGHUP reloads the configuration; SIGTERM and SIGINT shut down graceful
                     return ExitCode::FAILURE;
                 }
             };
-            match Self::wait(&running).await {
-                Ok(()) => {
-                    running.shutdown(None).await;
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("soyox: {error}");
-                    running.shutdown(None).await;
+            while signals.next().await == Signal::Reload {
+                // A refused reload is logged by the runtime, and the
+                // running configuration keeps serving.
+                // Loading reads files and builds TLS contexts, which
+                // block; the worker is handed over to others meanwhile.
+                let _ = tokio::task::block_in_place(|| running.reload());
+            }
+            let state = std::sync::Arc::clone(&running.state);
+            tokio::select! {
+                () = running.shutdown(None) => ExitCode::SUCCESS,
+                // Asked again while connections finish: they are cut off.
+                () = signals.stopped() => {
+                    state.current().error_log.warn("stopped before every connection had finished");
+                    state.close_logs().await;
                     ExitCode::FAILURE
                 }
             }
         })
     }
+}
 
-    /// Waits for SIGTERM or SIGINT, reloading on every SIGHUP meanwhile.
-    async fn wait(running: &Runtime) -> Result<(), String> {
+/// What a signal asks of a running soyox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    /// SIGHUP: read the configuration again.
+    Reload,
+    /// SIGTERM or SIGINT: stop.
+    Stop,
+}
+
+/// The signals soyox answers.
+struct Signals {
+    hangup: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    /// Starts listening for them, on the current runtime.
+    fn listen() -> Result<Self, String> {
         use tokio::signal::unix::{SignalKind, signal};
 
-        let mut hangup = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
-        let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
-        let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
-        loop {
-            tokio::select! {
-                _ = hangup.recv() => {
-                    // A refused reload is logged by the runtime, and the
-                    // running configuration keeps serving.
-                    // Loading reads files and builds TLS contexts, which
-                    // block; the worker is handed over to others meanwhile.
-                    let _ = tokio::task::block_in_place(|| running.reload());
-                }
-                _ = terminate.recv() => return Ok(()),
-                _ = interrupt.recv() => return Ok(()),
-            }
+        let listen = |kind: SignalKind| signal(kind).map_err(|error| error.to_string());
+        Ok(Self { hangup: listen(SignalKind::hangup())?, terminate: listen(SignalKind::terminate())?, interrupt: listen(SignalKind::interrupt())? })
+    }
+
+    /// Waits for the next one.
+    async fn next(&mut self) -> Signal {
+        tokio::select! {
+            _ = self.hangup.recv() => Signal::Reload,
+            _ = self.terminate.recv() => Signal::Stop,
+            _ = self.interrupt.recv() => Signal::Stop,
         }
+    }
+
+    /// Waits for one that asks to stop.
+    async fn stopped(&mut self) {
+        while self.next().await != Signal::Stop {}
     }
 }
 

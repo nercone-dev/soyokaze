@@ -46,6 +46,20 @@ impl State {
         let mut current = self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::replace(&mut *current, Arc::new(generation))
     }
+
+    /// Writes the logs out, for the end of the process; lines written
+    /// afterwards are dropped.
+    pub async fn close_logs(&self) {
+        let generation = self.current();
+        // Waiting for a disk is for the blocking pool.
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(log) = &generation.access_log {
+                log.close();
+            }
+            generation.error_log.close();
+        })
+        .await;
+    }
 }
 
 /// What is known of a request before it is routed.
@@ -65,6 +79,8 @@ pub struct Context {
     pub peer: Option<IpAddr>,
     /// Whether the peer is a trusted proxy.
     pub peer_trusted: bool,
+    /// The host the client named to the trusted proxies, when they said.
+    pub original_host: Option<String>,
     /// `https` or `http`, as the client used.
     pub scheme: &'static str,
     /// The host, as virtual hosts compare it.
@@ -81,9 +97,9 @@ impl Context {
     /// The longest request ID taken from a request.
     pub const MAX_REQUEST_ID: usize = 128;
 
-    /// The context of `request` on listener `index`, giving it a request ID
-    /// as configured.
-    pub fn of(generation: Arc<Generation>, index: usize, request: &mut Request) -> Self {
+    /// The context of `request` on listener `index`, with the request ID it
+    /// goes by.
+    pub fn of(generation: Arc<Generation>, index: usize, request: &Request) -> Self {
         let listener = &generation.listeners[index];
         let trusted = &listener.plan.trusted;
         let peer = request.client.map(|address| address.ip());
@@ -103,12 +119,10 @@ impl Context {
         let settings = &generation.request_id;
         let request_id = settings.enabled.then(|| {
             let incoming = request.headers.get(&settings.header).map(str::trim).filter(|id| settings.accept_incoming && Self::valid_request_id(id)).map(str::to_owned);
-            let id = incoming.unwrap_or_else(Self::new_request_id);
-            request.headers.set(settings.header.clone(), id.clone());
-            id
+            incoming.unwrap_or_else(Self::new_request_id)
         });
 
-        Self { generation, index, started: Instant::now(), time: SystemTime::now(), client: forwarded.address, peer, peer_trusted, scheme, host, host_raw, port, request_id }
+        Self { generation, index, started: Instant::now(), time: SystemTime::now(), client: forwarded.address, peer, peer_trusted, original_host: forwarded.host, scheme, host, host_raw, port, request_id }
     }
 
     /// Whether `id` is a request ID worth keeping: 1 to
@@ -130,13 +144,19 @@ impl Context {
         &self.generation.listeners[self.index]
     }
 
+    /// The field the request ID travels in, and the ID.
+    pub fn identification(&self) -> Option<(&str, &str)> {
+        self.request_id.as_deref().map(|id| (self.generation.request_id.header.as_str(), id))
+    }
+
     /// The template values for this request.
-    pub fn values<'a>(&'a self, request_uri: &'a str, rest: &'a str) -> Values<'a> {
+    pub fn values<'a>(&'a self, path: &'a RequestPath, rest: &'a str) -> Values<'a> {
         Values {
             scheme: self.scheme,
             host: self.host.as_deref().unwrap_or(""),
             port: self.port,
-            request_uri,
+            path: &path.raw,
+            query: path.query.as_deref(),
             remote_addr: self.client,
             request_id: self.request_id.as_deref().unwrap_or(""),
             rest,
@@ -146,7 +166,15 @@ impl Context {
     /// What a proxied request carries for `target`.
     pub fn outbound(&self, target: String) -> Outbound {
         Outbound {
-            facts: ForwardingFacts { peer: self.peer, peer_trusted: self.peer_trusted, proto: self.scheme, host: self.host_raw.clone() },
+            facts: ForwardingFacts {
+                peer: self.peer,
+                peer_trusted: self.peer_trusted,
+                fields: self.listener().plan.trusted.fields,
+                client: self.client,
+                proto: self.scheme,
+                host: self.host_raw.clone(),
+                original_host: self.original_host.clone(),
+            },
             target,
             client_host: self.host_raw.clone(),
             via_name: self.generation.via_name.clone(),
@@ -217,10 +245,17 @@ impl ListenerHandler {
         };
         let route = match site.select(&path.normalized, method, &request.headers) {
             Selection::Route(route) => route,
-            Selection::NotFound => return Outcome::of(site.options.finish(&facts, Response::new(404), true).await),
-            Selection::MethodNotAllowed(methods) => {
-                let allow: Vec<&str> = methods.iter().map(|method| method.as_str()).collect();
-                let response = Response::new(405).with_header("allow", allow.join(", "));
+            // What no route takes is the server's own, and held to its
+            // options as a route's requests are to the route's.
+            unrouted => {
+                let response = match (site.options.admit(&request, context.client).await, unrouted) {
+                    (Some(refusal), _) => refusal,
+                    (None, Selection::MethodNotAllowed(methods)) => {
+                        let allow: Vec<&str> = methods.iter().map(|method| method.as_str()).collect();
+                        Response::new(405).with_header("allow", allow.join(", "))
+                    }
+                    (None, _) => Response::new(404),
+                };
                 return Outcome::of(site.options.finish(&facts, response, true).await);
             }
         };
@@ -237,22 +272,14 @@ impl ListenerHandler {
                 return Outcome::of(route.options.finish(&facts, response, true).await);
             }
         }
-        if route.options.auth.is_some() {
-            // The credentials were for soyox's realm; an upstream has no
-            // business seeing them.
-            while request.headers.remove("authorization") {}
-        }
-        if let Some(rules) = &route.options.request_headers {
-            rules.apply(&mut request.headers);
-        }
+        route.options.prepare(&mut request.headers, context.identification());
         let (body, exceeded) = route.options.limit_body(request.body.take());
         request.body = body;
 
         let rest = route.pattern.rest(&path.normalized);
-        let target = request.target.to_string();
         let (outcome, generated) = match &route.action {
             Action::Files(files) => {
-                let values = context.values(&target, &rest);
+                let values = context.values(&path, &rest);
                 let lookup = if files.strip_prefix { rest.as_ref() } else { path.normalized.as_str() };
                 (Outcome::of(files.serve(&request, lookup, &values).await), true)
             }
@@ -260,7 +287,7 @@ impl ListenerHandler {
                 // `$rest` comes from the decoded path; it goes into a URI
                 // encoded again, so `%3F` stays a character of the path.
                 let rest = RequestPath::encode(&rest);
-                let values = context.values(&target, &rest);
+                let values = context.values(&path, &rest);
                 (Outcome::of(Response::new(*status).with_header("location", template.render(&values))), true)
             }
             Action::Respond(fixed) => (Outcome::of(fixed.response()), false),
@@ -268,7 +295,7 @@ impl ListenerHandler {
                 if let Some(answer) = Self::max_forwards(&request) {
                     return Outcome::of(route.options.finish(&facts, answer, true).await);
                 }
-                let sent = Self::upstream_target(proxy, &path, &rest, &target);
+                let sent = Self::upstream_target(proxy, &path, &rest);
                 let proxied = Box::pin(proxy.forward(request, &context.outbound(sent))).await;
                 if let Some(error) = &proxied.error {
                     context.generation.error_log.warn(&format!("upstream {:?}: {error}", proxy.group.name));
@@ -303,19 +330,11 @@ impl ListenerHandler {
     /// otherwise (dot segments, doubled slashes, or a stripped prefix) the
     /// normalized path, encoded again, so the upstream cannot read the path
     /// differently from the way the route was chosen.
-    pub fn upstream_target(proxy: &ProxyRoute, path: &RequestPath, rest: &str, received: &str) -> String {
-        if !proxy.strip_prefix {
-            if received.starts_with('/') && path.is_normal() {
-                return received.to_owned();
-            }
-            let mut target = RequestPath::encode(&path.normalized);
-            if let Some(query) = &path.query {
-                target.push('?');
-                target.push_str(query);
-            }
-            return target;
+    pub fn upstream_target(proxy: &ProxyRoute, path: &RequestPath, rest: &str) -> String {
+        if !proxy.strip_prefix && path.is_normal() {
+            return path.target();
         }
-        let mut target = RequestPath::encode(rest);
+        let mut target = RequestPath::encode(if proxy.strip_prefix { rest } else { &path.normalized });
         if let Some(query) = &path.query {
             target.push('?');
             target.push_str(query);
@@ -449,8 +468,7 @@ impl ListenerHandler {
 
     /// Answers one request, accounted.
     pub async fn answer(&self, request: Request) -> Response {
-        let mut request = request;
-        let context = Context::of(self.state.current(), self.index, &mut request);
+        let context = Context::of(self.state.current(), self.index, &request);
         let record = Self::record(&context, &request);
         let head = request.method == soyokaze::Method::HEAD;
         let quic = request.version == soyokaze::Version::V3_0;
@@ -467,6 +485,12 @@ impl ListenerHandler {
         // answered as the plain request it also is, with `Upgrade` removed
         // as the connection-specific field it is (RFC 9110 §7.8).
         if !request.tunnel_protocol().is_some_and(|protocol| protocol.eq_ignore_ascii_case("websocket")) {
+            return None;
+        }
+        // A handshake has no content (RFC 6455 §4.1), and a tunnel would
+        // have nowhere to send it: such a request is answered as the plain
+        // one it also is. (An extended CONNECT's body is the tunnel.)
+        if request.version == soyokaze::Version::V1_1 && request.body.is_some() {
             return None;
         }
         let site = context.listener().hosts.find(context.host.as_deref())?;
@@ -495,7 +519,7 @@ impl ListenerHandler {
         let Ok(mut request) = Request::try_from(message) else {
             return Exchange::Stop(Some(connection));
         };
-        let context = Context::of(self.state.current(), self.index, &mut request);
+        let context = Context::of(self.state.current(), self.index, &request);
 
         let Some((route, proxy, path)) = Self::tunnel_route(&context, &request) else {
             let mut message = Message::from(request);
@@ -508,29 +532,29 @@ impl ListenerHandler {
         let mut connection = connection;
 
         let refusal = route.options.admit(&request, context.client).await;
-        if let Some(rules) = &route.options.request_headers {
-            rules.apply(&mut request.headers);
-        }
+        route.options.prepare(&mut request.headers, context.identification());
         let rest = route.pattern.rest(&path.normalized);
-        let target = request.target.to_string();
-        let sent = Self::upstream_target(proxy, &path, &rest, &target);
+        let sent = Self::upstream_target(proxy, &path, &rest);
         let mut message = Message::from(request);
         message.stream_id = stream_id;
 
         let opened = match refusal {
-            Some(refusal) => Err(Box::new((route.options.finish(&facts, refusal, true).await, None))),
+            Some(refusal) => Err(Box::new((route.options.finish(&facts, refusal, true).await, None, None))),
             None => Box::pin(proxy.open_tunnel(&message, &context.outbound(sent))).await,
         };
 
         let (upstream, up_early, up_response, label, in_flight) = match opened {
             Ok(opened) => opened,
             Err(refused) => {
-                let (response, label) = *refused;
+                let (response, label, error) = *refused;
+                if let Some(error) = &error {
+                    context.generation.error_log.warn(&format!("upstream {:?}: {error}", proxy.group.name));
+                }
                 let response = route.options.finish(&facts, response, proxy.intercept_errors).await;
                 let outcome = Outcome { response, upstream: label, in_flight: None };
                 let response = self.account(context, record, outcome, false, message.version == soyokaze::Version::V3_0);
                 return match connection.respond(&message, response).await {
-                    Ok(()) if connection.reusable() && message.version.major() != 1 => Exchange::Continue(connection),
+                    Ok(()) if connection.reusable() => Exchange::Continue(connection),
                     _ => Exchange::Stop(Some(connection)),
                 };
             }

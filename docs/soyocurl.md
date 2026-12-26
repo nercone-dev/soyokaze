@@ -80,12 +80,27 @@ Build it with `cargo build --release -p soyocurl`; the binary is
   options (`--dns-servers`, `--dns-interface`, `--dns-ipv4-addr`,
   `--dns-ipv6-addr`), HTTP message signatures (`--httpsig-*`),
   `--ssl-sessions`, OpenSSL engines (`--engine`), HTTPS proxies over HTTP/3
-  (`--proxy-http3`) and `--cert-status`. `--libcurl` is answered as a curl
+  (`--proxy-http3`), a SOCKS proxy in front of the proxy (`--preproxy`),
+  Digest to a proxy (`--proxy-digest`, `--proxy-anyauth`: a proxy is only
+  answered with Basic), `--cert-status` and `--doh-cert-status`. `--libcurl` is answered as a curl
   built without it answers it.
 - **TLS 1.0 and 1.1** are never offered (BoringSSL as Soyokaze configures it
   starts at TLS 1.2); `--tlsv1.0` and `--tlsv1.1` warn and use TLS 1.2.
 - **`-k` and HTTP/3**: certificate checks can be turned off for TCP only;
   `--http3` with `-k` still checks the server's certificate over QUIC.
+  `--pinnedpubkey` and `--crlfile` hold over QUIC as over TCP, and
+  `--tls-max` below 1.3 leaves QUIC out.
+- **Without effect**, since doing without them changes how a transfer goes
+  but not what it is: `--tcp-fastopen`, `--tls-earlydata`, `--proxy-http2`
+  (the proxy is spoken to in HTTP/1.1), `--vlan-priority`,
+  `--parallel-immediate`, `--trace-config` and `--styled-output`.
+  `--http0.9` does not make an HTTP/0.9 answer acceptable, and `--ca-native`
+  and `--proxy-ca-native` add nothing to a `--cacert` (without one, the
+  platform's store is what is used).
+- **A `POST` on a reused connection that the server closes without answering** fails
+  with exit code 52, where curl sends it again on a new connection: the server may
+  have acted on it. Requests whose method is idempotent are sent again.
+- **`file://`** takes one `-r` range. Copying a file onto itself is refused (exit code 23).
 - **Messages** start with `soyocurl:` rather than `curl:`, and
   `--version`, `--help` and `--manual` describe soyocurl. The help text is
   curl's own option summary.
@@ -118,5 +133,6 @@ Build it with `cargo build --release -p soyocurl`; the binary is
 | 56 | Receive failure (also a refused `CONNECT`) |
 | 60 | Certificate verification failed |
 | 63 | `--max-filesize` exceeded |
+| 65 | Standard input would have to be sent twice |
 | 90 | `--pinnedpubkey` did not match |
 | 97 | Proxy handshake failed |

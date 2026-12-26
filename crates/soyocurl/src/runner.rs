@@ -155,6 +155,8 @@ impl Runner {
     /// Runs transfers side by side, at most `--parallel-max` at once.
     async fn parallel(session: &Arc<Session>, operation: &Arc<Operation>, global: &Arc<Global>, mut specs: TransferPlan) -> (u8, u64) {
         let limit = Arc::new(tokio::sync::Semaphore::new(global.parallel_max.max(1)));
+        // --parallel-max-host: how many may run to each scheme, host and port.
+        let mut hosts: std::collections::HashMap<String, Arc<tokio::sync::Semaphore>> = std::collections::HashMap::new();
         let mut tasks = tokio::task::JoinSet::new();
         let mut code = 0;
         for spec in specs.by_ref() {
@@ -167,34 +169,46 @@ impl Runner {
                 }
             };
             while let Some(result) = tasks.try_join_next() {
-                if let Ok(result) = result
-                    && result != 0
-                {
-                    code = result;
-                }
+                code = Runner::outcome(result).unwrap_or(code);
             }
             if Runner::skip(operation, &spec) {
                 continue;
             }
             let Ok(permit) = Arc::clone(&limit).acquire_owned().await else { break };
+            let host = (global.parallel_host > 0)
+                .then(|| crate::address::Address::parse(&spec.url, operation.proto_default.as_deref(), true).ok())
+                .flatten()
+                .map(|address| Arc::clone(hosts.entry(format!("{}://{}:{}", address.scheme, address.host, address.port())).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(global.parallel_host)))));
             let transfer = Transfer::new(Arc::clone(session), Arc::clone(operation), Arc::clone(global), spec);
             tasks.spawn(async move {
+                let _turn = match host {
+                    Some(host) => host.acquire_owned().await.ok(),
+                    None => None,
+                };
                 let code = transfer.run().await;
                 drop(permit);
                 code
             });
         }
         while let Some(result) = tasks.join_next().await {
-            if let Ok(result) = result
-                && result != 0
-            {
-                code = result;
+            if let Some(failed) = Runner::outcome(result) {
+                code = failed;
                 if global.fail_early {
                     tasks.abort_all();
                 }
             }
         }
         (code, specs.next_number())
+    }
+
+    /// The exit status a transfer that ran on a task of its own failed with,
+    /// if it did. One that panicked failed too.
+    fn outcome(result: Result<u8, tokio::task::JoinError>) -> Option<u8> {
+        match result {
+            Ok(code) => Some(code).filter(|code| *code != 0),
+            Err(error) if error.is_panic() => Some(crate::failure::Failure::FAILED_INIT),
+            Err(_) => None,
+        }
     }
 
     /// Whether `--skip-existing` skips a transfer.

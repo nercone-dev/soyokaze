@@ -22,7 +22,7 @@ soyox --version
 | Signal | Effect |
 |---|---|
 | `SIGHUP` | Reload the file (see [Reloading](#reloading)) |
-| `SIGTERM`, `SIGINT` | Stop accepting, let connections finish for `shutdown_timeout`, then exit |
+| `SIGTERM`, `SIGINT` | Stop accepting, let connections finish for `shutdown_timeout`, then exit; a second one cuts them off and exits at once, with status 1 |
 
 `--check` loads everything a start would (certificates, password files,
 static roots, error pages, CA bundles) but binds nothing, sends nothing, and
@@ -106,7 +106,7 @@ redirect = { status = 308, to = "https://$host$request_uri" }
 | `shutdown_timeout` | `30s` | How long a shutdown lets connections finish before aborting them; 0 waits as long as they take |
 | `server_header` | `"soyox"` | The `Server` field added to responses that have none; `false` adds none. No version is sent |
 | `trusted_proxies` | `[]` | Networks of the proxies in front of soyox whose forwarding fields are believed (addresses or CIDR) |
-| `forwarded_fields` | `"x-forwarded"` | Which fields those proxies write: `"x-forwarded"` (`X-Forwarded-For`, `-Proto`, `-Host`) or `"forwarded"` (RFC 7239) |
+| `forwarded_fields` | `"x-forwarded"` | Which fields those proxies write: `"x-forwarded"` (`X-Forwarded-For`, `-Proto`, `-Host`) or `"forwarded"` (RFC 7239). Only these are believed, and only these are passed on as the proxies sent them |
 
 ### `[global.request_id]`
 
@@ -275,7 +275,7 @@ When present, every connection must begin with a PROXY protocol header
 | Key | Default | Meaning |
 |---|---|---|
 | `path` | `"/"` | Asked for with `GET` on each server |
-| `interval` | `5s` | How often |
+| `interval` | `5s` | How often, for each server on its own |
 | `timeout` | `2s` | How long one check may take |
 | `expect` | 200 to 399 | Statuses that count as healthy |
 
@@ -292,6 +292,8 @@ for `idle_timeout` (`30s`).
   method.
 - When the request is idempotent (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`)
   and its body can be sent again, after the connection failed.
+- A failure or timeout before a client has sent the whole of a streamed
+  body is not counted towards `max_fails`: it may be the client's.
 - Never once the response timeout has passed: the server may still be acting
   on the request. That is a `504`.
 
@@ -377,18 +379,26 @@ trailing slash is redirected (`301`) to it. A hidden file, a path that
 resolves outside `root`, and a missing file are all `404`, so nothing tells
 which it was.
 
+A path names a file only the way the file is named. A trailing `/` names a
+directory, so `/a.txt/` is `404` where `/a.txt` is a file. On a file system
+that ignores case or Unicode spelling in names (macOS, a case-folding
+directory on Linux), `/A.TXT` is `404` too: a route for `/a.txt` would not
+cover it. soyox looks at the root when the configuration is loaded to find
+out how names are compared; a directory below it that folds case when the
+root does not (another file system mounted there) is not noticed.
+
 **`proxy`** forwards to an upstream:
 
 | Key | Default | Meaning |
 |---|---|---|
 | `upstream` | (required) | The upstream's name |
-| `strip_prefix` | `false` | Take the route's prefix off the path sent |
+| `strip_prefix` | `false` | Take the route's prefix off the path sent, in whole segments: with `/static`, `/static/a` is sent as `/a`, and `/staticfoo` as it is |
 | `preserve_host` | `true` | Send the client's `Host`; otherwise the upstream server's own authority |
 | `host` | | Send this `Host` instead of either |
 | `forwarded` | `"x-forwarded"` | Fields added: `"x-forwarded"`, `"forwarded"` (RFC 7239), `"both"`, `"none"` |
 | `via` | `true` | Add `Via` to requests sent upstream (RFC 9110 §7.6.3 requires it of a gateway) |
 | `via_response` | `false` | Add `Via` to responses |
-| `websocket` | `true` | Tunnel WebSocket upgrades |
+| `websocket` | `true` | Tunnel WebSocket upgrades. Needs an upstream that speaks HTTP/1.1; with `version = "h2"` or `"h3"` an upgrade is proxied as the plain request it also is |
 | `intercept_errors` | `false` | Let `error_pages` replace the bodies of the upstream's error responses |
 | `timeouts` | the upstream's | `{ connect, response, idle }` |
 | `retries` | the upstream's | |
@@ -407,15 +417,29 @@ What a proxied request looks like upstream:
   servers require.
 - Forwarding fields from a client that is not a trusted proxy are dropped,
   and soyox writes its own; a trusted proxy's are kept and soyox appends its
-  hop. Fields of the kind not configured are always dropped.
-- `Authorization` is removed on routes that authenticate with `auth`: those
-  credentials were for soyox.
+  hop. Of a trusted proxy's, only the kind `forwarded_fields` names is
+  kept; when `forwarded` asks for the other, it is written from what the
+  proxies said of the client. Fields of the kind not configured are always
+  dropped, and so are spellings with `_` (`X_Forwarded_For`), which CGI and
+  WSGI servers take for the real ones.
+- `Authorization` is removed on routes that authenticate with `auth`, from
+  WebSocket upgrades too: those credentials were for soyox.
+- Fields the client's `Connection` names are removed before
+  `request_headers` and the request ID are applied, so a client cannot have
+  them taken off again.
 - `Max-Forwards` is decremented; an `OPTIONS` with `Max-Forwards: 0` is
   answered by soyox (RFC 9110 §7.6.2).
 - Bodies are streamed both ways and never held whole. Over HTTP/1.1 the
   request body is sent whole before the response is read, so an upstream
   that answers while still reading a large upload (an echo) can stall until
-  the response timeout.
+  the response timeout. An upstream that answers early and closes without
+  reading the rest (a `413`, say) gives the client a `502`: its answer is
+  not read once sending fails.
+- A client that goes away before its response does not stop the exchange:
+  soyox does not watch for it while the upstream works, so the request runs,
+  and counts against the upstream server and `max_connections`, until the
+  upstream answers or the `response` timeout passes. An idempotent one may
+  even be retried meanwhile.
 - The upstream's `Alt-Svc` is removed.
 - The upstream's interim responses (such as `103 Early Hints`) are passed on
   as they arrive (RFC 9110 §15.2), so a client can act on a hint while the
@@ -437,8 +461,9 @@ What a proxied request looks like upstream:
 WebSocket: an HTTP/1.1 upgrade, or an HTTP/2 or HTTP/3 extended `CONNECT`
 (RFC 8441, RFC 9220), is tunnelled to the upstream over HTTP/1.1, and octets
 are relayed both ways until either side closes or nothing passes for the
-`idle` timeout. Other upgrades (`h2c`) are ignored and the request proxied
-as a plain one. A plain `CONNECT` is answered `501`: soyox is a gateway, not
+`idle` timeout. Other upgrades (`h2c`), and one that comes with a body, are
+ignored and the request proxied as a plain one. A tunnel that cannot be
+opened is written to the error log. A plain `CONNECT` is answered `501`: soyox is a gateway, not
 a forward proxy. `TRACE` is answered `405` on every route.
 
 **`redirect`**:
@@ -467,16 +492,17 @@ the file is loaded. There is nothing else: no conditions, no functions.
 | `$scheme` | `https` or `http`, as the client used (a trusted proxy's `X-Forwarded-Proto`/`proto` counts) |
 | `$host` | The request's host, lowercased, without port |
 | `$port` | The host's port, or the scheme's default |
-| `$request_uri` | The target as received: path and query |
+| `$request_uri` | The path and query as received (without the `http://host` of an absolute-form target) |
 | `$path` | The path as received |
 | `$query` | The query, without `?` |
 | `$is_args` | `?` when there is a query, otherwise nothing |
 | `$remote_addr` | The client's address |
 | `$request_id` | The request's ID |
-| `$rest` | The path after the route's prefix (re-encoded in a redirect) |
+| `$rest` | The path after the route's prefix, taken off in whole segments (re-encoded in a redirect) |
 
 In `try_files`, `$path` and `$rest` are the path as it is looked up:
 decoded, normalized, and with the prefix taken off when the route strips it.
+A `?` in them is a character of the name, and there is no query.
 
 ## Options
 
@@ -489,7 +515,8 @@ replaces the server's `response_headers`, it does not add to them. Writing
 server's table and cache with every other route that inherits it.
 
 The server's own options also apply to the `404` and `405` that no route
-makes.
+makes, `access`, `rate_limit` and `auth` included: a client the server denies
+gets `403` for a path no route takes, not `404`.
 
 | Key | Meaning |
 |---|---|
@@ -498,7 +525,7 @@ makes.
 | `access` | `{ allow = [...], deny = [...] }` networks. A denied network always loses; when anything is allowed, everything else is denied. A client whose address is not known is denied whenever either list is set. `403` |
 | `rate_limit` | `{ rate = 10.0, burst = 20, max_clients = 65536 }`: a token bucket per client address (an IPv6 client by its /64), `rate` per second, `burst` at once. `429` with `Retry-After`. At most `max_clients` clients are remembered (in 16 shards); the least recently seen is forgotten first, so a forgotten client starts again with a full bucket |
 | `auth` | `{ realm = "soyox", users = "/etc/soyox/users" }`: HTTP Basic authentication. `401` with `WWW-Authenticate` |
-| `max_body_size` | The largest request body; a declared larger one is `413` at once, a chunked one is cut off when it passes |
+| `max_body_size` | The largest request body; a larger one is `413` at once when its length is declared or it is already there, and cut off when it passes otherwise |
 | `compression` | `{ codings = ["zstd", "br", "gzip"], min_size = "1KiB", types = [...] }`; `{}` takes the defaults |
 | `cors` | `{ origins = [...], methods = ["GET", "HEAD", "POST"], headers = [], expose = [], credentials = false, max_age = "10m" }` |
 | `hsts` | `{ max_age = "365d", include_subdomains = false, preload = false }`; sent on responses over TLS only (RFC 6797 §7.2) |
@@ -552,7 +579,8 @@ Hashes are PBKDF2-HMAC-SHA256 (`pbkdf2-sha256$ITERATIONS$SALT$HASH`), 600 000
 iterations by default (`--iterations N` takes 10 000 to 10 000 000). Checking
 a hash is deliberately slow, so at most four run at once, a request waits at
 most 5 s for its turn, and a password that checked out is remembered for five
-minutes (under a keyed digest, never as itself). Put a `rate_limit` on routes
+minutes (under a keyed digest, never as itself); requests that come with one
+password at once wait for one check of it. Put a `rate_limit` on routes
 with `auth` to keep guessing slow.
 
 ## Reloading

@@ -15,7 +15,8 @@
 use crate::failure::Failure;
 use crate::operation::Operation;
 use boring::ssl::{SslConnectorBuilder, SslVerifyMode, SslVersion};
-use soyokaze::{Client, ClientConfig, Identity, TLSConfig, TLSVersion, Version};
+use boring::x509::store::{X509StoreBuilder, X509StoreBuilderRef};
+use soyokaze::{AnyConnection, Client, ClientConfig, Connection, Identity, TLSConfig, TLSVersion, Version};
 
 /// The TLS options of one side (the origin or the proxy).
 #[derive(Clone, Debug, Default)]
@@ -40,7 +41,7 @@ pub struct TLSOptions {
     pub pinned: Option<String>,
     /// `--crlfile`.
     pub crlfile: Option<String>,
-    /// `--ciphers`.
+    /// `--ciphers` and `--tls13-ciphers`.
     pub ciphers: Option<String>,
     /// The lowest version, curl's numbering.
     pub minimum: u8,
@@ -65,7 +66,7 @@ impl TLSSetup {
             password: operation.key_password.clone(),
             pinned: operation.pinned_public_key.clone(),
             crlfile: operation.crlfile.clone(),
-            ciphers: operation.ciphers.clone(),
+            ciphers: TLSSetup::ciphers(&operation.ciphers, &operation.tls13_ciphers),
             minimum: operation.tls_min,
             maximum: operation.tls_max,
         }
@@ -84,10 +85,16 @@ impl TLSSetup {
             password: operation.proxy_key_password.clone(),
             pinned: operation.proxy_pinned_public_key.clone(),
             crlfile: operation.proxy_crlfile.clone(),
-            ciphers: operation.proxy_ciphers.clone(),
+            ciphers: TLSSetup::ciphers(&operation.proxy_ciphers, &operation.proxy_tls13_ciphers),
             minimum: operation.proxy_tls_min,
             maximum: 0,
         }
+    }
+
+    /// The two cipher lists curl takes as the one BoringSSL does.
+    fn ciphers(list: &Option<String>, tls13: &Option<String>) -> Option<String> {
+        let lists: Vec<&str> = list.iter().chain(tls13).map(String::as_str).collect();
+        (!lists.is_empty()).then(|| lists.join(":"))
     }
 
     /// The BoringSSL version for curl's numbering (1 = 1.0 … 4 = 1.3).
@@ -180,15 +187,8 @@ impl TLSSetup {
         config.roots = TLSSetup::roots(&options)?;
         config.identity = TLSSetup::identity(&options)?;
         let mut tls = TLSConfig::default();
-        let mut ciphers: Vec<String> = Vec::new();
-        if let Some(list) = &operation.ciphers {
-            ciphers.push(list.clone());
-        }
-        if let Some(list) = &operation.tls13_ciphers {
-            ciphers.push(list.clone());
-        }
-        if !ciphers.is_empty() {
-            tls.ciphers = Some(ciphers.join(":"));
+        if options.ciphers.is_some() {
+            tls.ciphers = options.ciphers.clone();
         }
         if let Some(curves) = &operation.curves {
             tls.groups = Some(curves.clone());
@@ -235,11 +235,29 @@ impl TLSSetup {
             crate::report::Report::note("ECH GREASE is sent by BoringSSL only when the server publishes no ECH configuration");
         }
         let _ = client.connector.set(builder.build());
+        if let Some(path) = &options.crlfile {
+            // QUIC contexts verify against a store of the client's own.
+            let fail = |error: soyokaze::Error| Failure::from_error(&error, crate::failure::Stage::Connect);
+            let roots = match &client.config.roots {
+                Some(roots) => soyokaze::tls::Format::certificate_list(roots).map_err(fail)?,
+                None => soyokaze::tls::PlatformRoots::shared().map_err(fail)?.certificates.clone(),
+            };
+            let bad = |error: boring::error::ErrorStack| Failure::new(Failure::SSL_CACERT_BADFILE, error.to_string());
+            let mut store = X509StoreBuilder::new().map_err(bad)?;
+            for root in roots {
+                store.add_cert(root).map_err(bad)?;
+            }
+            TLSSetup::add_crl(&mut store, path)?;
+            let _ = client.trusted.set(std::sync::Arc::new(store.build()));
+        }
 
         let proxy = TLSSetup::proxy(operation);
         let roots = TLSSetup::roots(&proxy)?.or_else(|| client.config.roots.clone());
         let identity = TLSSetup::identity(&proxy)?;
-        let mut proxy_builder = client.config.tls.client_builder(roots.as_deref().unwrap_or(&[]), &[Version::V1_1], identity.as_ref()).map_err(|error| Failure::from_error(&error, crate::failure::Stage::Proxy))?;
+        let mut proxy_tls = client.config.tls.clone();
+        proxy_tls.ciphers = proxy.ciphers.clone().or(TLSConfig::default().ciphers);
+        proxy_tls.minimum_version = TLSVersion::V1_2;
+        let mut proxy_builder = proxy_tls.client_builder(roots.as_deref().unwrap_or(&[]), &[Version::V1_1], identity.as_ref()).map_err(|error| Failure::from_error(&error, crate::failure::Stage::Proxy))?;
         TLSSetup::customize(&mut proxy_builder, &proxy, pin_mismatch)?;
         let _ = client.proxy_connector.set(proxy_builder.build());
         Ok(())
@@ -270,11 +288,7 @@ impl TLSSetup {
             builder.set_max_proto_version(Some(maximum)).map_err(|error| Failure::new(Failure::SSL_CONNECT_ERROR, error.to_string()))?;
         }
         if let Some(path) = &options.crlfile {
-            let octets = std::fs::read(path).map_err(|error| Failure::new(Failure::SSL_CACERT_BADFILE, format!("error loading CRL file {}: {}", path, error)))?;
-            let crl = boring::x509::crl::X509Crl::from_pem(&octets).or_else(|_| boring::x509::crl::X509Crl::from_der(&octets)).map_err(|error| Failure::new(Failure::SSL_CACERT_BADFILE, format!("error loading CRL file {}: {}", path, error)))?;
-            let store = builder.cert_store_mut();
-            store.add_crl(crl).map_err(|error| Failure::new(Failure::SSL_CACERT_BADFILE, error.to_string()))?;
-            store.set_flags(boring::x509::verify::X509VerifyFlags::CRL_CHECK);
+            TLSSetup::add_crl(builder.cert_store_mut(), path)?;
         }
         let pins = match &options.pinned {
             Some(pinned) => Some(TLSSetup::pins(pinned)?),
@@ -291,10 +305,7 @@ impl TLSSetup {
                     return trusted;
                 }
                 let Some(certificate) = context.current_cert() else { return false };
-                let Ok(key) = certificate.public_key() else { return false };
-                let Ok(der) = key.public_key_to_der() else { return false };
-                let digest = soyokaze::helpers::sha256::SHA256::digest(&der);
-                let pinned = pins.iter().any(|pin| pin.as_slice() == digest.as_slice());
+                let pinned = TLSSetup::matches(certificate, pins);
                 if !pinned {
                     mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -302,6 +313,47 @@ impl TLSSetup {
             });
         }
         Ok(())
+    }
+
+    /// Has `store` check certificates against the CRL in the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::SSL_CACERT_BADFILE`] for a CRL that cannot be read.
+    pub fn add_crl(store: &mut X509StoreBuilderRef, path: &str) -> Result<(), Failure> {
+        let fail = |error: String| Failure::new(Failure::SSL_CACERT_BADFILE, format!("error loading CRL file {}: {}", path, error));
+        let octets = std::fs::read(path).map_err(|error| fail(error.to_string()))?;
+        let crl = boring::x509::crl::X509Crl::from_pem(&octets).or_else(|_| boring::x509::crl::X509Crl::from_der(&octets)).map_err(|error| fail(error.to_string()))?;
+        store.add_crl(crl).map_err(|error| fail(error.to_string()))?;
+        store.set_flags(boring::x509::verify::X509VerifyFlags::CRL_CHECK);
+        Ok(())
+    }
+
+    /// Whether the key of `certificate` is one of `pins`.
+    fn matches(certificate: &boring::x509::X509Ref, pins: &[Vec<u8>]) -> bool {
+        let Ok(der) = certificate.public_key().and_then(|key| key.public_key_to_der()) else { return false };
+        let digest = soyokaze::helpers::sha256::SHA256::digest(&der);
+        pins.iter().any(|pin| pin.as_slice() == digest.as_slice())
+    }
+
+    /// `connection`, when its server's key is one `--pinnedpubkey` names:
+    /// for QUIC, whose context takes no verification callback. Nothing has
+    /// been sent on it yet.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::SSL_PINNEDPUBKEYNOTMATCH`] when it is not, or cannot be
+    /// told.
+    pub async fn check_pin(operation: &Operation, connection: AnyConnection) -> Result<AnyConnection, Failure> {
+        let Some(pinned) = &operation.pinned_public_key else { return Ok(connection) };
+        let pins = TLSSetup::pins(pinned)?;
+        let certificate = connection.security().peer_certificate.and_then(|der| boring::x509::X509::from_der(&der).ok());
+        if certificate.is_some_and(|certificate| TLSSetup::matches(&certificate, &pins)) {
+            return Ok(connection);
+        }
+        let mut connection = connection;
+        connection.close().await;
+        Err(Failure::new(Failure::SSL_PINNEDPUBKEYNOTMATCH, "SSL: public key does not match pinned public key"))
     }
 
     /// Reads a `--pinnedpubkey` value: `sha256//BASE64[;sha256//BASE64]...`,

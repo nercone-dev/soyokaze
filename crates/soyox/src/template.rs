@@ -18,7 +18,7 @@ pub enum Variable {
     Host,
     /// The port the request's host named, or the scheme's default.
     Port,
-    /// The request target as it was received: path and query.
+    /// The path and query as they were received.
     RequestURI,
     /// The path as it was received, without the query.
     Path,
@@ -73,26 +73,16 @@ pub struct Values<'a> {
     pub host: &'a str,
     /// See [`Variable::Port`].
     pub port: u16,
-    /// See [`Variable::RequestURI`].
-    pub request_uri: &'a str,
+    /// See [`Variable::Path`].
+    pub path: &'a str,
+    /// See [`Variable::Query`]; `None` when there is none.
+    pub query: Option<&'a str>,
     /// See [`Variable::RemoteAddr`].
     pub remote_addr: Option<std::net::IpAddr>,
     /// See [`Variable::RequestID`].
     pub request_id: &'a str,
     /// See [`Variable::Rest`].
     pub rest: &'a str,
-}
-
-impl Values<'_> {
-    /// The path half of the request target.
-    pub fn path(&self) -> &str {
-        self.request_uri.split_once('?').map_or(self.request_uri, |(path, _)| path)
-    }
-
-    /// The query half of the request target, without its `?`.
-    pub fn query(&self) -> Option<&str> {
-        self.request_uri.split_once('?').map(|(_, query)| query)
-    }
 }
 
 /// A template, read once and filled in per request.
@@ -187,11 +177,17 @@ impl Template {
             Variable::Port => {
                 let _ = write!(out, "{}", values.port);
             }
-            Variable::RequestURI => out.push_str(values.request_uri),
-            Variable::Path => out.push_str(values.path()),
-            Variable::Query => out.push_str(values.query().unwrap_or("")),
+            Variable::RequestURI => {
+                out.push_str(values.path);
+                if let Some(query) = values.query {
+                    out.push('?');
+                    out.push_str(query);
+                }
+            }
+            Variable::Path => out.push_str(values.path),
+            Variable::Query => out.push_str(values.query.unwrap_or("")),
             Variable::IsArgs => {
-                if values.query().is_some() {
+                if values.query.is_some() {
                     out.push('?');
                 }
             }

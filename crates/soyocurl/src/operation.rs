@@ -402,16 +402,14 @@ pub struct Operation {
     pub proxy: Option<String>,
     /// What kind of proxy.
     pub proxy_kind: ProxyKind,
-    /// `--preproxy`.
-    pub preproxy: Option<String>,
     /// `--noproxy`.
     pub noproxy: Option<String>,
     /// `-p`.
     pub proxy_tunnel: bool,
     /// `-U`.
     pub proxy_user: Option<String>,
-    /// `--proxy-basic`, `--proxy-digest`, `--proxy-anyauth`.
-    pub proxy_auth: AuthMethods,
+    /// `--proxy-basic` (on unless turned off).
+    pub proxy_basic: bool,
     /// `--proxy-insecure`.
     pub proxy_insecure: bool,
     /// `--proxy-cacert`.
@@ -480,8 +478,6 @@ pub struct Operation {
     pub doh_url: Option<String>,
     /// `--doh-insecure`.
     pub doh_insecure: bool,
-    /// `--doh-cert-status`.
-    pub doh_cert_status: bool,
     /// `-n`.
     pub netrc: bool,
     /// `--netrc-optional`.
@@ -629,11 +625,10 @@ impl Default for Operation {
             speed_time: 0,
             proxy: None,
             proxy_kind: ProxyKind::HTTP,
-            preproxy: None,
             noproxy: None,
             proxy_tunnel: false,
             proxy_user: None,
-            proxy_auth: AuthMethods::default(),
+            proxy_basic: true,
             proxy_insecure: false,
             proxy_cacert: None,
             proxy_capath: None,
@@ -668,7 +663,6 @@ impl Default for Operation {
             happy_eyeballs_timeout: None,
             doh_url: None,
             doh_insecure: false,
-            doh_cert_status: false,
             netrc: false,
             netrc_optional: false,
             netrc_file: None,
@@ -1093,7 +1087,6 @@ impl Invocation {
             OptionID::CreateDirs => operation.create_dirs = on,
             OptionID::Crlf => operation.crlf = on,
             OptionID::DisallowUsernameInURL => operation.disallow_username_in_url = on,
-            OptionID::DOHCertStatus => operation.doh_cert_status = on,
             OptionID::DOHInsecure => operation.doh_insecure = on,
             OptionID::Fail => {
                 if on && operation.fail == FailMode::WithBody {
@@ -1159,9 +1152,11 @@ impl Invocation {
             OptionID::Post301 => operation.post301 = on,
             OptionID::Post302 => operation.post302 = on,
             OptionID::Post303 => operation.post303 = on,
-            OptionID::ProxyAnyauth => operation.proxy_auth = AuthMethods { basic: true, digest: true, any: true, bearer: false, aws_sigv4: false },
-            OptionID::ProxyBasic => operation.proxy_auth.basic = on,
-            OptionID::ProxyDigest => operation.proxy_auth.digest = on,
+            // A proxy is only ever answered with Basic; asked for Digest,
+            // sending the password in the clear instead will not do.
+            OptionID::ProxyAnyauth | OptionID::ProxyDigest | OptionID::DOHCertStatus if on => return Err(ParameterError::Unsupported),
+            OptionID::ProxyAnyauth | OptionID::ProxyDigest | OptionID::DOHCertStatus => {}
+            OptionID::ProxyBasic => operation.proxy_basic = on,
             OptionID::ProxyCANative => operation.proxy_ca_native = on,
             OptionID::ProxyHTTP2 => operation.proxy_http2 = on,
             OptionID::ProxyHTTP3 => {
@@ -1260,7 +1255,7 @@ impl Invocation {
                 Report::warn("--libcurl option was disabled at build-time");
                 return Err(ParameterError::OptionUnknown);
             }
-            OptionID::SSLSessions | OptionID::HTTPSigAlgorithm | OptionID::HTTPSigHeaders | OptionID::HTTPSigKey | OptionID::HTTPSigKeyID | OptionID::DNSInterface | OptionID::DNSIPv4Addr | OptionID::DNSIPv6Addr | OptionID::DNSServers => {
+            OptionID::SSLSessions | OptionID::HTTPSigAlgorithm | OptionID::HTTPSigHeaders | OptionID::HTTPSigKey | OptionID::HTTPSigKeyID | OptionID::DNSInterface | OptionID::DNSIPv4Addr | OptionID::DNSIPv6Addr | OptionID::DNSServers | OptionID::Preproxy => {
                 return Err(ParameterError::Unsupported);
             }
             OptionID::Engine => {
@@ -1474,7 +1469,6 @@ impl Invocation {
                     _ => ProxyKind::SOCKS5Hostname,
                 };
             }
-            OptionID::Preproxy => operation.preproxy = Some(Invocation::content(Some(text))?),
             OptionID::Noproxy => operation.noproxy = Some(text),
             OptionID::ProxyUser => operation.proxy_user = Some(text),
             OptionID::ProxyCACert => operation.proxy_cacert = Some(Invocation::existing(spec, text)?),

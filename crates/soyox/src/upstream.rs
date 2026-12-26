@@ -129,6 +129,8 @@ impl UpstreamAddress {
 pub struct Peer {
     /// Where it is.
     pub address: UpstreamAddress,
+    /// [`UpstreamAddress::label`], written out once.
+    pub label: String,
     /// Its share of requests.
     pub weight: u32,
     /// Requests in flight to it.
@@ -150,6 +152,7 @@ impl Peer {
     /// A server that is up.
     pub fn new(address: UpstreamAddress, weight: u32) -> Self {
         Self {
+            label: address.label(),
             address,
             weight,
             outstanding: AtomicU32::new(0),
@@ -469,23 +472,23 @@ impl UpstreamGroup {
         self.peers[index].failures.store(0, Ordering::Relaxed);
     }
 
-    /// A connection to server `index`: an idle one from the pool when there
-    /// is one (and `fresh` is false), or a new one. `http1` asks for
-    /// HTTP/1.1 whatever the group speaks, for an upgrade.
+    /// A connection to server `index`: an idle one pooled under `key` when
+    /// there is one, or a new one. No key asks for a new one speaking
+    /// HTTP/1.1 whatever the group prefers, for an upgrade.
     ///
     /// # Errors
     ///
     /// As [`UpstreamGroup::open`]; [`Error::Timeout`] past the connect
     /// timeout.
-    pub async fn connection(&self, index: usize, timeouts: Timeouts, http1: bool) -> Result<(AnyConnection, bool), Error> {
-        let label = self.peers[index].address.label();
-        if !http1 && let Some(connection) = self.pool.take(&self.pool_key(index, timeouts)) {
+    pub async fn connection(&self, index: usize, timeouts: Timeouts, key: Option<&str>) -> Result<(AnyConnection, bool), Error> {
+        if let Some(connection) = key.and_then(|key| self.pool.take(key)) {
             return Ok((connection, true));
         }
-        let opening = self.open(&self.peers[index].address, timeouts, http1);
+        let peer = &self.peers[index];
+        let opening = self.open(&peer.address, timeouts, key.is_none());
         match soyokaze::helpers::sync::Timeout::within(timeouts.connect, opening).await {
             Ok(result) => result.map(|connection| (connection, false)),
-            Err(_) => Err(Error::Timeout(format!("connecting to {label} took longer than {} s", timeouts.connect))),
+            Err(_) => Err(Error::Timeout(format!("connecting to {} took longer than {} s", peer.label, timeouts.connect))),
         }
     }
 
@@ -512,7 +515,7 @@ impl UpstreamGroup {
     /// the handshake fails, and [`Error::Version`] when no version is agreed.
     pub async fn open(&self, address: &UpstreamAddress, timeouts: Timeouts, http1: bool) -> Result<AnyConnection, Error> {
         let versions: Vec<Version> = match http1 {
-            true if self.versions.contains(&Version::V1_1) || self.versions == [Version::V2_0, Version::V1_1] => vec![Version::V1_1],
+            true if self.versions.contains(&Version::V1_1) => vec![Version::V1_1],
             true => return Err(Error::Version("an upgrade needs HTTP/1.1, and this upstream speaks only HTTP/2 or HTTP/3".into())),
             false => self.versions.clone(),
         };
@@ -554,7 +557,7 @@ impl UpstreamGroup {
         if literal {
             configuration.set_use_server_name_indication(false);
         }
-        let stream = tokio_boring::connect(configuration, &name, transport).await.map_err(|error| Error::TLS(error.to_string()))?;
+        let stream = soyokaze::tls::TLSStream::connect(configuration, &name, transport).await?;
         let version = ALPN::negotiated(stream.ssl().selected_alpn_protocol(), &versions)?;
         let security = soyokaze::Security::of(stream.ssl());
         Ok(client.assemble(version, Box::new(stream), id, &authority).await?.with_security(security))
@@ -565,19 +568,18 @@ impl UpstreamGroup {
     /// the read and receive timeouts it was opened with, so one opened for
     /// a route with short timeouts must not serve a route with long ones.
     pub fn pool_key(&self, index: usize, timeouts: Timeouts) -> String {
-        format!("{} {} {} {}", self.peers[index].address.label(), timeouts.connect, timeouts.response, timeouts.idle)
+        format!("{} {} {} {}", self.peers[index].label, timeouts.connect, timeouts.response, timeouts.idle)
     }
 
     /// Hands a connection back after an exchange whose response is
-    /// `response`: to the pool when it can carry another request, closed
+    /// `response`: to the pool, under `key`, when it can carry another request, closed
     /// otherwise. An HTTP/1.1 connection whose response body is still
     /// arriving goes back from a task of its own once the body has been
     /// read or let go of.
-    pub async fn release(&self, index: usize, timeouts: Timeouts, connection: AnyConnection, response: &Message) {
-        let label = self.pool_key(index, timeouts);
+    pub async fn release(&self, key: &str, connection: AnyConnection, response: &Message) {
         let mut connection = connection;
         if !matches!(connection, AnyConnection::H1(_)) {
-            self.pool.put(&label, connection);
+            self.pool.put(key, connection);
             return;
         }
         if !self.pool.enabled() || !connection.reusable() {
@@ -585,14 +587,15 @@ impl UpstreamGroup {
             return;
         }
         if !matches!(response.body, Some(soyokaze::Body::Stream(_))) {
-            self.pool.put(&label, connection);
+            self.pool.put(key, connection);
             return;
         }
         let pool = Arc::downgrade(&self.pool);
+        let key = key.to_owned();
         tokio::spawn(async move {
             connection.settle().await;
             match pool.upgrade() {
-                Some(pool) if connection.reusable() => pool.put(&label, connection),
+                Some(pool) if connection.reusable() => pool.put(&key, connection),
                 _ => connection.close().await,
             }
         });
@@ -602,59 +605,70 @@ impl UpstreamGroup {
     /// closed, since what it reads next may belong to the failed exchange;
     /// a multiplexed one goes back to the pool, which keeps it only if it
     /// can still carry requests.
-    pub async fn abandon(&self, index: usize, timeouts: Timeouts, connection: AnyConnection) {
+    pub async fn abandon(&self, key: &str, connection: AnyConnection) {
         let mut connection = connection;
         match connection {
             AnyConnection::H1(_) => connection.close().await,
-            _ => self.pool.put(&self.pool_key(index, timeouts), connection),
+            _ => self.pool.put(key, connection),
         }
     }
 
-    /// Checks every server once, as `[upstream.health]` says, and records
+    /// Lets go of a connection an exchange timed out on: closed, or for a
+    /// shared HTTP/2 one no longer lent, since its server may be gone.
+    pub fn retire(&self, key: &str, connection: AnyConnection) {
+        self.pool.retire(key, connection);
+    }
+
+    /// Checks server `index` once, as `[upstream.health]` says, and records
     /// the outcome.
-    pub async fn check_health(&self) {
+    pub async fn check_health(&self, index: usize) {
         let Some(health) = &self.health else {
             return;
         };
+        let peer = &self.peers[index];
         let timeouts = Timeouts { connect: health.timeout.0, response: health.timeout.0, idle: health.timeout.0 };
-        for peer in &self.peers {
-            let checking = async {
-                let mut connection = self.open(&peer.address, timeouts, false).await?;
-                let mut request = Message::request(Method::GET, health.path.as_str(), connection.version());
-                request.security.secure = peer.address.secure;
-                request.headers.set("user-agent", "soyox-health-check");
-                let response = connection.request(request, 8).await;
-                connection.close().await;
-                response
-            };
-            let healthy = match soyokaze::helpers::sync::Timeout::within(health.timeout.0, checking).await {
-                Ok(Ok(response)) => {
-                    let status = response.status_code.unwrap_or(0);
-                    if health.expect.is_empty() { (200..400).contains(&status) } else { health.expect.contains(&status) }
-                }
-                _ => false,
-            };
-            peer.healthy.store(healthy, Ordering::Relaxed);
-        }
+        let checking = async {
+            let mut connection = self.open(&peer.address, timeouts, false).await?;
+            let mut request = Message::request(Method::GET, health.path.as_str(), connection.version());
+            request.security.secure = peer.address.secure;
+            request.headers.set("user-agent", "soyox-health-check");
+            let response = connection.request(request, 8).await;
+            connection.close().await;
+            response
+        };
+        let healthy = match soyokaze::helpers::sync::Timeout::within(health.timeout.0, checking).await {
+            Ok(Ok(response)) => {
+                let status = response.status_code.unwrap_or(0);
+                if health.expect.is_empty() { (200..400).contains(&status) } else { health.expect.contains(&status) }
+            }
+            _ => false,
+        };
+        peer.healthy.store(healthy, Ordering::Relaxed);
     }
 
     /// Runs health checks every interval for as long as the group exists,
-    /// on the current runtime. Does nothing without `[upstream.health]`.
+    /// on the current runtime, each server's on their own so that one that
+    /// does not answer delays no other's. Does nothing without
+    /// `[upstream.health]`.
     pub fn start_health_checks(self: &Arc<Self>) {
         let Some(health) = &self.health else {
             return;
         };
-        let interval = Duration::from_secs_f64(health.interval.0);
-        let group = Arc::downgrade(self);
-        tokio::spawn(async move {
-            loop {
-                let Some(strong) = group.upgrade() else {
-                    return;
-                };
-                strong.check_health().await;
-                drop(strong);
-                tokio::time::sleep(interval).await;
-            }
-        });
+        for index in 0..self.peers.len() {
+            let mut ticks = tokio::time::interval(Duration::from_secs_f64(health.interval.0));
+            // A check that outlasts the interval is followed by the next one
+            // at once, not by every one it overran.
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let group = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    ticks.tick().await;
+                    let Some(group) = group.upgrade() else {
+                        return;
+                    };
+                    group.check_health(index).await;
+                }
+            });
+        }
     }
 }

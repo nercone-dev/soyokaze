@@ -28,8 +28,8 @@ pub struct Session {
     pub alt_svc: Option<Mutex<AltSvcCache>>,
     /// The `.netrc`, when one is to be used.
     pub netrc: Option<crate::netrc::Netrc>,
-    /// Idle connections, by origin and route.
-    pub idle: Mutex<Vec<(String, AnyConnection)>>,
+    /// Idle connections, each with what it reaches.
+    pub idle: Mutex<Vec<(Route, AnyConnection)>>,
     /// Trace output.
     pub trace: Arc<Trace>,
     /// Set when a server's key did not match `--pinnedpubkey`.
@@ -37,6 +37,15 @@ pub struct Session {
     /// The `-D` files written so far, so the first write truncates and the
     /// rest append, as curl does within one run.
     pub dumped: Mutex<std::collections::HashSet<String>>,
+}
+
+/// What a connection reaches, and how requests go over it.
+#[derive(Clone, Debug)]
+pub struct Route {
+    /// The origin, and the Unix socket it is reached through.
+    pub key: String,
+    /// The proxy at its other end, when requests go to one in absolute form.
+    pub forwarding: Option<ProxyChoice>,
 }
 
 impl Session {
@@ -67,7 +76,12 @@ impl Session {
         config.request_timeout = 0.0;
         config.limits.message.max_decompressed_body_size = u64::MAX / 2;
         config.limits.message.max_message_body_size = u64::MAX / 2;
+        // curl waits for as long as -m, --connect-timeout and -y let it: a
+        // server may think, or a stream stay quiet, for as long as it likes.
         config.limits.message.receive_timeout = 0.0;
+        config.limits.message.read_timeout = 0.0;
+        config.limits.message.write_timeout = 0.0;
+        config.limits.message.send_timeout = 0.0;
         config.limits.message.min_body_rate = 0;
         // curl asks for content codings, and decodes them, only with
         // --compressed; otherwise a coded body is written as it came.
@@ -91,14 +105,18 @@ impl Session {
         let jar = if engine {
             let jar = Arc::new(CookieJar::new());
             for file in &operation.cookie_files {
-                let text = if file == "-" {
-                    let mut text = String::new();
-                    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text);
-                    text
+                let read = if file == "-" {
+                    let mut octets = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut octets).map(|_| octets)
                 } else {
-                    std::fs::read_to_string(file).unwrap_or_default()
+                    std::fs::read(file)
                 };
-                crate::cookiefile::CookieFile::load(&jar, &text, operation.junk_session_cookies);
+                match read {
+                    Ok(octets) => crate::cookiefile::CookieFile::load(&jar, &octets, operation.junk_session_cookies),
+                    // -b FILE -c FILE names a file the first run makes.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => crate::report::Report::warn(&format!("Failed to read cookies from {}: {}", file, error)),
+                }
             }
             Some(jar)
         } else {
@@ -133,7 +151,7 @@ impl Session {
     pub fn save(&self, operation: &Operation) {
         if let (Some(jar), Some(path)) = (&self.jar, &operation.cookie_jar) {
             let text = crate::cookiefile::CookieFile::save(jar);
-            let result = if path == "-" { std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()) } else { std::fs::write(path, text) };
+            let result = if path == "-" { std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()) } else { crate::caches::CacheFile::write(path, &text) };
             if result.is_err() {
                 crate::report::Report::warn(&format!("Failed to save cookies in {}", path));
             }
@@ -146,18 +164,28 @@ impl Session {
         }
     }
 
-    /// An idle connection for `key`, if one is kept.
-    fn take_idle(&self, key: &str) -> Option<AnyConnection> {
+    /// An idle connection for `key` the server has not closed meanwhile, if
+    /// one is kept.
+    fn take_idle(&self, key: &str) -> Option<(Route, AnyConnection)> {
         let mut idle = self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let index = idle.iter().position(|(stored, _)| stored == key)?;
-        Some(idle.swap_remove(index).1)
+        while let Some(index) = idle.iter().position(|(route, _)| route.key == key) {
+            let (route, mut connection) = idle.swap_remove(index);
+            if connection.quiet() {
+                return Some((route, connection));
+            }
+        }
+        None
     }
 
-    /// Keeps a connection for reuse.
-    fn keep(&self, key: String, connection: AnyConnection) {
+    /// Keeps a connection whose last response has been read for reuse.
+    async fn keep(&self, route: Route, mut connection: AnyConnection) {
+        connection.settle().await;
+        if !connection.reusable() {
+            return;
+        }
         let mut idle = self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if idle.len() < Session::MAX_IDLE {
-            idle.push((key, connection));
+            idle.push((route, connection));
         }
     }
 }
@@ -195,6 +223,12 @@ struct Draft {
 }
 
 impl Draft {
+    /// Whether sending it twice does what sending it once does: its method
+    /// is idempotent (RFC 9110 §9.2.2).
+    fn repeatable(&self) -> bool {
+        matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE" | "PUT" | "DELETE")
+    }
+
     /// How many octets its body has, when known.
     fn length(&self) -> u64 {
         match &self.body {
@@ -224,13 +258,18 @@ pub struct Transfer {
     spec: TransferSpec,
     info: TransferInfo,
     started: Instant,
+    /// The `-F` form, once read, since a part may have come from standard
+    /// input, which can be read only once.
+    form: Option<crate::form::MultipartForm>,
+    /// Whether `-T -` has been sent: it cannot be sent again.
+    stdin_sent: bool,
 }
 
 impl Transfer {
     /// A transfer of `spec`.
     pub fn new(session: Arc<Session>, operation: Arc<Operation>, global: Arc<Global>, spec: TransferSpec) -> Self {
         let info = TransferInfo { url: spec.url.clone(), url_number: spec.number, transfer_id: spec.number, ..TransferInfo::default() };
-        Transfer { session, operation, global, spec, info, started: Instant::now() }
+        Transfer { session, operation, global, spec, info, started: Instant::now(), form: None, stdin_sent: false }
     }
 
     /// Writes an informational trace line.
@@ -246,6 +285,7 @@ impl Transfer {
         let first = Instant::now();
         let result = loop {
             self.started = Instant::now();
+            self.info.filename_effective = None;
             let attempt = match self.operation.max_time {
                 Some(milliseconds) if milliseconds > 0 => match tokio::time::timeout(Duration::from_millis(milliseconds), self.attempt()).await {
                     Ok(result) => result,
@@ -253,6 +293,14 @@ impl Transfer {
                 },
                 _ => self.attempt().await,
             };
+            if attempt.is_err()
+                && self.operation.remove_on_error
+                && let Some(name) = &self.info.filename_effective
+                // Never a device, such as /dev/null.
+                && std::fs::metadata(name).is_ok_and(|metadata| metadata.is_file())
+            {
+                let _ = std::fs::remove_file(name);
+            }
             let retryable = match &attempt {
                 Ok(retry_status) => retry_status.is_some(),
                 Err(failure) => self.operation.retry_all_errors || failure.transient(self.operation.retry_connrefused),
@@ -260,16 +308,16 @@ impl Transfer {
             if retries_left == 0 || !retryable {
                 break attempt;
             }
-            if let Some(maximum) = self.operation.retry_max_time
-                && maximum > 0
-                && first.elapsed() + delay > Duration::from_millis(maximum)
-            {
-                break attempt;
-            }
             let wait = match &attempt {
                 Ok(Some(after)) if *after > Duration::ZERO => *after,
                 _ => delay,
             };
+            if let Some(maximum) = self.operation.retry_max_time
+                && maximum > 0
+                && first.elapsed() + wait > Duration::from_millis(maximum)
+            {
+                break attempt;
+            }
             let reason = match &attempt {
                 Ok(_) => "HTTP error".to_string(),
                 Err(failure) if failure.code == Failure::OPERATION_TIMEDOUT => "timeout".to_string(),
@@ -309,11 +357,10 @@ impl Transfer {
         if !crate::protocols::Protocols::supported(&address.scheme) {
             return Err(Failure::new(Failure::UNSUPPORTED_PROTOCOL, format!("Protocol \"{}\" not supported", address.scheme)));
         }
-        if let Some(list) = &operation.proto {
-            let allowed = crate::protocols::Protocols::allowed(list, crate::protocols::Protocols::KNOWN);
-            if !allowed.contains(&address.scheme) {
-                return Err(Failure::new(Failure::UNSUPPORTED_PROTOCOL, format!("Protocol \"{}\" disabled", address.scheme)));
-            }
+        let proto = operation.proto.as_deref().map(|list| crate::protocols::Protocols::allowed(list, crate::protocols::Protocols::KNOWN));
+        let enabled = |scheme: &String| proto.as_ref().is_none_or(|allowed| allowed.contains(scheme));
+        if !enabled(&address.scheme) {
+            return Err(Failure::new(Failure::UNSUPPORTED_PROTOCOL, format!("Protocol \"{}\" disabled", address.scheme)));
         }
         if operation.disallow_username_in_url && address.user.is_some() {
             return Err(Failure::new(Failure::LOGIN_DENIED, "Option --disallow-username-in-url and URL contains a username"));
@@ -341,16 +388,7 @@ impl Transfer {
             let (path, query) = address.target.split_once('?').map_or((address.target.clone(), None), |(path, query)| (path.to_string(), Some(query.to_string())));
             address.target = format!("{}{}{}", path, crate::variables::Variables::url_escape(name.as_bytes()), query.map(|query| format!("?{}", query)).unwrap_or_default());
         }
-        if let Some(hsts) = &self.session.hsts
-            && address.scheme == "http"
-            && hsts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).applies(&address.host)
-        {
-            self.note(&format!("Switched from HTTP to HTTPS due to HSTS => https://{}{}", address.host_literal(), address.target));
-            address.scheme = "https".into();
-            if address.port == Some(80) {
-                address.port = None;
-            }
-        }
+        self.secure(&mut address);
 
         let mut draft = self.draft(&address)?;
         let mut sink: Option<Sink> = None;
@@ -372,7 +410,7 @@ impl Transfer {
                 draft.headers.push(("Referer".into(), referer.clone()));
             }
             self.info.referer = referer.clone();
-            let (response, connection, key) = self.exchange(&address, &draft, resume_from, sent_credentials).await?;
+            let (response, connection, route) = self.exchange(&address, &draft, resume_from, sent_credentials).await?;
             let status = response.status_code.unwrap_or(0);
             self.info.response_code = status;
             self.info.http_version = Transfer::version_text(response.version);
@@ -394,7 +432,7 @@ impl Transfer {
                 && self.has_credentials(&address)
                 && let Some(authorization) = self.answer_challenge(&address, &draft, &response)?
             {
-                self.discard(response, connection, key).await;
+                self.discard(response, connection, route).await;
                 draft.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
                 draft.headers.push(("Authorization".into(), authorization));
                 authenticated = true;
@@ -404,12 +442,14 @@ impl Transfer {
             let follow = operation.follow != FollowMode::None && matches!(status, 301 | 302 | 303 | 307 | 308) && location.is_some();
             if follow {
                 if sink.is_none() && operation.show_headers && !operation.remote_header_name {
-                    sink = Some(self.open_sink(&address, None, resume_from)?);
+                    let opened = self.open_sink(&address, None, resume_from)?;
+                    self.info.filename_effective = opened.name().map(str::to_string);
+                    sink = Some(opened);
                 }
                 self.write_headers(&response, sink.as_mut()).await?;
                 let max = operation.max_redirects;
                 if max >= 0 && redirects >= max as u64 {
-                    self.discard(response, connection, key).await;
+                    self.discard(response, connection, route).await;
                     return Err(Failure::new(Failure::TOO_MANY_REDIRECTS, format!("Maximum ({}) redirects followed", max)));
                 }
                 let Some(target) = location else { unreachable!("checked above") };
@@ -419,17 +459,19 @@ impl Transfer {
                     None => defaults.iter().map(|name| name.to_string()).collect(),
                 };
                 let scheme = target.split("://").next().unwrap_or("").to_ascii_lowercase();
-                if !allowed.contains(&scheme) {
-                    self.discard(response, connection, key).await;
+                // curl holds a redirect to both lists.
+                if !allowed.contains(&scheme) || !enabled(&scheme) {
+                    self.discard(response, connection, route).await;
                     return Err(Failure::new(Failure::UNSUPPORTED_PROTOCOL, format!("Protocol \"{}\" disabled (in redirect)", scheme)));
                 }
                 if !crate::protocols::Protocols::supported(&scheme) {
-                    self.discard(response, connection, key).await;
+                    self.discard(response, connection, route).await;
                     return Err(Failure::new(Failure::UNSUPPORTED_PROTOCOL, format!("Protocol \"{}\" not supported", scheme)));
                 }
                 self.note(&format!("Issue another request to this URL: '{}'", target));
-                self.discard(response, connection, key).await;
-                let next = Address::parse(&target, None, operation.path_as_is)?;
+                self.discard(response, connection, route).await;
+                let mut next = Address::parse(&target, None, operation.path_as_is)?;
+                self.secure(&mut next);
                 if operation.auto_referer {
                     referer = Some(address.url());
                 }
@@ -458,22 +500,105 @@ impl Transfer {
                 continue;
             }
 
-            return self.deliver(&address, response, connection, key, &mut sink, resume_from).await;
+            return self.deliver(&address, response, connection, route, &mut sink, resume_from).await;
         }
     }
 
-    /// `file://`: copies a local file to the output.
+    /// `file://`: copies a local file to the output, or with `-T` the
+    /// upload to the file, a piece at a time.
     async fn file(&mut self, address: &Address) -> Result<(), Failure> {
+        let operation = Arc::clone(&self.operation);
         let path = soyokaze::codecs::percent::Percent::decode_text(&address.target);
-        let octets = tokio::fs::read(&path).await.map_err(|_| Failure::new(Failure::FILE_COULDNT_READ_FILE, format!("Couldn't open file {}", path)))?;
-        let mut sink = self.open_sink(address, None, 0)?;
-        self.info.size_download = octets.len() as u64;
+        if let Some(upload) = self.spec.upload.clone() {
+            let failed = |error: std::io::Error| Failure::new(Failure::READ_ERROR, format!("Failed to open/read local data from file/application: {}", error));
+            let mut source: Box<dyn tokio::io::AsyncRead + Send + Unpin> = match upload.as_str() {
+                "-" | "." => Box::new(tokio::io::stdin()),
+                name => Box::new(tokio::fs::File::open(name).await.map_err(failed)?),
+            };
+            Transfer::distinct(&upload, &path)?;
+            let mut sink = Sink::file(&path, operation.create_dirs, operation.append, true, operation.create_file_mode)?;
+            self.info.size_upload = Transfer::pour(&mut source, &mut sink, u64::MAX).await?;
+            return Ok(());
+        }
+
+        let unreadable = |_| Failure::new(Failure::FILE_COULDNT_READ_FILE, format!("Couldn't open file {}", path));
+        let mut source = tokio::fs::File::open(&path).await.map_err(unreadable)?;
+        let metadata = source.metadata().await.map_err(unreadable)?;
+        let mut start = self.resume_offset()?;
+        let mut wanted = u64::MAX;
+        if let Some(range) = &operation.range {
+            (start, wanted) = Transfer::file_range(range, metadata.len()).ok_or_else(|| Failure::new(Failure::RANGE_ERROR, format!("Invalid range {} for a file", range)))?;
+        }
+        if start > 0 {
+            if start > metadata.len() {
+                return Err(Failure::new(Failure::BAD_DOWNLOAD_RESUME, "failed to resume file:// transfer"));
+            }
+            tokio::io::AsyncSeekExt::seek(&mut source, std::io::SeekFrom::Start(start)).await.map_err(unreadable)?;
+        }
+        let size = metadata.len().saturating_sub(start).min(wanted);
+        if let Some(maximum) = operation.max_filesize
+            && metadata.is_file()
+            && size > maximum
+        {
+            return Err(Failure::new(Failure::FILESIZE_EXCEEDED, format!("Exceeded the maximum allowed file size ({}) with {} bytes", maximum, size)));
+        }
+        if let Some(name) = self.output_name(address, None) {
+            Transfer::distinct(&path, &name)?;
+        }
+        let mut sink = self.open_sink(address, None, if operation.resume { start } else { 0 })?;
         self.info.filename_effective = sink.name().map(str::to_string);
-        if !self.operation.no_body {
-            sink.write(&octets)?;
+        if !operation.no_body {
+            self.info.size_download = Transfer::pour(&mut source, &mut sink, wanted).await?;
+            self.info.size_delivered = self.info.size_download;
         }
         sink.flush();
         Ok(())
+    }
+
+    /// Refuses to copy a file onto itself, directly or through a link: opening
+    /// it to write would empty it before it was read.
+    fn distinct(source: &str, output: &str) -> Result<(), Failure> {
+        use std::os::unix::fs::MetadataExt;
+
+        let identity = |path: &str| std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|metadata| (metadata.dev(), metadata.ino()));
+        match (identity(source), identity(output)) {
+            (Some(source), Some(output)) if source == output => Err(Failure::new(Failure::WRITE_ERROR, "the output is the file being read")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Copies up to `most` octets from `source` to `sink`, and says how many
+    /// there were.
+    async fn pour(source: &mut (dyn tokio::io::AsyncRead + Send + Unpin), sink: &mut Sink, most: u64) -> Result<u64, Failure> {
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut copied: u64 = 0;
+        while copied < most {
+            let room = usize::try_from(most - copied).unwrap_or(usize::MAX).min(buffer.len());
+            let count = tokio::io::AsyncReadExt::read(source, &mut buffer[..room]).await.map_err(|error| Failure::new(Failure::READ_ERROR, error.to_string()))?;
+            if count == 0 {
+                break;
+            }
+            sink.write(&buffer[..count])?;
+            copied += count as u64;
+        }
+        Ok(copied)
+    }
+
+    /// Where `-r` starts in a file of `length` octets, and how many it asks
+    /// for: `A-B`, `A-` or `-N`, one range only, as curl reads files.
+    pub fn file_range(range: &str, length: u64) -> Option<(u64, u64)> {
+        let (from, to) = range.split_once('-')?;
+        match (from, to) {
+            ("", last) => {
+                let last: u64 = last.parse().ok()?;
+                Some((length.saturating_sub(last), last))
+            }
+            (from, "") => Some((from.parse().ok()?, u64::MAX)),
+            (from, to) => {
+                let (from, to): (u64, u64) = (from.parse().ok()?, to.parse().ok()?);
+                Some((from, to.checked_sub(from)?.saturating_add(1)))
+            }
+        }
     }
 
     /// How far to resume, for `-C`.
@@ -499,9 +624,25 @@ impl Transfer {
         Ok(std::fs::metadata(&name).map(|metadata| metadata.len()).unwrap_or(0))
     }
 
+    /// Makes an `http` address of a host known to want `https` (`--hsts`,
+    /// RFC 6797 §8.3) an `https` one.
+    fn secure(&self, address: &mut Address) {
+        if let Some(hsts) = &self.session.hsts
+            && address.scheme == "http"
+            && hsts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).applies(&address.host)
+        {
+            self.note(&format!("Switched from HTTP to HTTPS due to HSTS => https://{}{}", address.host_literal(), address.target));
+            address.scheme = "https".into();
+            if address.port == Some(80) {
+                address.port = None;
+            }
+        }
+    }
+
     /// The request the options describe.
-    fn draft(&self, address: &Address) -> Result<Draft, Failure> {
-        let operation = &*self.operation;
+    fn draft(&mut self, address: &Address) -> Result<Draft, Failure> {
+        let operation = Arc::clone(&self.operation);
+        let operation = &*operation;
         let mut headers: Vec<(String, String)> = Vec::new();
         let mut body = DraftBody::None;
         let method = if let Some(custom) = &operation.custom_request {
@@ -558,7 +699,11 @@ impl Transfer {
                 body = DraftBody::File(upload.clone(), length);
             }
         } else if !operation.form.is_empty() {
-            let form = crate::form::MultipartForm::parse(&operation.form, operation.form_escape).map_err(|error| Failure::new(Failure::READ_ERROR, error.reason()))?;
+            let form = match self.form.take() {
+                Some(form) => form,
+                None => crate::form::MultipartForm::parse(&operation.form, operation.form_escape).map_err(|error| Failure::new(Failure::READ_ERROR, error.reason()))?,
+            };
+            self.form = Some(form.clone());
             body = DraftBody::Form(Box::new(form));
         } else if let Some(data) = &operation.post_data
             && !operation.use_get
@@ -702,7 +847,7 @@ impl Transfer {
 
     /// Sends the request over a connection, made or reused, and returns the
     /// response head and the connection.
-    async fn exchange(&mut self, address: &Address, draft: &Draft, resume_from: u64, send_cookies: bool) -> Result<(Message, AnyConnection, String), Failure> {
+    async fn exchange(&mut self, address: &Address, draft: &Draft, resume_from: u64, send_cookies: bool) -> Result<(Message, AnyConnection, Route), Failure> {
         let shared = Arc::clone(&self.operation);
         let operation = &*shared;
         let port = address.port();
@@ -717,56 +862,72 @@ impl Transfer {
         } else {
             operation
         };
-        let reused = self.session.take_idle(&key);
-        let (mut connection, forwarding) = match reused {
-            Some(connection) => {
-                self.note(&format!("Re-using existing connection with host {}", address.host));
-                (connection, None)
-            }
-            None => {
-                let dialer = Dialer::new(&self.session.client, operation_ref, &self.session.trace, self.spec.number);
-                let dial = dialer.open(&address.scheme, &address.host, port, self.started);
-                let connected: Result<Connected, Failure> = match operation.connect_timeout {
-                    Some(milliseconds) if milliseconds > 0 => tokio::time::timeout(Duration::from_millis(milliseconds), dial).await.map_err(|_| Failure::new(Failure::OPERATION_TIMEDOUT, format!("Connection timed out after {} milliseconds", milliseconds)))?,
-                    _ => dial.await,
-                };
-                let connected = connected.map_err(|failure| {
-                    if matches!(failure.code, Failure::SSL_CONNECT_ERROR | Failure::PEER_FAILED_VERIFICATION) && self.session.pin_mismatch.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                        Failure::new(Failure::SSL_PINNEDPUBKEYNOTMATCH, "SSL: public key does not match pinned public key")
-                    } else {
-                        failure
+        let mut fresh = false;
+        let (response, connection, route) = loop {
+            let idle = if fresh { None } else { self.session.take_idle(&key) };
+            let reused = idle.is_some();
+            let (route, mut connection) = match idle {
+                Some(kept) => {
+                    self.note(&format!("Re-using existing connection with host {}", address.host));
+                    kept
+                }
+                None => {
+                    let dialer = Dialer::new(&self.session.client, operation_ref, &self.session.trace, self.spec.number);
+                    let dial = dialer.open(&address.scheme, &address.host, port, self.started);
+                    let connected: Result<Connected, Failure> = match operation.connect_timeout {
+                        Some(milliseconds) if milliseconds > 0 => tokio::time::timeout(Duration::from_millis(milliseconds), dial).await.map_err(|_| Failure::new(Failure::OPERATION_TIMEDOUT, format!("Connection timed out after {} milliseconds", milliseconds)))?,
+                        _ => dial.await,
+                    };
+                    let connected = connected.map_err(|failure| {
+                        if matches!(failure.code, Failure::SSL_CONNECT_ERROR | Failure::PEER_FAILED_VERIFICATION) && self.session.pin_mismatch.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                            Failure::new(Failure::SSL_PINNEDPUBKEYNOTMATCH, "SSL: public key does not match pinned public key")
+                        } else {
+                            failure
+                        }
+                    })?;
+                    self.info.num_connects += 1;
+                    self.info.time_namelookup = connected.namelookup;
+                    self.info.time_connect = connected.connect;
+                    self.info.time_appconnect = connected.appconnect;
+                    self.info.proxy_used = connected.proxy_used;
+                    self.info.connect_code = connected.connect_code;
+                    if let Some(remote) = connected.remote {
+                        self.info.remote_ip = remote.ip().to_string();
+                        self.info.remote_port = remote.port();
                     }
-                })?;
-                self.info.num_connects += 1;
-                self.info.time_namelookup = connected.namelookup;
-                self.info.time_connect = connected.connect;
-                self.info.time_appconnect = connected.appconnect;
-                self.info.proxy_used = connected.proxy_used;
-                self.info.connect_code = connected.connect_code;
-                if let Some(remote) = connected.remote {
-                    self.info.remote_ip = remote.ip().to_string();
-                    self.info.remote_port = remote.port();
+                    if let Some(local) = connected.local {
+                        self.info.local_ip = local.ip().to_string();
+                        self.info.local_port = local.port();
+                    }
+                    (Route { key: key.clone(), forwarding: connected.forwarding }, connected.connection)
                 }
-                if let Some(local) = connected.local {
-                    self.info.local_ip = local.ip().to_string();
-                    self.info.local_port = local.port();
+            };
+            let version = connection.version();
+            let message = self.message(address, draft, version, route.forwarding.as_ref(), resume_from, send_cookies)?;
+            let head = Transfer::head_text(&message, version, address);
+            self.info.size_request += head.len() as u64 + draft.length();
+            if self.session.trace.active() {
+                self.session.trace.event(TraceEvent::HeaderOut, head.as_bytes(), self.spec.number, None);
+            }
+            self.info.time_pretransfer = self.started.elapsed().as_secs_f64();
+            self.info.size_upload = draft.length();
+            match connection.request(message, Session::MAX_INTERIM).await {
+                Ok(response) => break (response, connection, route),
+                // A server may close an idle connection just as it is reused,
+                // and the request then goes again on a new one. It may also
+                // have acted on the request and closed before the whole
+                // response had come, which looks the same from here, so only
+                // one that may be repeated is (RFC 9110 §9.2.2).
+                Err(soyokaze::Error::Closed | soyokaze::Error::IO(_)) if reused && draft.repeatable() => {
+                    self.note("Connection died, retrying a fresh connect");
+                    fresh = true;
                 }
-                (connected.connection, connected.forwarding)
+                Err(error) => {
+                    let stage = if matches!(error, soyokaze::Error::Closed) { Stage::Head } else { Stage::Receive };
+                    return Err(Failure::from_error(&error, stage));
+                }
             }
         };
-        let version = connection.version();
-        let message = self.message(address, draft, version, forwarding.as_ref(), resume_from, send_cookies)?;
-        let head = Transfer::head_text(&message, version, address);
-        self.info.size_request += head.len() as u64 + draft.length();
-        if self.session.trace.active() {
-            self.session.trace.event(TraceEvent::HeaderOut, head.as_bytes(), self.spec.number, None);
-        }
-        self.info.time_pretransfer = self.started.elapsed().as_secs_f64();
-        self.info.size_upload = draft.length();
-        let response = connection.request(message, Session::MAX_INTERIM).await.map_err(|error| {
-            let stage = if matches!(error, soyokaze::Error::Closed) { Stage::Head } else { Stage::Receive };
-            Failure::from_error(&error, stage)
-        })?;
         self.info.time_starttransfer = self.started.elapsed().as_secs_f64();
         for interim in &response.informational {
             if self.session.trace.active() {
@@ -777,11 +938,11 @@ impl Transfer {
             self.session.trace.event(TraceEvent::HeaderIn, Transfer::response_head(&response).as_bytes(), self.spec.number, None);
         }
         self.info.size_header += Transfer::response_head(&response).len() as u64;
-        Ok((response, connection, key))
+        Ok((response, connection, route))
     }
 
     /// The [`Message`] for a draft.
-    fn message(&self, address: &Address, draft: &Draft, version: Version, forwarding: Option<&ProxyChoice>, resume_from: u64, send_cookies: bool) -> Result<Message, Failure> {
+    fn message(&mut self, address: &Address, draft: &Draft, version: Version, forwarding: Option<&ProxyChoice>, resume_from: u64, send_cookies: bool) -> Result<Message, Failure> {
         let method: Method = draft.method.parse().map_err(|()| Failure::new(Failure::NOT_BUILT_IN, format!("the request method {} is not supported by this build", draft.method)))?;
         let target = if let Some(target) = &self.operation.request_target {
             target.clone()
@@ -850,6 +1011,9 @@ impl Transfer {
                 }
             }
             DraftBody::Stdin => {
+                if std::mem::replace(&mut self.stdin_sent, true) {
+                    return Err(Failure::new(Failure::SEND_FAIL_REWIND, "necessary data rewind was not possible"));
+                }
                 message.body = Some(Body::Stream(BodyStream::new(tokio::io::stdin(), None)));
             }
             DraftBody::Form(form) => {
@@ -944,7 +1108,7 @@ impl Transfer {
 
     /// Reads a response's body away and keeps the connection if it can be
     /// reused.
-    async fn discard(&mut self, mut response: Message, connection: AnyConnection, key: String) {
+    async fn discard(&mut self, mut response: Message, connection: AnyConnection, route: Route) {
         let mut trailers = None;
         let mut count: u64 = 0;
         while let Ok(Some(piece)) = Body::next_piece(&mut response.body, &mut trailers).await {
@@ -953,8 +1117,8 @@ impl Transfer {
                 return;
             }
         }
-        if connection.reusable() && self.operation.keepalive {
-            self.session.keep(key, connection);
+        if self.operation.keepalive {
+            self.session.keep(route, connection).await;
         }
     }
 
@@ -988,15 +1152,16 @@ impl Transfer {
         Ok(())
     }
 
-    /// Opens where the body goes.
-    fn open_sink(&self, address: &Address, disposition: Option<&str>, resume_from: u64) -> Result<Sink, Failure> {
+    /// The file the body goes to, or `None` when it goes to standard output
+    /// or nowhere.
+    fn output_name(&self, address: &Address, disposition: Option<&str>) -> Option<String> {
         let output = &self.spec.output;
         if output.null {
-            return Ok(Sink::Null);
+            return None;
         }
         let name = if let Some(file) = &output.file {
             if file == "-" {
-                return Ok(Sink::Stdout(std::io::stdout()));
+                return None;
             }
             file.clone()
         } else if output.remote_name {
@@ -1008,11 +1173,18 @@ impl Transfer {
                 }
             }
         } else {
-            return Ok(Sink::Stdout(std::io::stdout()));
+            return None;
         };
-        let name = match &self.operation.output_dir {
+        Some(match &self.operation.output_dir {
             Some(directory) => format!("{}/{}", directory.trim_end_matches('/'), name),
             None => name,
+        })
+    }
+
+    /// Opens where the body goes.
+    fn open_sink(&self, address: &Address, disposition: Option<&str>, resume_from: u64) -> Result<Sink, Failure> {
+        let Some(name) = self.output_name(address, disposition) else {
+            return Ok(if self.spec.output.null { Sink::Null } else { Sink::Stdout(std::io::stdout()) });
         };
         let clobber = match self.operation.clobber {
             Some(clobber) => clobber,
@@ -1025,7 +1197,7 @@ impl Transfer {
     }
 
     /// Writes a response's head and body out, and finishes the transfer.
-    async fn deliver(&mut self, address: &Address, mut response: Message, connection: AnyConnection, key: String, sink: &mut Option<Sink>, resume_from: u64) -> Result<Option<Duration>, Failure> {
+    async fn deliver(&mut self, address: &Address, mut response: Message, connection: AnyConnection, route: Route, sink: &mut Option<Sink>, resume_from: u64) -> Result<Option<Duration>, Failure> {
         let shared = Arc::clone(&self.operation);
         let operation = &*shared;
         let status = response.status_code.unwrap_or(0);
@@ -1034,7 +1206,7 @@ impl Transfer {
 
         if operation.fail == FailMode::WithoutBody && status >= 400 {
             self.write_headers(&response, None).await?;
-            self.discard(response, connection, key).await;
+            self.discard(response, connection, route).await;
             if retry_status && operation.retry > 0 {
                 return Ok(Some(retry_after));
             }
@@ -1043,11 +1215,11 @@ impl Transfer {
 
         if operation.resume && resume_from > 0 && operation.range.is_none() {
             if status == 416 {
-                self.discard(response, connection, key).await;
+                self.discard(response, connection, route).await;
                 return Ok(None);
             }
             if (200..300).contains(&status) && status != 206 {
-                self.discard(response, connection, key).await;
+                self.discard(response, connection, route).await;
                 return Err(Failure::new(Failure::RANGE_ERROR, "HTTP server doesn't seem to support byte ranges. Cannot resume."));
             }
         }
@@ -1084,19 +1256,26 @@ impl Transfer {
         let body_wanted = !operation.no_body;
         let mut failed: Option<Failure> = None;
         loop {
-            let next = Body::next_piece(&mut response.body, &mut trailers);
-            let next = if operation.speed_time > 0 {
-                let window = Duration::from_secs(operation.speed_time);
-                let left = window.saturating_sub(window_start.elapsed());
-                match tokio::time::timeout(left, next).await {
-                    Ok(next) => next,
-                    Err(_) => {
-                        failed = Some(Failure::new(Failure::OPERATION_TIMEDOUT, format!("Operation too slow. Less than {} bytes/sec transferred the last {} seconds", operation.speed_limit, operation.speed_time)));
-                        break;
-                    }
+            let mut next = std::pin::pin!(Body::next_piece(&mut response.body, &mut trailers));
+            let next = loop {
+                if operation.speed_time == 0 {
+                    break Some(next.await);
                 }
-            } else {
-                next.await
+                let left = Duration::from_secs(operation.speed_time).saturating_sub(window_start.elapsed());
+                if let Ok(next) = tokio::time::timeout(left, next.as_mut()).await {
+                    break Some(next);
+                }
+                // The window has passed: what came in it decides, not that
+                // it ended between two pieces.
+                if window_bytes / window_start.elapsed().as_secs().max(1) < operation.speed_limit {
+                    break None;
+                }
+                window_start = Instant::now();
+                window_bytes = 0;
+            };
+            let Some(next) = next else {
+                failed = Some(Failure::new(Failure::OPERATION_TIMEDOUT, format!("Operation too slow. Less than {} bytes/sec transferred the last {} seconds", operation.speed_limit, operation.speed_time)));
+                break;
             };
             let piece = match next {
                 Ok(Some(piece)) => piece,
@@ -1175,11 +1354,6 @@ impl Transfer {
         }
 
         if let Some(failure) = failed {
-            if operation.remove_on_error
-                && let Some(name) = out.name()
-            {
-                let _ = std::fs::remove_file(name);
-            }
             return Err(failure);
         }
 
@@ -1198,8 +1372,8 @@ impl Transfer {
             }
         }
         self.info.time_posttransfer = self.started.elapsed().as_secs_f64();
-        if connection.reusable() && operation.keepalive {
-            self.session.keep(key, connection);
+        if operation.keepalive {
+            self.session.keep(route, connection).await;
         }
         if operation.fail == FailMode::WithBody && status >= 400 {
             if retry_status && operation.retry > 0 {

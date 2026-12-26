@@ -98,6 +98,18 @@ impl Harness {
         path
     }
 
+    /// Writes `request` to `address` as it is and returns what comes back
+    /// until the server closes, or goes quiet for `patience` seconds.
+    pub async fn raw(address: std::net::SocketAddr, request: &[u8], patience: f64) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(address).await.expect("connect");
+        stream.write_all(request).await.expect("write");
+        let mut answer = Vec::new();
+        while let Ok(Ok(1..)) = tokio::time::timeout(std::time::Duration::from_secs_f64(patience), stream.read_buf(&mut answer)).await {}
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
     /// A response's body as text.
     pub async fn text(response: Response) -> String {
         let mut response = response;

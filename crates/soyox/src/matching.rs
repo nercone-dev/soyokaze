@@ -170,16 +170,19 @@ impl PathPattern {
     }
 
     /// What is left of `path` after this pattern's prefix, for a route that
-    /// strips it; always begins with `/`. Only a prefix strips anything.
+    /// strips it; always begins with `/`. Only a prefix strips anything, and
+    /// only whole segments: with `/static`, `/static/a` leaves `/a`, but
+    /// `/staticfoo` and `/static../a` stay as they are, or they would become
+    /// `/foo` and `/../a`, paths the client never asked for.
     pub fn rest<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
         let Self::Prefix(prefix) = self else {
             return std::borrow::Cow::Borrowed(path);
         };
-        let rest = path.strip_prefix(prefix.trim_end_matches('/')).unwrap_or(path);
-        match rest.starts_with('/') {
-            true => std::borrow::Cow::Borrowed(rest),
-            false => std::borrow::Cow::Owned(format!("/{rest}")),
-        }
+        std::borrow::Cow::Borrowed(match path.strip_prefix(prefix.trim_end_matches('/')) {
+            Some("") => "/",
+            Some(rest) if rest.starts_with('/') => rest,
+            _ => path,
+        })
     }
 
     /// The order in which `patterns` are tried, as indices: exact first,

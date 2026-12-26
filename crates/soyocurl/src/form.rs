@@ -124,12 +124,6 @@ impl MultipartForm {
                     length += data.len() as u64;
                     pieces.push(PartSource::Data(data.clone()));
                 }
-                PartSource::File(path) if path == "-" => {
-                    let mut data = Vec::new();
-                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut data)?;
-                    length += data.len() as u64;
-                    pieces.push(PartSource::Data(data));
-                }
                 PartSource::File(path) => {
                     length += std::fs::metadata(path)?.len();
                     pieces.push(PartSource::File(path.clone()));
@@ -232,7 +226,9 @@ impl FormPart {
                 if part.content_type.is_none() {
                     part.content_type = Some(FormPart::guess_type(&content).to_string());
                 }
-                part.source = PartSource::File(content);
+                // Standard input is read now: the body may be sent again, for
+                // a redirect or a challenge.
+                part.source = if content == "-" { PartSource::Data(crate::operation::Operation::read_source("-")?) } else { PartSource::File(content) };
             }
             b'<' => part.source = PartSource::Data(crate::operation::Operation::read_source(&content)?),
             _ => part.source = PartSource::Data(content.into_bytes()),

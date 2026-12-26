@@ -37,7 +37,10 @@ share option lists between protocols.
 without the feature: `PARAM_LIBCURL_DOESNT_SUPPORT`, exit status 4. The
 alternative, accepting and ignoring them, was rejected: a script that asks
 for NTLM and silently gets no authentication fails later and more
-confusingly. The list is in `docs/soyocurl.md`.
+confusingly. The list is in `docs/soyocurl.md`. An option is accepted and
+passed over only when doing without it weakens nothing and hides nothing from
+the user; `--preproxy` and `--proxy-digest` once were, which sent traffic
+around the proxy and the password in the clear.
 
 ## Doing the transfer
 
@@ -63,7 +66,20 @@ implements curl's policy above them.
 
 **Connection reuse.** Connections are kept per scheme, host, port and Unix
 socket for the run (at most 32 idle), and only when `reusable()` says the
-connection can carry another exchange.
+connection can carry another exchange. A connection is looked at before it is
+reused (`AnyConnection::quiet`), and a request that fails on a reused one
+is sent again on a new one if its method is idempotent (RFC 9110 §9.2.2). curl
+sends any request again when not one octet of a response had come
+(`Curl_retry_request`); the library does not tell that apart from a response cut
+short, after which a `POST` may have been acted on, so one fails here instead. With each connection goes the proxy it leads to
+(`Route`), since requests to a proxy have a form of their own.
+
+**QUIC and the TLS options.** `Client::connect_quic_to` builds its own context,
+without the connector the TCP options are set on. What applies to both is
+therefore set where QUIC looks: revocation lists in the store it verifies
+against (`Client::trusted`), and the pinned key checked on the certificate once
+the handshake is done and before anything is sent. A TLS option added later
+needs the same thought.
 
 ## What the library gained for it
 

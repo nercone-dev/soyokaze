@@ -178,3 +178,50 @@ fn the_check_flag_validates_and_exits() {
     let message = String::from_utf8_lossy(&failed.stderr);
     assert!(message.contains("bad.toml:2"), "{message}");
 }
+
+#[test]
+fn a_second_signal_stops_at_once() {
+    use std::io::{Read, Write};
+
+    let directory = Harness::directory("signals");
+    let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = Harness::closed_port();
+    let file = directory.join("soyox.toml");
+    std::fs::write(
+        &file,
+        Harness::quiet(&format!(
+            "[global]\nshutdown_timeout = 0\n[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:{port}\"\n[[upstream]]\nname = \"app\"\n[[upstream.server]]\nurl = \"http://{}\"\n[[server]]\ndefault = true\n[[server.route]]\nprefix = \"/\"\nproxy = {{ upstream = \"app\" }}\n",
+            origin.local_addr().expect("address")
+        )),
+    )
+    .expect("file");
+    let mut soyox = std::process::Command::new(env!("CARGO_BIN_EXE_soyox")).arg("--config").arg(&file).spawn().expect("runs");
+    let patience = std::time::Instant::now() + Duration::from_secs(30);
+    let mut client = loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => break stream,
+            Err(_) if std::time::Instant::now() < patience => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => panic!("soyox does not listen: {error}"),
+        }
+    };
+    // A request the origin takes and never answers holds the drain open.
+    client.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").expect("write");
+    let (mut held, _) = origin.accept().expect("the request reaches the origin");
+    let _ = held.read(&mut [0; 1024]).expect("read");
+
+    let interrupt = || std::process::Command::new("kill").args(["-INT", &soyox.id().to_string()]).status().expect("kill");
+    interrupt();
+    std::thread::sleep(Duration::from_millis(500));
+    interrupt();
+    let status = loop {
+        match soyox.try_wait().expect("wait") {
+            Some(status) => break status,
+            None if std::time::Instant::now() < patience => std::thread::sleep(Duration::from_millis(20)),
+            None => {
+                let _ = soyox.kill();
+                panic!("the second signal was ignored");
+            }
+        }
+    };
+    assert_eq!(status.code(), Some(1), "it stopped before every request was answered");
+}

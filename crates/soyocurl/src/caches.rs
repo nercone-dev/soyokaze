@@ -49,6 +49,43 @@ impl CacheTime {
     }
 }
 
+/// Writing the files kept between runs, which hold cookies among others.
+pub struct CacheFile;
+
+impl CacheFile {
+    /// Replaces the content of the file at `path` with `text`, whole or not
+    /// at all: it is written beside it and moved into place, keeping the
+    /// file's mode, so an interrupted run or a full disk loses nothing. What
+    /// is not a regular file, or lies where no file can be made, is written
+    /// to directly.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be written.
+    pub fn write(path: &str, text: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        // A link stays, and what it leads to is replaced.
+        let target = match std::fs::canonicalize(path) {
+            Ok(target) if target.is_file() => target,
+            _ => return std::fs::write(path, text),
+        };
+        let mode = std::fs::metadata(&target)?.permissions().mode() & 0o777;
+        let mut name = target.clone().into_os_string();
+        name.push(format!(".{}.tmp", std::process::id()));
+        let beside = std::path::PathBuf::from(name);
+        let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600 | mode).open(&beside) else {
+            return std::fs::write(path, text);
+        };
+        let moved = file.write_all(text.as_bytes()).and_then(|()| std::fs::rename(&beside, &target));
+        if moved.is_err() {
+            let _ = std::fs::remove_file(&beside);
+        }
+        moved
+    }
+}
+
 /// One known HSTS host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HSTSEntry {
@@ -76,7 +113,8 @@ impl HSTSCache {
     /// Reads the file at `path`, if it exists.
     pub fn load(path: &str) -> HSTSCache {
         let mut cache = HSTSCache { entries: Vec::new(), path: if path.is_empty() { None } else { Some(path.to_string()) } };
-        let Ok(text) = std::fs::read_to_string(path) else { return cache };
+        let Ok(octets) = std::fs::read(path) else { return cache };
+        let text = String::from_utf8_lossy(&octets);
         let current = CacheTime::now();
         for line in text.lines() {
             let line = line.trim();
@@ -123,7 +161,7 @@ impl HSTSCache {
         for entry in &self.entries {
             out.push_str(&format!("{}{} {}\n", if entry.include_subdomains { "." } else { "" }, entry.host, CacheTime::write(entry.expires)));
         }
-        if std::fs::write(path, out).is_err() {
+        if CacheFile::write(path, &out).is_err() {
             crate::report::Report::warn(&format!("Failed to save HSTS cache to {}", path));
         }
     }
@@ -166,7 +204,8 @@ impl AltSvcCache {
     /// Reads the file at `path`, if it exists.
     pub fn load(path: &str) -> AltSvcCache {
         let mut cache = AltSvcCache { entries: Vec::new(), path: if path.is_empty() { None } else { Some(path.to_string()) } };
-        let Ok(text) = std::fs::read_to_string(path) else { return cache };
+        let Ok(octets) = std::fs::read(path) else { return cache };
+        let text = String::from_utf8_lossy(&octets);
         let current = CacheTime::now();
         for line in text.lines() {
             let line = line.trim();
@@ -231,7 +270,7 @@ impl AltSvcCache {
         for entry in &self.entries {
             out.push_str(&format!("{} {} {} {} {} {} {} {} 0\n", entry.from_alpn, entry.from_host, entry.from_port, entry.to_alpn, entry.to_host, entry.to_port, CacheTime::write(entry.expires), u8::from(entry.persist)));
         }
-        if std::fs::write(path, out).is_err() {
+        if CacheFile::write(path, &out).is_err() {
             crate::report::Report::warn(&format!("Failed to save alt-svc cache to {}", path));
         }
     }

@@ -227,14 +227,7 @@ impl Runtime {
             closing.spawn(metrics.close(Some(timeout)));
         }
         while closing.join_next().await.is_some() {}
-        let generation = self.state.current();
-        generation.error_log.info("soyox stopped");
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(log) = &generation.access_log {
-                log.close();
-            }
-            generation.error_log.close();
-        })
-        .await;
+        self.state.current().error_log.info("soyox stopped");
+        self.state.close_logs().await;
     }
 }

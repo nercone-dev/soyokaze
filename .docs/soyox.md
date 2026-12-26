@@ -99,6 +99,25 @@ closes the same gap on the way out: an audit found `//admin/x` passing an
 `/admin/` route and reaching an upstream that merges slashes. The cost is
 that `%2F` and `/` are the same to routing, as they are in nginx.
 
+Static files hold a path to the name on disk as well, or the file system
+would undo the above. An audit found three ways a protected file was reached
+by a path its route did not cover: `/private.html/` (empty segments were
+dropped when joining), `/private.html%3Fx` under `try_files` (the decoded path
+was put back into a target and split at its `?`; `Values` now carries path and
+query apart), and `/PRIVATE.html` on macOS. For the last, matching without
+case as nginx does on macOS was rejected: which spellings a file system folds
+is its own business (case tables, normalization), so a matcher could only
+approximate it, and rules would mean different things on different machines.
+`NameComparison` instead refuses a path that is not the stored name. It
+probes the root once, when loaded, so a file system that tells names apart
+pays nothing per request; where names fold but resolving a path gives the
+stored ones (probed too), a path without links costs nothing extra either,
+and only a link's own name takes reading its directory.
+
+`strip_prefix` takes off whole segments for the same reason: with a prefix
+`/public`, stripping octets made `/publicadmin` into `/admin` and
+`/public../x` into `/../x`.
+
 ## Virtual hosts: 421 for an unknown host
 
 A host no server names, on a listener without an explicit default, is
@@ -184,8 +203,13 @@ response timeout is never retried (the server may be working on it) and is
 `504`. A pooled connection the server closed while idle is retried once on a
 fresh one without being held against the server. A failure while a client's
 streamed body was being sent is not counted against the server either: the
-client may have gone away or exceeded `max_body_size`, and counting it would
-let clients push servers out of rotation.
+client may have gone away, exceeded `max_body_size` or be sending so slowly
+that the response timeout passed, and counting it would let clients push
+servers out of rotation. What tells is whether the client had sent the whole
+body; one of unknown length never counts. For the same reason an upgrade that
+cannot become a tunnel, because the group speaks no HTTP/1.1 or because it
+came with a body, never reaches `open_tunnel`: both failed there before
+anything was sent, and were counted.
 
 When every server is out of rotation, the one coming back soonest is tried:
 nginx's "no live upstreams" turns a brief blip into a full outage for
@@ -203,7 +227,13 @@ so it can say so for its client, and gRPC servers refuse requests without
 it. Forwarding fields: a client that is not a trusted proxy cannot
 pass any through (they are dropped, then soyox writes its own), and the kind
 not configured is always dropped, so an upstream never reads a field nobody
-vouched for. `Via` is on by default for requests because RFC 9110 §7.6.3
+vouched for. A trusted proxy vouches only for the kind it writes
+(`forwarded_fields`); it passes the other through as its client sent it, so
+that kind is made anew from the resolved client (RFC 7239 §7.4) rather than
+kept. Fields named by the client's `Connection` go before `request_headers`
+and the request ID are applied (`RouteOptions::prepare`, for requests and
+tunnels alike); done after, a client could name an operator's field and have
+it removed. `Via` is on by default for requests because RFC 9110 §7.6.3
 makes it a MUST for gateways (nginx omits it); its pseudonym is the server
 name when that is a token, `soyox` otherwise. `Authorization` is dropped on
 routes that authenticate: those credentials were for soyox.
@@ -247,6 +277,8 @@ already write in the root can do that, and closing it would need
 paths are all `404`, so the answer does not reveal which.
 
 `FileResponse::serve_ranges` (the library) does ranges and conditionals.
+The lookup (links, metadata, index) is one trip to the blocking pool, and so
+is the search for siblings: each call of `tokio::fs` is a trip of its own.
 Precompressed siblings are chosen by the client's quality, then the
 configured order, and carry the original's content type and
 `Vary: Accept-Encoding`; their `ETag` is the sibling's own, so validators
@@ -269,7 +301,9 @@ salted SHA-256 (the brief's minimum) falls to a GPU; bcrypt or argon2 would
 each add a dependency. A slow hash per request is a CPU lever for anyone
 with a wrong password, so: checks run on the blocking pool, four at a time,
 a request waits at most 5 s for a turn (then `401`), and a password that
-checked out is cached five minutes under SHA-256 keyed with a per-process
+checked out is cached five minutes (and looked up again once a request's turn
+comes, since the requests of one page arrive together and the last of them
+would otherwise wait out the 5 s) under SHA-256 keyed with a per-process
 random key (the cache holds nothing checkable without that key). An unknown
 user is checked against a decoy hash so it takes as long as a wrong
 password.
@@ -368,7 +402,15 @@ linear scan per request under the lock.
 
 - Over HTTP/1.1 upstreams, the request body is sent whole before the
   response is read (the library's `request`), so full-duplex upstreams stall
-  and the response timeout covers the upload.
+  and the response timeout covers the upload. An early answer from an
+  upstream that then closes is lost with it: after a failed send the
+  library's HTTP/1.1 connection has no exchange to read a response for, so
+  soyox cannot ask for one, and answers `502`.
+- Nothing watches a client while its request is answered (the library's
+  `Exchange::answer` awaits the handler alone), so a client that disconnects
+  or resets its stream leaves the upstream exchange running until it ends or
+  times out. Fixing it needs the library to read the connection, and to drop
+  the handler's future, while the handler runs.
 - A trailer section after a body with a known length is not passed to an
   HTTP/1.1 client (above).
 - Wanted: a `BodyStream` completion hook; an `Exchange` hook to take a

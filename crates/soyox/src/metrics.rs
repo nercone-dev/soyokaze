@@ -125,19 +125,19 @@ impl Metrics {
         for group in upstreams {
             let now = group.now();
             for peer in &group.peers {
-                let _ = writeln!(out, "soyox_upstream_up{{upstream=\"{}\",server=\"{}\"}} {}", Self::label(&group.name), Self::label(&peer.address.label()), u8::from(peer.available(now)));
+                let _ = writeln!(out, "soyox_upstream_up{{upstream=\"{}\",server=\"{}\"}} {}", Self::label(&group.name), Self::label(&peer.label), u8::from(peer.available(now)));
             }
         }
         out.push_str("# HELP soyox_upstream_requests_total Requests sent to an upstream server.\n# TYPE soyox_upstream_requests_total counter\n");
         for group in upstreams {
             for peer in &group.peers {
-                let _ = writeln!(out, "soyox_upstream_requests_total{{upstream=\"{}\",server=\"{}\"}} {}", Self::label(&group.name), Self::label(&peer.address.label()), peer.requests.load(Ordering::Relaxed));
+                let _ = writeln!(out, "soyox_upstream_requests_total{{upstream=\"{}\",server=\"{}\"}} {}", Self::label(&group.name), Self::label(&peer.label), peer.requests.load(Ordering::Relaxed));
             }
         }
         out.push_str("# HELP soyox_upstream_errors_total Requests an upstream server did not answer.\n# TYPE soyox_upstream_errors_total counter\n");
         for group in upstreams {
             for peer in &group.peers {
-                let _ = writeln!(out, "soyox_upstream_errors_total{{upstream=\"{}\",server=\"{}\"}} {}", Self::label(&group.name), Self::label(&peer.address.label()), peer.errors.load(Ordering::Relaxed));
+                let _ = writeln!(out, "soyox_upstream_errors_total{{upstream=\"{}\",server=\"{}\"}} {}", Self::label(&group.name), Self::label(&peer.label), peer.errors.load(Ordering::Relaxed));
             }
         }
 

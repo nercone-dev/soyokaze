@@ -227,6 +227,11 @@ impl BasicAuth {
         Some((user.to_owned(), password.to_owned()))
     }
 
+    /// Whether the password behind `digest` checked out not long ago.
+    fn remembers(&self, digest: &[u8; 32]) -> bool {
+        self.verified.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(digest).is_some_and(|until| *until > Instant::now())
+    }
+
     /// Whether `headers` carry the credentials of a listed user.
     pub async fn check(self: &Arc<Self>, headers: &Headers) -> bool {
         let Some((user, password)) = Self::credentials(headers) else {
@@ -240,8 +245,7 @@ impl BasicAuth {
         digest.update(password.as_bytes());
         let remembered = digest.finish();
 
-        let now = Instant::now();
-        if self.verified.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&remembered).is_some_and(|until| *until > now) {
+        if self.remembers(&remembered) {
             return true;
         }
 
@@ -250,6 +254,12 @@ impl BasicAuth {
         let Ok(Ok(permit)) = tokio::time::timeout(Self::MAX_WAIT, self.checks.clone().acquire_owned()).await else {
             return false;
         };
+        // The same password may have checked out while this one waited: a
+        // page's requests come together, and hashing it for each would hold
+        // the last of them past `MAX_WAIT`.
+        if self.remembers(&remembered) {
+            return true;
+        }
         let auth = Arc::clone(self);
         let verified = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -265,6 +275,7 @@ impl BasicAuth {
         .unwrap_or(false);
 
         if verified {
+            let now = Instant::now();
             let mut cache = self.verified.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if cache.len() >= Self::MAX_REMEMBERED {
                 cache.retain(|_, until| *until > now);

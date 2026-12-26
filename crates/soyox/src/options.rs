@@ -34,7 +34,7 @@ use crate::compression::{AcceptEncoding, CompressionPolicy};
 use crate::config::OptionsSection;
 use crate::cors::CORS;
 use crate::errors::Place;
-use crate::headers::HeaderRules;
+use crate::headers::{HeaderRules, HopByHop};
 use crate::ratelimit::RateLimiter;
 use crate::units::Switch;
 
@@ -186,12 +186,32 @@ impl RouteOptions {
             return Some(auth.challenge());
         }
         if self.max_body_size > 0 {
+            // A small body may have arrived whole already, whether or not a
+            // length was declared.
             let declared = request.headers.get("content-length").and_then(|value| value.trim().parse::<u64>().ok());
-            if declared.is_some_and(|length| length > self.max_body_size) {
+            let arrived = request.body.as_ref().and_then(Body::len).map(|length| length as u64);
+            if declared.max(arrived).is_some_and(|length| length > self.max_body_size) {
                 return Some(Response::new(413).with_header("connection", "close"));
             }
         }
         None
+    }
+
+    /// Step 6, once a request is admitted: makes `headers` the ones the
+    /// action works with. What the client's `Connection` names goes first,
+    /// so it cannot take away what is added here; the credentials soyox
+    /// checked go too, since they were for its realm and not an upstream's.
+    pub fn prepare(&self, headers: &mut Headers, request_id: Option<(&str, &str)>) {
+        HopByHop::remove_named(headers);
+        if let Some((name, id)) = request_id {
+            headers.set(name.to_owned(), id.to_owned());
+        }
+        if self.auth.is_some() {
+            headers.remove("authorization");
+        }
+        if let Some(rules) = &self.request_headers {
+            rules.apply(headers);
+        }
     }
 
     /// Step 5 for a body of unknown length: `body`, cut off with an error

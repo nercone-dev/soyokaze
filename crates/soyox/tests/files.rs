@@ -221,3 +221,63 @@ fn only_get_and_head() {
         soyox.shutdown(Some(1.0)).await;
     });
 }
+
+/// [`config`] with a route ahead of the files that refuses `route`.
+fn guarded(root: &Path, route: &str, extra: &str) -> String {
+    config(root, extra).replacen("[[server.route]]", &format!("[[server.route]]\n{route}\nrespond = {{ status = 403 }}\n[[server.route]]"), 1)
+}
+
+#[test]
+fn a_file_answers_to_no_path_but_its_own() {
+    Harness::run(async {
+        let root = tree("own-path");
+        for route in ["exact = \"/docs/guide.txt\"", "glob = \"/docs/*.txt\""] {
+            for extra in ["", "try_files = [\"$path\", \"=404\"]", "try_files = [\"$path$is_args$query\", \"=404\"]"] {
+                let soyox = Harness::start(&guarded(&root, route, extra)).await;
+                assert_eq!(get(&Harness::url(&soyox, "web", "/docs/guide.txt"), &[]).await.status_code, 403, "{route}: the route covers the file");
+                // RFC 3986 §3.3 and §6.2.2.2: "/a/" and "/a" are different
+                // paths, and an encoded "?" is a character of the path, so
+                // none of these is the file the route covers, nor any other.
+                for path in ["/docs/guide.txt/", "/docs/guide.txt//", "/docs/guide.txt/.", "/docs/guide.txt%3F", "/docs/guide.txt%3Fx", "/docs/guide.txt%2F"] {
+                    let response = get(&Harness::url(&soyox, "web", path), &[]).await;
+                    assert!(matches!(response.status_code, 403 | 404), "{route} {extra}: {path} gave {}", response.status_code);
+                }
+                soyox.shutdown(Some(1.0)).await;
+            }
+        }
+    });
+}
+
+#[test]
+fn a_question_mark_in_a_name_is_part_of_the_name() {
+    Harness::run(async {
+        let root = tree("question");
+        std::fs::write(root.join("what?.txt"), "asked").expect("file");
+        for extra in ["", "try_files = [\"$path\"]"] {
+            let soyox = Harness::start(&config(&root, extra)).await;
+            assert_eq!(Harness::text(get(&Harness::url(&soyox, "web", "/what%3F.txt"), &[]).await).await, "asked", "{extra}");
+            soyox.shutdown(Some(1.0)).await;
+        }
+    });
+}
+
+#[test]
+fn an_entry_is_reached_only_by_its_stored_name() {
+    Harness::run(async {
+        // Where the file system tells the spellings apart, the others name
+        // nothing; where it does not, a route for the stored name would not
+        // cover them. Either way they are not found.
+        let root = tree("spelling");
+        std::fs::write(root.join("caf\u{e9}.txt"), "coffee").expect("file");
+        std::os::unix::fs::symlink(root.join("docs"), root.join("Linked")).expect("link");
+        let soyox = Harness::start(&config(&root, "")).await;
+        let status = async |path: &str| get(&Harness::url(&soyox, "web", path), &[]).await.status_code;
+        for path in ["/docs/guide.txt", "/caf%C3%A9.txt", "/Linked/guide.txt", "/inside.txt"] {
+            assert_eq!(status(path).await, 200, "{path}");
+        }
+        for path in ["/DOCS/guide.txt", "/docs/Guide.txt", "/Docs/", "/Docs", "/INDEX.html", "/cafe%CC%81.txt", "/CAF%C3%89.txt", "/linked/guide.txt", "/Linked/GUIDE.txt", "/Inside.txt"] {
+            assert_eq!(status(path).await, 404, "{path}");
+        }
+        soyox.shutdown(Some(1.0)).await;
+    });
+}
