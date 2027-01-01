@@ -232,11 +232,23 @@ fn many_keys_keep_their_places_and_do_not_cost_their_square() {
         assert_eq!(parsed.parameters.0, expected_parameters, "{count} keys");
     }
 
-    let (dictionary, parameters) = (names.join(","), format!("a;{}", names.join(";")));
-    let started = std::time::Instant::now();
-    for _ in 0..10 {
-        assert_eq!(Dictionary::parse(dictionary.as_bytes()).map(|parsed| parsed.0.len()).ok(), Some(names.len()));
-        assert_eq!(Item::parse(parameters.as_bytes()).map(|parsed| parsed.parameters.0.len()).ok(), Some(names.len()));
-    }
-    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    // The same number of keys in all, in fields of 16,000 and of 2,000: a cost
+    // that grows with the keys takes the two about as long, and one that grows
+    // with their square takes the large fields eight times as long. A limit in
+    // seconds would measure the machine instead.
+    let time = |keys: &[String], fields: usize| {
+        let (dictionary, parameters) = (keys.join(","), format!("a;{}", keys.join(";")));
+        // The fastest of three, as other work on the machine only adds time.
+        let run = || {
+            let started = std::time::Instant::now();
+            for _ in 0..fields {
+                assert_eq!(Dictionary::parse(dictionary.as_bytes()).map(|parsed| parsed.0.len()).ok(), Some(keys.len()));
+                assert_eq!(Item::parse(parameters.as_bytes()).map(|parsed| parsed.parameters.0.len()).ok(), Some(keys.len()));
+            }
+            started.elapsed()
+        };
+        run().min(run()).min(run())
+    };
+    let (small, large) = (time(&names[..2000], 8), time(&names, 1));
+    assert!(large < small * 4, "{large:?} for 16,000 keys, {small:?} for the same number in fields of 2,000");
 }
