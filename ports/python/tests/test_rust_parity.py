@@ -744,11 +744,9 @@ def crate_root_names() -> List[str]:
 
     lib = pathlib.Path(__file__).resolve().parents[3] / "src" / "lib.rs"
     names: List[str] = []
-    for line in lib.read_text().splitlines():
-        match = re.match(r"pub use [\w:]+::(?:\{(.*)\}|(\w+));", line)
-        if match:
-            listed = match.group(1) if match.group(1) is not None else match.group(2)
-            names.extend(name.strip() for name in listed.split(",") if name.strip())
+    for match in re.finditer(r"^pub use [\w:]+::(?:\{([^}]*)\}|(\w+));", lib.read_text(), re.MULTILINE):
+        listed = match.group(1) if match.group(1) is not None else match.group(2)
+        names.extend(name.strip() for name in listed.split(",") if name.strip())
     return names
 
 def test_the_package_root_names_what_the_crate_root_names():
