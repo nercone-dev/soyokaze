@@ -35,7 +35,8 @@ impl Percent {
             let octet = input[index];
 
             if octet == b'%'
-                && let (Some(high), Some(low)) = (input.get(index + 1).copied().and_then(Self::hex_value), input.get(index + 2).copied().and_then(Self::hex_value))
+                && let (Some(high), Some(low)) =
+                    (input.get(index + 1).copied().and_then(Self::hex_value), input.get(index + 2).copied().and_then(Self::hex_value))
             {
                 out.push(high << 4 | low);
                 index += 3;
@@ -131,11 +132,7 @@ impl Form {
     /// Writes name and value pairs out, in order: the WHATWG URL Standard §5.2
     /// serializer, which [`Form::parse`] reads back to the same pairs.
     pub fn build<N: AsRef<str>, V: AsRef<str>>(pairs: &[(N, V)]) -> String {
-        pairs
-            .iter()
-            .map(|(name, value)| format!("{}={}", Self::encode_part(name.as_ref()), Self::encode_part(value.as_ref())))
-            .collect::<Vec<_>>()
-            .join("&")
+        pairs.iter().map(|(name, value)| format!("{}={}", Self::encode_part(name.as_ref()), Self::encode_part(value.as_ref()))).collect::<Vec<_>>().join("&")
     }
 
     /// `target` — a URL or a request target — with `pairs` added to the end

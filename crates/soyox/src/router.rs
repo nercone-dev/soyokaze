@@ -118,11 +118,26 @@ impl Context {
 
         let settings = &generation.request_id;
         let request_id = settings.enabled.then(|| {
-            let incoming = request.headers.get(&settings.header).map(str::trim).filter(|id| settings.accept_incoming && Self::valid_request_id(id)).map(str::to_owned);
+            let incoming =
+                request.headers.get(&settings.header).map(str::trim).filter(|id| settings.accept_incoming && Self::valid_request_id(id)).map(str::to_owned);
             incoming.unwrap_or_else(Self::new_request_id)
         });
 
-        Self { generation, index, started: Instant::now(), time: SystemTime::now(), client: forwarded.address, peer, peer_trusted, original_host: forwarded.host, scheme, host, host_raw, port, request_id }
+        Self {
+            generation,
+            index,
+            started: Instant::now(),
+            time: SystemTime::now(),
+            client: forwarded.address,
+            peer,
+            peer_trusted,
+            original_host: forwarded.host,
+            scheme,
+            host,
+            host_raw,
+            port,
+            request_id,
+        }
     }
 
     /// Whether `id` is a request ID worth keeping: 1 to
@@ -658,4 +673,3 @@ impl Handler for ListenerHandler {
         self.serve(connection)
     }
 }
-

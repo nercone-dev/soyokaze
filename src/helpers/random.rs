@@ -25,7 +25,10 @@ impl Random {
         #[cfg(feature = "tls")]
         return boring::rand::rand_bytes(out).map_err(|_| std::io::Error::other("BoringSSL has no source of randomness"));
 
-        #[cfg(all(not(feature = "tls"), any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd", target_os = "openbsd")))]
+        #[cfg(all(
+            not(feature = "tls"),
+            any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd", target_os = "openbsd")
+        ))]
         {
             for chunk in out.chunks_mut(Self::ENTROPY_CHUNK) {
                 // SAFETY: `chunk` is writable for its whole length, which is
@@ -38,7 +41,11 @@ impl Random {
             Ok(())
         }
 
-        #[cfg(all(not(feature = "tls"), unix, not(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd", target_os = "openbsd"))))]
+        #[cfg(all(
+            not(feature = "tls"),
+            unix,
+            not(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd", target_os = "openbsd"))
+        ))]
         {
             use std::io::Read;
 

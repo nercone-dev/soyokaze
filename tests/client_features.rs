@@ -527,7 +527,13 @@ mod proxies {
 
     fn through(proxy: &str, no_proxy: &str) -> Client {
         let (resolver, _) = Pinned::new(&["origin.test"]);
-        plain(ClientConfig { proxy: Some(Proxy::parse(proxy).expect("not a proxy URL")), no_proxy: NoProxy::parse(no_proxy), resolver, pool: PoolLimits { per_origin: 0, ..PoolLimits::default() }, ..ClientConfig::default() })
+        plain(ClientConfig {
+            proxy: Some(Proxy::parse(proxy).expect("not a proxy URL")),
+            no_proxy: NoProxy::parse(no_proxy),
+            resolver,
+            pool: PoolLimits { per_origin: 0, ..PoolLimits::default() },
+            ..ClientConfig::default()
+        })
     }
 
     /// A name only the proxy can reach, so a request that arrives proves it
@@ -580,7 +586,8 @@ mod proxies {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_407_from_the_proxy_fails_the_request_and_nothing_reaches_the_origin() {
         let origin = Origin::start(Arc::new(|_, _| (ok("ok"), false))).await;
-        let proxy = ScriptedProxy::http("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\ncontent-length: 0\r\n\r\n").await;
+        let proxy =
+            ScriptedProxy::http("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\ncontent-length: 0\r\n\r\n").await;
         let client = through(&format!("http://127.0.0.1:{}", proxy.port), "");
 
         let result = within(client.send(Request::new(Method::GET, hidden(&origin)))).await;
@@ -682,12 +689,23 @@ mod proxies {
     #[tokio::test(flavor = "multi_thread")]
     async fn https_through_a_connect_proxy_runs_tls_end_to_end() {
         let issued = super::mutual_tls::issue("localhost");
-        let server = Server::new(ServerConfig { versions: vec![Version::V2_0, Version::V1_1], identity: Some(soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone())), ..ServerConfig::default() });
-        let handle = server.serve(Answer::new(|request| Response::new(200).with_body(format!("secure={}", request.security.secure))), &[Port::TCP(0)]).await.expect("no port");
+        let server = Server::new(ServerConfig {
+            versions: vec![Version::V2_0, Version::V1_1],
+            identity: Some(soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone())),
+            ..ServerConfig::default()
+        });
+        let handle = server
+            .serve(Answer::new(|request| Response::new(200).with_body(format!("secure={}", request.security.secure))), &[Port::TCP(0)])
+            .await
+            .expect("no port");
         let port = handle.address().expect("no address").port();
 
         let proxy = ScriptedProxy::http("HTTP/1.1 200 OK\r\n\r\n").await;
-        let client = Client::new(ClientConfig { roots: Some(vec![issued.der.clone()]), proxy: Some(Proxy::parse(&format!("http://127.0.0.1:{}", proxy.port)).expect("not a URL")), ..ClientConfig::default() });
+        let client = Client::new(ClientConfig {
+            roots: Some(vec![issued.der.clone()]),
+            proxy: Some(Proxy::parse(&format!("http://127.0.0.1:{}", proxy.port)).expect("not a URL")),
+            ..ClientConfig::default()
+        });
 
         // The certificate names localhost, and the client never resolves
         // it: the proxy does.
@@ -731,7 +749,9 @@ mod websocket_options {
                     // RFC 6455 §4.2.2 item 5.4: base64(SHA-1(key + GUID)).
                     let accept = soyokaze::codecs::base64::Base64::encode(&soyokaze::helpers::sha1::SHA1::digest(format!("{key}{GUID}").as_bytes()));
                     let protocol = select.map(|name| format!("Sec-WebSocket-Protocol: {name}\r\n")).unwrap_or_default();
-                    let answer = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{protocol}Set-Cookie: ws=learned; Path=/\r\n\r\n");
+                    let answer = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{protocol}Set-Cookie: ws=learned; Path=/\r\n\r\n"
+                    );
                     if stream.write_all(answer.as_bytes()).await.is_err() {
                         return;
                     }
@@ -762,7 +782,8 @@ mod websocket_options {
         let jar = client.jar.clone().expect("a default client keeps cookies");
         jar.learn(&URL::parse(&format!("http://chat.test:{port}/")).expect("no URL"), &["sid=abc; Path=/"], Instant::now());
 
-        let socket = within(client.websocket_with(&format!("ws://chat.test:{port}/room"), &options(&["v2.chat", "v1.chat"]))).await.expect("the upgrade failed");
+        let socket =
+            within(client.websocket_with(&format!("ws://chat.test:{port}/room"), &options(&["v2.chat", "v1.chat"]))).await.expect("the upgrade failed");
 
         assert_eq!(socket.subprotocol(), Some("v1.chat"), "the subprotocol the server selected is exposed");
 
@@ -1013,7 +1034,13 @@ mod resumption {
         let (first, reused_first, root, task_first) = server_with(issued).await;
         let (second, reused_second, _, task_second) = server_with(copy).await;
         let (resolver, _) = Pinned::new(&["localhost"]);
-        let client = Client::new(ClientConfig { versions: vec![Version::V1_1], roots: Some(vec![root]), resolver, pool: PoolLimits { per_origin: 0, ..PoolLimits::default() }, ..ClientConfig::default() });
+        let client = Client::new(ClientConfig {
+            versions: vec![Version::V1_1],
+            roots: Some(vec![root]),
+            resolver,
+            pool: PoolLimits { per_origin: 0, ..PoolLimits::default() },
+            ..ClientConfig::default()
+        });
 
         fetch(&client, Request::new(Method::GET, format!("https://localhost:{first}/"))).await;
         fetch(&client, Request::new(Method::GET, format!("https://localhost:{second}/"))).await;
@@ -1084,7 +1111,11 @@ mod alt_svc {
                 response
             });
 
-            let server = Server::new(ServerConfig { versions: vec![Version::V3_0, Version::V2_0, Version::V1_1], identity: Some(Identity::new(vec![issued.der.clone()], issued.key.clone())), ..ServerConfig::default() });
+            let server = Server::new(ServerConfig {
+                versions: vec![Version::V3_0, Version::V2_0, Version::V1_1],
+                identity: Some(Identity::new(vec![issued.der.clone()], issued.key.clone())),
+                ..ServerConfig::default()
+            });
             let handle = server.serve(handler, &[Port::TCP(0), Port::QUIC(0)]).await.expect("the ports did not open");
             let addresses = handle.addresses().to_vec();
             assert_eq!(addresses.len(), 2);
@@ -1151,7 +1182,11 @@ mod alt_svc {
 
             let used = server.alt_used.lock().expect("poisoned").clone();
             let named = format!("localhost:{}", server.quic);
-            assert_eq!(used, vec![None, Some(named.clone()), Some(named)], "Alt-Used must name the alternative on each request over it, and be absent on the origin");
+            assert_eq!(
+                used,
+                vec![None, Some(named.clone()), Some(named)],
+                "Alt-Used must name the alternative on each request over it, and be absent on the origin"
+            );
             server.handle.close(Some(1.0)).await;
         }
 
@@ -1339,7 +1374,8 @@ mod retries {
         assert_eq!(origin.seen().len(), 1);
 
         let origin = flaky(1, || status(503, "")).await;
-        let (code, _) = fetch(&retrying(RetryPolicy { idempotent_only: false, ..quick() }), Request::new(Method::POST, origin.url("/")).with_body("twice")).await;
+        let (code, _) =
+            fetch(&retrying(RetryPolicy { idempotent_only: false, ..quick() }), Request::new(Method::POST, origin.url("/")).with_body("twice")).await;
         assert_eq!(code, 200);
         let seen = origin.seen();
         assert_eq!(seen.len(), 2);
@@ -1481,7 +1517,8 @@ mod authentication {
     #[tokio::test(flavor = "multi_thread")]
     async fn basic_over_plaintext_is_sent_when_allowed() {
         let origin = Origin::start(challenging("Basic realm=\"x\"")).await;
-        let client = plain(ClientConfig { credentials: credentials(&origin.url("/"), "Aladdin", "open sesame"), basic_over_plaintext: true, ..ClientConfig::default() });
+        let client =
+            plain(ClientConfig { credentials: credentials(&origin.url("/"), "Aladdin", "open sesame"), basic_over_plaintext: true, ..ClientConfig::default() });
 
         assert_eq!(fetch(&client, Request::new(Method::GET, origin.url("/"))).await, (200, "in".to_owned()));
         let seen = origin.seen();
@@ -1492,7 +1529,8 @@ mod authentication {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_second_401_is_returned_rather_than_answered_again() {
         let origin = Origin::start(Arc::new(|_, _| (status(401, "www-authenticate: Basic realm=\"x\"\r\n"), false))).await;
-        let client = plain(ClientConfig { credentials: credentials(&origin.url("/"), "Aladdin", "wrong"), basic_over_plaintext: true, ..ClientConfig::default() });
+        let client =
+            plain(ClientConfig { credentials: credentials(&origin.url("/"), "Aladdin", "wrong"), basic_over_plaintext: true, ..ClientConfig::default() });
 
         assert_eq!(fetch(&client, Request::new(Method::GET, origin.url("/"))).await.0, 401);
         assert_eq!(origin.seen().len(), 2, "wrong credentials must not loop");
@@ -1514,7 +1552,11 @@ mod authentication {
         assert_eq!(headers.get("authorization"), Some(ALADDIN));
 
         // A ws key is the http origin, as a wss key is the https one.
-        let client = Client::new(ClientConfig { credentials: credentials("ws://chat.test:8080/", "Aladdin", "open sesame"), basic_over_plaintext: true, ..ClientConfig::default() });
+        let client = Client::new(ClientConfig {
+            credentials: credentials("ws://chat.test:8080/", "Aladdin", "open sesame"),
+            basic_over_plaintext: true,
+            ..ClientConfig::default()
+        });
         let url = URL::parse("http://chat.test:8080/").expect("no URL");
         assert!(client.challenged(&url, &challenge).expect("the challenge failed"), "a ws key must stand for its http origin");
     }
@@ -1522,7 +1564,11 @@ mod authentication {
     #[tokio::test(flavor = "multi_thread")]
     async fn credentials_for_another_origin_are_not_used() {
         let origin = Origin::start(challenging("Basic realm=\"x\"")).await;
-        let client = plain(ClientConfig { credentials: credentials("http://127.0.0.1:1/", "Aladdin", "open sesame"), basic_over_plaintext: true, ..ClientConfig::default() });
+        let client = plain(ClientConfig {
+            credentials: credentials("http://127.0.0.1:1/", "Aladdin", "open sesame"),
+            basic_over_plaintext: true,
+            ..ClientConfig::default()
+        });
 
         assert_eq!(fetch(&client, Request::new(Method::GET, origin.url("/"))).await.0, 401);
         assert_eq!(origin.seen().len(), 1);
@@ -1531,7 +1577,8 @@ mod authentication {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_request_carrying_authorization_is_left_alone() {
         let origin = Origin::start(challenging("Basic realm=\"x\"")).await;
-        let client = plain(ClientConfig { credentials: credentials(&origin.url("/"), "Aladdin", "open sesame"), basic_over_plaintext: true, ..ClientConfig::default() });
+        let client =
+            plain(ClientConfig { credentials: credentials(&origin.url("/"), "Aladdin", "open sesame"), basic_over_plaintext: true, ..ClientConfig::default() });
 
         fetch(&client, Request::new(Method::GET, origin.url("/")).with_header("authorization", "Bearer mine")).await;
         assert_eq!(origin.seen()[0].header("authorization"), Some("Bearer mine"));
@@ -1551,12 +1598,21 @@ mod authentication {
                 _ => Response::new(401).with_header("www-authenticate", "Basic realm=\"x\", charset=\"UTF-8\""),
             }
         });
-        let server = Server::new(ServerConfig { versions: vec![Version::V2_0, Version::V1_1], identity: Some(soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone())), ..ServerConfig::default() });
+        let server = Server::new(ServerConfig {
+            versions: vec![Version::V2_0, Version::V1_1],
+            identity: Some(soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone())),
+            ..ServerConfig::default()
+        });
         let handle = server.serve(handler, &[Port::TCP(0)]).await.expect("no port");
         let url = format!("https://localhost:{}/", handle.address().expect("no address").port());
 
         let (resolver, _) = Pinned::new(&["localhost"]);
-        let client = Client::new(ClientConfig { roots: Some(vec![issued.der.clone()]), resolver, credentials: credentials(&url, "Aladdin", "open sesame"), ..ClientConfig::default() });
+        let client = Client::new(ClientConfig {
+            roots: Some(vec![issued.der.clone()]),
+            resolver,
+            credentials: credentials(&url, "Aladdin", "open sesame"),
+            ..ClientConfig::default()
+        });
 
         assert_eq!(fetch(&client, Request::new(Method::GET, url.clone())).await, (200, "in".to_owned()));
         assert_eq!(fetch(&client, Request::new(Method::GET, format!("{url}other"))).await, (200, "in".to_owned()));
@@ -1618,12 +1674,22 @@ mod authentication {
     fn the_independent_digest_reproduces_the_rfc_7616_examples() {
         // RFC 7616 §3.9.1, so the computation the tests below rely on is
         // itself checked against the specification.
-        let parameters: HashMap<String, String> = [("realm", RFC_REALM), ("nonce", RFC_NONCE), ("uri", "/dir/index.html"), ("nc", "00000001"), ("cnonce", "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ"), ("qop", "auth")]
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect();
+        let parameters: HashMap<String, String> = [
+            ("realm", RFC_REALM),
+            ("nonce", RFC_NONCE),
+            ("uri", "/dir/index.html"),
+            ("nc", "00000001"),
+            ("cnonce", "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ"),
+            ("qop", "auth"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
         assert_eq!(expected_response(md5_hex, "Mufasa", "Circle of Life", "GET", &parameters), "8ca523f5e9506fed4657c9700eebdbec");
-        assert_eq!(expected_response(sha256_hex, "Mufasa", "Circle of Life", "GET", &parameters), "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1");
+        assert_eq!(
+            expected_response(sha256_hex, "Mufasa", "Circle of Life", "GET", &parameters),
+            "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1"
+        );
     }
 
     async fn digest_origin(challenge: String, hash: fn(&[u8]) -> String) -> (Origin, Arc<Mutex<Vec<bool>>>) {
@@ -1678,7 +1744,9 @@ mod authentication {
         // RFC 7616 §3.7: the server lists its challenges "in order of
         // preference", and the client "SHOULD use the first challenge it
         // supports"; here that is SHA-256, as in §3.9.1.
-        let challenge = format!("Digest realm=\"{RFC_REALM}\", qop=\"auth, auth-int\", algorithm=SHA-256, nonce=\"{RFC_NONCE}\", opaque=\"{RFC_OPAQUE}\", Digest realm=\"{RFC_REALM}\", qop=\"auth, auth-int\", algorithm=MD5, nonce=\"{RFC_NONCE}\", opaque=\"{RFC_OPAQUE}\"");
+        let challenge = format!(
+            "Digest realm=\"{RFC_REALM}\", qop=\"auth, auth-int\", algorithm=SHA-256, nonce=\"{RFC_NONCE}\", opaque=\"{RFC_OPAQUE}\", Digest realm=\"{RFC_REALM}\", qop=\"auth, auth-int\", algorithm=MD5, nonce=\"{RFC_NONCE}\", opaque=\"{RFC_OPAQUE}\""
+        );
         digest(challenge, sha256_hex, "SHA-256").await;
     }
 
@@ -1700,7 +1768,8 @@ mod authentication {
             None => (status(401, &format!("www-authenticate: {challenge}\r\n")), false),
         }))
         .await;
-        let client = plain(ClientConfig { credentials: credentials(&origin.url("/"), "Mufasa", "Circle of Life"), max_redirects: 3, ..ClientConfig::default() });
+        let client =
+            plain(ClientConfig { credentials: credentials(&origin.url("/"), "Mufasa", "Circle of Life"), max_redirects: 3, ..ClientConfig::default() });
 
         assert_eq!(fetch(&client, Request::new(Method::GET, origin.url("/start"))).await, (200, "elsewhere".to_owned()));
         assert!(origin.seen()[1].header("authorization").is_some(), "the origin that challenged was answered");
@@ -1866,7 +1935,13 @@ mod informational {
 
     pub fn answer(encoder: &mut Encoder, stream_id: u64, body: &'static str) -> Vec<Frame> {
         vec![
-            Frame::Headers { stream_id: StreamID(stream_id), end_stream: false, end_headers: true, dependency: None, block: block(encoder, &[(":status", "200"), ("content-length", &body.len().to_string())]) },
+            Frame::Headers {
+                stream_id: StreamID(stream_id),
+                end_stream: false,
+                end_headers: true,
+                dependency: None,
+                block: block(encoder, &[(":status", "200"), ("content-length", &body.len().to_string())]),
+            },
             Frame::Data { stream_id: StreamID(stream_id), end_stream: true, data: bytes::Bytes::from_static(body.as_bytes()) },
         ]
     }
@@ -1875,11 +1950,20 @@ mod informational {
     /// sections, then the final one.
     #[tokio::test(flavor = "multi_thread")]
     async fn early_hints_over_http_2_reach_the_caller() {
-        let server = RawH2::start(Vec::new(), Arc::new(|_, stream_id, encoder| {
-            let mut frames = vec![Frame::Headers { stream_id: StreamID(stream_id), end_stream: false, end_headers: true, dependency: None, block: block(encoder, &[(":status", "103"), ("link", "</app.js>; rel=preload; as=script")]) }];
-            frames.extend(answer(encoder, stream_id, "ok"));
-            frames
-        }))
+        let server = RawH2::start(
+            Vec::new(),
+            Arc::new(|_, stream_id, encoder| {
+                let mut frames = vec![Frame::Headers {
+                    stream_id: StreamID(stream_id),
+                    end_stream: false,
+                    end_headers: true,
+                    dependency: None,
+                    block: block(encoder, &[(":status", "103"), ("link", "</app.js>; rel=preload; as=script")]),
+                }];
+                frames.extend(answer(encoder, stream_id, "ok"));
+                frames
+            }),
+        )
         .await;
 
         let mut response = within(h2_client().send(Request::new(Method::GET, format!("http://127.0.0.1:{}/", server.port)))).await.expect("the request failed");
@@ -2208,13 +2292,16 @@ mod multiplexing {
     /// past its last stream ID, so a client opens new streams elsewhere.
     #[tokio::test(flavor = "multi_thread")]
     async fn after_goaway_new_requests_go_to_a_new_connection() {
-        let server = RawH2::start(Vec::new(), Arc::new(|connection, stream_id, encoder| {
-            let mut frames = answer(encoder, stream_id, "ok");
-            if connection == 0 {
-                frames.push(Frame::GoAway { last_stream_id: StreamID(stream_id), error_code: Code::NO_ERROR, debug_data: Vec::new() });
-            }
-            frames
-        }))
+        let server = RawH2::start(
+            Vec::new(),
+            Arc::new(|connection, stream_id, encoder| {
+                let mut frames = answer(encoder, stream_id, "ok");
+                if connection == 0 {
+                    frames.push(Frame::GoAway { last_stream_id: StreamID(stream_id), error_code: Code::NO_ERROR, debug_data: Vec::new() });
+                }
+                frames
+            }),
+        )
         .await;
         let client = h2_client();
         let url = format!("http://127.0.0.1:{}/", server.port);
@@ -2246,7 +2333,10 @@ mod unix_sockets {
         let server = Server::new(ServerConfig { versions: vec![Version::V1_1], ..ServerConfig::default() });
         let handle = server.serve(handler, &[Port::UDS(path.to_string_lossy().into_owned())]).await.expect("the socket did not bind");
 
-        let client = Client::new(ClientConfig { unix_sockets: HashMap::from([("http://api.internal/ignored/path".to_owned(), path.clone())]), ..ClientConfig::default() });
+        let client = Client::new(ClientConfig {
+            unix_sockets: HashMap::from([("http://api.internal/ignored/path".to_owned(), path.clone())]),
+            ..ClientConfig::default()
+        });
         assert_eq!(fetch(&client, Request::new(Method::GET, "http://api.internal/v1/items")).await, (200, "api.internal /v1/items".to_owned()));
 
         // Another origin (another port) is not the listed one.
@@ -2312,7 +2402,13 @@ mod redirects {
         let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
         let log = seen.clone();
         let policy: soyokaze::api::client::RedirectPolicy = Arc::new(move |redirect: &soyokaze::api::client::Redirect<'_>| {
-            log.lock().expect("poisoned").push(Seen { from: format!("{}{}", redirect.from.origin(), redirect.from.target), to: format!("{}{}", redirect.to.origin(), redirect.to.target), status: redirect.status, method: redirect.method, hop: redirect.hop });
+            log.lock().expect("poisoned").push(Seen {
+                from: format!("{}{}", redirect.from.origin(), redirect.from.target),
+                to: format!("{}{}", redirect.to.origin(), redirect.to.target),
+                status: redirect.status,
+                method: redirect.method,
+                hop: redirect.hop,
+            });
             allow
         });
         (policy, seen)
@@ -2367,7 +2463,10 @@ mod redirects {
         let (policy, _) = recording(true);
         let client = plain(ClientConfig { max_redirects: 5, redirect_policy: Some(policy), cookies: false, ..ClientConfig::default() });
 
-        let request = Request::new(Method::GET, start.url("/start")).with_header("authorization", "Bearer secret").with_header("cookie", "session=1").with_header("x-kept", "yes");
+        let request = Request::new(Method::GET, start.url("/start"))
+            .with_header("authorization", "Bearer secret")
+            .with_header("cookie", "session=1")
+            .with_header("x-kept", "yes");
         assert_eq!(fetch(&client, request).await.0, 200);
 
         let middle = start.seen()[1].clone();
@@ -2435,7 +2534,13 @@ mod server_sent_events {
             let (sender, stream) = BodyStream::channel(4, None);
             tokio::spawn(async move {
                 // Split mid-line and mid-field, as a network may.
-                for piece in [": a comment\nretry: 2500\nid: 7\nevent: tick\nda", "ta: first\ndata:second\n\n", "data: third\r\n\r", "\nid\ndata: fourth\n\n", "data: never dispatched"] {
+                for piece in [
+                    ": a comment\nretry: 2500\nid: 7\nevent: tick\nda",
+                    "ta: first\ndata:second\n\n",
+                    "data: third\r\n\r",
+                    "\nid\ndata: fourth\n\n",
+                    "data: never dispatched",
+                ] {
                     if sender.send(piece.as_bytes().to_vec()).await.is_err() {
                         return;
                     }
@@ -2449,7 +2554,8 @@ mod server_sent_events {
     #[tokio::test(flavor = "multi_thread")]
     async fn events_are_read_off_a_streamed_response() {
         for version in [Version::V1_1, Version::V2_0] {
-            let handle = Server::new(ServerConfig { versions: vec![version], ..ServerConfig::default() }).serve(Events, &[Port::TCP(0)]).await.expect("no port");
+            let handle =
+                Server::new(ServerConfig { versions: vec![version], ..ServerConfig::default() }).serve(Events, &[Port::TCP(0)]).await.expect("no port");
             let client = Client::new(ClientConfig { versions: vec![version], secure: false, ..ClientConfig::default() });
             let url = format!("http://127.0.0.1:{}/events", handle.address().expect("no address").port());
 
@@ -2492,7 +2598,9 @@ mod public_suffixes {
     async fn a_default_client_refuses_cookies_for_public_suffixes() {
         let origin = Origin::start(Arc::new(|head: &Head, _| {
             let cookies = match head.header("host").unwrap_or("") {
-                host if host.starts_with("www.example.co.uk") => "set-cookie: wide=1; Domain=co.uk; Path=/\r\nset-cookie: narrow=1; Domain=example.co.uk; Path=/\r\n",
+                host if host.starts_with("www.example.co.uk") => {
+                    "set-cookie: wide=1; Domain=co.uk; Path=/\r\nset-cookie: narrow=1; Domain=example.co.uk; Path=/\r\n"
+                }
                 _ => "set-cookie: pages=1; Domain=github.io; Path=/\r\nset-cookie: mine=1; Path=/\r\n",
             };
             (format!("HTTP/1.1 200 OK\r\n{cookies}content-length: 0\r\n\r\n").into_bytes(), false)
@@ -2530,8 +2638,8 @@ mod methods_and_codings {
     //! (`Limits::content_codings`), in which case a response arrives exactly
     //! as it was sent.
 
-    use super::*;
     use super::mutual_tls::{Issued, issue};
+    use super::*;
     use soyokaze::codecs::compression::Compression;
     use soyokaze::{Identity, ServerHandle};
 
@@ -2569,14 +2677,7 @@ mod methods_and_codings {
         let (resolver, _) = Pinned::new(&["localhost"]);
         let mut limits = soyokaze::ClientLimits { connection_timeout: 5.0, ..soyokaze::ClientLimits::default() };
         limits.message.content_codings = content_codings;
-        Client::new(ClientConfig {
-            versions,
-            roots: Some(vec![certificate.der.clone()]),
-            resolver,
-            limits,
-            request_timeout: 5.0,
-            ..ClientConfig::default()
-        })
+        Client::new(ClientConfig { versions, roots: Some(vec![certificate.der.clone()]), resolver, limits, request_timeout: 5.0, ..ClientConfig::default() })
     }
 
     async fn check(port: Port, versions: Vec<Version>) {
@@ -2729,7 +2830,12 @@ mod unanswered {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_connection_that_answers_nothing_for_the_idle_timeout_is_not_lent() {
         let (port, seen) = fading(1).await;
-        let client = Client::new(ClientConfig { versions: vec![Version::V2_0], secure: false, pool: PoolLimits { idle_timeout: 1.0, ..PoolLimits::default() }, ..ClientConfig::default() });
+        let client = Client::new(ClientConfig {
+            versions: vec![Version::V2_0],
+            secure: false,
+            pool: PoolLimits { idle_timeout: 1.0, ..PoolLimits::default() },
+            ..ClientConfig::default()
+        });
         let url = format!("http://127.0.0.1:{port}/");
 
         fetch(&client, Request::new(Method::GET, url.clone())).await;
@@ -2746,7 +2852,12 @@ mod unanswered {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_request_does_not_keep_its_connection_open() {
         let (port, seen) = fading(1).await;
-        let client = Client::new(ClientConfig { versions: vec![Version::V2_0], secure: false, pool: PoolLimits { idle_timeout: 0.3, ..PoolLimits::default() }, ..ClientConfig::default() });
+        let client = Client::new(ClientConfig {
+            versions: vec![Version::V2_0],
+            secure: false,
+            pool: PoolLimits { idle_timeout: 0.3, ..PoolLimits::default() },
+            ..ClientConfig::default()
+        });
         let url = format!("http://127.0.0.1:{port}/");
         let origin = URL::parse(&url).expect("no URL").origin();
 
@@ -2877,7 +2988,11 @@ mod refused_credentials {
     }
 
     fn client(origin: &Origin) -> Client {
-        plain(ClientConfig { credentials: HashMap::from([(origin.url("/"), Credentials::new("user", "pass"))]), basic_over_plaintext: true, ..ClientConfig::default() })
+        plain(ClientConfig {
+            credentials: HashMap::from([(origin.url("/"), Credentials::new("user", "pass"))]),
+            basic_over_plaintext: true,
+            ..ClientConfig::default()
+        })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2895,7 +3010,10 @@ mod refused_credentials {
     async fn a_callers_own_authorization_is_left_alone() {
         let origin = Origin::start(Arc::new(|_, _| (status(401, "www-authenticate: Basic realm=\"x\"\r\n"), false))).await;
 
-        assert_eq!(fetch(&client(&origin), Request::new(Method::POST, origin.url("/")).with_header("authorization", "Bearer mine").with_body("x")).await.0, 401);
+        assert_eq!(
+            fetch(&client(&origin), Request::new(Method::POST, origin.url("/")).with_header("authorization", "Bearer mine").with_body("x")).await.0,
+            401
+        );
         assert_eq!(offered(&origin), vec![Some("Bearer mine".to_owned())]);
     }
 
@@ -2964,7 +3082,12 @@ mod refused_credentials {
         });
         let handle = server.serve(answer, &[Port::TCP(0)]).await.expect("no port");
         let port = handle.address().expect("no address").port();
-        let client = Client::new(ClientConfig { versions: vec![Version::V2_0], secure: false, credentials: HashMap::from([(format!("http://127.0.0.1:{port}/"), Credentials::new("user", "pass"))]), ..ClientConfig::default() });
+        let client = Client::new(ClientConfig {
+            versions: vec![Version::V2_0],
+            secure: false,
+            credentials: HashMap::from([(format!("http://127.0.0.1:{port}/"), Credentials::new("user", "pass"))]),
+            ..ClientConfig::default()
+        });
 
         let url = format!("ws://127.0.0.1:{port}/room");
         let challenge: soyokaze::Message = Response::new(401).with_header("www-authenticate", "Digest realm=\"x\", qop=\"auth\", nonce=\"n\"").into();
@@ -2973,7 +3096,13 @@ mod refused_credentials {
 
         let (method, value) = seen.lock().expect("poisoned").first().cloned().expect("no handshake arrived");
         assert_eq!(method, Method::CONNECT);
-        let expected = md5(format!("{}:n:{}:{}:auth:{}", md5("user:x:pass".to_owned()), parameter(&value, "nc"), parameter(&value, "cnonce"), md5("CONNECT:/room".to_owned())));
+        let expected = md5(format!(
+            "{}:n:{}:{}:auth:{}",
+            md5("user:x:pass".to_owned()),
+            parameter(&value, "nc"),
+            parameter(&value, "cnonce"),
+            md5("CONNECT:/room".to_owned())
+        ));
         assert_eq!(parameter(&value, " response"), expected, "{value}");
         handle.close(Some(1.0)).await;
     }
@@ -2991,7 +3120,8 @@ mod dialling {
     async fn a_held_connection_goes_through_the_proxy_too() {
         let origin = Origin::start(Arc::new(|_, _| (ok("x"), false))).await;
         let proxy = super::proxies::ScriptedProxy::http("HTTP/1.1 200 OK\r\n\r\n").await;
-        let client = plain(ClientConfig { proxy: Some(Proxy::parse(&format!("http://127.0.0.1:{}", proxy.port)).expect("not a URL")), ..ClientConfig::default() });
+        let client =
+            plain(ClientConfig { proxy: Some(Proxy::parse(&format!("http://127.0.0.1:{}", proxy.port)).expect("not a URL")), ..ClientConfig::default() });
 
         let mut connection = within(client.connect("origin.test", Port::TCP(origin.port))).await.expect("no connection");
         let response = within(client.request(&mut connection, soyokaze::Message::request(Method::GET, "/", Version::V1_1))).await.expect("the request failed");
@@ -3008,7 +3138,11 @@ mod dialling {
     async fn a_socks5_proxy_is_given_the_next_address_when_it_cannot_reach_one() {
         struct Dual;
         impl Resolver for Dual {
-            fn resolve<'a>(&'a self, _host: &'a str, port: u16) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<SocketAddr>, Error>> + Send + 'a>> {
+            fn resolve<'a>(
+                &'a self,
+                _host: &'a str,
+                port: u16,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<SocketAddr>, Error>> + Send + 'a>> {
                 Box::pin(async move { Ok(vec![SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)), SocketAddr::from(([127, 0, 0, 1], port))]) })
             }
         }
@@ -3038,7 +3172,11 @@ mod dialling {
             }
         });
 
-        let client = plain(ClientConfig { resolver: Arc::new(Dual), proxy: Some(Proxy::parse(&format!("socks5://127.0.0.1:{port}")).expect("not a URL")), ..ClientConfig::default() });
+        let client = plain(ClientConfig {
+            resolver: Arc::new(Dual),
+            proxy: Some(Proxy::parse(&format!("socks5://127.0.0.1:{port}")).expect("not a URL")),
+            ..ClientConfig::default()
+        });
         assert_eq!(fetch(&client, Request::new(Method::GET, "http://dual.test/")).await, (200, "through".to_owned()));
         assert_eq!(*asked.lock().expect("poisoned"), vec![4, 1], "ATYP 4 is IPv6 and 1 is IPv4 (RFC 1928 §5)");
     }
@@ -3064,7 +3202,11 @@ mod dialling {
     async fn a_fully_qualified_host_is_verified_without_its_root_dot() {
         let issued = super::mutual_tls::issue("localhost");
         for (version, port) in [(Version::V1_1, Port::TCP(0)), (Version::V3_0, Port::QUIC(0))] {
-            let server = Server::new(ServerConfig { versions: vec![version], identity: Some(soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone())), ..ServerConfig::default() });
+            let server = Server::new(ServerConfig {
+                versions: vec![version],
+                identity: Some(soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone())),
+                ..ServerConfig::default()
+            });
             let handle = server.serve(Answer::new(|_| Response::new(200)), &[port]).await.expect("no port");
             let (resolver, _) = Pinned::new(&["localhost."]);
             let client = Client::new(ClientConfig { roots: Some(vec![issued.der.clone()]), resolver, versions: vec![version], ..ClientConfig::default() });
@@ -3081,7 +3223,11 @@ mod dialling {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_misdirected_alternative_is_forgotten_and_the_origin_asked() {
         let issued = super::mutual_tls::issue("localhost");
-        let server = Server::new(ServerConfig { versions: vec![Version::V3_0, Version::V1_1], identity: Some(soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone())), ..ServerConfig::default() });
+        let server = Server::new(ServerConfig {
+            versions: vec![Version::V3_0, Version::V1_1],
+            identity: Some(soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone())),
+            ..ServerConfig::default()
+        });
         let quic = Arc::new(AtomicUsize::new(0));
         let seen: Arc<Mutex<Vec<Version>>> = Arc::default();
         let (port, log) = (quic.clone(), seen.clone());
@@ -3135,7 +3281,9 @@ mod tls_closure {
     /// and closes, after a closure alert when `alert` says so.
     async fn closing(answer: &'static [u8], alert: bool) -> (Client, String) {
         let issued = super::mutual_tls::issue("localhost");
-        let acceptor = soyokaze::tls::TLSConfig::default().server(&soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone()), &[Version::V1_1], None, None, None).expect("no context");
+        let acceptor = soyokaze::tls::TLSConfig::default()
+            .server(&soyokaze::Identity::new(vec![issued.der.clone()], issued.key.clone()), &[Version::V1_1], None, None, None)
+            .expect("no context");
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("no listener");
         let port = listener.local_addr().expect("no address").port();
         tokio::spawn(async move {
@@ -3182,7 +3330,9 @@ mod tls_closure {
     /// connection that ends so is only dialled again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_response_with_its_own_end_does_not() {
-        for answer in [&b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nwhole"[..], b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nwhole\r\n0\r\n\r\n"] {
+        for answer in
+            [&b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nwhole"[..], b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nwhole\r\n0\r\n\r\n"]
+        {
             let (client, url) = closing(answer, false).await;
             for _ in 0..3 {
                 assert_eq!(fetch(&client, Request::new(Method::GET, url.clone())).await, (200, "whole".to_owned()));

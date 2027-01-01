@@ -1,11 +1,11 @@
 //! permessage-deflate (RFC 7692), checked against the RFC's own examples and
 //! its negotiation rules rather than against what the code happens to do.
 
+use soyokaze::Error;
 use soyokaze::types::{ConnectionID, Headers, Limits, Role};
 use soyokaze::websocket::deflate::{Deflate, DeflateConfig, DeflateParameters, MessageDeflater, MessageInflater};
 use soyokaze::websocket::extension::Extension;
 use soyokaze::websocket::{CloseCode, Frame, FrameHead, Opcode, WebSocketConnection};
-use soyokaze::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn limits() -> Limits {
@@ -291,7 +291,8 @@ fn every_message_compresses_into_a_whole_flushed_payload() {
             for (length, step) in [(16, 2), (4096, 2), (65536, 2), (65536, 8), (131072, 2), (262144, 1)] {
                 let message = wandering(length, step, length as u64 + step);
                 let compressed = deflater.compress(&message).unwrap_or_else(|error| panic!("level {level}, {length} octets did not compress: {error:?}"));
-                let decompressed = inflater.inflate(&compressed, true, 1 << 20).unwrap_or_else(|error| panic!("level {level}, {length} octets did not decompress: {error:?}"));
+                let decompressed =
+                    inflater.inflate(&compressed, true, 1 << 20).unwrap_or_else(|error| panic!("level {level}, {length} octets did not decompress: {error:?}"));
                 assert!(decompressed == message, "level {level}, {length} octets came back different");
             }
         }
@@ -355,10 +356,7 @@ async fn close_code(peer: &mut tokio::io::DuplexStream) -> Option<u16> {
 // RFC 7692 §6: RSV1 only on the first frame of a data message.
 #[tokio::test]
 async fn refuses_rsv1_on_a_continuation_or_a_control_frame() {
-    for frames in [
-        vec![vec![0x01, 0x01, b'a'], vec![0xc0, 0x01, b'b']],
-        vec![vec![0xc9, 0x00]],
-    ] {
+    for frames in [vec![vec![0x01, 0x01, b'a'], vec![0xc0, 0x01, b'b']], vec![vec![0xc9, 0x00]]] {
         let (mut peer, mut socket) = client(agreed(false, false), limits());
         for frame in &frames {
             peer.write_all(frame).await.expect("the fixture did not write");
@@ -498,7 +496,8 @@ fn a_server_declines_a_window_it_cannot_keep_to_and_takes_the_next_offer() {
     // RFC 7692 §7.1.2.1: declined when the server cannot use that window.
     assert!(Deflate::accept(&offer("permessage-deflate; server_max_window_bits=10"), &config(false)).is_none());
 
-    let (_, answer) = Deflate::accept(&offer("permessage-deflate; server_max_window_bits=10, permessage-deflate"), &config(false)).expect("the fallback was declined");
+    let (_, answer) =
+        Deflate::accept(&offer("permessage-deflate; server_max_window_bits=10, permessage-deflate"), &config(false)).expect("the fallback was declined");
     assert_eq!(answer, "permessage-deflate");
 
     let (_, answer) = Deflate::accept(&offer("permessage-deflate; server_max_window_bits=15"), &config(false)).expect("a full window was declined");
@@ -550,7 +549,11 @@ fn a_client_checks_the_answer() {
     assert_eq!(Deflate::accepted(&Headers::new(), Some(&config(false))).expect("no answer is fine"), None);
     assert_eq!(Deflate::accepted(&offer("permessage-deflate"), Some(&config(false))).expect("refused"), Some(agreed(false, false)));
     assert_eq!(
-        Deflate::accepted(&offer("permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=10"), Some(&config(false))).expect("refused"),
+        Deflate::accepted(
+            &offer("permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=10"),
+            Some(&config(false))
+        )
+        .expect("refused"),
         Some(agreed(true, true))
     );
 
@@ -583,7 +586,7 @@ fn compression_is_off_unless_asked_for() {
 fn a_client_and_server_negotiate_and_echo_over_http_1_1() {
     use soyokaze::api::client::ClientConfig;
     use soyokaze::api::server::ServerConfig;
-    use soyokaze::{blocking, Port, Request, Response};
+    use soyokaze::{Port, Request, Response, blocking};
 
     struct Echo;
 
@@ -633,7 +636,6 @@ fn a_client_and_server_negotiate_and_echo_over_http_1_1() {
 
     runtime.block_on(handle.close(Some(1.0)));
 }
-
 
 /// Ending a DEFLATE stream is allowed in a message (RFC 7692 §7.2.3.4), but
 /// each restart replays the whole window; a run of two-octet empty final

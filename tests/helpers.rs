@@ -2,24 +2,17 @@ mod harness;
 
 use std::time::{Duration, Instant};
 
+use soyokaze::DateCache;
 use soyokaze::codecs::base64::{self, Base64, DecodeError};
-use soyokaze::hsts::{HSTSPolicy, HSTSStore};
 use soyokaze::helpers::scan::{self, Scan};
 use soyokaze::helpers::sha1::{self, SHA1};
+use soyokaze::hsts::{HSTSPolicy, HSTSStore};
 use soyokaze::types::{Headers, Message, Version};
 use soyokaze::versions::common::Fields;
 use soyokaze::versions::h1;
-use soyokaze::DateCache;
 
-const VECTORS: &[(&[u8], &str)] = &[
-    (b"", ""),
-    (b"f", "Zg=="),
-    (b"fo", "Zm8="),
-    (b"foo", "Zm9v"),
-    (b"foob", "Zm9vYg=="),
-    (b"fooba", "Zm9vYmE="),
-    (b"foobar", "Zm9vYmFy"),
-];
+const VECTORS: &[(&[u8], &str)] =
+    &[(b"", ""), (b"f", "Zg=="), (b"fo", "Zm8="), (b"foo", "Zm9v"), (b"foob", "Zm9vYg=="), (b"fooba", "Zm9vYmE="), (b"foobar", "Zm9vYmFy")];
 
 #[test]
 fn base64_matches_the_specification_vectors() {
@@ -77,10 +70,7 @@ fn hex(digest: &[u8]) -> String {
 fn sha1_matches_the_specification_vectors() {
     assert_eq!(hex(&SHA1::digest(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
     assert_eq!(hex(&SHA1::digest(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
-    assert_eq!(
-        hex(&SHA1::digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
-        "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
-    );
+    assert_eq!(hex(&SHA1::digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), "84983e441c3bd26ebaae4aa1f95129e5e54670f1",);
     assert_eq!(hex(&SHA1::digest(&[b'a'; 1_000_000])), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
 }
 
@@ -390,10 +380,7 @@ fn hsts_is_only_advertised_on_a_secure_response() {
     let mut secure = Message::response(200, Version::V1_1);
     secure.security.secure = true;
     secure.finalize_response(&cache, Some(&policy));
-    assert_eq!(
-        secure.headers.get("strict-transport-security"),
-        Some("max-age=600"),
-    );
+    assert_eq!(secure.headers.get("strict-transport-security"), Some("max-age=600"),);
 }
 
 #[test]
@@ -401,11 +388,7 @@ fn a_request_gains_the_authority_it_was_dialled_with() {
     // RFC 9112 §3.2 requires Host on every HTTP/1.1 request.
     let mut request = Message::request(soyokaze::Method::GET, "/", Version::V1_1);
     request.finalize_request(Some("example.test:8443"));
-    assert_eq!(
-        request.headers.get("host"),
-        Some("example.test:8443"),
-        "an HTTP/1.1 request must carry the authority it was dialled with",
-    );
+    assert_eq!(request.headers.get("host"), Some("example.test:8443"), "an HTTP/1.1 request must carry the authority it was dialled with",);
 
     // RFC 9113 §8.3.1 and RFC 9114 §4.3.1 require the same authority, framed
     // as :authority rather than Host — which is what Fields::of does with it,
@@ -415,33 +398,20 @@ fn a_request_gains_the_authority_it_was_dialled_with() {
         later.finalize_request(Some("example.test"));
 
         let fields = Fields::of(&later).expect("a well-formed request did not frame");
-        assert!(
-            fields.iter().any(|field| field.name == ":authority" && field.value == "example.test"),
-            "{version} must carry the authority as :authority",
-        );
-        assert!(
-            !fields.iter().any(|field| field.name == "host"),
-            "{version} must not carry the authority as Host as well",
-        );
+        assert!(fields.iter().any(|field| field.name == ":authority" && field.value == "example.test"), "{version} must carry the authority as :authority",);
+        assert!(!fields.iter().any(|field| field.name == "host"), "{version} must not carry the authority as Host as well",);
     }
 
     // Nothing the caller set is overwritten.
     let mut chosen = Message::request(soyokaze::Method::GET, "/", Version::V1_1);
     chosen.headers.append("host", "chosen.test");
     chosen.finalize_request(Some("example.test"));
-    assert_eq!(
-        chosen.headers.get("host"),
-        Some("chosen.test"),
-        "an authority the caller set must not be replaced",
-    );
+    assert_eq!(chosen.headers.get("host"), Some("chosen.test"), "an authority the caller set must not be replaced",);
 
     // Only a request carries an authority.
     let mut response = Message::response(200, Version::V1_1);
     response.finalize_request(Some("example.test"));
-    assert!(
-        !response.headers.contains("host"),
-        "a response must not gain an authority",
-    );
+    assert!(!response.headers.contains("host"), "a response must not gain an authority",);
 }
 
 #[test]
@@ -503,11 +473,7 @@ fn the_field_value_classifier_agrees_with_a_byte_at_a_time_reading() {
                 let mut text = vec![b'x'; length];
                 text[at] = octet;
 
-                assert_eq!(
-                    Scan::classify_field_value(&text),
-                    naive(&text),
-                    "{octet:#04x} at {at} of {length} octets"
-                );
+                assert_eq!(Scan::classify_field_value(&text), naive(&text), "{octet:#04x} at {at} of {length} octets");
             }
         }
     }
@@ -522,11 +488,7 @@ fn the_field_value_classifier_agrees_with_a_byte_at_a_time_reading() {
                     text[at] = *first;
                     text[at + gap] = *second;
 
-                    assert_eq!(
-                        Scan::classify_field_value(&text),
-                        naive(&text),
-                        "{first:#04x} at {at} and {second:#04x} {gap} along"
-                    );
+                    assert_eq!(Scan::classify_field_value(&text), naive(&text), "{first:#04x} at {at} and {second:#04x} {gap} along");
                 }
             }
         }
@@ -666,10 +628,7 @@ fn two_runs_are_the_same_exactly_when_their_octets_are() {
                 let mut right = left.clone();
                 right[at] ^= difference;
 
-                assert!(
-                    !Scan::same(&left, &right),
-                    "a difference of {difference:#04x} at {at} of {length} octets was not noticed"
-                );
+                assert!(!Scan::same(&left, &right), "a difference of {difference:#04x} at {at} of {length} octets was not noticed");
             }
         }
     }
@@ -704,11 +663,7 @@ fn the_octet_class_check_agrees_with_a_byte_at_a_time_reading() {
                     let mut text = vec![b'a'; length];
                     text[at] = octet;
 
-                    assert_eq!(
-                        Scan::all_in_class(&text, &table, mask),
-                        naive(&text, mask),
-                        "{octet:#04x} at {at} of {length} octets, mask {mask}"
-                    );
+                    assert_eq!(Scan::all_in_class(&text, &table, mask), naive(&text, mask), "{octet:#04x} at {at} of {length} octets, mask {mask}");
                 }
             }
         }
@@ -768,7 +723,7 @@ async fn how_much_room_a_read_is_given_follows_the_limit_it_was_configured_with(
 
 #[test]
 fn a_shared_heap_text_is_not_lowercased_under_its_other_holders() {
-    use soyokaze::helpers::text::{Text, INLINE};
+    use soyokaze::helpers::text::{INLINE, Text};
 
     let long = "X".repeat(INLINE + 10);
     let mut text = Text::from_str(&long);
@@ -787,7 +742,7 @@ fn a_shared_heap_text_is_not_lowercased_under_its_other_holders() {
 
 #[test]
 fn text_round_trips_across_the_inline_boundary() {
-    use soyokaze::helpers::text::{Text, INLINE};
+    use soyokaze::helpers::text::{INLINE, Text};
 
     for length in [0, 1, INLINE - 1, INLINE, INLINE + 1, 4 * INLINE] {
         let source = "a".repeat(length);
@@ -814,11 +769,7 @@ fn the_visible_scan_answers_the_octets_a_target_may_carry() {
                 let mut text = vec![b'a'; length];
                 text[at] = value;
 
-                assert_eq!(
-                    Scan::all_visible(&text),
-                    admitted,
-                    "{value:#04x} at offset {at} of {length} is answered wrongly"
-                );
+                assert_eq!(Scan::all_visible(&text), admitted, "{value:#04x} at offset {at} of {length} is answered wrongly");
             }
         }
     }
@@ -834,11 +785,7 @@ fn the_visible_scan_and_the_start_line_table_agree() {
     for value in 0..=255u8 {
         let octet = [value];
 
-        assert_eq!(
-            Scan::all_visible(&octet),
-            h1::Octets::is_target_bytes(&octet),
-            "{value:#04x} is answered one way by the scan and another by the table"
-        );
+        assert_eq!(Scan::all_visible(&octet), h1::Octets::is_target_bytes(&octet), "{value:#04x} is answered one way by the scan and another by the table");
     }
 }
 
@@ -860,11 +807,7 @@ fn connection_specific_and_forbidden_trailer_are_their_own_lists() {
         .collect();
 
     for name in &corpus {
-        assert_eq!(
-            Fields::connection_specific(name),
-            Fields::CONNECTION_SPECIFIC.contains(&name.as_str()),
-            "{name:?} is not classified as the list says"
-        );
+        assert_eq!(Fields::connection_specific(name), Fields::CONNECTION_SPECIFIC.contains(&name.as_str()), "{name:?} is not classified as the list says");
 
         assert_eq!(
             Fields::forbidden_trailer(name),
@@ -976,9 +919,10 @@ fn lossy_text_substitutes_each_maximal_subpart() {
 /// results, and invalid octets at the start, middle and end.
 #[test]
 fn lossy_text_agrees_with_the_standard_library() {
-    use soyokaze::helpers::text::{Text, INLINE};
+    use soyokaze::helpers::text::{INLINE, Text};
 
-    let pieces: [&[u8]; 8] = [b"a", "\u{e9}".as_bytes(), "\u{1F600}".as_bytes(), &[0xff], &[0xe2, 0x82], &[0xc0, 0xaf], &[0xed, 0xa0, 0x80], &[0xf4, 0x90, 0x80, 0x80]];
+    let pieces: [&[u8]; 8] =
+        [b"a", "\u{e9}".as_bytes(), "\u{1F600}".as_bytes(), &[0xff], &[0xe2, 0x82], &[0xc0, 0xaf], &[0xed, 0xa0, 0x80], &[0xf4, 0x90, 0x80, 0x80]];
     let mut state = 0x2545_f491_4f6c_dd1du64;
 
     for length in 0..(INLINE * 3) {
@@ -1124,7 +1068,7 @@ fn a_pace_with_no_usable_grace_holds_from_the_start() {
 
 #[test]
 fn octets_hold_any_octets_exactly_across_the_inline_boundary() {
-    use soyokaze::helpers::octets::{Octets, INLINE};
+    use soyokaze::helpers::octets::{INLINE, Octets};
 
     for length in [0, 1, INLINE - 1, INLINE, INLINE + 1, 4 * INLINE] {
         // Every octet value, 0x80 to 0xFF included, cycled to the length.
@@ -1150,7 +1094,7 @@ fn octets_have_a_string_view_only_when_they_are_utf_8() {
 
 #[test]
 fn octets_that_differ_stay_different() {
-    use soyokaze::helpers::octets::{Octets, INLINE};
+    use soyokaze::helpers::octets::{INLINE, Octets};
 
     // Each pair was one value once both were read as UTF-8 with replacement.
     let pairs: [(&[u8], &[u8]); 3] = [(b"\xff", b"\xfe"), (b"caf\xe9", b"caf\xc3\xa9"), (b"\x80\x81", b"\xef\xbf\xbd")];
@@ -1170,7 +1114,7 @@ fn octets_that_differ_stay_different() {
 
 #[test]
 fn text_takes_utf_8_octets_without_copying_and_hands_back_the_rest() {
-    use soyokaze::helpers::octets::{Octets, INLINE};
+    use soyokaze::helpers::octets::{INLINE, Octets};
     use soyokaze::helpers::text::Text;
 
     let long = Octets::from("x".repeat(INLINE * 2));

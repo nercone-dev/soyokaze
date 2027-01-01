@@ -18,7 +18,14 @@ pub fn session(data: &[u8], role: Role) {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime");
     let _entered = runtime.enter();
 
-    let limits = Limits { max_concurrent_streams: 8, max_premature_resets: 16, max_idle_frames: 64, max_headers_size: 4096, max_message_size: 64 * 1024, ..Limits::default() };
+    let limits = Limits {
+        max_concurrent_streams: 8,
+        max_premature_resets: 16,
+        max_idle_frames: 64,
+        max_headers_size: 4096,
+        max_message_size: 64 * 1024,
+        ..Limits::default()
+    };
     let mut session = H2Session::new(role, limits, Buffer::new(), BodySignal::new());
 
     // A server's peer opens with the preface (RFC 9113 §3.4); an empty

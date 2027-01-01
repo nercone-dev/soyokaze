@@ -149,7 +149,9 @@ impl ErrorHandle {
     pub fn reason(error: &Error) -> String {
         match error {
             Error::Closed => String::new(),
-            Error::Protocol(reason) | Error::Invalid(reason) | Error::Limit(reason) | Error::Timeout(reason) | Error::TLS(reason) | Error::Version(reason) => reason.clone(),
+            Error::Protocol(reason) | Error::Invalid(reason) | Error::Limit(reason) | Error::Timeout(reason) | Error::TLS(reason) | Error::Version(reason) => {
+                reason.clone()
+            }
             Error::Stream { reason, .. } => reason.clone(),
             Error::IO(failure) => failure.to_string(),
         }
@@ -273,22 +275,18 @@ pub unsafe extern "C" fn soyokaze_error_free(error: *mut ErrorHandle) {
 /// A null `error` reads as [`Status::Invalid`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_error_status(error: Option<&ErrorHandle>) -> Status {
-    crate::ffi::Guard::run(move || {
-        match error {
-            Some(error) => error.status,
-            None => Status::Invalid,
-        }
+    crate::ffi::Guard::run(move || match error {
+        Some(error) => error.status,
+        None => Status::Invalid,
     })
 }
 
 /// What went wrong, borrowed from `error` and valid until it is freed.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_error_message(error: Option<&ErrorHandle>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match error {
-            Some(error) => Slice::text(&error.message),
-            None => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match error {
+        Some(error) => Slice::text(&error.message),
+        None => Slice::ABSENT,
     })
 }
 
@@ -299,11 +297,9 @@ pub extern "C" fn soyokaze_error_message(error: Option<&ErrorHandle>) -> Slice {
 /// matches what `soyokaze_message_stream_id` reports.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_error_stream_id(error: Option<&ErrorHandle>) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match error.and_then(|error| error.stream_id) {
-            Some(stream_id) => stream_id.0 as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match error.and_then(|error| error.stream_id) {
+        Some(stream_id) => stream_id.0 as i64,
+        None => -1,
     })
 }
 
@@ -313,11 +309,9 @@ pub extern "C" fn soyokaze_error_stream_id(error: Option<&ErrorHandle>) -> i64 {
 /// Reads as the HTTP/2 or HTTP/3 error code, whichever version raised it.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_error_code(error: Option<&ErrorHandle>) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match error.and_then(|error| error.code) {
-            Some(code) => code as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match error.and_then(|error| error.code) {
+        Some(code) => code as i64,
+        None => -1,
     })
 }
 
@@ -326,9 +320,7 @@ pub extern "C" fn soyokaze_error_code(error: Option<&ErrorHandle>) -> i64 {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_status_message(status: i32) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(Status::from_code(status).map(|status| status.message()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(Status::from_code(status).map(|status| status.message())))
 }
 
 /// Builds an [`ErrorHandle`] for a status and the reason that goes with it.
@@ -404,11 +396,9 @@ pub unsafe extern "C" fn soyokaze_error_on_stream(error: *mut ErrorHandle, strea
 /// `error`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_error_reason(error: Option<&ErrorHandle>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match error {
-            Some(error) => Slice::text(&error.reason),
-            None => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match error {
+        Some(error) => Slice::text(&error.reason),
+        None => Slice::ABSENT,
     })
 }
 

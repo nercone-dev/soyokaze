@@ -478,7 +478,11 @@ mod decoding {
             loop {
                 let (used, written) = decoder.decode(rest, &mut out)?;
                 assert!(used <= rest.len() && written <= room, "{coding}: a call reported more than it was given");
-                assert!(written == room || used == rest.len(), "{coding}: a call neither filled its room ({written} of {room}) nor used its input ({used} of {})", rest.len());
+                assert!(
+                    written == room || used == rest.len(),
+                    "{coding}: a call neither filled its room ({written} of {room}) nor used its input ({used} of {})",
+                    rest.len()
+                );
                 rest = &rest[used..];
                 decoded.extend_from_slice(&out[..written]);
                 if rest.is_empty() && written < room {
@@ -513,7 +517,8 @@ mod decoding {
                         continue;
                     }
 
-                    let decoded = decode_in_pieces(coding, &encoded, size, room, ROOMY).unwrap_or_else(|error| panic!("{coding} in pieces of {size}, room {room}: {error}"));
+                    let decoded = decode_in_pieces(coding, &encoded, size, room, ROOMY)
+                        .unwrap_or_else(|error| panic!("{coding} in pieces of {size}, room {room}: {error}"));
                     assert!(decoded == content, "{coding} in pieces of {size}, room {room} decoded to something else");
                 }
             }
@@ -838,7 +843,8 @@ mod settings {
             for configured in [0, 10, 16, 18, 22, 24, 30] {
                 let settings = EncoderSettings { brotli_quality, brotli_window: configured, ..EncoderSettings::default() };
                 let ceiling = configured.clamp(EncoderSettings::BROTLI_WINDOW_MIN, EncoderSettings::BROTLI_WINDOW_MAX);
-                let floor = if (5..=9).contains(&brotli_quality) { EncoderSettings::BROTLI_WINDOW_HASHED.min(ceiling) } else { EncoderSettings::BROTLI_WINDOW_MIN };
+                let floor =
+                    if (5..=9).contains(&brotli_quality) { EncoderSettings::BROTLI_WINDOW_HASHED.min(ceiling) } else { EncoderSettings::BROTLI_WINDOW_MIN };
 
                 assert_eq!(settings.brotli_window_for(None), ceiling);
 

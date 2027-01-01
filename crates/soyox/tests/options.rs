@@ -138,7 +138,11 @@ fn the_servers_options_cover_what_no_route_takes() {
 #[test]
 fn field_rules() {
     Harness::run(async {
-        let soyox = Harness::start(&site("response_headers = { set = { \"x-frame-options\" = \"DENY\" }, add = { \"x-a\" = \"1\" } }", "response_headers = { add = { \"x-b\" = \"2\" } }")).await;
+        let soyox = Harness::start(&site(
+            "response_headers = { set = { \"x-frame-options\" = \"DENY\" }, add = { \"x-a\" = \"1\" } }",
+            "response_headers = { add = { \"x-b\" = \"2\" } }",
+        ))
+        .await;
         let response = get(&Harness::url(&soyox, "web", "/"), &[]).await;
         assert_eq!(response.headers.get("x-b"), Some("2"));
         assert!(response.headers.get("x-frame-options").is_none(), "a key a route sets replaces the server's whole");
@@ -177,11 +181,18 @@ fn compression_follows_accept_encoding_and_says_vary() {
 #[test]
 fn cors() {
     Harness::run(async {
-        let soyox = Harness::start(&site("cors = { origins = [\"https://app.test\"], methods = [\"GET\", \"PUT\"], headers = [\"x-token\"], max_age = 600 }", "")).await;
+        let soyox =
+            Harness::start(&site("cors = { origins = [\"https://app.test\"], methods = [\"GET\", \"PUT\"], headers = [\"x-token\"], max_age = 600 }", ""))
+                .await;
         let url = Harness::url(&soyox, "web", "/");
 
         let preflight = Harness::client()
-            .send(Request::new(Method::OPTIONS, url.as_str()).with_header("origin", "https://app.test").with_header("access-control-request-method", "PUT").with_header("access-control-request-headers", "X-Token"))
+            .send(
+                Request::new(Method::OPTIONS, url.as_str())
+                    .with_header("origin", "https://app.test")
+                    .with_header("access-control-request-method", "PUT")
+                    .with_header("access-control-request-headers", "X-Token"),
+            )
             .await
             .expect("response");
         assert_eq!(preflight.status_code, 204);
@@ -190,7 +201,10 @@ fn cors() {
         assert_eq!(preflight.headers.get("access-control-allow-headers"), Some("x-token"));
         assert_eq!(preflight.headers.get("access-control-max-age"), Some("600"));
 
-        let stranger = Harness::client().send(Request::new(Method::OPTIONS, url.as_str()).with_header("origin", "https://evil.test").with_header("access-control-request-method", "PUT")).await.expect("response");
+        let stranger = Harness::client()
+            .send(Request::new(Method::OPTIONS, url.as_str()).with_header("origin", "https://evil.test").with_header("access-control-request-method", "PUT"))
+            .await
+            .expect("response");
         assert!(stranger.headers.get("access-control-allow-origin").is_none());
 
         let actual = get(&url, &[("origin", "https://app.test")]).await;
@@ -238,7 +252,11 @@ fn preflights_reach_routes_that_list_their_methods() {
         let text = "[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[[server.route]]\nexact = \"/api\"\nmethods = [\"PUT\"]\nrespond = { status = 200 }\n[server.route.options]\ncors = { origins = [\"https://app.test\"], methods = [\"PUT\"] }\n";
         let soyox = Harness::start(text).await;
         let preflight = Harness::client()
-            .send(Request::new(Method::OPTIONS, Harness::url(&soyox, "web", "/api")).with_header("origin", "https://app.test").with_header("access-control-request-method", "PUT"))
+            .send(
+                Request::new(Method::OPTIONS, Harness::url(&soyox, "web", "/api"))
+                    .with_header("origin", "https://app.test")
+                    .with_header("access-control-request-method", "PUT"),
+            )
             .await
             .expect("response");
         assert_eq!(preflight.status_code, 204);

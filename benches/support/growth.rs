@@ -95,12 +95,8 @@ impl Growth {
     /// at a size or a time of zero are left out, since neither has a logarithm;
     /// fewer than two usable readings leave nothing to fit and answer zero.
     pub fn slope(&self) -> f64 {
-        let usable: Vec<(f64, f64)> = self
-            .points
-            .iter()
-            .filter(|point| point.at > 0 && point.each > 0.0)
-            .map(|point| ((point.at as f64).ln(), point.each.ln()))
-            .collect();
+        let usable: Vec<(f64, f64)> =
+            self.points.iter().filter(|point| point.at > 0 && point.each > 0.0).map(|point| ((point.at as f64).ln(), point.each.ln())).collect();
 
         if usable.len() < 2 {
             return 0.0;

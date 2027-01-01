@@ -11,11 +11,11 @@ use std::mem::MaybeUninit;
 
 use bytes::Bytes;
 
-use crate::ffi::errors::{ErrorHandle, Status};
-use crate::ffi::Slice;
 use crate::cookies::SetCookie;
-use crate::types::{Body, Message, Response, Version};
+use crate::ffi::Slice;
+use crate::ffi::errors::{ErrorHandle, Status};
 use crate::responses::{FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse};
+use crate::types::{Body, Message, Response, Version};
 
 impl Response {
     /// `response` as a message handle, or null when there is none, which is
@@ -142,7 +142,12 @@ pub unsafe extern "C" fn soyokaze_file_response(path: *const u8, path_len: usize
 /// been freed, and `path` must either be null or point to `path_len` readable
 /// octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_file_response_serve(runtime: Option<&crate::ffi::Runtime>, request: Option<&Message>, path: *const u8, path_len: usize) -> *mut Message {
+pub unsafe extern "C" fn soyokaze_file_response_serve(
+    runtime: Option<&crate::ffi::Runtime>,
+    request: Option<&Message>,
+    path: *const u8,
+    path_len: usize,
+) -> *mut Message {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `path` is null or points to `path_len`
         // readable octets, which outlive this call.
@@ -180,7 +185,11 @@ pub unsafe extern "C" fn soyokaze_redirect_response(location: *const u8, locatio
 ///
 /// The cookie handle is borrowed, not consumed.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_message_set_cookie(message: Option<&mut Message>, cookie: Option<&SetCookie>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_message_set_cookie(
+    message: Option<&mut Message>,
+    cookie: Option<&SetCookie>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(message), Some(cookie)) = (message, cookie) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -201,7 +210,11 @@ pub extern "C" fn soyokaze_message_set_cookie(message: Option<&mut Message>, coo
 /// The value is emptied and `Max-Age=0` replaces any lifetime, so the client
 /// drops the cookie. The cookie handle is borrowed, not consumed.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_message_delete_cookie(message: Option<&mut Message>, cookie: Option<&SetCookie>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_message_delete_cookie(
+    message: Option<&mut Message>,
+    cookie: Option<&SetCookie>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(message), Some(cookie)) = (message, cookie) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -223,9 +236,7 @@ pub extern "C" fn soyokaze_message_delete_cookie(message: Option<&mut Message>, 
 /// A code the library has no phrase for reads as `Unknown`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_status_reason(status_code: u16) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(crate::responses::Status::reason(status_code))
-    })
+    crate::ffi::Guard::run(move || Slice::text(crate::responses::Status::reason(status_code)))
 }
 
 /// The media type a path's extension names, borrowed from the library.
@@ -287,7 +298,14 @@ pub unsafe extern "C" fn soyokaze_response_upgrade_required(request: Option<&Mes
 /// `value` must point to `value_len` readable octets, `ranges` must point
 /// to `2 * max` writable numbers, and `count` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_byte_ranges_parse(value: *const u8, value_len: usize, size: u64, max: usize, ranges: *mut u64, count: Option<&mut MaybeUninit<usize>>) -> i32 {
+pub unsafe extern "C" fn soyokaze_byte_ranges_parse(
+    value: *const u8,
+    value_len: usize,
+    size: u64,
+    max: usize,
+    ranges: *mut u64,
+    count: Option<&mut MaybeUninit<usize>>,
+) -> i32 {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `value` is null or points to
         // `value_len` readable octets.

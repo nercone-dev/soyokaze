@@ -193,10 +193,7 @@ impl Scan {
         }
 
         let (control, obs_text) = text[offset..].iter().fold((control != 0, obs_text != 0), |(control, obs_text), octet| {
-            (
-                control || (*octet < 0x20 && *octet != b'\t') || *octet == 0x7f,
-                obs_text || *octet >= 0x80,
-            )
+            (control || (*octet < 0x20 && *octet != b'\t') || *octet == 0x7f, obs_text || *octet >= 0x80)
         });
 
         (control as u8) | (obs_text as u8) << 1
@@ -301,4 +298,3 @@ pub const VALUE_CONTROL: u8 = 1 << 0;
 /// Such a value is legal but not ASCII, so it has to go through UTF-8
 /// validation rather than being taken as ASCII outright.
 pub const VALUE_OBS_TEXT: u8 = 1 << 1;
-

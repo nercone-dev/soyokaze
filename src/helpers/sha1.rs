@@ -123,12 +123,7 @@ impl SHA1 {
     pub fn round(state: [u32; 5], stage: usize, word: u32) -> [u32; 5] {
         let [a, b, c, d, e] = state;
 
-        let next = a
-            .rotate_left(5)
-            .wrapping_add(Self::mixed(stage, b, c, d))
-            .wrapping_add(e)
-            .wrapping_add(word)
-            .wrapping_add(CONSTANTS[stage]);
+        let next = a.rotate_left(5).wrapping_add(Self::mixed(stage, b, c, d)).wrapping_add(e).wrapping_add(word).wrapping_add(CONSTANTS[stage]);
 
         [next, a, b.rotate_left(30), c, d]
     }

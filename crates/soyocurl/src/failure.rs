@@ -102,7 +102,14 @@ impl Failure {
             Error::Timeout(message) => Failure::new(Failure::OPERATION_TIMEDOUT, format!("Operation timed out: {}", message)),
             Error::TLS(message) => {
                 let lower = message.to_ascii_lowercase();
-                if lower.contains("certificate verify") || lower.contains("verify failed") || lower.contains("verification failed") || lower.contains("certificate_verify_failed") || lower.contains("self-signed") || lower.contains("unable to get local issuer") || lower.contains("hostname mismatch") {
+                if lower.contains("certificate verify")
+                    || lower.contains("verify failed")
+                    || lower.contains("verification failed")
+                    || lower.contains("certificate_verify_failed")
+                    || lower.contains("self-signed")
+                    || lower.contains("unable to get local issuer")
+                    || lower.contains("hostname mismatch")
+                {
                     Failure::new(Failure::PEER_FAILED_VERIFICATION, format!("SSL certificate problem: {}", message))
                 } else if lower.contains("pinned") {
                     Failure::new(Failure::SSL_PINNEDPUBKEYNOTMATCH, format!("SSL: public key does not match pinned public key: {}", message))
@@ -121,7 +128,9 @@ impl Failure {
                 Stage::Proxy => Failure::new(Failure::PROXY, message.clone()),
                 _ => Failure::new(Failure::WEIRD_SERVER_REPLY, message.clone()),
             },
-            Error::Stream { code, reason, .. } => Failure::new(Failure::HTTP2_STREAM, format!("Stream error in the HTTP/2 framing layer (code {}): {}", code, reason)),
+            Error::Stream { code, reason, .. } => {
+                Failure::new(Failure::HTTP2_STREAM, format!("Stream error in the HTTP/2 framing layer (code {}): {}", code, reason))
+            }
             Error::Closed => match stage {
                 Stage::Send => Failure::new(Failure::SEND_ERROR, "Failure when sending data to the peer"),
                 Stage::Head => Failure::new(Failure::GOT_NOTHING, "Empty reply from server"),
@@ -143,7 +152,8 @@ impl Failure {
     /// timeouts and names that did not resolve, and, with
     /// `--retry-connrefused`, a connection that could not be made).
     pub fn transient(&self, connection_refused_counts: bool) -> bool {
-        matches!(self.code, Failure::OPERATION_TIMEDOUT | Failure::COULDNT_RESOLVE_HOST | Failure::COULDNT_RESOLVE_PROXY) || (connection_refused_counts && self.code == Failure::COULDNT_CONNECT)
+        matches!(self.code, Failure::OPERATION_TIMEDOUT | Failure::COULDNT_RESOLVE_HOST | Failure::COULDNT_RESOLVE_PROXY)
+            || (connection_refused_counts && self.code == Failure::COULDNT_CONNECT)
     }
 }
 

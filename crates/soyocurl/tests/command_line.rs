@@ -27,7 +27,48 @@ fn the_option_table_is_sorted_and_names_are_unique() {
 #[test]
 fn every_curl_option_is_known() {
     // A sample across curl's categories, each of which curl 8.24 accepts.
-    for name in ["abstract-unix-socket", "alt-svc", "aws-sigv4", "ca-native", "compressed-ssh", "connect-to", "data-urlencode", "doh-url", "ech", "etag-compare", "fail-with-body", "ftp-pasv", "happy-eyeballs-timeout-ms", "haproxy-protocol", "hsts", "http3-only", "ipfs-gateway", "json", "keepalive-cnt", "mail-rcpt", "mptcp", "noproxy", "out-null", "parallel-max-host", "proxy-tls13-ciphers", "rate", "remove-on-error", "retry-all-errors", "sigalgs", "skip-existing", "ssl-sessions", "tftp-blksize", "tls-earlydata", "trace-ids", "upload-flags", "url-query", "variable", "vlan-priority", "write-out", "xattr"] {
+    for name in [
+        "abstract-unix-socket",
+        "alt-svc",
+        "aws-sigv4",
+        "ca-native",
+        "compressed-ssh",
+        "connect-to",
+        "data-urlencode",
+        "doh-url",
+        "ech",
+        "etag-compare",
+        "fail-with-body",
+        "ftp-pasv",
+        "happy-eyeballs-timeout-ms",
+        "haproxy-protocol",
+        "hsts",
+        "http3-only",
+        "ipfs-gateway",
+        "json",
+        "keepalive-cnt",
+        "mail-rcpt",
+        "mptcp",
+        "noproxy",
+        "out-null",
+        "parallel-max-host",
+        "proxy-tls13-ciphers",
+        "rate",
+        "remove-on-error",
+        "retry-all-errors",
+        "sigalgs",
+        "skip-existing",
+        "ssl-sessions",
+        "tftp-blksize",
+        "tls-earlydata",
+        "trace-ids",
+        "upload-flags",
+        "url-query",
+        "variable",
+        "vlan-priority",
+        "write-out",
+        "xattr",
+    ] {
         assert!(OptionSpec::long(name).is_some(), "--{} is a curl option", name);
     }
     assert_eq!(OptionSpec::ALL.len(), 284);
@@ -35,7 +76,22 @@ fn every_curl_option_is_known() {
 
 #[test]
 fn single_letters_map_to_their_long_options() {
-    for (letter, name) in [('d', "data"), ('H', "header"), ('L', "location"), ('o', "output"), ('O', "remote-name"), ('s', "silent"), ('S', "show-error"), ('X', "request"), ('#', "progress-bar"), ('0', "http1.0"), (':', "next"), ('N', "buffer"), ('i', "show-headers"), ('q', "disable")] {
+    for (letter, name) in [
+        ('d', "data"),
+        ('H', "header"),
+        ('L', "location"),
+        ('o', "output"),
+        ('O', "remote-name"),
+        ('s', "silent"),
+        ('S', "show-error"),
+        ('X', "request"),
+        ('#', "progress-bar"),
+        ('0', "http1.0"),
+        (':', "next"),
+        ('N', "buffer"),
+        ('i', "show-headers"),
+        ('q', "disable"),
+    ] {
         assert_eq!(OptionSpec::short(letter).map(|spec| spec.name), Some(name));
     }
 }
@@ -161,7 +217,8 @@ fn a_config_file_refuses_an_argument_to_an_option_without_one() {
 
 #[test]
 fn variables_expand_with_functions() {
-    let invocation = parse(&["--variable", "name= a b ", "--expand-header", "X: {{name:trim:url}}", "--expand-user-agent", "{{name:trim:b64}}", "http://x"]).unwrap();
+    let invocation =
+        parse(&["--variable", "name= a b ", "--expand-header", "X: {{name:trim:url}}", "--expand-user-agent", "{{name:trim:b64}}", "http://x"]).unwrap();
     assert_eq!(invocation.operations[0].headers, vec!["X: a%20b".to_string()]);
     assert_eq!(invocation.operations[0].user_agent.as_deref(), Some("YSBi"));
 }

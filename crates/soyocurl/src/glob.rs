@@ -244,7 +244,11 @@ impl URLGlob {
                 _ => return Err(bad(*position)),
             }
             *position += used;
-            if step == 0 || (first == last && step != 1) || (first != last && (first > last || step > last - first || last - first > b'z' - b'a')) || !last.is_ascii_alphabetic() {
+            if step == 0
+                || (first == last && step != 1)
+                || (first != last && (first > last || step > last - first || last - first > b'z' - b'a'))
+                || !last.is_ascii_alphabetic()
+            {
                 return Err(bad(*position));
             }
             return Ok(GlobPart::Letters { first, last, step, name });

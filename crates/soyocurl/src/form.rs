@@ -78,11 +78,7 @@ impl MultipartForm {
     /// Escapes a name or file name for a quoted-string in
     /// `Content-Disposition`.
     fn escape(&self, text: &str) -> String {
-        if self.backslash_escape {
-            text.replace('\\', "\\\\").replace('"', "\\\"")
-        } else {
-            text.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A")
-        }
+        if self.backslash_escape { text.replace('\\', "\\\\").replace('"', "\\\"") } else { text.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A") }
     }
 
     /// The head of one part.
@@ -183,7 +179,8 @@ impl FormPart {
             crate::report::Report::warn(&format!("Illegally formatted input field: '{}'", text));
             return Err(ParameterError::BadUse);
         };
-        let mut part = FormPart { name: name.to_string(), source: PartSource::Data(Vec::new()), filename: None, content_type: None, headers: Vec::new(), encoder: None };
+        let mut part =
+            FormPart { name: name.to_string(), source: PartSource::Data(Vec::new()), filename: None, content_type: None, headers: Vec::new(), encoder: None };
         if literal {
             part.source = PartSource::Data(value.as_bytes().to_vec());
             return Ok(part);

@@ -4,14 +4,21 @@ use soyokaze::codecs::fields::{Entry, Error, HeaderField, Integer, Mark, StaticI
 mod c {
     pub use soyokaze::ffi::*;
     pub mod types {
-        pub use soyokaze::ffi::types::*;
         use bytes::Bytes;
         use soyokaze::errors::Error;
         use soyokaze::ffi::errors::{ErrorHandle, Status};
+        pub use soyokaze::ffi::types::*;
         use soyokaze::ffi::{Buffer, Runtime, Slice};
         use soyokaze::types::{Body, BodySender, BodyStream, Message, Method, Role, URL, Version};
         unsafe extern "C" {
-            pub fn soyokaze_alpn_negotiated(alpn: *const u8, alpn_len: usize, versions: *const i32, count: usize, out: *mut Version, error: *mut *mut ErrorHandle) -> Status;
+            pub fn soyokaze_alpn_negotiated(
+                alpn: *const u8,
+                alpn_len: usize,
+                versions: *const i32,
+                count: usize,
+                out: *mut Version,
+                error: *mut *mut ErrorHandle,
+            ) -> Status;
             pub fn soyokaze_body_sender_send(sender: *const BodySender, data: *const u8, data_len: usize, error: *mut *mut ErrorHandle) -> Status;
             pub fn soyokaze_headers_absent(headers: *const Headers, name: *const u8, name_len: usize) -> bool;
             pub fn soyokaze_headers_append(headers: *mut Headers, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool;
@@ -53,7 +60,13 @@ mod c {
             pub fn soyokaze_message_is_response(message: *const Message) -> bool;
             pub fn soyokaze_message_materialize(runtime: *const Runtime, message: *mut Message, error: *mut *mut ErrorHandle) -> Status;
             pub fn soyokaze_message_method(message: *const Message) -> i32;
-            pub fn soyokaze_message_next_body_piece(runtime: *const Runtime, message: *mut Message, out: *mut Buffer, ended: *mut bool, error: *mut *mut ErrorHandle) -> Status;
+            pub fn soyokaze_message_next_body_piece(
+                runtime: *const Runtime,
+                message: *mut Message,
+                out: *mut Buffer,
+                ended: *mut bool,
+                error: *mut *mut ErrorHandle,
+            ) -> Status;
             pub fn soyokaze_message_opens_tunnel(message: *const Message, method: i32) -> bool;
             pub fn soyokaze_message_quic(message: *const Message) -> bool;
             pub fn soyokaze_message_quic_version(message: *const Message) -> i64;
@@ -100,8 +113,8 @@ mod c {
         }
     }
     pub mod cookies {
-        pub use soyokaze::ffi::cookies::*;
         use soyokaze::cookies::{Cookie, CookieJar, SetCookie};
+        pub use soyokaze::ffi::cookies::*;
         use soyokaze::ffi::errors::{ErrorHandle, Status};
         use soyokaze::ffi::types::Limits;
         use soyokaze::ffi::{Buffer, Slice};
@@ -161,15 +174,22 @@ mod c {
     }
     pub mod hsts {
         pub use soyokaze::ffi::hsts::*;
-        use std::time::Instant;
         use soyokaze::ffi::types::Limits;
         use soyokaze::ffi::{Buffer, Slice};
         use soyokaze::hsts::HSTSStore;
+        use std::time::Instant;
         unsafe extern "C" {
             pub fn soyokaze_hsts_policy_build(policy: *const HSTSPolicy) -> Buffer;
             pub fn soyokaze_hsts_policy_parse(value: *const u8, value_len: usize, out: *mut HSTSPolicy) -> bool;
             pub fn soyokaze_hsts_store_is_known_host(store: *const HSTSStore, host: *const u8, host_len: usize) -> bool;
-            pub fn soyokaze_hsts_store_learn(store: *const HSTSStore, host: *const u8, host_len: usize, header: *const u8, header_len: usize, secure: bool) -> bool;
+            pub fn soyokaze_hsts_store_learn(
+                store: *const HSTSStore,
+                host: *const u8,
+                host_len: usize,
+                header: *const u8,
+                header_len: usize,
+                secure: bool,
+            ) -> bool;
             pub fn soyokaze_hsts_store_len(store: *const HSTSStore) -> usize;
             pub fn soyokaze_hsts_store_max_entries(store: *const HSTSStore) -> u32;
             pub fn soyokaze_hsts_store_new(limits: *const Limits) -> *mut HSTSStore;
@@ -177,52 +197,103 @@ mod c {
         }
     }
     pub mod responses {
-        pub use soyokaze::ffi::responses::*;
         use bytes::Bytes;
-        use soyokaze::ffi::errors::{ErrorHandle, Status};
-        use soyokaze::ffi::Slice;
         use soyokaze::cookies::SetCookie;
-        use soyokaze::types::{Body, Message, Response, Version};
+        use soyokaze::ffi::Slice;
+        use soyokaze::ffi::errors::{ErrorHandle, Status};
+        pub use soyokaze::ffi::responses::*;
         use soyokaze::responses::{FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse};
+        use soyokaze::types::{Body, Message, Response, Version};
         unsafe extern "C" {
-            pub fn soyokaze_file_response_serve(runtime: *const soyokaze::ffi::Runtime, request: *const Message, path: *const u8, path_len: usize) -> *mut Message;
+            pub fn soyokaze_file_response_serve(
+                runtime: *const soyokaze::ffi::Runtime,
+                request: *const Message,
+                path: *const u8,
+                path_len: usize,
+            ) -> *mut Message;
             pub fn soyokaze_message_delete_cookie(message: *mut Message, cookie: *const SetCookie, error: *mut *mut ErrorHandle) -> Status;
             pub fn soyokaze_message_set_cookie(message: *mut Message, cookie: *const SetCookie, error: *mut *mut ErrorHandle) -> Status;
             pub fn soyokaze_response_upgrade_required(request: *const Message, version: i32, protocol: *const u8, protocol_len: usize) -> *mut Message;
         }
     }
     pub mod websocket {
-        pub use soyokaze::ffi::websocket::*;
         use soyokaze::ffi::errors::{ErrorHandle, Status};
+        pub use soyokaze::ffi::websocket::*;
         use soyokaze::ffi::{Buffer, Interrupt, Slice};
         use soyokaze::types::{ConnectionID, Role};
         use soyokaze::versions::connection::Transport;
         use soyokaze::websocket::{CloseCode, Frame, Opcode, WebSocketConnection, WebSocketReader, WebSocketWriter};
         unsafe extern "C" {
             pub fn soyokaze_websocket_forbidden(request: *const soyokaze::types::Message, version: i32) -> *mut soyokaze::types::Message;
-            pub fn soyokaze_websocket_frame_decode(data: *const u8, data_len: usize, out: *mut FrameHead, payload: *mut Buffer, read: *mut usize, error: *mut *mut ErrorHandle) -> Status;
+            pub fn soyokaze_websocket_frame_decode(
+                data: *const u8,
+                data_len: usize,
+                out: *mut FrameHead,
+                payload: *mut Buffer,
+                read: *mut usize,
+                error: *mut *mut ErrorHandle,
+            ) -> Status;
             pub fn soyokaze_websocket_frame_head(data: *const u8, data_len: usize, out: *mut FrameHead, error: *mut *mut ErrorHandle) -> Status;
             pub fn soyokaze_websocket_limits_of(limits: *const soyokaze::ffi::types::Limits) -> WebSocketLimits;
-            pub fn soyokaze_websocket_origin_allowed(request: *const soyokaze::types::Message, origins: *const Slice, origin_count: usize, absent: bool) -> bool;
-            pub fn soyokaze_websocket_receive(socket: *mut WebSocket, fin: *mut bool, opcode: *mut u8, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
+            pub fn soyokaze_websocket_origin_allowed(
+                request: *const soyokaze::types::Message,
+                origins: *const Slice,
+                origin_count: usize,
+                absent: bool,
+            ) -> bool;
+            pub fn soyokaze_websocket_receive(
+                socket: *mut WebSocket,
+                fin: *mut bool,
+                opcode: *mut u8,
+                out: *mut Buffer,
+                error: *mut *mut ErrorHandle,
+            ) -> Status;
             pub fn soyokaze_websocket_receive_message(socket: *mut WebSocket, opcode: *mut u8, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
             pub fn soyokaze_websocket_refusal(request: *const soyokaze::types::Message, version: i32) -> *mut soyokaze::types::Message;
             pub fn soyokaze_websocket_requested(request: *const soyokaze::types::Message) -> bool;
             pub fn soyokaze_websocket_same_origin(request: *const soyokaze::types::Message) -> bool;
-            pub fn soyokaze_websocket_send(socket: *mut WebSocket, fin: bool, opcode: u8, payload: *const u8, payload_len: usize, error: *mut *mut ErrorHandle) -> Status;
-            pub fn soyokaze_websocket_send_message(socket: *mut WebSocket, opcode: u8, payload: *const u8, payload_len: usize, error: *mut *mut ErrorHandle) -> Status;
-            pub fn soyokaze_websocket_token_present(headers: *const soyokaze::types::Headers, name: *const u8, name_len: usize, token: *const u8, token_len: usize) -> bool;
+            pub fn soyokaze_websocket_send(
+                socket: *mut WebSocket,
+                fin: bool,
+                opcode: u8,
+                payload: *const u8,
+                payload_len: usize,
+                error: *mut *mut ErrorHandle,
+            ) -> Status;
+            pub fn soyokaze_websocket_send_message(
+                socket: *mut WebSocket,
+                opcode: u8,
+                payload: *const u8,
+                payload_len: usize,
+                error: *mut *mut ErrorHandle,
+            ) -> Status;
+            pub fn soyokaze_websocket_token_present(
+                headers: *const soyokaze::types::Headers,
+                name: *const u8,
+                name_len: usize,
+                token: *const u8,
+                token_len: usize,
+            ) -> bool;
             pub fn soyokaze_websocket_verify(request: *const soyokaze::types::Message, error: *mut *mut ErrorHandle) -> Status;
             pub fn soyokaze_websocket_verify_connect_request(request: *const soyokaze::types::Message, error: *mut *mut ErrorHandle) -> Status;
             pub fn soyokaze_websocket_verify_connect_response(response: *const soyokaze::types::Message, error: *mut *mut ErrorHandle) -> Status;
-            pub fn soyokaze_websocket_verify_upgrade_request(request: *const soyokaze::types::Message, key: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
-            pub fn soyokaze_websocket_verify_upgrade_response(response: *const soyokaze::types::Message, key: *const u8, key_len: usize, error: *mut *mut ErrorHandle) -> Status;
+            pub fn soyokaze_websocket_verify_upgrade_request(
+                request: *const soyokaze::types::Message,
+                key: *mut Buffer,
+                error: *mut *mut ErrorHandle,
+            ) -> Status;
+            pub fn soyokaze_websocket_verify_upgrade_response(
+                response: *const soyokaze::types::Message,
+                key: *const u8,
+                key_len: usize,
+                error: *mut *mut ErrorHandle,
+            ) -> Status;
         }
     }
     pub mod errors {
-        pub use soyokaze::ffi::errors::*;
         use soyokaze::errors::Error;
         use soyokaze::ffi::Slice;
+        pub use soyokaze::ffi::errors::*;
         unsafe extern "C" {
             pub fn soyokaze_error_code(error: *const ErrorHandle) -> i64;
             pub fn soyokaze_error_message(error: *const ErrorHandle) -> Slice;
@@ -232,8 +303,8 @@ mod c {
         }
     }
     pub mod tls {
-        pub use soyokaze::ffi::tls::*;
         use soyokaze::ffi::errors::{ErrorHandle, Status};
+        pub use soyokaze::ffi::tls::*;
         use soyokaze::ffi::{Buffer, Slice};
         use soyokaze::tls::{ECHConfigList, ECHKeys, Identity};
         unsafe extern "C" {
@@ -244,11 +315,24 @@ mod c {
             pub fn soyokaze_ech_config_version(list: *const ECHConfigList, index: usize) -> u16;
             pub fn soyokaze_ech_keys_config(keys: *const ECHKeys) -> Slice;
             pub fn soyokaze_ech_keys_config_list(keys: *const ECHKeys) -> Buffer;
-            pub fn soyokaze_ech_keys_generate(public_name: *const u8, public_name_len: usize, config_id: u8, out: *mut *mut ECHKeys, error: *mut *mut ErrorHandle) -> Status;
+            pub fn soyokaze_ech_keys_generate(
+                public_name: *const u8,
+                public_name_len: usize,
+                config_id: u8,
+                out: *mut *mut ECHKeys,
+                error: *mut *mut ErrorHandle,
+            ) -> Status;
             pub fn soyokaze_ech_keys_private_key(keys: *const ECHKeys) -> Slice;
             pub fn soyokaze_identity_certificate(identity: *const Identity, index: usize) -> Buffer;
             pub fn soyokaze_identity_certificate_count(identity: *const Identity) -> isize;
-            pub fn soyokaze_identity_from_pkcs12(data: *const u8, data_len: usize, passphrase: *const u8, passphrase_len: usize, out: *mut *mut Identity, error: *mut *mut ErrorHandle) -> Status;
+            pub fn soyokaze_identity_from_pkcs12(
+                data: *const u8,
+                data_len: usize,
+                passphrase: *const u8,
+                passphrase_len: usize,
+                out: *mut *mut Identity,
+                error: *mut *mut ErrorHandle,
+            ) -> Status;
             pub fn soyokaze_identity_private_key(identity: *const Identity) -> Buffer;
             pub fn soyokaze_message_security(message: *const soyokaze::types::Message) -> Security;
             pub fn soyokaze_security_apply(security: *const Security, message: *mut soyokaze::types::Message) -> bool;
@@ -264,16 +348,29 @@ mod c {
             }
         }
         pub mod compression {
+            use soyokaze::codecs::compression::{Coding, Compression};
             pub use soyokaze::ffi::codecs::compression::*;
             use soyokaze::ffi::errors::{ErrorHandle, Status};
             use soyokaze::ffi::{Buffer, Slice};
-            use soyokaze::codecs::compression::{Coding, Compression};
             use soyokaze::types::Headers;
             unsafe extern "C" {
                 pub fn soyokaze_compression_accepted(headers: *const Headers) -> i32;
                 pub fn soyokaze_compression_applied(headers: *const Headers) -> i32;
-                pub fn soyokaze_compression_decode(compression: i32, data: *const u8, data_len: usize, max: u64, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
-                pub fn soyokaze_compression_encode(compression: i32, data: *const u8, data_len: usize, out: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_compression_decode(
+                    compression: i32,
+                    data: *const u8,
+                    data_len: usize,
+                    max: u64,
+                    out: *mut Buffer,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
+                pub fn soyokaze_compression_encode(
+                    compression: i32,
+                    data: *const u8,
+                    data_len: usize,
+                    out: *mut Buffer,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_compression_encoded(headers: *const Headers) -> bool;
             }
         }
@@ -286,13 +383,19 @@ mod c {
             }
         }
         pub mod hpack {
+            use soyokaze::codecs::hpack::{Decoder, DynamicTable, Encoder, StaticTable};
+            use soyokaze::ffi::codecs::fields::{Field, Fields};
             pub use soyokaze::ffi::codecs::hpack::*;
             use soyokaze::ffi::errors::{ErrorHandle, Status};
-            use soyokaze::ffi::codecs::fields::{Field, Fields};
             use soyokaze::ffi::{Buffer, Slice};
-            use soyokaze::codecs::hpack::{Decoder, DynamicTable, Encoder, StaticTable};
             unsafe extern "C" {
-                pub fn soyokaze_hpack_decode(decoder: *mut Decoder, block: *const u8, block_len: usize, out: *mut *mut Fields, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_hpack_decode(
+                    decoder: *mut Decoder,
+                    block: *const u8,
+                    block_len: usize,
+                    out: *mut *mut Fields,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_hpack_decoder_resolve(decoder: *const Decoder, index: u64, name: *mut Slice, value: *mut Slice) -> bool;
                 pub fn soyokaze_hpack_decoder_set_max_capacity(decoder: *mut Decoder, max_capacity: usize) -> bool;
                 pub fn soyokaze_hpack_decoder_set_max_decoded_size(decoder: *mut Decoder, max_size: usize) -> bool;
@@ -302,13 +405,36 @@ mod c {
                 pub fn soyokaze_hpack_encode_fields(encoder: *mut Encoder, fields: *const Fields) -> Buffer;
                 pub fn soyokaze_hpack_encoder_capacity_limit(encoder: *const Encoder) -> usize;
                 pub fn soyokaze_hpack_encoder_max_capacity(encoder: *const Encoder) -> usize;
-                pub fn soyokaze_hpack_encoder_reference(encoder: *const Encoder, name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: *mut usize, exact: *mut bool) -> bool;
+                pub fn soyokaze_hpack_encoder_reference(
+                    encoder: *const Encoder,
+                    name: *const u8,
+                    name_len: usize,
+                    value: *const u8,
+                    value_len: usize,
+                    out: *mut usize,
+                    exact: *mut bool,
+                ) -> bool;
                 pub fn soyokaze_hpack_encoder_set_capacity_limit(encoder: *mut Encoder, capacity_limit: usize) -> bool;
                 pub fn soyokaze_hpack_encoder_set_max_capacity(encoder: *mut Encoder, max_capacity: usize) -> bool;
                 pub fn soyokaze_hpack_encoder_table(encoder: *const Encoder) -> *const DynamicTable;
-                pub fn soyokaze_hpack_static_find(name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: *mut usize, exact: *mut bool) -> bool;
+                pub fn soyokaze_hpack_static_find(
+                    name: *const u8,
+                    name_len: usize,
+                    value: *const u8,
+                    value_len: usize,
+                    out: *mut usize,
+                    exact: *mut bool,
+                ) -> bool;
                 pub fn soyokaze_hpack_table_capacity(table: *const DynamicTable) -> usize;
-                pub fn soyokaze_hpack_table_find(table: *const DynamicTable, name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: *mut usize, exact: *mut bool) -> bool;
+                pub fn soyokaze_hpack_table_find(
+                    table: *const DynamicTable,
+                    name: *const u8,
+                    name_len: usize,
+                    value: *const u8,
+                    value_len: usize,
+                    out: *mut usize,
+                    exact: *mut bool,
+                ) -> bool;
                 pub fn soyokaze_hpack_table_is_empty(table: *const DynamicTable) -> bool;
                 pub fn soyokaze_hpack_table_len(table: *const DynamicTable) -> usize;
                 pub fn soyokaze_hpack_table_name(table: *const DynamicTable, index: usize) -> Slice;
@@ -317,9 +443,9 @@ mod c {
             }
         }
         pub mod fields {
+            use soyokaze::codecs::fields::{HeaderField, StaticIndex};
             pub use soyokaze::ffi::codecs::fields::*;
             use soyokaze::ffi::{Buffer, Slice};
-            use soyokaze::codecs::fields::{HeaderField, StaticIndex};
             unsafe extern "C" {
                 pub fn soyokaze_fields_append(fields: *mut Fields, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool;
                 pub fn soyokaze_fields_count(fields: *const Fields) -> usize;
@@ -328,32 +454,73 @@ mod c {
                 pub fn soyokaze_fields_set_never_indexed(fields: *mut Fields, index: usize, never_indexed: bool) -> bool;
                 pub fn soyokaze_fields_value(fields: *const Fields, index: usize) -> Slice;
                 pub fn soyokaze_integer_decode(data: *const u8, data_len: usize, prefix_bits: u8, out: *mut u64, read: *mut usize, error: *mut Error) -> bool;
-                pub fn soyokaze_static_index_lookup(index: *const Index, name: *const u8, name_len: usize, value: *const u8, value_len: usize, name_index: *mut i64, exact: *mut i64) -> bool;
-                pub fn soyokaze_string_decode(data: *const u8, data_len: usize, prefix_bits: u8, out: *mut Buffer, read: *mut usize, error: *mut Error) -> bool;
+                pub fn soyokaze_static_index_lookup(
+                    index: *const Index,
+                    name: *const u8,
+                    name_len: usize,
+                    value: *const u8,
+                    value_len: usize,
+                    name_index: *mut i64,
+                    exact: *mut i64,
+                ) -> bool;
+                pub fn soyokaze_string_decode(data: *const u8, data_len: usize, prefix_bits: u8, out: *mut Buffer, read: *mut usize, error: *mut Error)
+                -> bool;
             }
         }
         pub mod qpack {
-            pub use soyokaze::ffi::codecs::qpack::*;
-            use soyokaze::errors::Error;
-            use soyokaze::ffi::errors::{ErrorHandle, Status};
-            use soyokaze::ffi::codecs::fields::{Field, Fields};
-            use soyokaze::ffi::{Buffer, Slice};
             use soyokaze::codecs::fields::HeaderField;
             use soyokaze::codecs::qpack::{Decoder, DecoderInstruction, DynamicTable, Encoder, EncoderInstruction, Prefix, StaticTable};
+            use soyokaze::errors::Error;
+            use soyokaze::ffi::codecs::fields::{Field, Fields};
+            pub use soyokaze::ffi::codecs::qpack::*;
+            use soyokaze::ffi::errors::{ErrorHandle, Status};
+            use soyokaze::ffi::{Buffer, Slice};
             unsafe extern "C" {
-                pub fn soyokaze_qpack_decode(decoder: *mut Decoder, stream_id: u64, block: *const u8, block_len: usize, out: *mut *mut Fields, instructions: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_qpack_decode(
+                    decoder: *mut Decoder,
+                    stream_id: u64,
+                    block: *const u8,
+                    block_len: usize,
+                    out: *mut *mut Fields,
+                    instructions: *mut Buffer,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_qpack_decoder_blocked(decoder: *const Decoder) -> usize;
                 pub fn soyokaze_qpack_decoder_cancel(decoder: *mut Decoder, stream_id: u64) -> bool;
-                pub fn soyokaze_qpack_decoder_instruction_decode(data: *const u8, data_len: usize, out: *mut *mut DecoderInstruction, read: *mut usize, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_qpack_decoder_instruction_decode(
+                    data: *const u8,
+                    data_len: usize,
+                    out: *mut *mut DecoderInstruction,
+                    read: *mut usize,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_qpack_decoder_instruction_encode(instruction: *const DecoderInstruction) -> Buffer;
                 pub fn soyokaze_qpack_decoder_instruction_increment(instruction: *const DecoderInstruction) -> u64;
                 pub fn soyokaze_qpack_decoder_instruction_kind(instruction: *const DecoderInstruction) -> DecoderInstructionKind;
                 pub fn soyokaze_qpack_decoder_instruction_stream_id(instruction: *const DecoderInstruction) -> u64;
-                pub fn soyokaze_qpack_decoder_on_encoder_instruction(decoder: *mut Decoder, instruction: *mut EncoderInstruction, out: *mut *mut DecoderInstruction, error: *mut *mut ErrorHandle) -> Status;
-                pub fn soyokaze_qpack_decoder_on_encoder_instructions(decoder: *mut Decoder, data: *const u8, data_len: usize, instructions: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_qpack_decoder_on_encoder_instruction(
+                    decoder: *mut Decoder,
+                    instruction: *mut EncoderInstruction,
+                    out: *mut *mut DecoderInstruction,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
+                pub fn soyokaze_qpack_decoder_on_encoder_instructions(
+                    decoder: *mut Decoder,
+                    data: *const u8,
+                    data_len: usize,
+                    instructions: *mut Buffer,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_qpack_decoder_queue(decoder: *mut Decoder, instructions: *mut *mut DecoderInstruction, count: usize) -> bool;
                 pub fn soyokaze_qpack_decoder_reclaim_stream(decoder: *mut Decoder, buffer: Buffer) -> bool;
-                pub fn soyokaze_qpack_decoder_resolve(decoder: *const Decoder, from_static: bool, base: u64, index: u64, name: *mut Buffer, value: *mut Buffer) -> bool;
+                pub fn soyokaze_qpack_decoder_resolve(
+                    decoder: *const Decoder,
+                    from_static: bool,
+                    base: u64,
+                    index: u64,
+                    name: *mut Buffer,
+                    value: *mut Buffer,
+                ) -> bool;
                 pub fn soyokaze_qpack_decoder_resolve_name(decoder: *const Decoder, from_static: bool, base: u64, index: u64) -> Buffer;
                 pub fn soyokaze_qpack_decoder_set_idle_capacity(decoder: *mut Decoder, idle_capacity: usize) -> bool;
                 pub fn soyokaze_qpack_decoder_set_max_blocked_streams(decoder: *mut Decoder, max_streams: usize) -> bool;
@@ -364,12 +531,31 @@ mod c {
                 pub fn soyokaze_qpack_decoder_table(decoder: *const Decoder) -> *const DynamicTable;
                 pub fn soyokaze_qpack_decoder_take_stream(decoder: *mut Decoder) -> Buffer;
                 pub fn soyokaze_qpack_decoder_unblocked(decoder: *const Decoder) -> Buffer;
-                pub fn soyokaze_qpack_encode(encoder: *mut Encoder, stream_id: u64, fields: *const Field, field_count: usize, block: *mut Buffer, instructions: *mut Buffer) -> bool;
-                pub fn soyokaze_qpack_encode_fields(encoder: *mut Encoder, stream_id: u64, fields: *const Fields, block: *mut Buffer, instructions: *mut Buffer) -> bool;
+                pub fn soyokaze_qpack_encode(
+                    encoder: *mut Encoder,
+                    stream_id: u64,
+                    fields: *const Field,
+                    field_count: usize,
+                    block: *mut Buffer,
+                    instructions: *mut Buffer,
+                ) -> bool;
+                pub fn soyokaze_qpack_encode_fields(
+                    encoder: *mut Encoder,
+                    stream_id: u64,
+                    fields: *const Fields,
+                    block: *mut Buffer,
+                    instructions: *mut Buffer,
+                ) -> bool;
                 pub fn soyokaze_qpack_encoder_cancel(encoder: *mut Encoder, stream_id: u64) -> bool;
                 pub fn soyokaze_qpack_encoder_capacity_limit(encoder: *const Encoder) -> usize;
                 pub fn soyokaze_qpack_encoder_instruction_capacity(instruction: *const EncoderInstruction) -> usize;
-                pub fn soyokaze_qpack_encoder_instruction_decode(data: *const u8, data_len: usize, out: *mut *mut EncoderInstruction, read: *mut usize, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_qpack_encoder_instruction_decode(
+                    data: *const u8,
+                    data_len: usize,
+                    out: *mut *mut EncoderInstruction,
+                    read: *mut usize,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_qpack_encoder_instruction_encode(instruction: *const EncoderInstruction) -> Buffer;
                 pub fn soyokaze_qpack_encoder_instruction_from_static(instruction: *const EncoderInstruction) -> bool;
                 pub fn soyokaze_qpack_encoder_instruction_index(instruction: *const EncoderInstruction) -> u64;
@@ -379,11 +565,25 @@ mod c {
                 pub fn soyokaze_qpack_encoder_known_received_count(encoder: *const Encoder) -> u64;
                 pub fn soyokaze_qpack_encoder_max_capacity(encoder: *const Encoder) -> usize;
                 pub fn soyokaze_qpack_encoder_on_decoder_instruction(encoder: *mut Encoder, instruction: *mut DecoderInstruction) -> bool;
-                pub fn soyokaze_qpack_encoder_on_decoder_instructions(encoder: *mut Encoder, data: *const u8, data_len: usize, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_qpack_encoder_on_decoder_instructions(
+                    encoder: *mut Encoder,
+                    data: *const u8,
+                    data_len: usize,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_qpack_encoder_outstanding(encoder: *const Encoder) -> usize;
                 pub fn soyokaze_qpack_encoder_queue(encoder: *mut Encoder, instructions: *mut *mut EncoderInstruction, count: usize) -> bool;
                 pub fn soyokaze_qpack_encoder_reclaim_stream(encoder: *mut Encoder, buffer: Buffer) -> bool;
-                pub fn soyokaze_qpack_encoder_reference(encoder: *const Encoder, name: *const u8, name_len: usize, value: *const u8, value_len: usize, from_static: *mut bool, out: *mut u64, exact: *mut bool) -> bool;
+                pub fn soyokaze_qpack_encoder_reference(
+                    encoder: *const Encoder,
+                    name: *const u8,
+                    name_len: usize,
+                    value: *const u8,
+                    value_len: usize,
+                    from_static: *mut bool,
+                    out: *mut u64,
+                    exact: *mut bool,
+                ) -> bool;
                 pub fn soyokaze_qpack_encoder_set_capacity_limit(encoder: *mut Encoder, capacity_limit: usize, instructions: *mut Buffer) -> bool;
                 pub fn soyokaze_qpack_encoder_set_idle_capacity(encoder: *mut Encoder, idle_capacity: usize) -> bool;
                 pub fn soyokaze_qpack_encoder_set_max_capacity(encoder: *mut Encoder, max_capacity: usize, instructions: *mut Buffer) -> bool;
@@ -393,9 +593,24 @@ mod c {
                 pub fn soyokaze_qpack_encoder_table(encoder: *const Encoder) -> *const DynamicTable;
                 pub fn soyokaze_qpack_encoder_take_stream(encoder: *mut Encoder) -> Buffer;
                 pub fn soyokaze_qpack_prefix_decode_insert_count(encoded: u64, inserted: u64, max_capacity: usize, out: *mut u64) -> bool;
-                pub fn soyokaze_qpack_static_find(name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: *mut u64, exact: *mut bool) -> bool;
+                pub fn soyokaze_qpack_static_find(
+                    name: *const u8,
+                    name_len: usize,
+                    value: *const u8,
+                    value_len: usize,
+                    out: *mut u64,
+                    exact: *mut bool,
+                ) -> bool;
                 pub fn soyokaze_qpack_table_capacity(table: *const DynamicTable) -> usize;
-                pub fn soyokaze_qpack_table_find(table: *const DynamicTable, name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: *mut u64, exact: *mut bool) -> bool;
+                pub fn soyokaze_qpack_table_find(
+                    table: *const DynamicTable,
+                    name: *const u8,
+                    name_len: usize,
+                    value: *const u8,
+                    value_len: usize,
+                    out: *mut u64,
+                    exact: *mut bool,
+                ) -> bool;
                 pub fn soyokaze_qpack_table_fits(table: *const DynamicTable, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool;
                 pub fn soyokaze_qpack_table_indexed(table: *const DynamicTable, base: u64, index: u64) -> i64;
                 pub fn soyokaze_qpack_table_inserted_count(table: *const DynamicTable) -> u64;
@@ -403,7 +618,17 @@ mod c {
                 pub fn soyokaze_qpack_table_len(table: *const DynamicTable) -> usize;
                 pub fn soyokaze_qpack_table_name(table: *const DynamicTable, absolute_index: u64) -> Slice;
                 pub fn soyokaze_qpack_table_post_base(table: *const DynamicTable, base: u64, index: u64) -> i64;
-                pub fn soyokaze_qpack_table_probe(table: *const DynamicTable, name: *const u8, name_len: usize, value: *const u8, value_len: usize, below: u64, out: *mut u64, exact: *mut bool, blocked: *mut bool) -> bool;
+                pub fn soyokaze_qpack_table_probe(
+                    table: *const DynamicTable,
+                    name: *const u8,
+                    name_len: usize,
+                    value: *const u8,
+                    value_len: usize,
+                    below: u64,
+                    out: *mut u64,
+                    exact: *mut bool,
+                    blocked: *mut bool,
+                ) -> bool;
                 pub fn soyokaze_qpack_table_relative(table: *const DynamicTable, index: u64) -> i64;
                 pub fn soyokaze_qpack_table_size(table: *const DynamicTable) -> usize;
                 pub fn soyokaze_qpack_table_value(table: *const DynamicTable, absolute_index: u64) -> Slice;
@@ -413,14 +638,20 @@ mod c {
     pub mod versions {
         pub use soyokaze::ffi::versions::*;
         pub mod h3 {
-            pub use soyokaze::ffi::versions::h3::*;
             use bytes::Bytes;
             use soyokaze::ffi::errors::{ErrorHandle, Status};
+            pub use soyokaze::ffi::versions::h3::*;
             use soyokaze::ffi::{Buffer, Slice};
             use soyokaze::versions::h3::frames::{Code, Frame, FrameType, Settings, StreamKind};
             unsafe extern "C" {
                 pub fn soyokaze_h3_frame_bytes(frame: *const Frame) -> Slice;
-                pub fn soyokaze_h3_frame_decode(data: *const u8, data_len: usize, out: *mut *mut Frame, read: *mut usize, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_h3_frame_decode(
+                    data: *const u8,
+                    data_len: usize,
+                    out: *mut *mut Frame,
+                    read: *mut usize,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_h3_frame_encode(frame: *const Frame) -> Buffer;
                 pub fn soyokaze_h3_frame_id(frame: *const Frame) -> i64;
                 pub fn soyokaze_h3_frame_kind(frame: *const Frame) -> FrameKind;
@@ -435,27 +666,48 @@ mod c {
             }
         }
         pub mod quic {
-            pub use soyokaze::ffi::versions::quic::*;
             use soyokaze::ffi::errors::{ErrorHandle, Status};
+            pub use soyokaze::ffi::versions::quic::*;
             use soyokaze::ffi::{Buffer, Slice};
             use soyokaze::types::{Role, Version};
             use soyokaze::versions::quic::{QUICStreamID, Varint};
             unsafe extern "C" {
-                pub fn soyokaze_quic_handshake_negotiated(alpn: *const u8, alpn_len: usize, versions: *const i32, count: usize, out: *mut Version, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_quic_handshake_negotiated(
+                    alpn: *const u8,
+                    alpn_len: usize,
+                    versions: *const i32,
+                    count: usize,
+                    out: *mut Version,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_varint_decode(data: *const u8, data_len: usize, out: *mut u64, read: *mut usize) -> bool;
-                pub fn soyokaze_varint_only(payload: *const u8, payload_len: usize, name: *const u8, name_len: usize, out: *mut u64, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_varint_only(
+                    payload: *const u8,
+                    payload_len: usize,
+                    name: *const u8,
+                    name_len: usize,
+                    out: *mut u64,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
             }
         }
         pub mod h2 {
-            pub use soyokaze::ffi::versions::h2::*;
             use bytes::Bytes;
             use soyokaze::ffi::errors::{ErrorHandle, Status};
+            pub use soyokaze::ffi::versions::h2::*;
             use soyokaze::ffi::{Buffer, Slice};
             use soyokaze::types::StreamID;
             use soyokaze::versions::h2::frames::{Code, Flag, Frame, FrameHeader, FrameType, Settings};
             unsafe extern "C" {
                 pub fn soyokaze_h2_frame_bytes(frame: *const Frame) -> Slice;
-                pub fn soyokaze_h2_frame_decode(data: *const u8, data_len: usize, max_frame_size: u32, out: *mut *mut Frame, read: *mut usize, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_h2_frame_decode(
+                    data: *const u8,
+                    data_len: usize,
+                    max_frame_size: u32,
+                    out: *mut *mut Frame,
+                    read: *mut usize,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_h2_frame_encode(frame: *const Frame) -> Buffer;
                 pub fn soyokaze_h2_frame_error_code(frame: *const Frame) -> i64;
                 pub fn soyokaze_h2_frame_exclusive(frame: *const Frame) -> bool;
@@ -470,26 +722,58 @@ mod c {
                 pub fn soyokaze_h2_frame_weight(frame: *const Frame) -> i32;
                 pub fn soyokaze_h2_header_decode(data: *const u8, data_len: usize, out: *mut Header, length: *mut u32) -> bool;
                 pub fn soyokaze_h2_limits_of(limits: *const soyokaze::ffi::types::Limits) -> H2Limits;
-                pub fn soyokaze_h2_settings_apply(settings: *mut H2Settings, id: u16, value: u32, window_delta: *mut i64, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_h2_settings_apply(
+                    settings: *mut H2Settings,
+                    id: u16,
+                    value: u32,
+                    window_delta: *mut i64,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_h2_settings_parameter(settings: *const H2Settings, index: usize) -> Parameter;
                 pub fn soyokaze_h2_settings_parameter_count(settings: *const H2Settings) -> usize;
             }
         }
         pub mod h1 {
-            pub use soyokaze::ffi::versions::h1::*;
             use soyokaze::ffi::errors::{ErrorHandle, Status};
             use soyokaze::ffi::types::HeaderCase;
+            pub use soyokaze::ffi::versions::h1::*;
             use soyokaze::ffi::{Buffer, Slice};
             use soyokaze::types::{Headers, Message, Method, Version};
             use soyokaze::versions::h1::{BodyLength, Chunk, Field, Number, Octets, Persistence, StartLine};
             unsafe extern "C" {
-                pub fn soyokaze_h1_body_length(message: *const Message, method: i32, kind: *mut BodyKind, length: *mut u64, error: *mut *mut ErrorHandle) -> Status;
-                pub fn soyokaze_h1_chunk_decode(data: *const u8, data_len: usize, start: *mut usize, end: *mut usize, read: *mut usize, error: *mut *mut ErrorHandle) -> Status;
-                pub fn soyokaze_h1_chunk_parse_size(data: *const u8, data_len: usize, size: *mut usize, read: *mut usize, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_h1_body_length(
+                    message: *const Message,
+                    method: i32,
+                    kind: *mut BodyKind,
+                    length: *mut u64,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
+                pub fn soyokaze_h1_chunk_decode(
+                    data: *const u8,
+                    data_len: usize,
+                    start: *mut usize,
+                    end: *mut usize,
+                    read: *mut usize,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
+                pub fn soyokaze_h1_chunk_parse_size(
+                    data: *const u8,
+                    data_len: usize,
+                    size: *mut usize,
+                    read: *mut usize,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_h1_content_length(value: *const u8, value_len: usize, out: *mut u64, error: *mut *mut ErrorHandle) -> Status;
                 pub fn soyokaze_h1_field_encode_all(headers: *const Headers, header_case: i32) -> Buffer;
-                pub fn soyokaze_h1_field_parse(line: *const u8, line_len: usize, name: *mut Buffer, value: *mut Buffer, error: *mut *mut ErrorHandle) -> Status;
-                pub fn soyokaze_h1_field_parse_block(block: *const u8, block_len: usize, max_count: usize, out: *mut *mut Headers, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_h1_field_parse(line: *const u8, line_len: usize, name: *mut Buffer, value: *mut Buffer, error: *mut *mut ErrorHandle)
+                -> Status;
+                pub fn soyokaze_h1_field_parse_block(
+                    block: *const u8,
+                    block_len: usize,
+                    max_count: usize,
+                    out: *mut *mut Headers,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_h1_field_size(headers: *const Headers) -> u64;
                 pub fn soyokaze_h1_keep_alive(headers: *const Headers, version: i32) -> bool;
                 pub fn soyokaze_h1_limits_of(limits: *const soyokaze::ffi::types::Limits) -> H1Limits;
@@ -499,9 +783,9 @@ mod c {
             }
         }
         pub mod common {
-            pub use soyokaze::ffi::versions::common::*;
-            use soyokaze::ffi::errors::{ErrorHandle, Status};
             use soyokaze::ffi::codecs::fields::Fields as FieldSection;
+            use soyokaze::ffi::errors::{ErrorHandle, Status};
+            pub use soyokaze::ffi::versions::common::*;
             use soyokaze::ffi::{Buffer as Octets, Slice};
             use soyokaze::types::{Message, Version};
             use soyokaze::versions::common::{Buffer, Fields};
@@ -525,12 +809,12 @@ mod c {
     pub mod api {
         pub use soyokaze::ffi::api::*;
         pub mod client {
-            pub use soyokaze::ffi::api::client::*;
             use soyokaze::api::client::Client;
-            use soyokaze::ffi::types::Limits;
+            pub use soyokaze::ffi::api::client::*;
             use soyokaze::ffi::errors::{ErrorHandle, Status};
-            use soyokaze::ffi::types::Port;
             use soyokaze::ffi::tls::{ECHEntry, TLSConfig};
+            use soyokaze::ffi::types::Limits;
+            use soyokaze::ffi::types::Port;
             use soyokaze::ffi::websocket::WebSocket;
             use soyokaze::ffi::{Buffer, Interrupt, Owned, Runtime, Slice};
             use soyokaze::types::{Message, Method, Request, Role, URL, Version};
@@ -538,42 +822,107 @@ mod c {
             unsafe extern "C" {
                 pub fn soyokaze_client_apply_hsts(client: *const Client, url: *mut URL) -> bool;
                 pub fn soyokaze_client_authority(client: *const Client, host: *const u8, host_len: usize, target: *const Port) -> Buffer;
-                pub fn soyokaze_client_connect(runtime: *const Runtime, client: *const Client, host: *const u8, host_len: usize, port: *const Port, out: *mut *mut ConnectionHandle, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_client_connect(
+                    runtime: *const Runtime,
+                    client: *const Client,
+                    host: *const u8,
+                    host_len: usize,
+                    port: *const Port,
+                    out: *mut *mut ConnectionHandle,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_client_ech(client: *const Client, host: *const u8, host_len: usize) -> Slice;
-                pub fn soyokaze_client_get(runtime: *const Runtime, client: *const Client, url: *const u8, url_len: usize, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_client_get(
+                    runtime: *const Runtime,
+                    client: *const Client,
+                    url: *const u8,
+                    url_len: usize,
+                    out: *mut *mut Message,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_client_id(client: *const Client, host: *const u8, host_len: usize, target: *const Port) -> Buffer;
                 pub fn soyokaze_client_jar(client: *const Client) -> *const soyokaze::cookies::CookieJar;
                 pub fn soyokaze_client_new(config: *const ClientConfig) -> *mut Client;
                 pub fn soyokaze_client_only_quic(client: *const Client) -> bool;
-                pub fn soyokaze_client_open(runtime: *const Runtime, client: *const Client, url: *const URL, out: *mut *mut ConnectionHandle, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_client_open(
+                    runtime: *const Runtime,
+                    client: *const Client,
+                    url: *const URL,
+                    out: *mut *mut ConnectionHandle,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_client_prior_version(client: *const Client, out: *mut Version, error: *mut *mut ErrorHandle) -> Status;
-                pub fn soyokaze_client_request(runtime: *const Runtime, client: *const Client, connection: *mut ConnectionHandle, request: *mut Message, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status;
-                pub fn soyokaze_client_request_finalizer(client: *const Client, authority: *const u8, authority_len: usize) -> *mut soyokaze::finalizer::RequestFinalizer;
-                pub fn soyokaze_client_send(runtime: *const Runtime, client: *const Client, request: *mut Message, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_client_request(
+                    runtime: *const Runtime,
+                    client: *const Client,
+                    connection: *mut ConnectionHandle,
+                    request: *mut Message,
+                    out: *mut *mut Message,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
+                pub fn soyokaze_client_request_finalizer(
+                    client: *const Client,
+                    authority: *const u8,
+                    authority_len: usize,
+                ) -> *mut soyokaze::finalizer::RequestFinalizer;
+                pub fn soyokaze_client_send(
+                    runtime: *const Runtime,
+                    client: *const Client,
+                    request: *mut Message,
+                    out: *mut *mut Message,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_client_store(client: *const Client) -> *const soyokaze::hsts::HSTSStore;
                 pub fn soyokaze_client_version_at(client: *const Client, index: usize) -> i32;
                 pub fn soyokaze_client_version_count(client: *const Client) -> usize;
-                pub fn soyokaze_client_websocket(runtime: *const Runtime, client: *const Client, url: *const u8, url_len: usize, out: *mut *mut WebSocket, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_client_websocket(
+                    runtime: *const Runtime,
+                    client: *const Client,
+                    url: *const u8,
+                    url_len: usize,
+                    out: *mut *mut WebSocket,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_connection_close(runtime: *const Runtime, connection: *mut ConnectionHandle);
-                pub fn soyokaze_connection_open_websocket(runtime: *const Runtime, connection: *mut ConnectionHandle, authority: *const u8, authority_len: usize, target: *const u8, target_len: usize, limits: *const soyokaze::ffi::types::Limits, out: *mut *mut WebSocket, error: *mut *mut ErrorHandle) -> Status;
-                pub fn soyokaze_connection_receive(runtime: *const Runtime, connection: *mut ConnectionHandle, out: *mut *mut Message, error: *mut *mut ErrorHandle) -> Status;
-                pub fn soyokaze_connection_send(runtime: *const Runtime, connection: *mut ConnectionHandle, message: *mut Message, error: *mut *mut ErrorHandle) -> Status;
+                pub fn soyokaze_connection_open_websocket(
+                    runtime: *const Runtime,
+                    connection: *mut ConnectionHandle,
+                    authority: *const u8,
+                    authority_len: usize,
+                    target: *const u8,
+                    target_len: usize,
+                    limits: *const soyokaze::ffi::types::Limits,
+                    out: *mut *mut WebSocket,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
+                pub fn soyokaze_connection_receive(
+                    runtime: *const Runtime,
+                    connection: *mut ConnectionHandle,
+                    out: *mut *mut Message,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
+                pub fn soyokaze_connection_send(
+                    runtime: *const Runtime,
+                    connection: *mut ConnectionHandle,
+                    message: *mut Message,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
             }
         }
         pub mod server {
-            pub use soyokaze::ffi::api::server::*;
             use soyokaze::api::cluster::Cluster;
             use soyokaze::api::server::{Handler, Server, ServerHandle};
-            use soyokaze::ffi::{Owned, SendPtr};
-            use soyokaze::ffi::types::Limits;
+            pub use soyokaze::ffi::api::server::*;
             use soyokaze::ffi::errors::{ErrorHandle, Status};
             use soyokaze::ffi::hsts::HSTSPolicy;
-            use soyokaze::ffi::types::Port;
             use soyokaze::ffi::tls::TLSConfig;
+            use soyokaze::ffi::types::Limits;
+            use soyokaze::ffi::types::Port;
             use soyokaze::ffi::websocket::WebSocket;
+            use soyokaze::ffi::{Owned, SendPtr};
             use soyokaze::ffi::{Runtime, Slice};
-            use soyokaze::types::{Message, Request, Response, Version};
             use soyokaze::tls::{ECHKeys, Identity};
+            use soyokaze::types::{Message, Request, Response, Version};
             unsafe extern "C" {
                 pub fn soyokaze_callback_count_in_flight(count: *const CallbackCount) -> usize;
                 pub fn soyokaze_raw_socket_address(socket: *const RawSocket) -> soyokaze::ffi::Buffer;
@@ -590,19 +939,35 @@ mod c {
                 pub fn soyokaze_server_new(config: *const ServerConfig) -> *mut Server;
                 pub fn soyokaze_server_open(server: *const Server, target: *const Port, out: *mut *mut RawSocket, error: *mut *mut ErrorHandle) -> Status;
                 pub fn soyokaze_server_reuseport(server: *const Server) -> bool;
-                pub fn soyokaze_server_run(server: *const Server, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, workers: u32, out: *mut *mut soyokaze::ffi::api::cluster::CountedCluster, error: *mut *mut ErrorHandle,) -> Status;
-                pub fn soyokaze_server_serve(runtime: *const Runtime, server: *const Server, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, out: *mut *mut CountedServerHandle, error: *mut *mut ErrorHandle,) -> Status;
+                pub fn soyokaze_server_run(
+                    server: *const Server,
+                    handler: *const HandlerCallbacks,
+                    ports: *const Port,
+                    port_count: usize,
+                    workers: u32,
+                    out: *mut *mut soyokaze::ffi::api::cluster::CountedCluster,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
+                pub fn soyokaze_server_serve(
+                    runtime: *const Runtime,
+                    server: *const Server,
+                    handler: *const HandlerCallbacks,
+                    ports: *const Port,
+                    port_count: usize,
+                    out: *mut *mut CountedServerHandle,
+                    error: *mut *mut ErrorHandle,
+                ) -> Status;
                 pub fn soyokaze_server_uds_mode(server: *const Server) -> u32;
                 pub fn soyokaze_server_version_at(server: *const Server, index: usize) -> i32;
                 pub fn soyokaze_server_version_count(server: *const Server) -> usize;
             }
         }
         pub mod gate {
+            use soyokaze::api::gate::{Gate, Permit};
+            use soyokaze::ffi::Slice;
             pub use soyokaze::ffi::api::gate::*;
             use std::net::IpAddr;
             use std::sync::Arc;
-            use soyokaze::api::gate::{Gate, Permit};
-            use soyokaze::ffi::Slice;
             unsafe extern "C" {
                 pub fn soyokaze_gate_admit(gate: *const GateHandle, ip: *const u8, ip_len: usize) -> *mut PermitHandle;
                 pub fn soyokaze_gate_count(gate: *const GateHandle) -> u32;
@@ -794,11 +1159,7 @@ fn every_sensitive_name_is_recognised() {
         .collect();
 
     for name in &corpus {
-        assert_eq!(
-            field(name, "value").sensitive(),
-            HeaderField::SENSITIVE.contains(&name.as_str()),
-            "{name:?} is not classified as the list says"
-        );
+        assert_eq!(field(name, "value").sensitive(), HeaderField::SENSITIVE.contains(&name.as_str()), "{name:?} is not classified as the list says");
     }
 }
 
@@ -925,11 +1286,7 @@ fn the_token_table_marks_lowercase_tokens() {
 
         let marks = HeaderField::TOKENS[value as usize];
         assert_eq!(marks & HeaderField::TOKEN != 0, token, "{value:#04x} is marked wrongly as a token");
-        assert_eq!(
-            marks & HeaderField::LOWERCASE != 0,
-            token && !value.is_ascii_uppercase(),
-            "{value:#04x} is marked wrongly as a lowercase token"
-        );
+        assert_eq!(marks & HeaderField::LOWERCASE != 0, token && !value.is_ascii_uppercase(), "{value:#04x} is marked wrongly as a lowercase token");
     }
 }
 
@@ -945,11 +1302,7 @@ fn a_lowercase_name_is_a_token_carrying_no_capital() {
                 let name = String::from_utf8_lossy(&name).into_owned();
 
                 assert_eq!(HeaderField::is_name(&name), token, "{name:?} is not classified as a token");
-                assert_eq!(
-                    HeaderField::is_lowercase_name(&name),
-                    token && !value.is_ascii_uppercase(),
-                    "{name:?} is not classified as a lowercase token"
-                );
+                assert_eq!(HeaderField::is_lowercase_name(&name), token && !value.is_ascii_uppercase(), "{name:?} is not classified as a lowercase token");
             }
         }
     }
@@ -961,8 +1314,21 @@ fn a_lowercase_name_is_a_token_carrying_no_capital() {
 #[test]
 fn a_mark_stands_for_exactly_its_name() {
     let names = [
-        "", "a", "b", "te", "host", "accept", "accept-encoding", "content-type", "content-length",
-        "strict-transport-security", "x-a-rather-long-header-field-name-indeed", "ab", "ba", "abc", "acb",
+        "",
+        "a",
+        "b",
+        "te",
+        "host",
+        "accept",
+        "accept-encoding",
+        "content-type",
+        "content-length",
+        "strict-transport-security",
+        "x-a-rather-long-header-field-name-indeed",
+        "ab",
+        "ba",
+        "abc",
+        "acb",
     ];
 
     for left in names {
@@ -1011,10 +1377,13 @@ fn the_static_index_finds_every_entry_it_was_built_from() {
 /// (RFC 7541 §6.2.3, RFC 9204 §4.5.4).
 #[test]
 fn the_never_indexed_mark_crosses_the_c_interface() {
-    use crate::c::codecs::fields::{soyokaze_fields_append, soyokaze_fields_count, soyokaze_fields_free, soyokaze_fields_never_indexed, soyokaze_fields_new, soyokaze_fields_set_never_indexed};
+    use crate::c::codecs::fields::{
+        soyokaze_fields_append, soyokaze_fields_count, soyokaze_fields_free, soyokaze_fields_never_indexed, soyokaze_fields_new,
+        soyokaze_fields_set_never_indexed,
+    };
     use crate::c::codecs::hpack::{soyokaze_hpack_encode_fields, soyokaze_hpack_encoder_free, soyokaze_hpack_encoder_new};
     use crate::c::codecs::qpack::{soyokaze_qpack_encode_fields, soyokaze_qpack_encoder_free, soyokaze_qpack_encoder_new};
-    use crate::c::{soyokaze_buffer_free, Buffer};
+    use crate::c::{Buffer, soyokaze_buffer_free};
 
     let fields = soyokaze_fields_new();
     for (name, value) in [("x-secret", "v"), ("x-plain", "w")] {
@@ -1079,8 +1448,8 @@ fn an_integer_is_not_read_with_a_prefix_wider_than_an_octet() {
 
 #[test]
 fn an_integer_prefix_no_representation_uses_is_refused_across_the_c_interface() {
-    use crate::c::codecs::fields::{soyokaze_integer_decode, soyokaze_integer_encode};
     use crate::c::codecs::fields::Error as Status;
+    use crate::c::codecs::fields::{soyokaze_integer_decode, soyokaze_integer_encode};
 
     for prefix_bits in [0u8, 9, 255] {
         let encoded = soyokaze_integer_encode(5, prefix_bits, 0x00);

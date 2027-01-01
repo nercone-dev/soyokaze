@@ -15,25 +15,19 @@ use crate::versions::quic::{QUICStreamID, Varint};
 /// The largest value a QUIC variable-length integer can hold.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_varint_maximum() -> u64 {
-    crate::ffi::Guard::run(move || {
-        Varint::MAXIMUM
-    })
+    crate::ffi::Guard::run(move || Varint::MAXIMUM)
 }
 
 /// The most octets a QUIC variable-length integer takes.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_varint_max_size() -> usize {
-    crate::ffi::Guard::run(move || {
-        Varint::MAX_SIZE
-    })
+    crate::ffi::Guard::run(move || Varint::MAX_SIZE)
 }
 
 /// How many octets a value takes when it is written out.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_varint_len(value: u64) -> usize {
-    crate::ffi::Guard::run(move || {
-        Varint::len(value)
-    })
+    crate::ffi::Guard::run(move || Varint::len(value))
 }
 
 /// Encodes a variable-length integer, owned by the caller.
@@ -102,7 +96,14 @@ pub unsafe extern "C" fn soyokaze_varint_decode(data: *const u8, data_len: usize
 /// `payload` and `name` must either be null or point to their stated number of
 /// readable octets, and `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_varint_only(payload: *const u8, payload_len: usize, name: *const u8, name_len: usize, out: Option<&mut MaybeUninit<u64>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_varint_only(
+    payload: *const u8,
+    payload_len: usize,
+    name: *const u8,
+    name_len: usize,
+    out: Option<&mut MaybeUninit<u64>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets, which outlive this call.
@@ -130,33 +131,25 @@ pub unsafe extern "C" fn soyokaze_varint_only(payload: *const u8, payload_len: u
 /// How far apart two stream identifiers of the same kind are.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_stream_step() -> u64 {
-    crate::ffi::Guard::run(move || {
-        QUICStreamID::STEP
-    })
+    crate::ffi::Guard::run(move || QUICStreamID::STEP)
 }
 
 /// Whether a stream identifier names a bidirectional stream.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_stream_is_bidi(stream_id: u64) -> bool {
-    crate::ffi::Guard::run(move || {
-        QUICStreamID::is_bidi(stream_id)
-    })
+    crate::ffi::Guard::run(move || QUICStreamID::is_bidi(stream_id))
 }
 
 /// Whether a stream identifier names a unidirectional stream.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_stream_is_uni(stream_id: u64) -> bool {
-    crate::ffi::Guard::run(move || {
-        QUICStreamID::is_uni(stream_id)
-    })
+    crate::ffi::Guard::run(move || QUICStreamID::is_uni(stream_id))
 }
 
 /// Whether a stream identifier names one the client opened.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_quic_stream_client_initiated(stream_id: u64) -> bool {
-    crate::ffi::Guard::run(move || {
-        QUICStreamID::client_initiated(stream_id)
-    })
+    crate::ffi::Guard::run(move || QUICStreamID::client_initiated(stream_id))
 }
 
 /// The first bidirectional stream a role may open.
@@ -197,7 +190,14 @@ pub extern "C" fn soyokaze_quic_stream_first_uni(role: i32) -> u64 {
 /// `alpn` must either be null or point to `alpn_len` readable octets, and
 /// `versions` must either be null or point to `count` readable versions.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_quic_handshake_negotiated(alpn: *const u8, alpn_len: usize, versions: *const i32, count: usize, out: Option<&mut MaybeUninit<Version>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_quic_handshake_negotiated(
+    alpn: *const u8,
+    alpn_len: usize,
+    versions: *const i32,
+    count: usize,
+    out: Option<&mut MaybeUninit<Version>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `versions` is null or points to `count`
         // readable `i32`s that outlive this call.

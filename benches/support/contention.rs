@@ -81,11 +81,8 @@ impl Contention {
     pub fn counts() -> Vec<usize> {
         let asked = std::env::var(Self::VARIABLE).unwrap_or_default();
 
-        let listed: Vec<usize> = asked
-            .split(|character: char| !character.is_ascii_digit())
-            .filter_map(|count| count.parse::<usize>().ok())
-            .filter(|count| *count > 0)
-            .collect();
+        let listed: Vec<usize> =
+            asked.split(|character: char| !character.is_ascii_digit()).filter_map(|count| count.parse::<usize>().ok()).filter(|count| *count > 0).collect();
 
         match listed.is_empty() {
             false => listed,

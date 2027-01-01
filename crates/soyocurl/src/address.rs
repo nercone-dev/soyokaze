@@ -55,7 +55,9 @@ impl Address {
             return Err(malformed("Malformed input to a URL function"));
         }
         let (scheme, rest) = match text.find("://") {
-            Some(index) if index > 0 && text[..index].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) => (Some(text[..index].to_ascii_lowercase()), &text[index + 3..]),
+            Some(index) if index > 0 && text[..index].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) => {
+                (Some(text[..index].to_ascii_lowercase()), &text[index + 3..])
+            }
             _ => (None, text),
         };
         if scheme.as_deref() == Some("file") {
@@ -91,7 +93,9 @@ impl Address {
         };
         let port = match port {
             Some("") | None => None,
-            Some(digits) => Some(digits.parse::<u16>().ok().filter(|port| *port != 0).ok_or_else(|| malformed("Port number was not a decimal number between 0 and 65535"))?),
+            Some(digits) => Some(
+                digits.parse::<u16>().ok().filter(|port| *port != 0).ok_or_else(|| malformed("Port number was not a decimal number between 0 and 65535"))?,
+            ),
         };
         if host.is_empty() {
             return Err(malformed("No host part in the URL"));
@@ -193,7 +197,9 @@ impl Address {
     /// [`Failure::FILE_COULDNT_READ_FILE`] when no gateway is configured.
     pub fn ipfs(&self, gateway: Option<&str>) -> Result<String, Failure> {
         let configured = gateway.map(str::to_string).or_else(|| std::env::var("IPFS_GATEWAY").ok()).or_else(|| {
-            let home = std::env::var_os("IPFS_PATH").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".ipfs")))?;
+            let home = std::env::var_os("IPFS_PATH")
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".ipfs")))?;
             std::fs::read_to_string(home.join("gateway")).ok().and_then(|text| text.lines().next().map(str::to_string))
         });
         let Some(gateway) = configured else {

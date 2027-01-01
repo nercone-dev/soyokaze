@@ -1,8 +1,8 @@
 use bytes::BytesMut;
 
+use soyokaze::versions::quic;
 use soyokaze::versions::{h2, h3};
 use soyokaze::websocket;
-use soyokaze::versions::quic;
 
 pub fn check(data: &[u8]) {
     http2(data);
@@ -36,11 +36,7 @@ pub fn http2(data: &[u8]) {
     };
 
     let encoded = frame.encode();
-    assert_eq!(
-        encoded.len(),
-        h2::FrameHeader::SIZE + frame.payload().len(),
-        "a re-encoded frame disagreed with its own payload length",
-    );
+    assert_eq!(encoded.len(), h2::FrameHeader::SIZE + frame.payload().len(), "a re-encoded frame disagreed with its own payload length",);
 
     let Ok(octets) = <[u8; h2::FrameHeader::SIZE]>::try_from(&encoded[..h2::FrameHeader::SIZE]) else {
         panic!("a re-encoded frame had no frame header");
@@ -101,9 +97,5 @@ pub fn websocket(data: &[u8]) {
     let encoded = frame.encode();
     let again = websocket_decode(&encoded);
 
-    assert_eq!(
-        again.ok().flatten(),
-        Some((encoded.len(), frame)),
-        "a WebSocket frame did not survive re-encoding",
-    );
+    assert_eq!(again.ok().flatten(), Some((encoded.len(), frame)), "a WebSocket frame did not survive re-encoding",);
 }

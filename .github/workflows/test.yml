@@ -62,8 +62,6 @@ jobs:
       brew-packages: cmake go
       rust-profile: ${{ inputs.profile || 'dev' }}
       test-rust: true
-      # The sources are not formatted with cargo fmt yet.
-      rust-fmt: false
       test-ffi: true
       ffi-library: soyokaze
       test-python: true

@@ -31,7 +31,8 @@ impl Sink {
             && let Some(parent) = std::path::Path::new(path).parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|error| Failure::new(Failure::WRITE_ERROR, format!("Failed to create the directory {}: {}", parent.display(), error)))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|error| Failure::new(Failure::WRITE_ERROR, format!("Failed to create the directory {}: {}", parent.display(), error)))?;
         }
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true);
@@ -174,7 +175,9 @@ impl Progress {
                 Progress::size(sent),
                 Progress::size(speed),
                 Progress::size(if elapsed > 0.0 { (sent as f64 / elapsed) as u64 } else { 0 }),
-                total.map_or("--:--:--".to_string(), |_| Progress::clock(elapsed + if speed > 0 { total.unwrap_or(0).saturating_sub(received) as f64 / speed as f64 } else { 0.0 })),
+                total.map_or("--:--:--".to_string(), |_| Progress::clock(
+                    elapsed + if speed > 0 { total.unwrap_or(0).saturating_sub(received) as f64 / speed as f64 } else { 0.0 }
+                )),
                 Progress::clock(elapsed),
                 left,
                 Progress::size(speed)

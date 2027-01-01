@@ -1,18 +1,11 @@
+use soyokaze::Error;
 use soyokaze::types::Limits;
 use soyokaze::types::{ConnectionID, Headers, Message, Method, Role, Version};
 use soyokaze::versions::common::Fields;
 use soyokaze::websocket::{self, CloseCode, Frame, Opcode, WebSocketConnection};
-use soyokaze::Error;
 
 fn limits() -> Limits {
-    Limits {
-        read_timeout: 5.0,
-        write_timeout: 5.0,
-        receive_timeout: 5.0,
-        send_timeout: 5.0,
-        websocket_linger_timeout: 0.0,
-        ..Limits::default()
-    }
+    Limits { read_timeout: 5.0, write_timeout: 5.0, receive_timeout: 5.0, send_timeout: 5.0, websocket_linger_timeout: 0.0, ..Limits::default() }
 }
 
 fn id() -> ConnectionID {
@@ -53,9 +46,15 @@ fn control_opcodes_are_recognised() {
 #[test]
 fn close_codes_map_to_and_from_their_numbers() {
     for code in [
-        CloseCode::Normal, CloseCode::GoingAway, CloseCode::ProtocolError, CloseCode::UnsupportedData,
-        CloseCode::InvalidPayload, CloseCode::PolicyViolation, CloseCode::MessageTooBig,
-        CloseCode::MandatoryExtension, CloseCode::InternalError,
+        CloseCode::Normal,
+        CloseCode::GoingAway,
+        CloseCode::ProtocolError,
+        CloseCode::UnsupportedData,
+        CloseCode::InvalidPayload,
+        CloseCode::PolicyViolation,
+        CloseCode::MessageTooBig,
+        CloseCode::MandatoryExtension,
+        CloseCode::InternalError,
     ] {
         assert_eq!(CloseCode::from_code(code.code()), Some(code));
         assert!(CloseCode::permitted(code.code()));
@@ -514,10 +513,7 @@ fn each_version_accepts_only_its_own_handshake() {
         let mut relabelled = websocket::Upgrade::request("example.test", "/chat", "dGhlIHNhbXBsZSBub25jZQ==", Version::V1_1);
         relabelled.version = version;
 
-        assert!(
-            !websocket::Handshake::requested(&relabelled),
-            "{version} must not accept the RFC 6455 upgrade, which it does not define",
-        );
+        assert!(!websocket::Handshake::requested(&relabelled), "{version} must not accept the RFC 6455 upgrade, which it does not define",);
         assert!(websocket::Handshake::verify(&relabelled).is_err(), "{version} must refuse it too");
     }
 
@@ -526,10 +522,7 @@ fn each_version_accepts_only_its_own_handshake() {
         let mut relabelled = websocket::Connect::request("example.test", "/chat", Version::V2_0);
         relabelled.version = version;
 
-        assert!(
-            !websocket::Handshake::requested(&relabelled),
-            "{version} must not accept the extended CONNECT, which it does not define",
-        );
+        assert!(!websocket::Handshake::requested(&relabelled), "{version} must not accept the extended CONNECT, which it does not define",);
         assert!(websocket::Handshake::verify(&relabelled).is_err(), "{version} must refuse it too");
     }
 }
@@ -577,19 +570,13 @@ fn an_extended_connect_does_not_assume_its_transport_was_secure() {
     assert!(!request.security.secure, "an extended CONNECT must not claim a secure transport of its own accord");
 
     let fields = Fields::of(&request).expect("a well-formed extended CONNECT did not frame");
-    assert!(
-        fields.iter().any(|field| field.name == ":scheme" && field.value == "http"),
-        "over a plaintext connection the scheme must be http",
-    );
+    assert!(fields.iter().any(|field| field.name == ":scheme" && field.value == "http"), "over a plaintext connection the scheme must be http",);
 
     let mut secure = websocket::Connect::request("example.test", "/chat", Version::V2_0);
     secure.security.secure = true;
 
     let fields = Fields::of(&secure).expect("a well-formed extended CONNECT did not frame");
-    assert!(
-        fields.iter().any(|field| field.name == ":scheme" && field.value == "https"),
-        "over a secure connection the scheme must be https",
-    );
+    assert!(fields.iter().any(|field| field.name == ":scheme" && field.value == "https"), "over a secure connection the scheme must be https",);
 }
 
 #[test]
@@ -630,7 +617,7 @@ fn taking_a_partial_frame_leaves_the_buffer_untouched() {
 
 #[test]
 fn a_close_reason_is_cut_on_a_character_boundary() {
-    use soyokaze::websocket::{WebSocketConnection, MAXIMUM_CONTROL_PAYLOAD};
+    use soyokaze::websocket::{MAXIMUM_CONTROL_PAYLOAD, WebSocketConnection};
 
     let room = MAXIMUM_CONTROL_PAYLOAD - size_of::<u16>();
 
@@ -644,10 +631,7 @@ fn a_close_reason_is_cut_on_a_character_boundary() {
 
     assert!(cut.len() < room, "the cut moved back to a boundary rather than splitting the character");
     assert_eq!(cut, "a".repeat(room - 1));
-    assert!(
-        std::str::from_utf8(cut.as_bytes()).is_ok(),
-        "RFC 6455 5.5.1: a close reason is valid UTF-8, and half a character is not"
-    );
+    assert!(std::str::from_utf8(cut.as_bytes()).is_ok(), "RFC 6455 5.5.1: a close reason is valid UTF-8, and half a character is not");
 }
 
 #[test]
@@ -769,7 +753,10 @@ async fn next_frame(peer: &mut tokio::io::DuplexStream, buffer: &mut bytes::Byte
     }
 }
 
-fn split_connection(capacity: usize, limits: Limits) -> (tokio::io::DuplexStream, websocket::WebSocketReader<tokio::io::DuplexStream>, websocket::WebSocketWriter<tokio::io::DuplexStream>) {
+fn split_connection(
+    capacity: usize,
+    limits: Limits,
+) -> (tokio::io::DuplexStream, websocket::WebSocketReader<tokio::io::DuplexStream>, websocket::WebSocketWriter<tokio::io::DuplexStream>) {
     let (peer, transport) = tokio::io::duplex(capacity);
     let (reader, writer) = WebSocketConnection::new(transport, Role::Origin, id(), limits).split();
     (peer, reader, writer)
@@ -912,9 +899,7 @@ async fn the_reader_closes_through_its_own_writer() {
         assert!(next_frame(&mut peer, &mut buffer).await.is_none(), "the stream ends after the handshake");
     });
 
-    tokio::time::timeout(std::time::Duration::from_secs(4), reader.close(CloseCode::Normal, "done"))
-        .await
-        .expect("the close waited past the peer's answer");
+    tokio::time::timeout(std::time::Duration::from_secs(4), reader.close(CloseCode::Normal, "done")).await.expect("the close waited past the peer's answer");
     answering.await.expect("the peer panicked");
 }
 
@@ -1095,7 +1080,11 @@ async fn a_close_echo_survives_a_cancelled_receive() {
 
     let frames = reading.await.expect("the peer panicked");
     assert_eq!(frames[0].opcode, Opcode::Binary, "the cut frame went out whole first");
-    assert_eq!((frames[1].opcode, frames[1].payload.as_ref()), (Opcode::Close, close_payload(1001, b"").as_slice()), "RFC 6455 §5.5.1: the echo carries the peer's code");
+    assert_eq!(
+        (frames[1].opcode, frames[1].payload.as_ref()),
+        (Opcode::Close, close_payload(1001, b"").as_slice()),
+        "RFC 6455 §5.5.1: the echo carries the peer's code"
+    );
 }
 
 /// The reviewer's repro for a pong that cannot go out: a cut-off send leaves
@@ -1174,12 +1163,21 @@ fn an_origin_is_matched_against_the_allowed_list() {
     let allowed = ["https://app.example", "http://localhost:8080"];
 
     assert!(websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example"]).headers, &allowed, false));
-    assert!(websocket::Handshake::origin_allowed(&handshake_from(&["HTTPS://APP.EXAMPLE"]).headers, &allowed, false), "RFC 6454 §4: scheme and host compare without case");
+    assert!(
+        websocket::Handshake::origin_allowed(&handshake_from(&["HTTPS://APP.EXAMPLE"]).headers, &allowed, false),
+        "RFC 6454 §4: scheme and host compare without case"
+    );
     assert!(websocket::Handshake::origin_allowed(&handshake_from(&["http://localhost:8080"]).headers, &allowed, false));
 
     assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://evil.example"]).headers, &allowed, true));
-    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["http://app.example"]).headers, &allowed, true), "a different scheme is a different origin");
-    assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example:8443"]).headers, &allowed, true), "a different port is a different origin");
+    assert!(
+        !websocket::Handshake::origin_allowed(&handshake_from(&["http://app.example"]).headers, &allowed, true),
+        "a different scheme is a different origin"
+    );
+    assert!(
+        !websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example:8443"]).headers, &allowed, true),
+        "a different port is a different origin"
+    );
     assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["https://app.example.evil"]).headers, &allowed, true), "a prefix is not a match");
     assert!(!websocket::Handshake::origin_allowed(&handshake_from(&["null"]).headers, &allowed, true), "the opaque origin is refused unless listed");
     assert!(websocket::Handshake::origin_allowed(&handshake_from(&["null"]).headers, &["null"], false));
@@ -1277,7 +1275,20 @@ fn in_plaintext_an_https_page_on_the_same_host_is_accepted_by_policy() {
 
 #[test]
 fn an_origin_that_is_not_a_plain_http_origin_is_never_the_same() {
-    for origin in ["null", "", "example.test", "ws://example.test", "wss://example.test", "file://example.test", "https://", "https://example.test/", "https://example.test/chat", "https://user@example.test", "https://example.test?x", "https://example.test#x"] {
+    for origin in [
+        "null",
+        "",
+        "example.test",
+        "ws://example.test",
+        "wss://example.test",
+        "file://example.test",
+        "https://",
+        "https://example.test/",
+        "https://example.test/chat",
+        "https://user@example.test",
+        "https://example.test?x",
+        "https://example.test#x",
+    ] {
         assert!(!same_origin("example.test", origin, true), "{origin:?} is not the serialised origin of the request's host");
     }
 
@@ -1419,7 +1430,9 @@ async fn fails_with(octets: Vec<u8>, limits: Limits, code: CloseCode, expected: 
     let error = received.expect_err("the violation was accepted");
     assert!(expected(&error), "unexpected error {error:?}");
 
-    tokio::time::timeout(std::time::Duration::from_secs(1), connection.close(CloseCode::Normal, "")).await.expect("a close after failing must not wait for anything");
+    tokio::time::timeout(std::time::Duration::from_secs(1), connection.close(CloseCode::Normal, ""))
+        .await
+        .expect("a close after failing must not wait for anything");
 
     let mut buffer = bytes::BytesMut::new();
     let close = next_frame(&mut peer, &mut buffer).await.expect("no close frame was sent");
@@ -1472,7 +1485,10 @@ async fn text_that_is_not_utf8_fails_with_1007() {
     let violations: Vec<(&str, Vec<u8>)> = vec![
         ("a text message", masked_frame(true, Opcode::Text, &[0xce, 0xba, 0xff])),
         ("a fragmented text message", [masked_frame(false, Opcode::Text, b"ok"), masked_frame(true, Opcode::Continuation, &[0xed, 0xa0, 0x80])].concat()),
-        ("text ending part-way through a code point", [masked_frame(false, Opcode::Text, b"ok"), masked_frame(true, Opcode::Continuation, &[0xe2, 0x82])].concat()),
+        (
+            "text ending part-way through a code point",
+            [masked_frame(false, Opcode::Text, b"ok"), masked_frame(true, Opcode::Continuation, &[0xe2, 0x82])].concat(),
+        ),
         ("a close reason (§5.5.1)", masked_frame(true, Opcode::Close, &close_payload(1000, &[0xff]))),
     ];
 
@@ -1486,7 +1502,8 @@ async fn text_that_is_not_utf8_fails_with_1007() {
 async fn a_message_past_the_limits_fails_with_1009() {
     fails_with(masked_frame(true, Opcode::Binary, &[0u8; 64]), Limits { max_message_size: 16, ..limits() }, CloseCode::MessageTooBig, limit).await;
 
-    let fragments = [masked_frame(false, Opcode::Binary, b"a"), masked_frame(false, Opcode::Continuation, b"b"), masked_frame(true, Opcode::Continuation, b"c")].concat();
+    let fragments =
+        [masked_frame(false, Opcode::Binary, b"a"), masked_frame(false, Opcode::Continuation, b"b"), masked_frame(true, Opcode::Continuation, b"c")].concat();
     fails_with(fragments, Limits { websocket_max_fragments: 2, ..limits() }, CloseCode::MessageTooBig, limit).await;
 }
 
@@ -1514,7 +1531,8 @@ async fn invalid_text_fails_at_the_fragment_that_breaks_it() {
     peer.write_all(&masked_frame(false, Opcode::Text, "κόσμε".as_bytes())).await.expect("the fixture did not write");
     peer.write_all(&masked_frame(false, Opcode::Continuation, &[0xf4, 0x90, 0x80])).await.expect("the fixture did not write");
 
-    let received = tokio::time::timeout(std::time::Duration::from_secs(2), connection.receive_message()).await.expect("RFC 6455 §8.1: invalid text must fail at once");
+    let received =
+        tokio::time::timeout(std::time::Duration::from_secs(2), connection.receive_message()).await.expect("RFC 6455 §8.1: invalid text must fail at once");
     assert!(matches!(received, Err(Error::Protocol(_))));
 }
 
@@ -1532,7 +1550,8 @@ async fn invalid_text_fails_while_its_frame_is_still_arriving() {
     let head = 6;
     peer.write_all(&frame[..head + "κόσμε".len() + 2]).await.expect("the fixture did not write");
 
-    let received = tokio::time::timeout(std::time::Duration::from_secs(2), connection.receive_message()).await.expect("invalid text must fail before the frame is whole");
+    let received =
+        tokio::time::timeout(std::time::Duration::from_secs(2), connection.receive_message()).await.expect("invalid text must fail before the frame is whole");
     assert!(matches!(received, Err(Error::Protocol(_))));
 }
 
@@ -1585,12 +1604,12 @@ fn the_utf8_validator_carries_partial_code_points() {
 #[test]
 fn the_utf8_validator_fails_at_the_first_impossible_octet() {
     let cases: [&[u8]; 6] = [
-        &[0xff],             // never in UTF-8
-        &[0xc0, 0x80],       // overlong
-        &[0xed, 0xa0],       // a surrogate, known from its second octet
-        &[0xf4, 0x90],       // past U+10FFFF, known from its second octet
-        &[0xe2, 0x28],       // not a continuation
-        &[0x80],             // a continuation with nothing to continue
+        &[0xff],       // never in UTF-8
+        &[0xc0, 0x80], // overlong
+        &[0xed, 0xa0], // a surrogate, known from its second octet
+        &[0xf4, 0x90], // past U+10FFFF, known from its second octet
+        &[0xe2, 0x28], // not a continuation
+        &[0x80],       // a continuation with nothing to continue
     ];
 
     for case in cases {
@@ -1984,7 +2003,11 @@ async fn a_handshake_reads_past_interim_responses() {
         }
 
         let head = String::from_utf8(seen).expect("the request is not text");
-        let key = head.lines().find_map(|line| line.split_once(": ").filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))).expect("the request carries no key").1;
+        let key = head
+            .lines()
+            .find_map(|line| line.split_once(": ").filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key")))
+            .expect("the request carries no key")
+            .1;
         let answer = format!(
             "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n",
             websocket::Upgrade::accept_key(key)

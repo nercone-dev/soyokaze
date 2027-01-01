@@ -81,23 +81,23 @@
 //!   out parameter. A panic is a bug in the library: the handles the call was
 //!   given may be left half-changed, and are fit only to be freed.
 
-pub mod types;
-pub mod errors;
-pub mod cookies;
-pub mod hsts;
-pub mod responses;
-pub mod finalizer;
-pub mod websocket;
-pub mod tls;
-pub mod auth;
-pub mod proxy;
 pub mod altsvc;
-pub mod sse;
+pub mod auth;
+pub mod connectudp;
+pub mod cookies;
+pub mod errors;
+pub mod finalizer;
 pub mod forwarded;
-pub mod proxyprotocol;
+pub mod hsts;
 pub mod multipart;
 pub mod priority;
-pub mod connectudp;
+pub mod proxy;
+pub mod proxyprotocol;
+pub mod responses;
+pub mod sse;
+pub mod tls;
+pub mod types;
+pub mod websocket;
 
 pub mod api {
     //! The two entry points a caller of the library reaches for first, from C.
@@ -109,11 +109,11 @@ pub mod api {
     //!
     //! Each module wraps its namesake in [`crate::api`].
 
-    pub mod common;
     pub mod client;
-    pub mod server;
-    pub mod gate;
     pub mod cluster;
+    pub mod common;
+    pub mod gate;
+    pub mod server;
 }
 
 pub mod versions {
@@ -126,10 +126,10 @@ pub mod versions {
     //! version framed them.
 
     pub mod common;
-    pub mod quic;
     pub mod h1;
     pub mod h2;
     pub mod h3;
+    pub mod quic;
 }
 
 pub mod codecs {
@@ -138,13 +138,13 @@ pub mod codecs {
     //! Each module wraps its namesake in [`crate::codecs`].
 
     pub mod base64;
-    pub mod percent;
-    pub mod punycode;
-    pub mod huffman;
+    pub mod compression;
     pub mod fields;
     pub mod hpack;
+    pub mod huffman;
+    pub mod percent;
+    pub mod punycode;
     pub mod qpack;
-    pub mod compression;
 }
 
 pub mod helpers {
@@ -152,13 +152,13 @@ pub mod helpers {
     //!
     //! Each module wraps its namesake in [`crate::helpers`].
 
-    pub mod scan;
-    pub mod octets;
-    pub mod text;
-    pub mod sha1;
     pub mod md5;
+    pub mod octets;
+    pub mod scan;
+    pub mod sha1;
     pub mod sha256;
     pub mod sync;
+    pub mod text;
 }
 
 pub use errors::Status;
@@ -413,9 +413,7 @@ pub unsafe extern "C" fn soyokaze_buffer_free(buffer: Buffer) {
 /// The crate's version, as `MAJOR.MINOR.PATCH`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_version() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(env!("CARGO_PKG_VERSION"))
-    })
+    crate::ffi::Guard::run(move || Slice::text(env!("CARGO_PKG_VERSION")))
 }
 
 /// A raw pointer wrapped so a spawned task may carry it.
@@ -589,7 +587,8 @@ pub struct InsideRuntime;
 
 impl InsideRuntime {
     /// What the failure says.
-    pub const MESSAGE: &'static str = "a blocking call was made on a thread that is driving asynchronous work, where it cannot wait; make it from another thread";
+    pub const MESSAGE: &'static str =
+        "a blocking call was made on a thread that is driving asynchronous work, where it cannot wait; make it from another thread";
 }
 
 impl Guard {
@@ -604,7 +603,10 @@ impl Guard {
     /// Runs the body of a call that reports its failures through `error`,
     /// answering [`Status::Panic`] — or [`Status::Runtime`] for
     /// [`InsideRuntime`] — with the panic's message if it panics.
-    pub fn status(mut error: Option<&mut MaybeUninit<*mut errors::ErrorHandle>>, body: impl FnOnce(Option<&mut MaybeUninit<*mut errors::ErrorHandle>>) -> Status) -> Status {
+    pub fn status(
+        mut error: Option<&mut MaybeUninit<*mut errors::ErrorHandle>>,
+        body: impl FnOnce(Option<&mut MaybeUninit<*mut errors::ErrorHandle>>) -> Status,
+    ) -> Status {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(error.as_deref_mut())));
 
         match outcome {
@@ -837,9 +839,7 @@ impl Runtime {
 /// Returns null when the runtime cannot be built.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_runtime_new(workers: u32) -> *mut Runtime {
-    crate::ffi::Guard::run(move || {
-        soyokaze_runtime_new_with(workers, 0)
-    })
+    crate::ffi::Guard::run(move || soyokaze_runtime_new_with(workers, 0))
 }
 
 /// [`soyokaze_runtime_new`] with at most `blocking_threads` threads for work

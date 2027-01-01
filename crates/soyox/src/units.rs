@@ -8,8 +8,8 @@
 
 use std::fmt;
 
-use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 
 /// A duration in seconds.
 ///
@@ -103,7 +103,8 @@ pub struct Size(pub u64);
 impl Size {
     /// The units [`Size::parse`] reads, longest suffix first so that `KiB`
     /// is not read as `B`.
-    pub const UNITS: [(&'static str, u64); 7] = [("KiB", 1 << 10), ("MiB", 1 << 20), ("GiB", 1 << 30), ("KB", 1_000), ("MB", 1_000_000), ("GB", 1_000_000_000), ("B", 1)];
+    pub const UNITS: [(&'static str, u64); 7] =
+        [("KiB", 1 << 10), ("MiB", 1 << 20), ("GiB", 1 << 30), ("KB", 1_000), ("MB", 1_000_000), ("GB", 1_000_000_000), ("B", 1)];
 
     /// Reads a size written with a unit, such as `"64KiB"`.
     ///

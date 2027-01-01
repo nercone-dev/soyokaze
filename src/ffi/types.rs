@@ -112,7 +112,12 @@ impl Port {
 ///
 /// `url` must point to `url_len` readable octets, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_url_parse(url: *const u8, url_len: usize, out: Option<&mut MaybeUninit<*mut URL>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_url_parse(
+    url: *const u8,
+    url_len: usize,
+    out: Option<&mut MaybeUninit<*mut URL>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -146,41 +151,31 @@ pub unsafe extern "C" fn soyokaze_url_free(url: *mut URL) {
 /// The scheme, lowercased, borrowed from `url`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_url_scheme(url: Option<&URL>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(url.map(|url| url.scheme.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(url.map(|url| url.scheme.as_str())))
 }
 
 /// The host, borrowed from `url`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_url_host(url: Option<&URL>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(url.map(|url| url.host.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(url.map(|url| url.host.as_str())))
 }
 
 /// The request target — path, query and fragment — borrowed from `url`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_url_target(url: Option<&URL>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(url.map(|url| url.target.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(url.map(|url| url.target.as_str())))
 }
 
 /// The port, or zero when `url` is null.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_url_port(url: Option<&URL>) -> u16 {
-    crate::ffi::Guard::run(move || {
-        url.map_or(0, |url| url.port)
-    })
+    crate::ffi::Guard::run(move || url.map_or(0, |url| url.port))
 }
 
 /// Whether the scheme is a secure one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_url_is_secure(url: Option<&URL>) -> bool {
-    crate::ffi::Guard::run(move || {
-        url.is_some_and(|url| url.is_secure())
-    })
+    crate::ffi::Guard::run(move || url.is_some_and(|url| url.is_secure()))
 }
 
 /// The authority — host, and port when it is not the default for the scheme.
@@ -189,11 +184,9 @@ pub extern "C" fn soyokaze_url_is_secure(url: Option<&URL>) -> bool {
 /// buffer comes back when `url` is null.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_url_authority(url: Option<&URL>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match url {
-            Some(url) => Buffer::new(url.authority().into_bytes()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match url {
+        Some(url) => Buffer::new(url.authority().into_bytes()),
+        None => Buffer::EMPTY,
     })
 }
 
@@ -203,9 +196,7 @@ pub extern "C" fn soyokaze_url_authority(url: Option<&URL>) -> Buffer {
 /// usual entry points; this is for the rare caller assembling one by hand.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_new(version: i32) -> *mut Message {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Message::new(Version::of(version))))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Message::new(Version::of(version)))))
 }
 
 /// Builds a request.
@@ -277,9 +268,7 @@ pub unsafe extern "C" fn soyokaze_request_new_named(method: *const u8, method_le
 /// Builds a response.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_response(status_code: u16, version: i32) -> *mut Message {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Message::response(status_code, Version::of(version))))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Message::response(status_code, Version::of(version)))))
 }
 
 /// Releases a [`Message`].
@@ -302,46 +291,36 @@ pub unsafe extern "C" fn soyokaze_message_free(message: *mut Message) {
 /// A null `message` reads as [`Version::V1_1`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_version(message: Option<&Message>) -> Version {
-    crate::ffi::Guard::run(move || {
-        message.map_or(Version::V1_1, |message| message.version)
-    })
+    crate::ffi::Guard::run(move || message.map_or(Version::V1_1, |message| message.version))
 }
 
 /// The method, or `-1` on a response. An extension method reads as
 /// `SOYOKAZE_METHOD_OTHER`; [`soyokaze_message_method_name`] gives its name.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_method(message: Option<&Message>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        message.and_then(|message| message.method).map_or(-1, |method| method.code())
-    })
+    crate::ffi::Guard::run(move || message.and_then(|message| message.method).map_or(-1, |method| method.code()))
 }
 
 /// The method's name as written on the wire, borrowed from `message`; absent
 /// on a response. Any method, one of the nine or an extension method.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_method_name(message: Option<&Message>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(message.and_then(|message| message.method.as_ref()).map(|method| method.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(message.and_then(|message| message.method.as_ref()).map(|method| method.as_str())))
 }
 
 /// The status code, or `-1` on a request.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_status_code(message: Option<&Message>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.status_code) {
-            Some(status_code) => status_code as i32,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.status_code) {
+        Some(status_code) => status_code as i32,
+        None => -1,
     })
 }
 
 /// The request target, borrowed from `message`, or absent on a response.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_target(message: Option<&Message>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(message.and_then(|message| message.target.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(message.and_then(|message| message.target.as_deref())))
 }
 
 /// The path the target names, without its query, borrowed from `message`:
@@ -350,9 +329,7 @@ pub extern "C" fn soyokaze_message_target(message: Option<&Message>) -> Slice {
 /// [`Request::path`]: crate::types::Request::path
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_path(message: Option<&Message>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(message.and_then(|message| message.target.as_deref()).map(crate::types::URL::target_path))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(message.and_then(|message| message.target.as_deref()).map(crate::types::URL::target_path)))
 }
 
 /// The query the target carries, without its `?`, borrowed from `message`:
@@ -362,9 +339,7 @@ pub extern "C" fn soyokaze_message_path(message: Option<&Message>) -> Slice {
 /// [`Request::query`]: crate::types::Request::query
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_query(message: Option<&Message>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(message.and_then(|message| message.target.as_deref()).and_then(crate::types::URL::target_query))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(message.and_then(|message| message.target.as_deref()).and_then(crate::types::URL::target_query)))
 }
 
 /// How many query parameters the target carries: the length of
@@ -373,9 +348,7 @@ pub extern "C" fn soyokaze_message_query(message: Option<&Message>) -> Slice {
 /// [`Request::params`]: crate::types::Request::params
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_param_count(message: Option<&Message>) -> usize {
-    crate::ffi::Guard::run(move || {
-        message.and_then(|message| message.target.as_deref()).map(crate::types::URL::target_params).unwrap_or_default().len()
-    })
+    crate::ffi::Guard::run(move || message.and_then(|message| message.target.as_deref()).map(crate::types::URL::target_params).unwrap_or_default().len())
 }
 
 /// The query parameter at `index`, decoded, into `name` and `value`, each
@@ -392,7 +365,9 @@ pub extern "C" fn soyokaze_message_param_count(message: Option<&Message>) -> usi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn soyokaze_message_param_at(message: Option<&Message>, index: usize, name: *mut Buffer, value: *mut Buffer) -> bool {
     crate::ffi::Guard::run(move || {
-        let Some((key, found)) = message.and_then(|message| message.target.as_deref()).map(crate::types::URL::target_params).unwrap_or_default().into_iter().nth(index) else {
+        let Some((key, found)) =
+            message.and_then(|message| message.target.as_deref()).map(crate::types::URL::target_params).unwrap_or_default().into_iter().nth(index)
+        else {
             return false;
         };
 
@@ -426,7 +401,13 @@ pub unsafe extern "C" fn soyokaze_message_param(message: Option<&Message>, name:
             return false;
         };
 
-        let Some((_, found)) = message.and_then(|message| message.target.as_deref()).map(crate::types::URL::target_params).unwrap_or_default().into_iter().find(|(key, _)| key == name) else {
+        let Some((_, found)) = message
+            .and_then(|message| message.target.as_deref())
+            .map(crate::types::URL::target_params)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(key, _)| key == name)
+        else {
             return false;
         };
 
@@ -448,11 +429,19 @@ pub unsafe extern "C" fn soyokaze_message_param(message: Option<&Message>, name:
 /// `name` and `value` must either be null or point to their stated number of
 /// readable octets, and must not point into `message`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_add_param(message: Option<&mut Message>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_message_add_param(
+    message: Option<&mut Message>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises each pointer is null or points to its
         // stated number of readable octets, which outlive this call.
-        let (Some(message), Some(name), Some(value)) = (message, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
+        let (Some(message), Some(name), Some(value)) =
+            (message, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) })
+        else {
             return false;
         };
 
@@ -468,41 +457,31 @@ pub unsafe extern "C" fn soyokaze_message_add_param(message: Option<&mut Message
 /// Whether the message is a request.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_is_request(message: Option<&Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        message.is_some_and(|message| message.is_request())
-    })
+    crate::ffi::Guard::run(move || message.is_some_and(|message| message.is_request()))
 }
 
 /// Whether the message is a response.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_is_response(message: Option<&Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        message.is_some_and(|message| message.is_response())
-    })
+    crate::ffi::Guard::run(move || message.is_some_and(|message| message.is_response()))
 }
 
 /// Whether the message is an informational (1xx) response.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_is_informational(message: Option<&Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        message.is_some_and(|message| message.is_informational())
-    })
+    crate::ffi::Guard::run(move || message.is_some_and(|message| message.is_informational()))
 }
 
 /// Whether the message travelled over a secure transport.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_secure(message: Option<&Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        message.is_some_and(|message| message.security.secure)
-    })
+    crate::ffi::Guard::run(move || message.is_some_and(|message| message.security.secure))
 }
 
 /// How many fields the message's section holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_header_count(message: Option<&Message>) -> usize {
-    crate::ffi::Guard::run(move || {
-        message.map_or(0, |message| message.headers.len())
-    })
+    crate::ffi::Guard::run(move || message.map_or(0, |message| message.headers.len()))
 }
 
 /// Lists the message's fields, or with `trailers` its trailer fields, in
@@ -518,7 +497,12 @@ pub extern "C" fn soyokaze_message_header_count(message: Option<&Message>) -> us
 ///
 /// `out` must either be null or be writable for `capacity` entries.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_fields(message: Option<&Message>, trailers: bool, out: *mut crate::ffi::codecs::fields::Field, capacity: usize) -> usize {
+pub unsafe extern "C" fn soyokaze_message_fields(
+    message: Option<&Message>,
+    trailers: bool,
+    out: *mut crate::ffi::codecs::fields::Field,
+    capacity: usize,
+) -> usize {
     crate::ffi::Guard::run(move || {
         let section = message.and_then(|message| if trailers { message.trailers.as_ref() } else { Some(&message.headers) });
         let Some(section) = section else {
@@ -619,7 +603,13 @@ pub unsafe extern "C" fn soyokaze_message_header_bytes(message: Option<&Message>
 /// `message` must either be null or be a handle that has not been freed, and
 /// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_append_header(message: Option<&mut Message>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_message_append_header(
+    message: Option<&mut Message>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
@@ -642,7 +632,13 @@ pub unsafe extern "C" fn soyokaze_message_append_header(message: Option<&mut Mes
 ///
 /// As [`soyokaze_message_append_header`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_set_header(message: Option<&mut Message>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_message_set_header(
+    message: Option<&mut Message>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
@@ -681,9 +677,7 @@ pub unsafe extern "C" fn soyokaze_message_remove_header(message: Option<&mut Mes
 /// How many fields the message's trailer section holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_trailer_count(message: Option<&Message>) -> usize {
-    crate::ffi::Guard::run(move || {
-        message.and_then(|message| message.trailers.as_ref()).map_or(0, |trailers| trailers.len())
-    })
+    crate::ffi::Guard::run(move || message.and_then(|message| message.trailers.as_ref()).map_or(0, |trailers| trailers.len()))
 }
 
 /// The name of the trailer field at `index`, borrowed from `message`.
@@ -757,7 +751,13 @@ pub unsafe extern "C" fn soyokaze_message_trailer_bytes(message: Option<&Message
 ///
 /// As [`soyokaze_message_append_header`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_append_trailer(message: Option<&mut Message>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_message_append_trailer(
+    message: Option<&mut Message>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
@@ -780,7 +780,13 @@ pub unsafe extern "C" fn soyokaze_message_append_trailer(message: Option<&mut Me
 ///
 /// As [`soyokaze_message_append_header`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_set_trailer(message: Option<&mut Message>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_message_set_trailer(
+    message: Option<&mut Message>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
@@ -821,11 +827,9 @@ pub unsafe extern "C" fn soyokaze_message_remove_trailer(message: Option<&mut Me
 /// hand over.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_stream_id(message: Option<&Message>) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.stream_id) {
-            Some(stream_id) => stream_id.0 as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.stream_id) {
+        Some(stream_id) => stream_id.0 as i64,
+        None => -1,
     })
 }
 
@@ -851,11 +855,9 @@ pub extern "C" fn soyokaze_message_set_stream_id(message: Option<&mut Message>, 
 /// Absent when the message has not crossed a connection.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_connection_id(message: Option<&Message>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.connection_id.as_ref()) {
-            Some(id) => Slice::new(&id.0),
-            None => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.connection_id.as_ref()) {
+        Some(id) => Slice::new(&id.0),
+        None => Slice::ABSENT,
     })
 }
 
@@ -868,22 +870,18 @@ pub extern "C" fn soyokaze_message_connection_id(message: Option<&Message>) -> S
 /// [`soyokaze_buffer_free`]: crate::ffi::soyokaze_buffer_free
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_client(message: Option<&Message>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.client) {
-            Some(client) => Buffer::new(client.to_string().into_bytes()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.client) {
+        Some(client) => Buffer::new(client.to_string().into_bytes()),
+        None => Buffer::EMPTY,
     })
 }
 
 /// The content coding the body is to go out in, or `-1` when there is none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_compression(message: Option<&Message>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.compression) {
-            Some(compression) => compression as i32,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.compression) {
+        Some(compression) => compression as i32,
+        None => -1,
     })
 }
 
@@ -914,19 +912,15 @@ pub extern "C" fn soyokaze_message_set_compression(message: Option<&mut Message>
 /// Whether the body is currently carried compressed, per `Content-Encoding`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_is_compressed(message: Option<&Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        message.is_some_and(Message::is_compressed)
-    })
+    crate::ffi::Guard::run(move || message.is_some_and(Message::is_compressed))
 }
 
 /// The best coding the message's `Accept-Encoding` permits, or `-1` for none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_accepted(message: Option<&Message>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(Message::accepted) {
-            Some(compression) => compression as i32,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(Message::accepted) {
+        Some(compression) => compression as i32,
+        None => -1,
     })
 }
 
@@ -937,7 +931,11 @@ pub extern "C" fn soyokaze_message_accepted(message: Option<&Message>) -> i32 {
 ///
 /// Takes the runtime first, as every call that needs one does.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_message_materialize(runtime: Option<&Runtime>, message: Option<&mut Message>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_message_materialize(
+    runtime: Option<&Runtime>,
+    message: Option<&mut Message>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(message), Some(runtime)) = (message, runtime) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -976,7 +974,12 @@ pub extern "C" fn soyokaze_message_compress(message: Option<&mut Message>, accep
 /// [`soyokaze_message_compress`] with `settings`; null takes the default
 /// settings: [`Message::compress_with`].
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_message_compress_with(message: Option<&mut Message>, accepted: i32, settings: Option<&EncoderSettings>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_message_compress_with(
+    message: Option<&mut Message>,
+    accepted: i32,
+    settings: Option<&EncoderSettings>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(message) = message else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -1039,68 +1042,54 @@ pub extern "C" fn soyokaze_message_set_secure(message: Option<&mut Message>, sec
 /// Whether the request arrived in TLS early data, and so may be a replay.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_early_data(message: Option<&Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        message.is_some_and(|message| message.security.early_data)
-    })
+    crate::ffi::Guard::run(move || message.is_some_and(|message| message.security.early_data))
 }
 
 /// Whether the transport underneath was TLS.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_tls(message: Option<&Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        message.is_some_and(|message| message.security.tls)
-    })
+    crate::ffi::Guard::run(move || message.is_some_and(|message| message.security.tls))
 }
 
 /// The negotiated TLS version as its two-octet wire code, or `-1`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_tls_version(message: Option<&Message>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.security.tls_version) {
-            Some(version) => version.0 as i32,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.security.tls_version) {
+        Some(version) => version.0 as i32,
+        None => -1,
     })
 }
 
 /// The negotiated TLS named group as its two-octet wire code, or `-1`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_tls_group(message: Option<&Message>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.security.tls_group) {
-            Some(group) => group.0 as i32,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.security.tls_group) {
+        Some(group) => group.0 as i32,
+        None => -1,
     })
 }
 
 /// The negotiated TLS cipher suite as its two-octet wire code, or `-1`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_tls_cipher(message: Option<&Message>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.security.tls_cipher) {
-            Some(cipher) => cipher.0 as i32,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.security.tls_cipher) {
+        Some(cipher) => cipher.0 as i32,
+        None => -1,
     })
 }
 
 /// Whether the transport underneath was QUIC.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_quic(message: Option<&Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        message.is_some_and(|message| message.security.quic)
-    })
+    crate::ffi::Guard::run(move || message.is_some_and(|message| message.security.quic))
 }
 
 /// The negotiated QUIC version, or `-1`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_quic_version(message: Option<&Message>) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.security.quic_version) {
-            Some(version) => version as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.security.quic_version) {
+        Some(version) => version as i64,
+        None => -1,
     })
 }
 
@@ -1109,29 +1098,23 @@ pub extern "C" fn soyokaze_message_quic_version(message: Option<&Message>) -> i6
 /// absent when it presented none or the transport was not TLS.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_peer_certificate(message: Option<&Message>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(message.and_then(|message| message.security.peer_certificate.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(message.and_then(|message| message.security.peer_certificate.as_deref())))
 }
 
 /// How many informational (1xx) responses came before this final one: a
 /// `103 Early Hints`, a `100 Continue`. See [`Message::informational`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_informational_count(message: Option<&Message>) -> usize {
-    crate::ffi::Guard::run(move || {
-        message.map_or(0, |message| message.informational.len())
-    })
+    crate::ffi::Guard::run(move || message.map_or(0, |message| message.informational.len()))
 }
 
 /// The informational response at `index`, borrowed from `message` and valid
 /// while it is, or null past the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_informational_at(message: Option<&Message>, index: usize) -> *const Message {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.informational.get(index)) {
-            Some(interim) => interim as *const Message,
-            None => std::ptr::null(),
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.informational.get(index)) {
+        Some(interim) => interim as *const Message,
+        None => std::ptr::null(),
     })
 }
 
@@ -1270,7 +1253,12 @@ pub unsafe extern "C" fn soyokaze_message_move_body(to: *mut Message, from: *mut
 /// `sender` must be a handle from [`soyokaze_message_set_body_channel`] that
 /// has not been freed, and `data` must point to `data_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_body_sender_send(sender: Option<&BodySender>, data: *const u8, data_len: usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_body_sender_send(
+    sender: Option<&BodySender>,
+    data: *const u8,
+    data_len: usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -1295,7 +1283,11 @@ pub unsafe extern "C" fn soyokaze_body_sender_send(sender: Option<&BodySender>, 
 /// [`BodySender::set_trailers`](crate::types::BodySender::set_trailers).
 /// Never blocks.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_body_sender_set_trailers(sender: Option<&BodySender>, trailers: Option<&Headers>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_body_sender_set_trailers(
+    sender: Option<&BodySender>,
+    trailers: Option<&Headers>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(sender), Some(trailers)) = (sender, trailers) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -1354,11 +1346,9 @@ pub unsafe extern "C" fn soyokaze_body_sender_free(sender: *mut BodySender) {
 /// not been read.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_body_len(message: Option<&Message>) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.body.as_ref()).and_then(|body| body.len()) {
-            Some(len) => len as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.body.as_ref()).and_then(|body| body.len()) {
+        Some(len) => len as i64,
+        None => -1,
     })
 }
 
@@ -1367,7 +1357,12 @@ pub extern "C" fn soyokaze_message_body_len(message: Option<&Message>) -> i64 {
 /// Writes an empty buffer when the message has no body. Needs a runtime because
 /// a [`Body::File`] is read from the filesystem.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_message_body(runtime: Option<&Runtime>, message: Option<&Message>, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_message_body(
+    runtime: Option<&Runtime>,
+    message: Option<&Message>,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(runtime), Some(message)) = (runtime, message) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -1398,7 +1393,13 @@ pub extern "C" fn soyokaze_message_body(runtime: Option<&Runtime>, message: Opti
 /// A null `out` or `ended` is refused with [`Status::Invalid`] before
 /// anything is read.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_message_next_body_piece(runtime: Option<&Runtime>, message: Option<&mut Message>, out: Option<&mut MaybeUninit<Buffer>>, ended: Option<&mut MaybeUninit<bool>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_message_next_body_piece(
+    runtime: Option<&Runtime>,
+    message: Option<&mut Message>,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    ended: Option<&mut MaybeUninit<bool>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(runtime), Some(message), Some(out), Some(ended)) = (runtime, message, out, ended) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -1771,9 +1772,7 @@ impl Limits {
 /// [`Limits`]: crate::types::Limits
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_limits_default() -> Limits {
-    crate::ffi::Guard::run(move || {
-        Limits::build(&crate::types::Limits::default())
-    })
+    crate::ffi::Guard::run(move || Limits::build(&crate::types::Limits::default()))
 }
 
 /// The [`Limits`] for small memory, to be adjusted and passed back:
@@ -1782,9 +1781,7 @@ pub extern "C" fn soyokaze_limits_default() -> Limits {
 /// [`Limits`]: crate::types::Limits
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_limits_compact() -> Limits {
-    crate::ffi::Guard::run(move || {
-        Limits::build(&crate::types::Limits::compact())
-    })
+    crate::ffi::Guard::run(move || Limits::build(&crate::types::Limits::compact()))
 }
 
 impl Role {
@@ -1991,9 +1988,7 @@ pub unsafe extern "C" fn soyokaze_url_authority_of(scheme: *const u8, scheme_len
 /// library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_version_alpn(version: i32) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(Version::from_code(version).map(|version| version.alpn()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(Version::from_code(version).map(|version| version.alpn())))
 }
 
 /// The version an ALPN identifier names, or `-1` when it names none.
@@ -2016,25 +2011,19 @@ pub unsafe extern "C" fn soyokaze_version_from_alpn(alpn: *const u8, alpn_len: u
 /// The major version number.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_version_major(version: i32) -> u8 {
-    crate::ffi::Guard::run(move || {
-        Version::from_code(version).map_or(0, |version| version.major())
-    })
+    crate::ffi::Guard::run(move || Version::from_code(version).map_or(0, |version| version.major()))
 }
 
 /// What the version runs over.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_version_transport(version: i32) -> TransportKind {
-    crate::ffi::Guard::run(move || {
-        TransportKind::build(Version::of(version).transport())
-    })
+    crate::ffi::Guard::run(move || TransportKind::build(Version::of(version).transport()))
 }
 
 /// How the version is written out, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_version_name(version: i32) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(Version::from_code(version).map(|version| version.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(Version::from_code(version).map(|version| version.as_str())))
 }
 
 /// The version a name spells out, or `-1` when it spells none.
@@ -2111,7 +2100,14 @@ pub unsafe extern "C" fn soyokaze_alpn_select(versions: *const i32, count: usize
 ///
 /// As [`soyokaze_alpn_select`], and `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_alpn_negotiated(alpn: *const u8, alpn_len: usize, versions: *const i32, count: usize, out: Option<&mut MaybeUninit<Version>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_alpn_negotiated(
+    alpn: *const u8,
+    alpn_len: usize,
+    versions: *const i32,
+    count: usize,
+    out: Option<&mut MaybeUninit<Version>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `versions` is null or points to `count`
         // readable `i32`s that outlive this call.
@@ -2179,34 +2175,26 @@ pub unsafe extern "C" fn soyokaze_method_parse(name: *const u8, name_len: usize)
 /// False for `SOYOKAZE_METHOD_OTHER`, as for every extension method.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_method_is_safe(method: i32) -> bool {
-    crate::ffi::Guard::run(move || {
-        Method::from_code(method).is_some_and(|method| method.is_safe())
-    })
+    crate::ffi::Guard::run(move || Method::from_code(method).is_some_and(|method| method.is_safe()))
 }
 
 /// Whether repeating the method has the same effect as issuing it once.
 /// False for `SOYOKAZE_METHOD_OTHER`, as for every extension method.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_method_is_idempotent(method: i32) -> bool {
-    crate::ffi::Guard::run(move || {
-        Method::from_code(method).is_some_and(|method| method.is_idempotent())
-    })
+    crate::ffi::Guard::run(move || Method::from_code(method).is_some_and(|method| method.is_idempotent()))
 }
 
 /// Whether this role sends requests and reads responses.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_role_is_client(role: i32) -> bool {
-    crate::ffi::Guard::run(move || {
-        Role::from_code(role).is_some_and(|role| role.is_client())
-    })
+    crate::ffi::Guard::run(move || Role::from_code(role).is_some_and(|role| role.is_client()))
 }
 
 /// Whether this role reads requests and sends responses.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_role_is_server(role: i32) -> bool {
-    crate::ffi::Guard::run(move || {
-        Role::from_code(role).is_some_and(|role| role.is_server())
-    })
+    crate::ffi::Guard::run(move || Role::from_code(role).is_some_and(|role| role.is_server()))
 }
 
 /// How field names are cased on the way out.
@@ -2267,9 +2255,7 @@ impl HeaderCase {
 /// The casing a version expects: title case for HTTP/1.x, lowercase above.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_header_case_from_version(version: i32) -> HeaderCase {
-    crate::ffi::Guard::run(move || {
-        HeaderCase::build(crate::types::HeaderCase::from_version(Version::of(version)))
-    })
+    crate::ffi::Guard::run(move || HeaderCase::build(crate::types::HeaderCase::from_version(Version::of(version))))
 }
 
 /// A field name in this casing, owned by the caller.
@@ -2334,9 +2320,7 @@ pub unsafe extern "C" fn soyokaze_headers_well_known(name: *const u8, name_len: 
 /// `1 << index` when `matched`, and zero otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_headers_bit(matched: bool, index: u32) -> u32 {
-    crate::ffi::Guard::run(move || {
-        Headers::bit(matched, index)
-    })
+    crate::ffi::Guard::run(move || Headers::bit(matched, index))
 }
 
 /// Whether a stored lowercase name is the field `name` asks for.
@@ -2362,17 +2346,13 @@ pub unsafe extern "C" fn soyokaze_headers_named(stored: *const u8, stored_len: u
 /// Builds an empty field section.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_headers_new() -> *mut Headers {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Headers::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Headers::new())))
 }
 
 /// Builds an empty field section with room for `fields` entries.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_headers_with_capacity(fields: usize) -> *mut Headers {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Headers::with_capacity(fields)))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Headers::with_capacity(fields))))
 }
 
 /// Releases a [`Headers`].
@@ -2396,33 +2376,25 @@ pub unsafe extern "C" fn soyokaze_headers_free(headers: *mut Headers) {
 /// How many fields the section holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_headers_len(headers: Option<&Headers>) -> usize {
-    crate::ffi::Guard::run(move || {
-        headers.map_or(0, |headers| headers.len())
-    })
+    crate::ffi::Guard::run(move || headers.map_or(0, |headers| headers.len()))
 }
 
 /// Whether the section holds nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_headers_is_empty(headers: Option<&Headers>) -> bool {
-    crate::ffi::Guard::run(move || {
-        headers.is_none_or(|headers| headers.is_empty())
-    })
+    crate::ffi::Guard::run(move || headers.is_none_or(|headers| headers.is_empty()))
 }
 
 /// The name of the field at `index`, borrowed from the section.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_headers_name(headers: Option<&Headers>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(headers.and_then(|headers| headers.fields().get(index)).map(|field| field.name.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(headers.and_then(|headers| headers.fields().get(index)).map(|field| field.name.as_str())))
 }
 
 /// The value of the field at `index`, borrowed from the section.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_headers_value(headers: Option<&Headers>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(headers.and_then(|headers| headers.fields().get(index)).map(|field| field.value.as_bytes()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(headers.and_then(|headers| headers.fields().get(index)).map(|field| field.value.as_bytes())))
 }
 
 /// Whether the section carries `name` at all.
@@ -2586,7 +2558,8 @@ pub unsafe extern "C" fn soyokaze_headers_append(headers: Option<&mut Headers>, 
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
         // octets; all of which outlive this call.
-        let (Some(headers), Some(name), Some(value)) = (headers, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) }) else {
+        let (Some(headers), Some(name), Some(value)) = (headers, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) })
+        else {
             return false;
         };
 
@@ -2605,12 +2578,19 @@ pub unsafe extern "C" fn soyokaze_headers_append(headers: Option<&mut Headers>, 
 ///
 /// As [`soyokaze_headers_append`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_headers_append_lowercase(headers: Option<&mut Headers>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_headers_append_lowercase(
+    headers: Option<&mut Headers>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
         // octets; all of which outlive this call.
-        let (Some(headers), Some(name), Some(value)) = (headers, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) }) else {
+        let (Some(headers), Some(name), Some(value)) = (headers, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) })
+        else {
             return false;
         };
 
@@ -2634,7 +2614,8 @@ pub unsafe extern "C" fn soyokaze_headers_set(headers: Option<&mut Headers>, nam
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
         // octets; all of which outlive this call.
-        let (Some(headers), Some(name), Some(value)) = (headers, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) }) else {
+        let (Some(headers), Some(name), Some(value)) = (headers, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) })
+        else {
             return false;
         };
 
@@ -2668,11 +2649,9 @@ pub unsafe extern "C" fn soyokaze_headers_remove(headers: Option<&mut Headers>, 
 /// valid until the message is freed or its section is replaced.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_headers(message: Option<&mut Message>) -> *mut Headers {
-    crate::ffi::Guard::run(move || {
-        match message {
-            Some(message) => &mut message.headers,
-            None => std::ptr::null_mut(),
-        }
+    crate::ffi::Guard::run(move || match message {
+        Some(message) => &mut message.headers,
+        None => std::ptr::null_mut(),
     })
 }
 
@@ -2681,11 +2660,9 @@ pub extern "C" fn soyokaze_message_headers(message: Option<&mut Message>) -> *mu
 /// As [`soyokaze_message_headers`], for the fields that follow the body.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_trailers(message: Option<&mut Message>) -> *mut Headers {
-    crate::ffi::Guard::run(move || {
-        match message {
-            Some(message) => message.trailers.get_or_insert_with(Headers::new),
-            None => std::ptr::null_mut(),
-        }
+    crate::ffi::Guard::run(move || match message {
+        Some(message) => message.trailers.get_or_insert_with(Headers::new),
+        None => std::ptr::null_mut(),
     })
 }
 
@@ -2950,14 +2927,12 @@ pub enum BodyKind {
 /// Which kind of body the message carries.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_body_kind(message: Option<&Message>) -> BodyKind {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.body.as_ref()) {
-            Some(Body::Data(_)) => BodyKind::Data,
-            Some(Body::Text(_)) => BodyKind::Text,
-            Some(Body::File(_)) => BodyKind::File,
-            Some(Body::Stream(_)) => BodyKind::Stream,
-            None => BodyKind::None,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.body.as_ref()) {
+        Some(Body::Data(_)) => BodyKind::Data,
+        Some(Body::Text(_)) => BodyKind::Text,
+        Some(Body::File(_)) => BodyKind::File,
+        Some(Body::Stream(_)) => BodyKind::Stream,
+        None => BodyKind::None,
     })
 }
 
@@ -2967,9 +2942,7 @@ pub extern "C" fn soyokaze_message_body_kind(message: Option<&Message>) -> BodyK
 /// known until it is.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_body_is_empty(message: Option<&Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        message.and_then(|message| message.body.as_ref()).is_none_or(|body| body.is_empty())
-    })
+    crate::ffi::Guard::run(move || message.and_then(|message| message.body.as_ref()).is_none_or(|body| body.is_empty()))
 }
 
 /// The body's octets when they are already in memory, borrowed from the
@@ -2979,23 +2952,19 @@ pub extern "C" fn soyokaze_message_body_is_empty(message: Option<&Message>) -> b
 /// `soyokaze_message_body` reads instead.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_body_inline(message: Option<&Message>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.body.as_ref()) {
-            Some(Body::Data(data)) => Slice::new(data),
-            Some(Body::Text(text)) => Slice::text(text),
-            _ => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.body.as_ref()) {
+        Some(Body::Data(data)) => Slice::new(data),
+        Some(Body::Text(text)) => Slice::text(text),
+        _ => Slice::ABSENT,
     })
 }
 
 /// The path a file body names, borrowed from the message.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_body_path(message: Option<&Message>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match message.and_then(|message| message.body.as_ref()) {
-            Some(Body::File(path)) => Slice::text(path),
-            _ => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match message.and_then(|message| message.body.as_ref()) {
+        Some(Body::File(path)) => Slice::text(path),
+        _ => Slice::ABSENT,
     })
 }
 

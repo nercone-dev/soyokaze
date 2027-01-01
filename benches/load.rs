@@ -204,7 +204,13 @@ fn pacing() {
     let capacity = capacity();
     let mut group = Group::new(format!("{name} (a closed loop reached {})", Figure::per_second(capacity)));
 
-    for (case, share) in [("half of capacity", 0.5), ("four fifths of capacity", 0.8), ("nine tenths of capacity", 0.9), ("all of capacity", 1.0), ("half again over capacity", 1.5)] {
+    for (case, share) in [
+        ("half of capacity", 0.5),
+        ("four fifths of capacity", 0.8),
+        ("nine tenths of capacity", 0.9),
+        ("all of capacity", 1.0),
+        ("half again over capacity", 1.5),
+    ] {
         group.load(Workload { pacing: Pacing::Open(capacity * share), ..Workload::new(case, Version::V1_1) });
     }
 }

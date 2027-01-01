@@ -54,7 +54,8 @@ impl ResolveEntry {
                 crate::report::Report::warn(&format!("Couldn't parse CURLOPT_RESOLVE entry '{}'", argument));
                 continue;
             };
-            let addresses: Vec<IpAddr> = addresses.split(',').filter_map(|address| address.trim().trim_start_matches('[').trim_end_matches(']').parse().ok()).collect();
+            let addresses: Vec<IpAddr> =
+                addresses.split(',').filter_map(|address| address.trim().trim_start_matches('[').trim_end_matches(']').parse().ok()).collect();
             if addresses.is_empty() {
                 crate::report::Report::warn(&format!("Couldn't parse CURLOPT_RESOLVE entry '{}'", argument));
                 continue;
@@ -293,7 +294,14 @@ pub struct Dialer<'a> {
 impl<'a> Dialer<'a> {
     /// A dialer for `operation`.
     pub fn new(client: &'a Client, operation: &'a Operation, trace: &'a Trace, transfer: u64) -> Self {
-        Dialer { client, operation, resolve: ResolveEntry::parse_all(&operation.resolve), connect_to: operation.connect_to.iter().filter_map(|text| ConnectTo::parse(text)).collect(), trace, transfer }
+        Dialer {
+            client,
+            operation,
+            resolve: ResolveEntry::parse_all(&operation.resolve),
+            connect_to: operation.connect_to.iter().filter_map(|text| ConnectTo::parse(text)).collect(),
+            trace,
+            transfer,
+        }
     }
 
     /// The versions to offer for `scheme`, as the options ask.
@@ -327,9 +335,14 @@ impl<'a> Dialer<'a> {
                 if let Ok(address) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
                     vec![SocketAddr::new(address, port)]
                 } else if let Some(doh) = &self.operation.doh_url {
-                    crate::doh::DoH::resolve(doh, host, port, self.operation).await.map_err(|failure| Failure::new(Failure::COULDNT_RESOLVE_HOST, format!("Could not resolve host: {} ({})", host, failure.message)))?
+                    crate::doh::DoH::resolve(doh, host, port, self.operation)
+                        .await
+                        .map_err(|failure| Failure::new(Failure::COULDNT_RESOLVE_HOST, format!("Could not resolve host: {} ({})", host, failure.message)))?
                 } else {
-                    self.client.resolve(host, port).await.map_err(|_| Failure::new(Failure::COULDNT_RESOLVE_HOST, format!("Could not resolve host: {}", host)))?
+                    self.client
+                        .resolve(host, port)
+                        .await
+                        .map_err(|_| Failure::new(Failure::COULDNT_RESOLVE_HOST, format!("Could not resolve host: {}", host)))?
                 }
             }
         };
@@ -390,7 +403,10 @@ impl<'a> Dialer<'a> {
                 Some(Ok((address, Err(error)))) => {
                     let elapsed = started.elapsed().as_millis();
                     self.trace.info(&format!("connect to {} port {} failed: {}", address.ip(), address.port(), error), self.transfer, None);
-                    last = Some(Failure::new(Failure::COULDNT_CONNECT, format!("Failed to connect to {} port {} after {} ms: {}", host, address.port(), elapsed, Dialer::reason(&error))));
+                    last = Some(Failure::new(
+                        Failure::COULDNT_CONNECT,
+                        format!("Failed to connect to {} port {} after {} ms: {}", host, address.port(), elapsed, Dialer::reason(&error)),
+                    ));
                 }
                 Some(Err(_)) | None => {}
             }
@@ -427,7 +443,9 @@ impl<'a> Dialer<'a> {
         let fail = |error: std::io::Error| Failure::new(Failure::COULDNT_CONNECT, error.to_string());
         let domain = if address.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
         let protocol = if self.operation.mptcp { Dialer::mptcp() } else { Some(socket2::Protocol::TCP) };
-        let socket = socket2::Socket::new(domain, socket2::Type::STREAM, protocol).or_else(|_| socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))).map_err(fail)?;
+        let socket = socket2::Socket::new(domain, socket2::Type::STREAM, protocol)
+            .or_else(|_| socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP)))
+            .map_err(fail)?;
         socket.set_nonblocking(true).map_err(fail)?;
         socket.set_tcp_nodelay(self.operation.tcp_nodelay).map_err(fail)?;
         if self.operation.keepalive {
@@ -452,7 +470,13 @@ impl<'a> Dialer<'a> {
         if let Some((low, high)) = self.operation.local_port {
             let ip: IpAddr = match socket.local_addr().ok().and_then(|local| local.as_socket()) {
                 Some(local) if !local.ip().is_unspecified() => local.ip(),
-                _ => if address.is_ipv4() { IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) },
+                _ => {
+                    if address.is_ipv4() {
+                        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                    } else {
+                        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                    }
+                }
             };
             let bound = (low..=high).any(|port| socket.bind(&SocketAddr::new(ip, port).into()).is_ok());
             if !bound {
@@ -558,7 +582,17 @@ impl<'a> Dialer<'a> {
             self.trace.info(&format!("Connected to {} ({}) port {}", host, path, port), self.transfer, None);
             let connection = self.finish(secure, host, transport, id, &authority, &versions).await?;
             let appconnect = if secure { started.elapsed().as_secs_f64() } else { 0.0 };
-            return Ok(Connected { connection, remote: None, local: None, namelookup: 0.0, connect, appconnect, proxy_used: false, forwarding: None, connect_code: 0 });
+            return Ok(Connected {
+                connection,
+                remote: None,
+                local: None,
+                namelookup: 0.0,
+                connect,
+                appconnect,
+                proxy_used: false,
+                forwarding: None,
+                connect_code: 0,
+            });
         }
 
         let proxy = ProxyChoice::choose(self.operation, scheme, host, port)?;
@@ -585,7 +619,17 @@ impl<'a> Dialer<'a> {
                 Ok(connection) => {
                     let now = started.elapsed().as_secs_f64();
                     self.trace.info(&format!("Connected to {} ({}) port {} using HTTP/3", host, addresses[0].ip(), target_port), self.transfer, None);
-                    return Ok(Connected { connection, remote: Some(addresses[0]), local: None, namelookup, connect: now, appconnect: now, proxy_used: false, forwarding: None, connect_code: 0 });
+                    return Ok(Connected {
+                        connection,
+                        remote: Some(addresses[0]),
+                        local: None,
+                        namelookup,
+                        connect: now,
+                        appconnect: now,
+                        proxy_used: false,
+                        forwarding: None,
+                        connect_code: 0,
+                    });
                 }
                 Err(failure) if self.operation.http == HTTPChoice::V3Only => return Err(failure),
                 Err(failure) => self.trace.info(&format!("QUIC failed ({}), falling back to TCP", failure.message), self.transfer, None),
@@ -613,7 +657,15 @@ impl<'a> Dialer<'a> {
     /// # Errors
     ///
     /// TLS failures, as [`Failure::from_error`] maps them.
-    pub async fn finish(&self, secure: bool, host: &str, transport: Box<dyn Transport>, id: soyokaze::ConnectionID, authority: &str, versions: &[Version]) -> Result<AnyConnection, Failure> {
+    pub async fn finish(
+        &self,
+        secure: bool,
+        host: &str,
+        transport: Box<dyn Transport>,
+        id: soyokaze::ConnectionID,
+        authority: &str,
+        versions: &[Version],
+    ) -> Result<AnyConnection, Failure> {
         if !secure {
             let version = *versions.first().unwrap_or(&Version::V1_1);
             return self.client.assemble(version, transport, id, authority).await.map_err(|error| Failure::from_error(&error, Stage::Connect));
@@ -663,14 +715,33 @@ impl<'a> Dialer<'a> {
 
     /// Opens a connection through a proxy.
     #[allow(clippy::too_many_arguments)]
-    async fn through_proxy(&self, proxy: ProxyChoice, scheme: &str, secure: bool, host: &str, target_host: &str, target_port: u16, id: soyokaze::ConnectionID, authority: &str, versions: &[Version], started: Instant) -> Result<Connected, Failure> {
-        let proxy_addresses = self.resolve(&proxy.host, proxy.port).await.map_err(|_| Failure::new(Failure::COULDNT_RESOLVE_PROXY, format!("Could not resolve proxy: {}", proxy.host)))?;
+    async fn through_proxy(
+        &self,
+        proxy: ProxyChoice,
+        scheme: &str,
+        secure: bool,
+        host: &str,
+        target_host: &str,
+        target_port: u16,
+        id: soyokaze::ConnectionID,
+        authority: &str,
+        versions: &[Version],
+        started: Instant,
+    ) -> Result<Connected, Failure> {
+        let proxy_addresses = self
+            .resolve(&proxy.host, proxy.port)
+            .await
+            .map_err(|_| Failure::new(Failure::COULDNT_RESOLVE_PROXY, format!("Could not resolve proxy: {}", proxy.host)))?;
         let namelookup = started.elapsed().as_secs_f64();
         let stream = self.tcp(&proxy.host, &proxy_addresses, started).await?;
         let connect = started.elapsed().as_secs_f64();
         let remote = stream.peer_addr().ok();
         let local = stream.local_addr().ok();
-        self.trace.info(&format!("Connected to {} ({}) port {}", proxy.host, remote.map(|address| address.ip().to_string()).unwrap_or_default(), proxy.port), self.transfer, None);
+        self.trace.info(
+            &format!("Connected to {} ({}) port {}", proxy.host, remote.map(|address| address.ip().to_string()).unwrap_or_default(), proxy.port),
+            self.transfer,
+            None,
+        );
         let mut transport: Box<dyn Transport> = Box::new(stream);
         if proxy.secure {
             transport = self.client.proxy_tls(&proxy.host, transport).await.map_err(|error| Failure::from_error(&error, Stage::Proxy))?;
@@ -680,7 +751,17 @@ impl<'a> Dialer<'a> {
             let version = if proxy.kind == ProxyKind::HTTP1_0 { Version::V1_0 } else { Version::V1_1 };
             let proxy_authority = soyokaze::URL::authority_of("http", target_host, target_port);
             let connection = self.client.assemble(version, transport, id, &proxy_authority).await.map_err(|error| Failure::from_error(&error, Stage::Proxy))?;
-            return Ok(Connected { connection, remote, local, namelookup, connect, appconnect: 0.0, proxy_used: true, forwarding: Some(proxy), connect_code: 0 });
+            return Ok(Connected {
+                connection,
+                remote,
+                local,
+                namelookup,
+                connect,
+                appconnect: 0.0,
+                proxy_used: true,
+                forwarding: Some(proxy),
+                connect_code: 0,
+            });
         }
         let mut connect_code = 0;
         match proxy.kind {
@@ -698,8 +779,16 @@ impl<'a> Dialer<'a> {
                     target_host.to_string()
                 };
                 let credentials = proxy.user.as_ref().map(|(user, password)| ProxyCredentials { username: user.clone(), password: password.clone() });
-                let socks = Proxy { scheme: if proxy.kind == ProxyKind::SOCKS5 { ProxyScheme::SOCKS5 } else { ProxyScheme::SOCKS5H }, host: proxy.host.clone(), port: proxy.port, credentials };
-                ProxyTunnel::default().open(&mut transport, &socks, &target, target_port).await.map_err(|error| Failure::new(Failure::PROXY, format!("SOCKS5: {}", error)))?;
+                let socks = Proxy {
+                    scheme: if proxy.kind == ProxyKind::SOCKS5 { ProxyScheme::SOCKS5 } else { ProxyScheme::SOCKS5H },
+                    host: proxy.host.clone(),
+                    port: proxy.port,
+                    credentials,
+                };
+                ProxyTunnel::default()
+                    .open(&mut transport, &socks, &target, target_port)
+                    .await
+                    .map_err(|error| Failure::new(Failure::PROXY, format!("SOCKS5: {}", error)))?;
             }
         }
         self.trace.info("CONNECT tunnel established", self.transfer, None);
@@ -754,7 +843,11 @@ impl<'a> Dialer<'a> {
                 let _ = std::io::Write::write_all(&mut std::io::stdout(), &reply);
             }
             let text = String::from_utf8_lossy(&reply);
-            let status: u16 = text.split(' ').nth(1).and_then(|code| code.parse().ok()).ok_or_else(|| Failure::new(Failure::WEIRD_SERVER_REPLY, "Invalid CONNECT response"))?;
+            let status: u16 = text
+                .split(' ')
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .ok_or_else(|| Failure::new(Failure::WEIRD_SERVER_REPLY, "Invalid CONNECT response"))?;
             if (100..200).contains(&status) {
                 continue;
             }

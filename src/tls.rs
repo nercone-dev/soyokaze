@@ -39,13 +39,13 @@ use boring::pkcs12::Pkcs12;
 use boring::pkey::{PKey, Private};
 #[cfg(feature = "tls")]
 use boring::ssl::{
-    AlpnError, CertificateCompressionAlgorithm, CertificateCompressor, SslAcceptor, SslConnector, SslContextBuilder, SslEchKeys,
-    SslMethod, SslOptions, SslVerifyMode, SslVersion,
+    AlpnError, CertificateCompressionAlgorithm, CertificateCompressor, SslAcceptor, SslConnector, SslContextBuilder, SslEchKeys, SslMethod, SslOptions,
+    SslVerifyMode, SslVersion,
 };
 #[cfg(feature = "tls")]
-use boring::x509::store::{X509Store, X509StoreBuilder};
-#[cfg(feature = "tls")]
 use boring::x509::X509;
+#[cfg(feature = "tls")]
+use boring::x509::store::{X509Store, X509StoreBuilder};
 #[cfg(feature = "tls")]
 use foreign_types::ForeignTypeRef;
 
@@ -171,7 +171,7 @@ impl Security {
     /// settled — the TLS version, named group and cipher suite as their wire
     /// codes, and whether the peer's first flight was accepted as early data. A
     /// code the session does not report is left absent rather than guessed at.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn of(ssl: &boring::ssl::SslRef) -> Self {
         let tls_version = match ssl.version2() {
             Some(SslVersion::TLS1_3) => Some(TLSVersion::V1_3),
@@ -206,14 +206,7 @@ impl Security {
     /// facts a connection stands for before its handshake has reported a
     /// version.
     pub fn quic(version: Option<u32>) -> Self {
-        Self {
-            secure: true,
-            tls: true,
-            tls_version: Some(TLSVersion::V1_3),
-            quic: true,
-            quic_version: version,
-            ..Self::default()
-        }
+        Self { secure: true, tls: true, tls_version: Some(TLSVersion::V1_3), quic: true, quic_version: version, ..Self::default() }
     }
 
     /// Stamps these facts onto a message the connection has just received.
@@ -270,7 +263,7 @@ impl Format {
     ///
     /// Returns [`Error::TLS`] when the blob will not parse, or when a PEM blob
     /// carries no certificate at all.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn certificates(raw: &[u8]) -> Result<Vec<X509>, Error> {
         match Self::of(raw) {
             Self::DER => Ok(vec![X509::from_der(raw).map_err(Error::tls)?]),
@@ -295,7 +288,7 @@ impl Format {
     /// # Errors
     ///
     /// As [`Format::certificates`].
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn certificate_list(blobs: &[Vec<u8>]) -> Result<Vec<X509>, Error> {
         let mut list = Vec::with_capacity(blobs.len());
 
@@ -317,7 +310,7 @@ impl Format {
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when the blob will not parse as any of those.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn private_key(raw: &[u8]) -> Result<PKey<Private>, Error> {
         match Self::of(raw) {
             Self::DER => PKey::private_key_from_der(raw).map_err(Error::tls),
@@ -471,9 +464,8 @@ impl PlatformRoots {
             return Ok(None);
         }
 
-        let directories: Vec<std::path::PathBuf> = directories
-            .map(|value| std::env::split_paths(&value).filter(|path| !path.as_os_str().is_empty()).collect())
-            .unwrap_or_default();
+        let directories: Vec<std::path::PathBuf> =
+            directories.map(|value| std::env::split_paths(&value).filter(|path| !path.as_os_str().is_empty()).collect()).unwrap_or_default();
 
         Self::from_locations(file.as_deref().map(std::path::Path::new), &directories).map(Some)
     }
@@ -522,7 +514,8 @@ impl PlatformRoots {
             certificates.extend(Self::read_directory(directory.as_ref()).map_err(|err| Error::TLS(format!("{}: {err}", Self::DIRECTORY_VARIABLE)))?);
         }
 
-        Self::from_certificates(certificates).map_err(|err| Error::TLS(format!("{err} in the locations {} and {} name", Self::FILE_VARIABLE, Self::DIRECTORY_VARIABLE)))
+        Self::from_certificates(certificates)
+            .map_err(|err| Error::TLS(format!("{err} in the locations {} and {} name", Self::FILE_VARIABLE, Self::DIRECTORY_VARIABLE)))
     }
 
     /// The roots in the first of `files` that exists, and in every one of
@@ -544,7 +537,11 @@ impl PlatformRoots {
         }
 
         Self::from_certificates(certificates).map_err(|err| {
-            let looked: Vec<String> = files.iter().map(|file| file.as_ref().display().to_string()).chain(directories.iter().map(|directory| directory.as_ref().display().to_string())).collect();
+            let looked: Vec<String> = files
+                .iter()
+                .map(|file| file.as_ref().display().to_string())
+                .chain(directories.iter().map(|directory| directory.as_ref().display().to_string()))
+                .collect();
             Error::TLS(format!("{err} in {}", looked.join(", ")))
         })
     }
@@ -693,7 +690,9 @@ impl PlatformRoots {
                 // SAFETY: the certificate is a live `SecCertificateRef` held
                 // by `certificate` for the call, and `array` is a valid place
                 // for the framework to write one owned `CFArrayRef` to.
-                let status = unsafe { security_framework_sys::trust_settings::SecTrustSettingsCopyTrustSettings(certificate.as_concrete_TypeRef(), domain.into(), &mut array) };
+                let status = unsafe {
+                    security_framework_sys::trust_settings::SecTrustSettingsCopyTrustSettings(certificate.as_concrete_TypeRef(), domain.into(), &mut array)
+                };
                 if status != 0 || array.is_null() {
                     // Not knowing what this domain says of the certificate
                     // must not let a wider domain trust it: it fails closed.
@@ -809,12 +808,19 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> TLSStream<S> {
 
 #[cfg(feature = "tls")]
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncRead for TLSStream<S> {
-    fn poll_read(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, buffer: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         let room = buffer.remaining();
         std::task::ready!(std::pin::Pin::new(&mut self.0).poll_read(context, buffer))?;
 
         if room > 0 && buffer.remaining() == room && !self.closed_by_peer() {
-            return std::task::Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the peer closed the transport without a TLS closure alert")));
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the peer closed the transport without a TLS closure alert",
+            )));
         }
         std::task::Poll::Ready(Ok(()))
     }
@@ -974,7 +980,8 @@ impl TLSConfig {
     /// prefers instead of asking for another with a HelloRetryRequest.
     /// Not every BoringSSL implements every group here, so the list a context
     /// actually gets is [`TLSConfig::default_groups`].
-    pub const GROUPS: [&'static str; 8] = ["X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768", "MLKEM1024", "MLKEM768", "X25519", "secp384r1", "secp256r1"];
+    pub const GROUPS: [&'static str; 8] =
+        ["X25519MLKEM768", "SecP384r1MLKEM1024", "SecP256r1MLKEM768", "MLKEM1024", "MLKEM768", "X25519", "secp384r1", "secp256r1"];
 
     /// The signature algorithms [`TLSConfig::signature_algorithms`] stands
     /// for when it is `None`: ECDSA, the larger curve first, then RSA-PSS and
@@ -1005,7 +1012,7 @@ impl TLSConfig {
     ///
     /// Returns [`Error::TLS`] when every entry needs a different kind of key
     /// than the one given, which would otherwise fail every handshake.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn check_key(&self, key: &PKey<Private>) -> Result<(), Error> {
         use boring::nid::Nid;
         use boring::pkey::Id;
@@ -1019,10 +1026,17 @@ impl TLSConfig {
             let rsa = entry.starts_with("rsa");
 
             if entry.starts_with("ecdsa") {
-                let wanted = [("secp256r1", Nid::X9_62_PRIME256V1), ("p-256", Nid::X9_62_PRIME256V1), ("secp384r1", Nid::SECP384R1), ("p-384", Nid::SECP384R1), ("secp521r1", Nid::SECP521R1), ("p-521", Nid::SECP521R1)]
-                    .iter()
-                    .find(|(name, _)| entry.contains(name))
-                    .map(|(_, nid)| *nid);
+                let wanted = [
+                    ("secp256r1", Nid::X9_62_PRIME256V1),
+                    ("p-256", Nid::X9_62_PRIME256V1),
+                    ("secp384r1", Nid::SECP384R1),
+                    ("p-384", Nid::SECP384R1),
+                    ("secp521r1", Nid::SECP521R1),
+                    ("p-521", Nid::SECP521R1),
+                ]
+                .iter()
+                .find(|(name, _)| entry.contains(name))
+                .map(|(_, nid)| *nid);
 
                 id == Id::EC && wanted.is_none_or(|nid| curve == Some(nid))
             } else if rsa {
@@ -1034,11 +1048,7 @@ impl TLSConfig {
             }
         });
 
-        if usable {
-            Ok(())
-        } else {
-            Err(Error::TLS(format!("no signature algorithm in {list:?} can sign with the identity's key")))
-        }
+        if usable { Ok(()) } else { Err(Error::TLS(format!("no signature algorithm in {list:?} can sign with the identity's key"))) }
     }
 
     /// The configured [`TLSConfig::signature_algorithms`] as TLS
@@ -1055,7 +1065,7 @@ impl TLSConfig {
     ///
     /// Returns [`Error::TLS`] for a name the linked BoringSSL does not know,
     /// or an empty list.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn signing_algorithms(&self) -> Result<Vec<u16>, Error> {
         let list = self.signature_algorithms.as_deref().unwrap_or(Self::SIGNATURE_ALGORITHMS);
         let mut names = Vec::new();
@@ -1127,7 +1137,7 @@ impl TLSConfig {
     /// The name is offered alone to a scratch context, the same call a
     /// [`TLSConfig::groups`] list goes through, so a group counts as
     /// implemented exactly when a list naming it would be accepted.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn implements_group(name: &str) -> bool {
         SslContextBuilder::new(SslMethod::tls()).is_ok_and(|mut builder| builder.set_curves_list(name).is_ok())
     }
@@ -1156,7 +1166,7 @@ impl TLSConfig {
     /// The linked BoringSSL cannot change while the process runs, so the list
     /// is worked out once and kept; a client building a context per HTTP/3
     /// dial does not redo it.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn default_groups() -> &'static str {
         static GROUPS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -1181,7 +1191,7 @@ impl TLSConfig {
     /// list names no suite at all, when a TLS 1.3 name is used in a rule, and
     /// when the list has no TLS 1.2 entry while `minimum` still admits TLS
     /// 1.2.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn install_ciphers(list: &str, prefer_server: bool, minimum: TLSVersion, builder: &mut SslContextBuilder) -> Result<(), Error> {
         let mut tls13: Vec<u16> = Vec::new();
         let mut tls12: Vec<&str> = Vec::new();
@@ -1237,7 +1247,7 @@ impl TLSConfig {
     }
 
     /// The BoringSSL constant for a [`TLSVersion`], when it names one.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn ssl_version(version: TLSVersion) -> Option<SslVersion> {
         match version {
             TLSVersion::V1_2 => Some(SslVersion::TLS1_2),
@@ -1254,7 +1264,7 @@ impl TLSConfig {
     /// [`TLSConfig::MINIMUM_VERSION`] or names no version this crate knows.
     /// An unknown code is refused rather than guessed at: a floor that
     /// silently became some other floor would be no floor at all.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn minimum(&self) -> Result<SslVersion, Error> {
         match Self::ssl_version(self.minimum_version) {
             Some(version) if self.minimum_version.0 >= Self::MINIMUM_VERSION.0 => Ok(version),
@@ -1269,7 +1279,7 @@ impl TLSConfig {
     /// Returns [`Error::TLS`] when BoringSSL rejects a list — a name it does
     /// not know, or a list that leaves nothing usable — and as
     /// [`TLSConfig::minimum`].
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn install(&self, builder: &mut SslContextBuilder) -> Result<(), Error> {
         self.install_above(self.minimum_version, builder)
     }
@@ -1285,7 +1295,7 @@ impl TLSConfig {
     ///
     /// As [`TLSConfig::install`]; [`TLSConfig::minimum_version`] is checked
     /// even when `floor` is higher.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn install_above(&self, floor: TLSVersion, builder: &mut SslContextBuilder) -> Result<(), Error> {
         let configured = self.minimum()?;
         let (minimum, version) = match Self::ssl_version(floor) {
@@ -1324,13 +1334,13 @@ impl TLSConfig {
 
     /// Turns early data off on a context, whatever [`TLSConfig::install`]
     /// set.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn disable_early_data(builder: &mut SslContextBuilder) {
         Self::set_early_data(builder, false);
     }
 
     /// Turns early data on or off on a context.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn set_early_data(builder: &mut SslContextBuilder, enabled: bool) {
         // SAFETY: `builder` is a live context, and the call only sets a flag
         // on it. `boring` has no safe call for this.
@@ -1348,7 +1358,7 @@ impl TLSConfig {
     ///
     /// Returns [`Error::TLS`] when a certificate will not parse, the
     /// platform's roots cannot be loaded, or BoringSSL rejects the store.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn install_roots(roots: &[Vec<u8>], builder: &mut SslContextBuilder) -> Result<(), Error> {
         builder.set_verify_cert_store(Self::trust_store(roots)?).map_err(Error::tls)?;
         Ok(())
@@ -1367,7 +1377,7 @@ impl TLSConfig {
     ///
     /// Returns [`Error::TLS`] when a certificate will not parse or the
     /// platform's roots cannot be loaded (see [`PlatformRoots::load`]).
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn trust_store(roots: &[Vec<u8>]) -> Result<X509Store, Error> {
         if roots.is_empty() {
             return PlatformRoots::shared()?.store();
@@ -1397,7 +1407,7 @@ impl TLSConfig {
     /// Returns [`Error::TLS`] when BoringSSL rejects the configuration, a
     /// certificate will not parse, or no configured signature algorithm can
     /// sign with the identity's key.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn client(&self, roots: &[Vec<u8>], versions: &[Version], identity: Option<&Identity>) -> Result<SslConnector, Error> {
         Ok(self.client_builder(roots, versions, identity)?.build())
     }
@@ -1412,7 +1422,7 @@ impl TLSConfig {
     /// # Errors
     ///
     /// As [`TLSConfig::client`].
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn client_builder(&self, roots: &[Vec<u8>], versions: &[Version], identity: Option<&Identity>) -> Result<boring::ssl::SslConnectorBuilder, Error> {
         let mut builder = SslConnector::builder(SslMethod::tls()).map_err(Error::tls)?;
         builder.set_alpn_protos(&ALPN::wire(versions)).map_err(Error::tls)?;
@@ -1441,7 +1451,7 @@ impl TLSConfig {
     /// handed back to anyone after TLS starts on it, which is the one case
     /// read-ahead would get wrong. QUIC contexts have no record layer to read
     /// and are left alone.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn read_ahead(builder: &mut SslContextBuilder) {
         builder.set_read_ahead(true);
     }
@@ -1470,8 +1480,15 @@ impl TLSConfig {
     ///
     /// `client_auth` asks clients for a certificate (mutual TLS); see
     /// [`ClientAuth`]. `None` asks for none.
-#[cfg(feature = "tls")]
-    pub fn server(&self, identity: &Identity, versions: &[Version], ech: Option<&ECHKeys>, tickets: Option<&std::sync::Arc<TicketKeys>>, client_auth: Option<&ClientAuth>) -> Result<SslAcceptor, Error> {
+    #[cfg(feature = "tls")]
+    pub fn server(
+        &self,
+        identity: &Identity,
+        versions: &[Version],
+        ech: Option<&ECHKeys>,
+        tickets: Option<&std::sync::Arc<TicketKeys>>,
+        client_auth: Option<&ClientAuth>,
+    ) -> Result<SslAcceptor, Error> {
         let identities = IdentityStore::new();
         identities.replace(Some(identity), &[], self, client_auth)?;
         self.server_selecting(&identities, versions, ech, tickets, client_auth)
@@ -1488,8 +1505,15 @@ impl TLSConfig {
     ///
     /// As [`TLSConfig::server`], less the checks of the identities, which
     /// the store made when it took them.
-#[cfg(feature = "tls")]
-    pub fn server_selecting(&self, identities: &std::sync::Arc<IdentityStore>, versions: &[Version], ech: Option<&ECHKeys>, tickets: Option<&std::sync::Arc<TicketKeys>>, client_auth: Option<&ClientAuth>) -> Result<SslAcceptor, Error> {
+    #[cfg(feature = "tls")]
+    pub fn server_selecting(
+        &self,
+        identities: &std::sync::Arc<IdentityStore>,
+        versions: &[Version],
+        ech: Option<&ECHKeys>,
+        tickets: Option<&std::sync::Arc<TicketKeys>>,
+        client_auth: Option<&ClientAuth>,
+    ) -> Result<SslAcceptor, Error> {
         let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(Error::tls)?;
         identities.install(&mut builder);
         self.install(&mut builder)?;
@@ -1531,7 +1555,7 @@ impl TLSConfig {
     /// # Errors
     ///
     /// As [`TLSConfig::client`].
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn quic_client(&self, store: &X509Store, identity: Option<&Identity>) -> Result<SslContextBuilder, Error> {
         let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(Error::tls)?;
         builder.set_cert_store_ref(store);
@@ -1576,8 +1600,14 @@ impl TLSConfig {
     /// # Errors
     ///
     /// As [`TLSConfig::server`].
-#[cfg(feature = "tls")]
-    pub fn quic_server(&self, identity: &Identity, ech: Option<&ECHKeys>, tickets: Option<&std::sync::Arc<TicketKeys>>, client_auth: Option<&ClientAuth>) -> Result<SslContextBuilder, Error> {
+    #[cfg(feature = "tls")]
+    pub fn quic_server(
+        &self,
+        identity: &Identity,
+        ech: Option<&ECHKeys>,
+        tickets: Option<&std::sync::Arc<TicketKeys>>,
+        client_auth: Option<&ClientAuth>,
+    ) -> Result<SslContextBuilder, Error> {
         let identities = IdentityStore::new();
         identities.replace(Some(identity), &[], self, client_auth)?;
         self.quic_server_selecting(&identities, ech, tickets, client_auth)
@@ -1589,8 +1619,14 @@ impl TLSConfig {
     /// # Errors
     ///
     /// As [`TLSConfig::quic_server`].
-#[cfg(feature = "tls")]
-    pub fn quic_server_selecting(&self, identities: &std::sync::Arc<IdentityStore>, ech: Option<&ECHKeys>, tickets: Option<&std::sync::Arc<TicketKeys>>, client_auth: Option<&ClientAuth>) -> Result<SslContextBuilder, Error> {
+    #[cfg(feature = "tls")]
+    pub fn quic_server_selecting(
+        &self,
+        identities: &std::sync::Arc<IdentityStore>,
+        ech: Option<&ECHKeys>,
+        tickets: Option<&std::sync::Arc<TicketKeys>>,
+        client_auth: Option<&ClientAuth>,
+    ) -> Result<SslContextBuilder, Error> {
         let mut builder = SslContextBuilder::new(SslMethod::tls()).map_err(Error::tls)?;
         identities.install(&mut builder);
         self.install_above(TLSVersion::V1_3, &mut builder)?;
@@ -1651,7 +1687,7 @@ impl ClientAuth {
     ///
     /// Returns [`Error::TLS`] when [`ClientAuth::roots`] is empty or a root
     /// will not parse.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn install(&self, builder: &mut SslContextBuilder) -> Result<(), Error> {
         if self.roots.is_empty() {
             return Err(Error::TLS("client authentication needs at least one root to verify client certificates against".into()));
@@ -1834,7 +1870,13 @@ impl TicketKey {
     ///
     /// Returns whether BoringSSL accepted both.
     #[cfg(feature = "tls")]
-    pub fn initialise(&self, iv: &[u8; TicketKey::IV_LEN], cipher: &mut boring::symm::CipherCtxRef, hmac: &mut boring::hmac::HmacCtxRef, encrypt: bool) -> bool {
+    pub fn initialise(
+        &self,
+        iv: &[u8; TicketKey::IV_LEN],
+        cipher: &mut boring::symm::CipherCtxRef,
+        hmac: &mut boring::hmac::HmacCtxRef,
+        encrypt: bool,
+    ) -> bool {
         let aes = boring::symm::Cipher::aes_256_cbc();
         let ciphered = match encrypt {
             true => cipher.init_encrypt(&aes, &self.aes_key, iv),
@@ -1955,7 +1997,14 @@ impl TicketKeys {
     /// to a full handshake for a name that is not known, and fails the
     /// handshake when the contexts cannot be set up.
     #[cfg(feature = "tls")]
-    pub fn answer(&self, name: &mut [u8; TicketKey::NAME_LEN], iv: &mut [u8; TicketKey::IV_LEN], cipher: &mut boring::symm::CipherCtxRef, hmac: &mut boring::hmac::HmacCtxRef, encrypt: bool) -> boring::ssl::TicketKeyCallbackResult {
+    pub fn answer(
+        &self,
+        name: &mut [u8; TicketKey::NAME_LEN],
+        iv: &mut [u8; TicketKey::IV_LEN],
+        cipher: &mut boring::symm::CipherCtxRef,
+        hmac: &mut boring::hmac::HmacCtxRef,
+        encrypt: bool,
+    ) -> boring::ssl::TicketKeyCallbackResult {
         use boring::ssl::TicketKeyCallbackResult as Answer;
 
         let mut keyring = crate::helpers::sync::Lock::on(&self.keyring);
@@ -2044,7 +2093,11 @@ pub struct Identity {
 
 impl std::fmt::Debug for Identity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Identity").field("certificates", &self.certificates).field("key", &"[redacted]").field("ocsp", &self.ocsp.as_ref().map(Vec::len)).finish()
+        f.debug_struct("Identity")
+            .field("certificates", &self.certificates)
+            .field("key", &"[redacted]")
+            .field("ocsp", &self.ocsp.as_ref().map(Vec::len))
+            .finish()
     }
 }
 
@@ -2108,7 +2161,7 @@ impl Identity {
     /// Returns [`Error::TLS`] when the archive will not parse, the passphrase
     /// does not open it, it carries no certificate for its key, or its
     /// contents will not re-encode.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn from_pkcs12(raw: &[u8], passphrase: &str) -> Result<Self, Error> {
         let parsed = Pkcs12::from_der(raw).and_then(|archive| archive.parse2(passphrase)).map_err(Error::tls)?;
 
@@ -2131,7 +2184,7 @@ impl Identity {
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when a certificate will not parse.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn chain(&self) -> Result<Vec<X509>, Error> {
         Format::certificate_list(&self.certificates)
     }
@@ -2141,7 +2194,7 @@ impl Identity {
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when the key will not parse.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn private_key(&self) -> Result<PKey<Private>, Error> {
         Format::private_key(&self.key)
     }
@@ -2152,7 +2205,7 @@ impl Identity {
     ///
     /// Returns [`Error::TLS`] when the identity carries no certificate, when a
     /// certificate or the key will not parse, or when BoringSSL rejects them.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn install(&self, builder: &mut SslContextBuilder) -> Result<(), Error> {
         let mut chain = self.chain()?.into_iter();
         let leaf = chain.next().ok_or_else(|| Error::TLS("identity has no certificate".into()))?;
@@ -2207,7 +2260,9 @@ impl NamedIdentity {
 
         let valid = !rest.is_empty()
             && rest.len() <= 253
-            && rest.split('.').all(|label| !label.is_empty() && label.len() <= 63 && label.bytes().all(|octet| octet.is_ascii_alphanumeric() || octet == b'-' || octet == b'_'));
+            && rest.split('.').all(|label| {
+                !label.is_empty() && label.len() <= 63 && label.bytes().all(|octet| octet.is_ascii_alphanumeric() || octet == b'-' || octet == b'_')
+            });
 
         if !valid {
             return Err(Error::Invalid(format!("`{name}` is not a server name or a `*.` wildcard of one")));
@@ -2372,7 +2427,12 @@ impl IdentitySet {
             return Err(Error::Invalid("a TLS server needs at least one identity".into()));
         }
 
-        let mut set = Self { credentials: Vec::with_capacity(names.len() + 1), default: None, exact: std::collections::HashMap::new(), wildcard: std::collections::HashMap::new() };
+        let mut set = Self {
+            credentials: Vec::with_capacity(names.len() + 1),
+            default: None,
+            exact: std::collections::HashMap::new(),
+            wildcard: std::collections::HashMap::new(),
+        };
 
         if let Some(identity) = default {
             set.credentials.push(Credential::build(identity, tls, client_auth)?);
@@ -2660,9 +2720,7 @@ impl ECHConfigList {
             let size = u16::from_be_bytes([body[offset + 2], body[offset + 3]]) as usize;
             offset += 4;
 
-            let contents = body
-                .get(offset..offset + size)
-                .ok_or_else(|| Error::TLS("an ECHConfig runs past the list".into()))?;
+            let contents = body.get(offset..offset + size).ok_or_else(|| Error::TLS("an ECHConfig runs past the list".into()))?;
 
             if version == ECHConfig::VERSION {
                 configs.push(Self::contents(contents)?);
@@ -2708,15 +2766,9 @@ impl ECHConfigList {
         let name_length = *raw.get(offset).ok_or_else(|| Error::TLS("ECHConfig has no public name".into()))? as usize;
         offset += 1;
 
-        let name = raw
-            .get(offset..offset + name_length)
-            .ok_or_else(|| Error::TLS("ECHConfig public name runs past the config".into()))?;
+        let name = raw.get(offset..offset + name_length).ok_or_else(|| Error::TLS("ECHConfig public name runs past the config".into()))?;
 
-        Ok(ECHConfig {
-            version: ECHConfig::VERSION,
-            public_name: String::from_utf8_lossy(name).into_owned(),
-            maximum_name_length,
-        })
+        Ok(ECHConfig { version: ECHConfig::VERSION, public_name: String::from_utf8_lossy(name).into_owned(), maximum_name_length })
     }
 }
 
@@ -2775,7 +2827,7 @@ impl ECHKeys {
     /// # Errors
     ///
     /// As [`ECHKeys::encode`].
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn generate(public_name: &str, config_id: u8) -> Result<Self, Error> {
         let pair = PKey::generate(boring::pkey::Id::X25519).map_err(Error::tls)?;
         let mut public = [0u8; 32];
@@ -2862,7 +2914,7 @@ impl ECHKeys {
     /// # Errors
     ///
     /// Returns [`Error::TLS`] when BoringSSL rejects the key or the config.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn install(&self, builder: &SslContextBuilder) -> Result<(), Error> {
         // boring's dhkem_p256_sha256 is misnamed: it initialises the key with
         // EVP_hpke_x25519_hkdf_sha256, matching KEM_X25519_HKDF_SHA256.
@@ -2887,7 +2939,7 @@ pub struct ECHStatus {
 
 impl ECHStatus {
     /// Reads the status off a completed handshake.
-#[cfg(feature = "tls")]
+    #[cfg(feature = "tls")]
     pub fn of(ssl: &boring::ssl::SslRef) -> Self {
         Self { accepted: ssl.ech_accepted() }
     }
@@ -2897,4 +2949,3 @@ impl ECHStatus {
         self.accepted
     }
 }
-

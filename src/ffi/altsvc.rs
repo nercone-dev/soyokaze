@@ -9,8 +9,8 @@ use std::mem::MaybeUninit;
 use std::time::Instant;
 
 use crate::altsvc::{AltService, AltSvc, AltSvcCache};
-use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::Slice;
+use crate::ffi::errors::{ErrorHandle, Status};
 
 /// The ceilings an [`AltSvcCache`] keeps itself under.
 ///
@@ -51,34 +51,26 @@ impl crate::ffi::Fallback for AltSvcLimits {
 /// The default ceilings.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_altsvc_limits_default() -> AltSvcLimits {
-    crate::ffi::Guard::run(move || {
-        AltSvcLimits::build(&crate::altsvc::AltSvcLimits::default())
-    })
+    crate::ffi::Guard::run(move || AltSvcLimits::build(&crate::altsvc::AltSvcLimits::default()))
 }
 
 /// How many seconds an alternative without `ma` stays fresh (RFC 7838
 /// §3.1).
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_alt_service_default_max_age() -> u64 {
-    crate::ffi::Guard::run(move || {
-        AltService::MAX_AGE
-    })
+    crate::ffi::Guard::run(move || AltService::MAX_AGE)
 }
 
 /// The most alternatives read from one field.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_altsvc_max_alternatives() -> usize {
-    crate::ffi::Guard::run(move || {
-        AltSvc::MAX_ALTERNATIVES
-    })
+    crate::ffi::Guard::run(move || AltSvc::MAX_ALTERNATIVES)
 }
 
 /// The longest a cache keeps an alternative, in seconds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_altsvc_cache_max_age() -> u64 {
-    crate::ffi::Guard::run(move || {
-        AltSvcCache::MAX_AGE
-    })
+    crate::ffi::Guard::run(move || AltSvcCache::MAX_AGE)
 }
 
 /// Reads one `alt-value` ([`AltService::parse`]), handing back an
@@ -112,7 +104,15 @@ pub unsafe extern "C" fn soyokaze_alt_service_parse(member: *const u8, member_le
 /// `protocol` and `host` must either be null or point to their stated number
 /// of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_alt_service_new(protocol: *const u8, protocol_len: usize, host: *const u8, host_len: usize, port: u16, max_age: u64, persist: bool) -> *mut AltService {
+pub unsafe extern "C" fn soyokaze_alt_service_new(
+    protocol: *const u8,
+    protocol_len: usize,
+    host: *const u8,
+    host_len: usize,
+    port: u16,
+    max_age: u64,
+    persist: bool,
+) -> *mut AltService {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `protocol` is null or points to
         // `protocol_len` readable octets, which outlive this call.
@@ -154,53 +154,41 @@ pub unsafe extern "C" fn soyokaze_alt_service_free(service: *mut AltService) {
 /// The ALPN protocol id, percent-decoded, borrowed from `service`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_alt_service_protocol(service: Option<&AltService>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(service.map(|service| service.protocol.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(service.map(|service| service.protocol.as_str())))
 }
 
 /// The host to connect to, borrowed from `service`; absent when it is the
 /// origin's own.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_alt_service_host(service: Option<&AltService>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(service.and_then(|service| service.host.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(service.and_then(|service| service.host.as_deref())))
 }
 
 /// The port to connect to.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_alt_service_port(service: Option<&AltService>) -> u16 {
-    crate::ffi::Guard::run(move || {
-        service.map_or(0, |service| service.port)
-    })
+    crate::ffi::Guard::run(move || service.map_or(0, |service| service.port))
 }
 
 /// How many seconds the alternative stays fresh after it was received.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_alt_service_max_age(service: Option<&AltService>) -> u64 {
-    crate::ffi::Guard::run(move || {
-        service.map_or(0, |service| service.max_age)
-    })
+    crate::ffi::Guard::run(move || service.map_or(0, |service| service.max_age))
 }
 
 /// Whether `persist=1` was given.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_alt_service_persist(service: Option<&AltService>) -> bool {
-    crate::ffi::Guard::run(move || {
-        service.is_some_and(|service| service.persist)
-    })
+    crate::ffi::Guard::run(move || service.is_some_and(|service| service.persist))
 }
 
 /// Whether two alternatives are the same one: the same protocol, host and
 /// port ([`AltService::same`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_alt_service_same(service: Option<&AltService>, other: Option<&AltService>) -> bool {
-    crate::ffi::Guard::run(move || {
-        match (service, other) {
-            (Some(service), Some(other)) => service.same(other),
-            _ => false,
-        }
+    crate::ffi::Guard::run(move || match (service, other) {
+        (Some(service), Some(other)) => service.same(other),
+        _ => false,
     })
 }
 
@@ -232,7 +220,12 @@ pub unsafe extern "C" fn soyokaze_alt_service_alt_used(service: Option<&AltServi
 ///
 /// `value` must either be null or point to `value_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_altsvc_parse(value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<*mut AltSvc>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_altsvc_parse(
+    value: *const u8,
+    value_len: usize,
+    out: Option<&mut MaybeUninit<*mut AltSvc>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -251,9 +244,7 @@ pub unsafe extern "C" fn soyokaze_altsvc_parse(value: *const u8, value_len: usiz
 /// Builds the field `clear` ([`AltSvc::Clear`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_altsvc_new_clear() -> *mut AltSvc {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(AltSvc::Clear))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(AltSvc::Clear)))
 }
 
 /// Builds a field naming `count` alternatives, each copied, in the order
@@ -309,19 +300,15 @@ pub unsafe extern "C" fn soyokaze_altsvc_free(field: *mut AltSvc) {
 /// Whether the field is `clear`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_altsvc_is_clear(field: Option<&AltSvc>) -> bool {
-    crate::ffi::Guard::run(move || {
-        matches!(field, Some(AltSvc::Clear))
-    })
+    crate::ffi::Guard::run(move || matches!(field, Some(AltSvc::Clear)))
 }
 
 /// How many alternatives the field names; zero for `clear`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_altsvc_count(field: Option<&AltSvc>) -> usize {
-    crate::ffi::Guard::run(move || {
-        match field {
-            Some(AltSvc::Services(services)) => services.len(),
-            _ => 0,
-        }
+    crate::ffi::Guard::run(move || match field {
+        Some(AltSvc::Services(services)) => services.len(),
+        _ => 0,
     })
 }
 
@@ -329,11 +316,9 @@ pub extern "C" fn soyokaze_altsvc_count(field: Option<&AltSvc>) -> usize {
 /// borrowed from `field` and valid until it is freed; null past the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_altsvc_get(field: Option<&AltSvc>, index: usize) -> *const AltService {
-    crate::ffi::Guard::run(move || {
-        match field {
-            Some(AltSvc::Services(services)) => services.get(index).map_or(std::ptr::null(), |service| service),
-            _ => std::ptr::null(),
-        }
+    crate::ffi::Guard::run(move || match field {
+        Some(AltSvc::Services(services)) => services.get(index).map_or(std::ptr::null(), |service| service),
+        _ => std::ptr::null(),
     })
 }
 
@@ -365,11 +350,9 @@ pub unsafe extern "C" fn soyokaze_altsvc_cache_free(cache: *mut AltSvcCache) {
 /// The ceilings the cache keeps itself under; all zero for a null `cache`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_altsvc_cache_limits(cache: Option<&AltSvcCache>) -> AltSvcLimits {
-    crate::ffi::Guard::run(move || {
-        match cache {
-            Some(cache) => AltSvcLimits::build(&cache.limits),
-            None => AltSvcLimits { max_origins: 0, max_per_origin: 0 },
-        }
+    crate::ffi::Guard::run(move || match cache {
+        Some(cache) => AltSvcLimits::build(&cache.limits),
+        None => AltSvcLimits { max_origins: 0, max_per_origin: 0 },
     })
 }
 
@@ -405,12 +388,20 @@ pub unsafe extern "C" fn soyokaze_altsvc_cache_learn(cache: Option<&AltSvcCache>
 /// `origin` and `protocol` must either be null or point to their stated
 /// number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_altsvc_cache_lookup(cache: Option<&AltSvcCache>, origin: *const u8, origin_len: usize, protocol: *const u8, protocol_len: usize) -> *mut AltService {
+pub unsafe extern "C" fn soyokaze_altsvc_cache_lookup(
+    cache: Option<&AltSvcCache>,
+    origin: *const u8,
+    origin_len: usize,
+    protocol: *const u8,
+    protocol_len: usize,
+) -> *mut AltService {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `origin` is null or points to
         // `origin_len` readable octets; `protocol` is null or points to
         // `protocol_len` readable octets; all of which outlive this call.
-        let (Some(cache), Some(origin), Some(protocol)) = (cache, unsafe { Slice::borrow_text(origin, origin_len) }, unsafe { Slice::borrow_text(protocol, protocol_len) }) else {
+        let (Some(cache), Some(origin), Some(protocol)) =
+            (cache, unsafe { Slice::borrow_text(origin, origin_len) }, unsafe { Slice::borrow_text(protocol, protocol_len) })
+        else {
             return std::ptr::null_mut();
         };
 
@@ -479,7 +470,5 @@ pub extern "C" fn soyokaze_altsvc_cache_clear(cache: Option<&AltSvcCache>) {
 /// prune or a lookup drops them.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_altsvc_cache_len(cache: Option<&AltSvcCache>) -> usize {
-    crate::ffi::Guard::run(move || {
-        cache.map_or(0, AltSvcCache::len)
-    })
+    crate::ffi::Guard::run(move || cache.map_or(0, AltSvcCache::len))
 }

@@ -109,12 +109,74 @@ enum Value {
 impl WriteOut {
     /// Every variable `%{name}` knows, sorted, for `%{json}`.
     pub const VARIABLES: &'static [&'static str] = &[
-        "certs", "conn_id", "content_type", "errormsg", "exitcode", "filename_effective", "ftp_entry_path", "http_code", "http_connect", "http_version", "local_ip", "local_port", "method", "num_certs",
-        "num_connects", "num_headers", "num_redirects", "num_retries", "proxy_ssl_verify_result", "proxy_used", "redirect_url", "referer", "remote_ip", "remote_port", "response_code", "scheme", "size_delivered",
-        "size_download", "size_header", "size_request", "size_upload", "speed_download", "speed_upload", "ssl_verify_result", "time_appconnect", "time_connect", "time_namelookup", "time_posttransfer",
-        "time_pretransfer", "time_queue", "time_redirect", "time_starttransfer", "time_total", "tls_earlydata", "url", "url.fragment", "url.host", "url.options", "url.password", "url.path", "url.port",
-        "url.query", "url.scheme", "url.user", "url.zoneid", "url_effective", "urle.fragment", "urle.host", "urle.options", "urle.password", "urle.path", "urle.port", "urle.query", "urle.scheme", "urle.user",
-        "urle.zoneid", "urlnum", "xfer_id",
+        "certs",
+        "conn_id",
+        "content_type",
+        "errormsg",
+        "exitcode",
+        "filename_effective",
+        "ftp_entry_path",
+        "http_code",
+        "http_connect",
+        "http_version",
+        "local_ip",
+        "local_port",
+        "method",
+        "num_certs",
+        "num_connects",
+        "num_headers",
+        "num_redirects",
+        "num_retries",
+        "proxy_ssl_verify_result",
+        "proxy_used",
+        "redirect_url",
+        "referer",
+        "remote_ip",
+        "remote_port",
+        "response_code",
+        "scheme",
+        "size_delivered",
+        "size_download",
+        "size_header",
+        "size_request",
+        "size_upload",
+        "speed_download",
+        "speed_upload",
+        "ssl_verify_result",
+        "time_appconnect",
+        "time_connect",
+        "time_namelookup",
+        "time_posttransfer",
+        "time_pretransfer",
+        "time_queue",
+        "time_redirect",
+        "time_starttransfer",
+        "time_total",
+        "tls_earlydata",
+        "url",
+        "url.fragment",
+        "url.host",
+        "url.options",
+        "url.password",
+        "url.path",
+        "url.port",
+        "url.query",
+        "url.scheme",
+        "url.user",
+        "url.zoneid",
+        "url_effective",
+        "urle.fragment",
+        "urle.host",
+        "urle.options",
+        "urle.password",
+        "urle.path",
+        "urle.port",
+        "urle.query",
+        "urle.scheme",
+        "urle.user",
+        "urle.zoneid",
+        "urlnum",
+        "xfer_id",
     ];
 
     /// The value of `name` for `info`.
@@ -301,7 +363,12 @@ impl WriteOut {
         let fields: Vec<String> = names
             .iter()
             .map(|name| {
-                let values: Vec<String> = info.headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| format!("\"{}\"", crate::variables::Variables::json(value.as_bytes()))).collect();
+                let values: Vec<String> = info
+                    .headers
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| format!("\"{}\"", crate::variables::Variables::json(value.as_bytes())))
+                    .collect();
                 format!("\"{}\":[{}]", crate::variables::Variables::json(name.as_bytes()), values.join(","))
             })
             .collect();
@@ -421,7 +488,9 @@ impl WriteOut {
                         "header_json" => buffer.extend_from_slice(WriteOut::header_json(info).as_bytes()),
                         _ => match WriteOut::value(name, info) {
                             Some(value) => buffer.extend_from_slice(WriteOut::render(&value).as_bytes()),
-                            None => crate::report::Report::write(format!("{}: unknown --write-out variable: '{}'\n", crate::report::Report::PROGRAM, name).as_bytes()),
+                            None => crate::report::Report::write(
+                                format!("{}: unknown --write-out variable: '{}'\n", crate::report::Report::PROGRAM, name).as_bytes(),
+                            ),
                         },
                     }
                 } else if rest[1..].starts_with("header{") {

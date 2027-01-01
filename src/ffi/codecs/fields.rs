@@ -11,8 +11,8 @@
 
 use std::mem::MaybeUninit;
 
-use crate::ffi::{Buffer, Slice};
 use crate::codecs::fields::{HeaderField, StaticIndex};
+use crate::ffi::{Buffer, Slice};
 
 /// Why a wire primitive would not decode.
 ///
@@ -95,9 +95,7 @@ impl Error {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_fields_error_message(error: i32) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(Error::from_code(error).map(|error| error.message()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(Error::from_code(error).map(|error| error.message())))
 }
 
 /// One field going in: a name and a value.
@@ -140,25 +138,19 @@ impl Field {
 /// How many octets a field is charged beyond its name and value.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_field_overhead() -> usize {
-    crate::ffi::Guard::run(move || {
-        HeaderField::OVERHEAD
-    })
+    crate::ffi::Guard::run(move || HeaderField::OVERHEAD)
 }
 
 /// How many field names are treated as sensitive.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_field_sensitive_count() -> usize {
-    crate::ffi::Guard::run(move || {
-        HeaderField::SENSITIVE.len()
-    })
+    crate::ffi::Guard::run(move || HeaderField::SENSITIVE.len())
 }
 
 /// The sensitive field name at `index`, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_field_sensitive_name(index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(HeaderField::SENSITIVE.get(index).copied())
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(HeaderField::SENSITIVE.get(index).copied()))
 }
 
 /// What a field costs the dynamic table: its octets plus the overhead.
@@ -207,9 +199,7 @@ pub struct Fields(pub Vec<HeaderField>);
 /// For a caller assembling a section by hand rather than decoding one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_fields_new() -> *mut Fields {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Fields(Vec::new())))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Fields(Vec::new()))))
 }
 
 /// Appends one field, returning whether the arguments were usable.
@@ -224,7 +214,8 @@ pub unsafe extern "C" fn soyokaze_fields_append(fields: Option<&mut Fields>, nam
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
         // octets; all of which outlive this call.
-        let (Some(fields), Some(name), Some(value)) = (fields, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) }) else {
+        let (Some(fields), Some(name), Some(value)) = (fields, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) })
+        else {
             return false;
         };
 
@@ -250,25 +241,19 @@ pub unsafe extern "C" fn soyokaze_fields_free(fields: *mut Fields) {
 /// How many fields the section holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_fields_count(fields: Option<&Fields>) -> usize {
-    crate::ffi::Guard::run(move || {
-        fields.map_or(0, |fields| fields.0.len())
-    })
+    crate::ffi::Guard::run(move || fields.map_or(0, |fields| fields.0.len()))
 }
 
 /// The name of the field at `index`, borrowed from `fields`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_fields_name(fields: Option<&Fields>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(fields.and_then(|fields| fields.0.get(index)).map(|field| field.name.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(fields.and_then(|fields| fields.0.get(index)).map(|field| field.name.as_str())))
 }
 
 /// The value of the field at `index`, borrowed from `fields`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_fields_value(fields: Option<&Fields>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(fields.and_then(|fields| fields.0.get(index)).map(|field| field.value.as_bytes()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(fields.and_then(|fields| fields.0.get(index)).map(|field| field.value.as_bytes())))
 }
 
 /// Whether the field at `index` is never-indexed: it arrived in a
@@ -278,9 +263,7 @@ pub extern "C" fn soyokaze_fields_value(fields: Option<&Fields>, index: usize) -
 /// False for an index past the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_fields_never_indexed(fields: Option<&Fields>, index: usize) -> bool {
-    crate::ffi::Guard::run(move || {
-        fields.and_then(|fields| fields.0.get(index)).is_some_and(|field| field.never_indexed)
-    })
+    crate::ffi::Guard::run(move || fields.and_then(|fields| fields.0.get(index)).is_some_and(|field| field.never_indexed))
 }
 
 /// Marks the field at `index` never-indexed or not, returning whether there
@@ -305,9 +288,7 @@ pub extern "C" fn soyokaze_fields_set_never_indexed(fields: Option<&mut Fields>,
 /// The largest value a prefix of `prefix_bits` can hold on its own.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_integer_limit(prefix_bits: u8) -> u64 {
-    crate::ffi::Guard::run(move || {
-        crate::codecs::fields::Integer::limit(prefix_bits)
-    })
+    crate::ffi::Guard::run(move || crate::codecs::fields::Integer::limit(prefix_bits))
 }
 
 /// Encodes a prefixed integer, owned by the caller.
@@ -342,7 +323,14 @@ pub extern "C" fn soyokaze_integer_encode(value: u64, prefix_bits: u8, flags: u8
 /// platforms such as Linux, so C may pass the same pointer for both, which
 /// two `&mut` references may not be. Should it, `read` wins.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_integer_decode(data: *const u8, data_len: usize, prefix_bits: u8, out: *mut u64, read: *mut usize, error: Option<&mut MaybeUninit<Error>>) -> bool {
+pub unsafe extern "C" fn soyokaze_integer_decode(
+    data: *const u8,
+    data_len: usize,
+    prefix_bits: u8,
+    out: *mut u64,
+    read: *mut usize,
+    error: Option<&mut MaybeUninit<Error>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         if !crate::codecs::fields::Integer::valid_prefix(prefix_bits) {
             Error::report(error, Error::Invalid);
@@ -400,9 +388,7 @@ pub unsafe extern "C" fn soyokaze_string_prefers_huffman(data: *const u8, data_l
 /// under this.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_string_max_prefix_bits() -> u8 {
-    crate::ffi::Guard::run(move || {
-        crate::codecs::fields::StringLiteral::MAX_PREFIX_BITS
-    })
+    crate::ffi::Guard::run(move || crate::codecs::fields::StringLiteral::MAX_PREFIX_BITS)
 }
 
 /// Encodes a string literal, owned by the caller.
@@ -462,7 +448,14 @@ pub unsafe extern "C" fn soyokaze_string_encode_shorter(data: *const u8, data_le
 /// `data` must either be null or point to `data_len` readable octets, and
 /// `out`, `read` and `error` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_string_decode(data: *const u8, data_len: usize, prefix_bits: u8, out: Option<&mut MaybeUninit<Buffer>>, read: Option<&mut MaybeUninit<usize>>, error: Option<&mut MaybeUninit<Error>>) -> bool {
+pub unsafe extern "C" fn soyokaze_string_decode(
+    data: *const u8,
+    data_len: usize,
+    prefix_bits: u8,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    read: Option<&mut MaybeUninit<usize>>,
+    error: Option<&mut MaybeUninit<Error>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         if prefix_bits == 0 || prefix_bits > crate::codecs::fields::StringLiteral::MAX_PREFIX_BITS {
             Error::report(error, Error::Invalid);
@@ -519,7 +512,15 @@ pub type Index = StaticIndex;
 /// and `value` must point to their stated number of readable octets, and
 /// `name_index` and `exact` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_static_index_lookup(index: Option<&Index>, name: *const u8, name_len: usize, value: *const u8, value_len: usize, name_index: *mut i64, exact: *mut i64) -> bool {
+pub unsafe extern "C" fn soyokaze_static_index_lookup(
+    index: Option<&Index>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+    name_index: *mut i64,
+    exact: *mut i64,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable

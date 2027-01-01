@@ -139,7 +139,8 @@ fn only_whole_segments_are_stripped() {
     use soyox::matching::PathPattern;
 
     let bare = PathPattern::Prefix("/public".to_owned());
-    for (path, rest) in [("/public", "/"), ("/public/", "/"), ("/public/a/b", "/a/b"), ("/publicadmin", "/publicadmin"), ("/public../admin", "/public../admin")] {
+    for (path, rest) in [("/public", "/"), ("/public/", "/"), ("/public/a/b", "/a/b"), ("/publicadmin", "/publicadmin"), ("/public../admin", "/public../admin")]
+    {
         assert_eq!(bare.rest(path), rest, "{path}");
     }
     let slashed = PathPattern::Prefix("/api/".to_owned());

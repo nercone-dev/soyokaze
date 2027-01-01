@@ -25,16 +25,16 @@ mod support;
 use std::hint::black_box;
 use std::sync::Mutex;
 
+use soyokaze::codecs::base64::Base64;
 use soyokaze::codecs::compression::{Coding, Compression};
 use soyokaze::codecs::fields::{HeaderField, Integer, StringLiteral};
 use soyokaze::codecs::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
-use soyokaze::codecs::qpack::{self, Decoder as QpackDecoder, DecoderInstruction, Encoder as QpackEncoder, EncoderInstruction};
-use soyokaze::helpers::sync::{Lock, Timeout};
-use soyokaze::helpers::text::{Text, INLINE};
-use soyokaze::codecs::base64::Base64;
 use soyokaze::codecs::huffman::Huffman;
+use soyokaze::codecs::qpack::{self, Decoder as QpackDecoder, DecoderInstruction, Encoder as QpackEncoder, EncoderInstruction};
 use soyokaze::helpers::scan::Scan;
 use soyokaze::helpers::sha1::SHA1;
+use soyokaze::helpers::sync::{Lock, Timeout};
+use soyokaze::helpers::text::{INLINE, Text};
 
 use support::{Fixtures, Group, Payload, Section};
 
@@ -449,13 +449,23 @@ fn scanning() {
     // One that does not is either doing less work than it looks or more.
     let mut group = Group::new("helpers::scan growth");
     group.growth("find, absent", Fixtures::LENGTHS, |octets| vec![b'x'; octets], |haystack| Scan::find(black_box(haystack), b':'));
-    group.growth("find, at the very end", Fixtures::LENGTHS, |octets| {
-        let mut haystack = vec![b'x'; octets];
-        *haystack.last_mut().expect("an empty haystack") = b':';
-        haystack
-    }, |haystack| Scan::find(black_box(haystack), b':'));
+    group.growth(
+        "find, at the very end",
+        Fixtures::LENGTHS,
+        |octets| {
+            let mut haystack = vec![b'x'; octets];
+            *haystack.last_mut().expect("an empty haystack") = b':';
+            haystack
+        },
+        |haystack| Scan::find(black_box(haystack), b':'),
+    );
     group.growth("classify_field_value", Fixtures::LENGTHS, |octets| vec![b'x'; octets], |value| Scan::classify_field_value(black_box(value)));
-    group.growth("copy", Fixtures::LENGTHS, |octets| (vec![0u8; octets], vec![b'x'; octets]), |(destination, source)| Scan::copy(black_box(destination), source));
+    group.growth(
+        "copy",
+        Fixtures::LENGTHS,
+        |octets| (vec![0u8; octets], vec![b'x'; octets]),
+        |(destination, source)| Scan::copy(black_box(destination), source),
+    );
 }
 
 /// The locking and deadline helpers every connection reaches for.

@@ -144,7 +144,18 @@ impl MultipartParser {
         let mut delimiter = b"\r\n--".to_vec();
         delimiter.extend_from_slice(boundary.as_bytes());
 
-        Ok(Self { delimiter, limits, buffer: BytesMut::new(), state: State::Preamble, parts: 0, part_size: 0, total: 0, finished: false, at_start: true, scanned: 0 })
+        Ok(Self {
+            delimiter,
+            limits,
+            buffer: BytesMut::new(),
+            state: State::Preamble,
+            parts: 0,
+            part_size: 0,
+            total: 0,
+            finished: false,
+            at_start: true,
+            scanned: 0,
+        })
     }
 
     /// Whether `boundary` is one RFC 2046 §5.1.1 allows:

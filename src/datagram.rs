@@ -108,7 +108,13 @@ impl HTTPDatagrams {
     /// [`Error::Timeout`] when its peer has not sent the SETTINGS every HTTP/3
     /// connection opens with (RFC 9114 §6.2.1) within
     /// [`Limits::handshake_timeout`].
-    pub async fn open(transport: Box<dyn Transport>, buffered: Option<crate::versions::common::Buffer>, shared: Option<AnyConnection>, stream_id: Option<StreamID>, limits: &Limits) -> Result<Self, Error> {
+    pub async fn open(
+        transport: Box<dyn Transport>,
+        buffered: Option<crate::versions::common::Buffer>,
+        shared: Option<AnyConnection>,
+        stream_id: Option<StreamID>,
+        limits: &Limits,
+    ) -> Result<Self, Error> {
         let mut capsules = CapsuleReader::new(limits.max_capsule_size);
         if let Some(buffered) = buffered {
             capsules.feed(buffered.as_slice());
@@ -279,7 +285,14 @@ impl HTTPDatagrams {
     /// and [`Error::IO`] when the tunnel has failed.
     pub async fn receive(&self) -> Result<Option<Bytes>, Error> {
         let mut reading = self.reading.lock().await;
-        let Reading { stream, capsules, ended, read, #[cfg(feature = "http3")] quic } = &mut *reading;
+        let Reading {
+            stream,
+            capsules,
+            ended,
+            read,
+            #[cfg(feature = "http3")]
+            quic,
+        } = &mut *reading;
 
         loop {
             loop {

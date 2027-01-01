@@ -85,7 +85,13 @@ impl Gate {
 
     /// A gate with these limits, grouping IPv6 addresses by the first
     /// `ipv6_prefix` bits. Anything past 128 is taken as 128.
-    pub fn with_prefix(max_connections: u32, max_connections_per_ip: u32, max_connection_rate: Vec<(f64, u32)>, max_connection_history: usize, ipv6_prefix: u8) -> Arc<Self> {
+    pub fn with_prefix(
+        max_connections: u32,
+        max_connections_per_ip: u32,
+        max_connection_rate: Vec<(f64, u32)>,
+        max_connection_history: usize,
+        ipv6_prefix: u8,
+    ) -> Arc<Self> {
         Arc::new(Self {
             window: max_connection_rate.iter().map(|(period, _)| *period).fold(0.0, f64::max),
             max_connections,
@@ -94,11 +100,7 @@ impl Gate {
             max_connection_history,
             ipv6_prefix: ipv6_prefix.min(128),
             connections: std::sync::atomic::AtomicU32::new(0),
-            state: std::sync::Mutex::new(GateState {
-                per_ip: std::collections::HashMap::new(),
-                history: std::collections::HashMap::new(),
-                swept: None,
-            }),
+            state: std::sync::Mutex::new(GateState { per_ip: std::collections::HashMap::new(), history: std::collections::HashMap::new(), swept: None }),
         })
     }
 
@@ -183,11 +185,7 @@ impl Gate {
             if self.max_connections != 0 && current >= self.max_connections {
                 return None;
             }
-            if self
-                .connections
-                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
+            if self.connections.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 break;
             }
         }
@@ -286,12 +284,8 @@ impl Gate {
         let target = cap - cap / 8;
         let excess = state.history.len() - target;
 
-        let mut seen: Vec<(std::time::Instant, std::net::IpAddr)> = state
-            .history
-            .iter()
-            .filter(|(address, _)| **address != keep)
-            .filter_map(|(address, record)| record.back().map(|last| (*last, *address)))
-            .collect();
+        let mut seen: Vec<(std::time::Instant, std::net::IpAddr)> =
+            state.history.iter().filter(|(address, _)| **address != keep).filter_map(|(address, record)| record.back().map(|last| (*last, *address))).collect();
 
         let excess = excess.min(seen.len());
         if excess == 0 {

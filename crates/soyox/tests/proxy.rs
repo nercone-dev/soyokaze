@@ -57,7 +57,12 @@ fn hop_by_hop_fields_are_not_forwarded() {
 fn hop_by_hop_fields_are_removed_from_responses() {
     Harness::run(async {
         let origin = Harness::origin(|_request: Request| async {
-            Response::new(200).with_header("connection", "x-hop").with_header("x-hop", "1").with_header("keep-alive", "timeout=9").with_header("x-end", "2").with_body("ok")
+            Response::new(200)
+                .with_header("connection", "x-hop")
+                .with_header("x-hop", "1")
+                .with_header("keep-alive", "timeout=9")
+                .with_header("x-end", "2")
+                .with_body("ok")
         })
         .await;
         let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "", "")).await;
@@ -75,7 +80,10 @@ fn forwarding_fields_from_untrusted_clients_are_replaced() {
     Harness::run(async {
         let origin = Harness::echo().await;
         let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "", "")).await;
-        let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/")).with_header("x-forwarded-for", "6.6.6.6").with_header("forwarded", "for=6.6.6.6").with_header("host", "site.test");
+        let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/"))
+            .with_header("x-forwarded-for", "6.6.6.6")
+            .with_header("forwarded", "for=6.6.6.6")
+            .with_header("host", "site.test");
         let echo = Harness::text(Harness::client().send(request).await.expect("response")).await;
         assert_eq!(field(&echo, "x-forwarded-for"), ["127.0.0.1"]);
         assert_eq!(field(&echo, "x-forwarded-proto"), ["http"]);
@@ -94,7 +102,10 @@ fn forwarding_fields_from_trusted_proxies_are_extended() {
     Harness::run(async {
         let origin = Harness::echo().await;
         let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "forwarded = \"both\"", "trusted_proxies = [\"127.0.0.1\"]")).await;
-        let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/")).with_header("x-forwarded-for", "203.0.113.7").with_header("forwarded", "for=203.0.113.7;proto=https").with_header("host", "site.test");
+        let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/"))
+            .with_header("x-forwarded-for", "203.0.113.7")
+            .with_header("forwarded", "for=203.0.113.7;proto=https")
+            .with_header("host", "site.test");
         let echo = Harness::text(Harness::client().send(request).await.expect("response")).await;
         assert_eq!(field(&echo, "x-forwarded-for"), ["203.0.113.7, 127.0.0.1"]);
         // The proxy writes X-Forwarded-For; the Forwarded it passed on is its
@@ -109,7 +120,9 @@ fn forwarding_fields_from_trusted_proxies_are_extended() {
 fn only_the_fields_trusted_proxies_write_are_believed() {
     Harness::run(async {
         let origin = Harness::echo().await;
-        let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "forwarded = \"both\"", "trusted_proxies = [\"127.0.0.1\"]\nforwarded_fields = \"forwarded\"")).await;
+        let soyox =
+            Harness::start(&gateway(&[origin_url(&origin)], "", "forwarded = \"both\"", "trusted_proxies = [\"127.0.0.1\"]\nforwarded_fields = \"forwarded\""))
+                .await;
         let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/"))
             .with_header("forwarded", "for=203.0.113.7;proto=https;host=site.test")
             .with_header("x-forwarded-for", "6.6.6.6")
@@ -132,7 +145,10 @@ fn a_forwarding_field_spelt_with_underscores_is_dropped() {
         let origin = Harness::echo().await;
         let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "", "")).await;
         // RFC 3875 §4.1.18: CGI writes both spellings as one variable.
-        let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/")).with_header("x_forwarded_for", "6.6.6.6").with_header("x-forwarded_proto", "https").with_header("x_other", "1");
+        let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/"))
+            .with_header("x_forwarded_for", "6.6.6.6")
+            .with_header("x-forwarded_proto", "https")
+            .with_header("x_other", "1");
         let echo = Harness::text(Harness::client().send(request).await.expect("response")).await;
         assert!(field(&echo, "x_forwarded_for").is_empty() && field(&echo, "x-forwarded_proto").is_empty(), "{echo}");
         assert_eq!(field(&echo, "x_other"), ["1"]);
@@ -149,7 +165,8 @@ fn a_client_cannot_name_away_what_soyox_adds() {
         let soyox = Harness::start(&text).await;
         // RFC 9110 §7.6.1: the options name fields of the message received,
         // here two lines of them, one with an octet that is not UTF-8.
-        let request = b"GET / HTTP/1.1\r\nHost: x\r\nX-Verified: yes\r\nX-Hop: 1\r\nConnection: x-verified, x-request-id, close\r\nConnection: \xff, x-hop\r\n\r\n";
+        let request =
+            b"GET / HTTP/1.1\r\nHost: x\r\nX-Verified: yes\r\nX-Hop: 1\r\nConnection: x-verified, x-request-id, close\r\nConnection: \xff, x-hop\r\n\r\n";
         let echo = Harness::raw(soyox.addresses("web")[0], request, 5.0).await;
         assert_eq!(field(&echo, "x-verified"), ["no"], "{echo}");
         assert!(echo.lines().any(|line| line.starts_with("x-request-id: ")), "{echo}");
@@ -396,7 +413,9 @@ fn websockets_are_tunnelled() {
 
 /// An RFC 6455 §4.1 handshake for `/`, with `fields` besides.
 fn handshake(fields: &str) -> String {
-    format!("GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{fields}\r\n")
+    format!(
+        "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{fields}\r\n"
+    )
 }
 
 /// Whether each server of the only upstream is in rotation.
@@ -486,7 +505,8 @@ fn a_slow_client_is_not_held_against_the_server() {
         .await;
         let soyox = Harness::start(&gateway(&[origin_url(&origin)], "max_fails = 1\nfail_timeout = \"60s\"\ntimeouts = { response = \"1s\" }", "", "")).await;
         let address = soyox.addresses("web")[0];
-        let upload = |length: usize, sent: usize| format!("POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{}", "x".repeat(sent));
+        let upload =
+            |length: usize, sent: usize| format!("POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{}", "x".repeat(sent));
         let answer = Harness::raw(address, upload(1 << 20, 10).as_bytes(), 5.0).await;
         assert!(answer.starts_with("HTTP/1.1 504 "), "{answer}");
         assert_eq!(rotation(&soyox), [true], "the rest of the upload never came");
@@ -520,7 +540,10 @@ fn unix_socket_listeners_and_upstreams() {
         let directory = Harness::directory("unix");
         let origin_socket = directory.join("origin.sock");
         let front_socket = directory.join("front.sock");
-        let origin = soyokaze::Server::default().serve(|_request: Request| async { soyokaze::PlainTextResponse::new("over a socket") }, &[soyokaze::Port::UDS(origin_socket.display().to_string())]).await.expect("origin");
+        let origin = soyokaze::Server::default()
+            .serve(|_request: Request| async { soyokaze::PlainTextResponse::new("over a socket") }, &[soyokaze::Port::UDS(origin_socket.display().to_string())])
+            .await
+            .expect("origin");
         let text = format!(
             "[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[listener]]\nname = \"local\"\nprotocol = \"http\"\nunix = \"{}\"\n[[upstream]]\nname = \"app\"\n[[upstream.server]]\nurl = \"http://app.internal\"\nunix = \"{}\"\n[[server]]\ndefault = true\n[[server.route]]\nprefix = \"/\"\nproxy = {{ upstream = \"app\" }}\n",
             front_socket.display(),
@@ -545,7 +568,13 @@ fn active_health_checks_take_failing_servers_out() {
     Harness::run(async {
         let sick = Harness::origin(|_request: Request| async { Response::new(500) }).await;
         let (healthy, answered) = counting().await;
-        let soyox = Harness::start(&gateway(&[origin_url(&sick), origin_url(&healthy)], "retries = 0\n[upstream.health]\npath = \"/health\"\ninterval = \"50ms\"\ntimeout = \"1s\"", "", "")).await;
+        let soyox = Harness::start(&gateway(
+            &[origin_url(&sick), origin_url(&healthy)],
+            "retries = 0\n[upstream.health]\npath = \"/health\"\ninterval = \"50ms\"\ntimeout = \"1s\"",
+            "",
+            "",
+        ))
+        .await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         for _ in 0..4 {
             let response = Harness::client().get(&Harness::url(&soyox, "web", "/")).await.expect("response");
@@ -564,7 +593,8 @@ fn a_server_that_does_not_answer_delays_no_others_health_check() {
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let silent = format!("http://{}", silent.local_addr().map(|address| (address, std::mem::forget(silent))).expect("address").0);
         let (origin, checked) = counting().await;
-        let soyox = Harness::start(&gateway(&[silent.clone(), silent, origin_url(&origin)], "[upstream.health]\ninterval = \"50ms\"\ntimeout = \"5s\"", "", "")).await;
+        let soyox =
+            Harness::start(&gateway(&[silent.clone(), silent, origin_url(&origin)], "[upstream.health]\ninterval = \"50ms\"\ntimeout = \"5s\"", "", "")).await;
         tokio::time::timeout(std::time::Duration::from_secs(4), async {
             while checked.load(Ordering::SeqCst) < 5 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -638,7 +668,10 @@ fn interim_responses_are_forwarded_as_they_arrive() {
                 let _ = seen.send(response);
             }));
             let sending = tokio::spawn(async move { Harness::client().send(request).await });
-            let hint = tokio::time::timeout(std::time::Duration::from_secs(5), hints.recv()).await.unwrap_or_else(|_| panic!("{version}: the hint did not come ahead of the final response")).expect("hook");
+            let hint = tokio::time::timeout(std::time::Duration::from_secs(5), hints.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{version}: the hint did not come ahead of the final response"))
+                .expect("hook");
             assert_eq!(hint.status_code, 103, "{version}");
             assert_eq!(hint.headers.get("link"), Some("</style.css>; rel=preload; as=style"), "{version}");
             release.notify_one();
@@ -735,7 +768,13 @@ fn a_gateway_neither_asks_for_nor_decodes_a_coding() {
         let soyox = Harness::start(&gateway(&[origin_url(&origin)], "", "", "")).await;
         // RFC 9110 §7.7: what the client asked for, and what the origin
         // sent, go through untransformed.
-        let client = soyokaze::Client::new(soyokaze::ClientConfig { role: soyokaze::Role::Proxy, cookies: false, hsts: false, versions: vec![soyokaze::Version::V1_1], ..soyokaze::ClientConfig::default() });
+        let client = soyokaze::Client::new(soyokaze::ClientConfig {
+            role: soyokaze::Role::Proxy,
+            cookies: false,
+            hsts: false,
+            versions: vec![soyokaze::Version::V1_1],
+            ..soyokaze::ClientConfig::default()
+        });
         let mut response = client.get(&Harness::url(&soyox, "web", "/")).await.expect("response");
         assert_eq!(response.headers.get("x-asked"), Some("none"), "soyox adds no Accept-Encoding of its own");
         assert_eq!(response.headers.get("content-encoding"), Some("gzip"));
@@ -759,7 +798,13 @@ fn a_trailer_section_after_a_body_with_a_length_is_forwarded_over_http2() {
         })
         .await;
         let soyox = Harness::start(&gateway(&[origin_url(&origin)], "version = \"h2\"", "", "")).await;
-        let client = soyokaze::Client::new(soyokaze::ClientConfig { secure: false, cookies: false, hsts: false, versions: vec![soyokaze::Version::V2_0], ..soyokaze::ClientConfig::default() });
+        let client = soyokaze::Client::new(soyokaze::ClientConfig {
+            secure: false,
+            cookies: false,
+            hsts: false,
+            versions: vec![soyokaze::Version::V2_0],
+            ..soyokaze::ClientConfig::default()
+        });
         let mut response = client.get(&Harness::url(&soyox, "web", "/")).await.expect("response");
         assert!(response.headers.contains("content-length"), "the body went with its length: {:?}", response.headers);
         assert_eq!(drain(&mut response.body, &mut response.trailers).await.len(), 1 << 20);

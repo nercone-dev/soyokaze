@@ -2,8 +2,8 @@ use std::str::FromStr;
 
 use bytes::Bytes;
 
-use soyokaze::types::{Body, HeaderCase, Headers, Message, Method, Port, Request, Response, Role, URL, Version};
 use soyokaze::codecs::compression::Compression;
+use soyokaze::types::{Body, HeaderCase, Headers, Message, Method, Port, Request, Response, Role, URL, Version};
 use soyokaze::{Error, SetCookie};
 
 #[test]
@@ -220,13 +220,7 @@ fn omits_the_port_from_an_authority_when_it_is_the_default() {
 
 #[test]
 fn refuses_a_url_it_cannot_use() {
-    for text in [
-        "example.test/",
-        "https://",
-        "https://example.test:http/",
-        "https://[2001:db8::1/",
-        "https://[2001:db8::1]x/",
-    ] {
+    for text in ["example.test/", "https://", "https://example.test:http/", "https://[2001:db8::1/", "https://[2001:db8::1]x/"] {
         assert!(matches!(URL::parse(text), Err(Error::Invalid(_))), "{text:?} should not parse");
     }
 }
@@ -253,10 +247,7 @@ fn versions_map_to_and_from_their_wire_forms() {
 
 #[test]
 fn methods_map_to_and_from_their_names() {
-    for method in [
-        Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::DELETE,
-        Method::CONNECT, Method::OPTIONS, Method::TRACE, Method::PATCH,
-    ] {
+    for method in [Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::DELETE, Method::CONNECT, Method::OPTIONS, Method::TRACE, Method::PATCH] {
         assert_eq!(Method::from_str(method.as_str()), Ok(method));
         assert_eq!(method.to_string(), method.as_str());
     }
@@ -283,7 +274,8 @@ fn a_method_is_exactly_a_token() {
         assert_eq!(method.as_str(), name, "a method is kept exactly as written");
     }
 
-    for name in ["", " ", "GET ", " GET", "G T", "G\tT", "(", ")", ",", "/", ":", ";", "<", "=", ">", "?", "@", "[", "\\", "]", "{", "}", "\"", "Ü", "G\u{7f}"] {
+    for name in ["", " ", "GET ", " GET", "G T", "G\tT", "(", ")", ",", "/", ":", ";", "<", "=", ">", "?", "@", "[", "\\", "]", "{", "}", "\"", "Ü", "G\u{7f}"]
+    {
         assert_eq!(Method::from_str(name), Err(()), "{name:?} is not a token");
         assert!(soyokaze::ExtensionMethod::new(name).is_err(), "{name:?} is not a token");
     }
@@ -304,10 +296,7 @@ fn an_extension_method_is_held_up_to_its_capacity() {
 /// `ExtensionMethod`, so equality between methods is equality of names.
 #[test]
 fn a_standard_name_is_never_an_extension_method() {
-    for method in [
-        Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::DELETE,
-        Method::CONNECT, Method::OPTIONS, Method::TRACE, Method::PATCH,
-    ] {
+    for method in [Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::DELETE, Method::CONNECT, Method::OPTIONS, Method::TRACE, Method::PATCH] {
         assert!(soyokaze::ExtensionMethod::new(method.as_str()).is_err(), "{method} has a variant of its own");
         assert_eq!(Method::standard(method.as_str().as_bytes()), Some(method));
     }
@@ -692,10 +681,7 @@ fn a_port_offers_only_what_its_transport_carries() {
 
     for offered in [Port::TCP(443).offers(&versions), Port::QUIC(443).offers(&versions)] {
         for version in &offered {
-            assert!(
-                versions.contains(version),
-                "a port must never offer a version it was not configured with",
-            );
+            assert!(versions.contains(version), "a port must never offer a version it was not configured with",);
         }
     }
 }
@@ -964,16 +950,8 @@ fn no_role_is_both_ends_of_an_exchange() {
 
 #[test]
 fn a_url_refuses_a_target_that_would_write_a_second_request_line() {
-    for text in [
-        "http://good.test/ HTTP/1.1\r\nX-Injected: yes\r\n\r\nGET /admin",
-        "http://good.test/a b",
-        "http://good.test/a\rb",
-        "http://good.test/a\nb",
-    ] {
-        assert!(
-            matches!(URL::parse(text), Err(Error::Invalid(_))),
-            "a URL whose target carries whitespace or a control octet must not parse: {text:?}"
-        );
+    for text in ["http://good.test/ HTTP/1.1\r\nX-Injected: yes\r\n\r\nGET /admin", "http://good.test/a b", "http://good.test/a\rb", "http://good.test/a\nb"] {
+        assert!(matches!(URL::parse(text), Err(Error::Invalid(_))), "a URL whose target carries whitespace or a control octet must not parse: {text:?}");
     }
 }
 
@@ -995,10 +973,7 @@ fn an_ipv6_authority_must_be_bracketed() {
         "an unbracketed IPv6 literal is not an authority, and must not be read as a host and a port"
     );
 
-    assert!(
-        matches!(URL::parse("http://[not hex]/"), Err(Error::Invalid(_))),
-        "a bracketed authority that is not an IPv6 literal must not parse"
-    );
+    assert!(matches!(URL::parse("http://[not hex]/"), Err(Error::Invalid(_))), "a bracketed authority that is not an IPv6 literal must not parse");
 }
 
 #[test]
@@ -1014,10 +989,7 @@ fn target_and_authority_are_told_apart_by_what_they_admit() {
 
 #[test]
 fn a_field_section_keeps_its_lookups_honest_whatever_case_a_name_arrived_in() {
-    let fields = vec![
-        soyokaze::codecs::fields::HeaderField::new("Content-Length", "10"),
-        soyokaze::codecs::fields::HeaderField::new("X-Custom", "v"),
-    ];
+    let fields = vec![soyokaze::codecs::fields::HeaderField::new("Content-Length", "10"), soyokaze::codecs::fields::HeaderField::new("X-Custom", "v")];
 
     let headers = Headers::from_fields(fields);
 

@@ -778,11 +778,7 @@ impl Operation {
             Operation::urlencode_data(argument)?
         } else if let Some(path) = argument.strip_prefix('@').filter(|_| id != OptionID::DataRaw) {
             let octets = Operation::read_source(path)?;
-            if id == OptionID::DataBinary || id == OptionID::Json {
-                octets
-            } else {
-                octets.into_iter().filter(|b| *b != b'\r' && *b != b'\n').collect()
-            }
+            if id == OptionID::DataBinary || id == OptionID::Json { octets } else { octets.into_iter().filter(|b| *b != b'\r' && *b != b'\n').collect() }
         } else {
             argument.as_bytes().to_vec()
         };
@@ -931,11 +927,36 @@ impl Operation {
     /// As [`Numbers::bounded`].
     pub fn ip_tos(text: &str) -> Result<u8, ParameterError> {
         const NAMES: &[(&str, u8)] = &[
-            ("AF11", 0x28), ("AF12", 0x30), ("AF13", 0x38), ("AF21", 0x48), ("AF22", 0x50), ("AF23", 0x58),
-            ("AF31", 0x68), ("AF32", 0x70), ("AF33", 0x78), ("AF41", 0x88), ("AF42", 0x90), ("AF43", 0x98),
-            ("CE", 0x03), ("CS0", 0x00), ("CS1", 0x20), ("CS2", 0x40), ("CS3", 0x60), ("CS4", 0x80),
-            ("CS5", 0xa0), ("CS6", 0xc0), ("CS7", 0xe0), ("ECT0", 0x02), ("ECT1", 0x01), ("EF", 0xb8),
-            ("LE", 0x04), ("LOWCOST", 0x02), ("LOWDELAY", 0x10), ("MINCOST", 0x02), ("RELIABILITY", 0x04), ("THROUGHPUT", 0x08),
+            ("AF11", 0x28),
+            ("AF12", 0x30),
+            ("AF13", 0x38),
+            ("AF21", 0x48),
+            ("AF22", 0x50),
+            ("AF23", 0x58),
+            ("AF31", 0x68),
+            ("AF32", 0x70),
+            ("AF33", 0x78),
+            ("AF41", 0x88),
+            ("AF42", 0x90),
+            ("AF43", 0x98),
+            ("CE", 0x03),
+            ("CS0", 0x00),
+            ("CS1", 0x20),
+            ("CS2", 0x40),
+            ("CS3", 0x60),
+            ("CS4", 0x80),
+            ("CS5", 0xa0),
+            ("CS6", 0xc0),
+            ("CS7", 0xe0),
+            ("ECT0", 0x02),
+            ("ECT1", 0x01),
+            ("EF", 0xb8),
+            ("LE", 0x04),
+            ("LOWCOST", 0x02),
+            ("LOWDELAY", 0x10),
+            ("MINCOST", 0x02),
+            ("RELIABILITY", 0x04),
+            ("THROUGHPUT", 0x08),
         ];
         match NAMES.iter().find(|(name, _)| *name == text) {
             Some((_, value)) => Ok(*value),
@@ -1039,16 +1060,48 @@ impl Invocation {
                 }
                 return Ok(());
             }
-            OptionID::TraceTime => { global.trace_time = on; return Ok(()); }
-            OptionID::TraceIDS => { global.trace_ids = on; return Ok(()); }
-            OptionID::Silent => { global.silent = on; Report::configure(global.silent, global.show_error); return Ok(()); }
-            OptionID::ShowError => { global.show_error = on; Report::configure(global.silent, global.show_error); return Ok(()); }
-            OptionID::ProgressBar => { global.progress_bar = on; return Ok(()); }
-            OptionID::ProgressMeter => { global.no_progress_meter = !on; return Ok(()); }
-            OptionID::StyledOutput => { global.unstyled = !on; return Ok(()); }
-            OptionID::Parallel => { global.parallel = on; return Ok(()); }
-            OptionID::ParallelImmediate => { global.parallel_immediate = on; return Ok(()); }
-            OptionID::FailEarly => { global.fail_early = on; return Ok(()); }
+            OptionID::TraceTime => {
+                global.trace_time = on;
+                return Ok(());
+            }
+            OptionID::TraceIDS => {
+                global.trace_ids = on;
+                return Ok(());
+            }
+            OptionID::Silent => {
+                global.silent = on;
+                Report::configure(global.silent, global.show_error);
+                return Ok(());
+            }
+            OptionID::ShowError => {
+                global.show_error = on;
+                Report::configure(global.silent, global.show_error);
+                return Ok(());
+            }
+            OptionID::ProgressBar => {
+                global.progress_bar = on;
+                return Ok(());
+            }
+            OptionID::ProgressMeter => {
+                global.no_progress_meter = !on;
+                return Ok(());
+            }
+            OptionID::StyledOutput => {
+                global.unstyled = !on;
+                return Ok(());
+            }
+            OptionID::Parallel => {
+                global.parallel = on;
+                return Ok(());
+            }
+            OptionID::ParallelImmediate => {
+                global.parallel_immediate = on;
+                return Ok(());
+            }
+            OptionID::FailEarly => {
+                global.fail_early = on;
+                return Ok(());
+            }
             OptionID::Version => return if on { Err(ParameterError::VersionRequested) } else { Ok(()) },
             OptionID::Manual => return if on { Err(ParameterError::ManualRequested) } else { Ok(()) },
             OptionID::DumpCAEmbed => return Err(ParameterError::CAEmbedRequested),
@@ -1069,7 +1122,9 @@ impl Invocation {
         let operation = self.current();
         match id {
             OptionID::ALPN => operation.no_alpn = !on,
-            OptionID::Anyauth => operation.auth = AuthMethods { basic: true, digest: true, any: true, bearer: operation.auth.bearer, aws_sigv4: operation.auth.aws_sigv4 },
+            OptionID::Anyauth => {
+                operation.auth = AuthMethods { basic: true, digest: true, any: true, bearer: operation.auth.bearer, aws_sigv4: operation.auth.aws_sigv4 }
+            }
             OptionID::Append => operation.append = on,
             OptionID::Basic => operation.auth.basic = on,
             OptionID::Digest => operation.auth.digest = on,
@@ -1197,12 +1252,36 @@ impl Invocation {
             OptionID::TrEncoding => operation.transfer_encoding = on,
             OptionID::UseAscii => operation.use_ascii = on,
             OptionID::Xattr => operation.xattr = on,
-            OptionID::SSLAllowBeast | OptionID::SSLAutoClientCert | OptionID::SSLNoRevoke | OptionID::SSLRevokeBestEffort | OptionID::ProxySSLAllowBeast | OptionID::ProxySSLAutoClientCert => {
+            OptionID::SSLAllowBeast
+            | OptionID::SSLAutoClientCert
+            | OptionID::SSLNoRevoke
+            | OptionID::SSLRevokeBestEffort
+            | OptionID::ProxySSLAllowBeast
+            | OptionID::ProxySSLAutoClientCert => {
                 // Schannel and OpenSSL workarounds; BoringSSL has neither
                 // knob, and curl ignores them on such backends too.
             }
             OptionID::FalseStart => Report::warn(&format!("--{} is deprecated and has no function anymore", spec.name)),
-            OptionID::CompressedSSH | OptionID::DisableEPRT | OptionID::DisableEPSV | OptionID::EPRT | OptionID::EPSV | OptionID::FTPCreateDirs | OptionID::FTPPASV | OptionID::FTPPRET | OptionID::FTPSkipPASVIP | OptionID::FTPSSL | OptionID::FTPSSLCCC | OptionID::FTPSSLControl | OptionID::FTPSSLRequired | OptionID::SSL | OptionID::SSLRequired | OptionID::MailRcptAllowfails | OptionID::SASLIR | OptionID::SOCKS5Basic | OptionID::SOCKS5GSSAPINEC | OptionID::TFTPNoOptions => {
+            OptionID::CompressedSSH
+            | OptionID::DisableEPRT
+            | OptionID::DisableEPSV
+            | OptionID::EPRT
+            | OptionID::EPSV
+            | OptionID::FTPCreateDirs
+            | OptionID::FTPPASV
+            | OptionID::FTPPRET
+            | OptionID::FTPSkipPASVIP
+            | OptionID::FTPSSL
+            | OptionID::FTPSSLCCC
+            | OptionID::FTPSSLControl
+            | OptionID::FTPSSLRequired
+            | OptionID::SSL
+            | OptionID::SSLRequired
+            | OptionID::MailRcptAllowfails
+            | OptionID::SASLIR
+            | OptionID::SOCKS5Basic
+            | OptionID::SOCKS5GSSAPINEC
+            | OptionID::TFTPNoOptions => {
                 operation.other_protocols.push((id, Some(on.to_string())));
             }
             _ => return Err(ParameterError::OptionUnknown),
@@ -1255,7 +1334,16 @@ impl Invocation {
                 Report::warn("--libcurl option was disabled at build-time");
                 return Err(ParameterError::OptionUnknown);
             }
-            OptionID::SSLSessions | OptionID::HTTPSigAlgorithm | OptionID::HTTPSigHeaders | OptionID::HTTPSigKey | OptionID::HTTPSigKeyID | OptionID::DNSInterface | OptionID::DNSIPv4Addr | OptionID::DNSIPv6Addr | OptionID::DNSServers | OptionID::Preproxy => {
+            OptionID::SSLSessions
+            | OptionID::HTTPSigAlgorithm
+            | OptionID::HTTPSigHeaders
+            | OptionID::HTTPSigKey
+            | OptionID::HTTPSigKeyID
+            | OptionID::DNSInterface
+            | OptionID::DNSIPv4Addr
+            | OptionID::DNSIPv6Addr
+            | OptionID::DNSServers
+            | OptionID::Preproxy => {
                 return Err(ParameterError::Unsupported);
             }
             OptionID::Engine => {
@@ -1421,7 +1509,9 @@ impl Invocation {
                     operation.range = Some(format!("{}-", text));
                 } else {
                     if !text.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b',') {
-                        Report::warn("Invalid character is found in given range. A specified range MUST have only digits in 'start'-'stop'. The server's response to this request is uncertain.");
+                        Report::warn(
+                            "Invalid character is found in given range. A specified range MUST have only digits in 'start'-'stop'. The server's response to this request is uncertain.",
+                        );
                     }
                     operation.range = Some(Invocation::content(Some(text))?);
                 }
@@ -1541,7 +1631,23 @@ impl Invocation {
             OptionID::HAProxyClientIP => operation.haproxy_client_ip = Some(Invocation::content(Some(text))?),
             OptionID::IPFSGateway => operation.ipfs_gateway = Some(Invocation::content(Some(text))?),
             OptionID::UploadFlags => operation.upload_flags = Some(text),
-            OptionID::PUBKEY | OptionID::HostPubMD5 | OptionID::HostPubSHA256 | OptionID::Knownhosts | OptionID::FTPAccount | OptionID::FTPAlternativeToUser | OptionID::FTPMethod | OptionID::FTPPort | OptionID::FTPSSLCCCMode | OptionID::LoginOptions | OptionID::MailAuth | OptionID::MailFrom | OptionID::MailRcpt | OptionID::Quote | OptionID::SASLAuthzID | OptionID::TelnetOption | OptionID::TFTPBlksize => {
+            OptionID::PUBKEY
+            | OptionID::HostPubMD5
+            | OptionID::HostPubSHA256
+            | OptionID::Knownhosts
+            | OptionID::FTPAccount
+            | OptionID::FTPAlternativeToUser
+            | OptionID::FTPMethod
+            | OptionID::FTPPort
+            | OptionID::FTPSSLCCCMode
+            | OptionID::LoginOptions
+            | OptionID::MailAuth
+            | OptionID::MailFrom
+            | OptionID::MailRcpt
+            | OptionID::Quote
+            | OptionID::SASLAuthzID
+            | OptionID::TelnetOption
+            | OptionID::TFTPBlksize => {
                 if id == OptionID::HostPubMD5 && text.len() != 32 {
                     return Err(ParameterError::BadUse);
                 }
@@ -1605,7 +1711,9 @@ impl Invocation {
                 _ => TimeCondition::ModifiedSince(seconds),
             }),
             None => {
-                Report::warn("Illegal date format for -z, --time-cond (and not a filename). Disabling time condition. See curl_getdate(3) for valid date syntax.");
+                Report::warn(
+                    "Illegal date format for -z, --time-cond (and not a filename). Disabling time condition. See curl_getdate(3) for valid date syntax.",
+                );
                 None
             }
         }

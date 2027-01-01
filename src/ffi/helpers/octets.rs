@@ -13,17 +13,13 @@ pub use crate::helpers::octets::Octets;
 /// How many octets fit inside an [`Octets`] before it allocates.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_octets_inline() -> usize {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::octets::INLINE
-    })
+    crate::ffi::Guard::run(move || crate::helpers::octets::INLINE)
 }
 
 /// Builds an empty [`Octets`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_octets_new() -> *mut Octets {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Octets::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Octets::new())))
 }
 
 /// Builds an [`Octets`] holding a copy of `data`, whatever the octets are.
@@ -61,56 +57,44 @@ pub unsafe extern "C" fn soyokaze_octets_free(octets: *mut Octets) {
 /// The octets, borrowed from `octets` and valid until it is freed or modified.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_octets_bytes(octets: Option<&Octets>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(octets.map(Octets::as_bytes))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(octets.map(Octets::as_bytes)))
 }
 
 /// The octets when they are UTF-8, borrowed as [`soyokaze_octets_bytes`]
 /// lends them; absent when they are not, or when `octets` is null.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_octets_to_str(octets: Option<&Octets>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(octets.and_then(Octets::to_str))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(octets.and_then(Octets::to_str)))
 }
 
 /// How many octets there are.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_octets_len(octets: Option<&Octets>) -> usize {
-    crate::ffi::Guard::run(move || {
-        octets.map_or(0, Octets::len)
-    })
+    crate::ffi::Guard::run(move || octets.map_or(0, Octets::len))
 }
 
 /// Whether there are no octets at all.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_octets_is_empty(octets: Option<&Octets>) -> bool {
-    crate::ffi::Guard::run(move || {
-        octets.is_none_or(Octets::is_empty)
-    })
+    crate::ffi::Guard::run(move || octets.is_none_or(Octets::is_empty))
 }
 
 /// Whether the octets sit inside the handle rather than behind a pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_octets_is_inline(octets: Option<&Octets>) -> bool {
-    crate::ffi::Guard::run(move || {
-        octets.is_some_and(Octets::is_inline)
-    })
+    crate::ffi::Guard::run(move || octets.is_some_and(Octets::is_inline))
 }
 
 /// Lowercases the ASCII octets in place, returning whether there was a
 /// handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_octets_make_ascii_lowercase(octets: Option<&mut Octets>) -> bool {
-    crate::ffi::Guard::run(move || {
-        match octets {
-            Some(octets) => {
-                octets.make_ascii_lowercase();
-                true
-            }
-            None => false,
+    crate::ffi::Guard::run(move || match octets {
+        Some(octets) => {
+            octets.make_ascii_lowercase();
+            true
         }
+        None => false,
     })
 }
 
@@ -140,12 +124,10 @@ pub unsafe extern "C" fn soyokaze_octets_into_vec(octets: *mut Octets) -> Buffer
 /// Two null handles compare equal, and a null one differs from any other.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_octets_equals(octets: Option<&Octets>, other: Option<&Octets>) -> bool {
-    crate::ffi::Guard::run(move || {
-        match (octets, other) {
-            (Some(octets), Some(other)) => octets == other,
-            (None, None) => true,
-            _ => false,
-        }
+    crate::ffi::Guard::run(move || match (octets, other) {
+        (Some(octets), Some(other)) => octets == other,
+        (None, None) => true,
+        _ => false,
     })
 }
 
@@ -155,11 +137,9 @@ pub extern "C" fn soyokaze_octets_equals(octets: Option<&Octets>, other: Option<
 /// A null handle sorts before any other.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_octets_compare(octets: Option<&Octets>, other: Option<&Octets>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match octets.cmp(&other) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        }
+    crate::ffi::Guard::run(move || match octets.cmp(&other) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
     })
 }

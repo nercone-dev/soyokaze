@@ -645,7 +645,10 @@ impl IncomingBody {
     /// caller that is cancelled still has them and can call again. Once this
     /// has returned, the reader is to be dropped.
     pub(crate) async fn gather(&mut self, collected: &mut Gathered, max: u64) -> Result<Option<Headers>, Error> {
-        if collected.is_empty() && !self.over && self.decoding.is_none() && self.deadline.is_none()
+        if collected.is_empty()
+            && !self.over
+            && self.decoding.is_none()
+            && self.deadline.is_none()
             && let Some((mut pieces, length)) = self.finished_queue()
         {
             if length > max {

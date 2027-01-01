@@ -47,17 +47,13 @@ impl DigestAlgorithm {
 /// The most challenges one field value is read into.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_challenge_max_challenges() -> usize {
-    crate::ffi::Guard::run(move || {
-        Challenge::MAX_CHALLENGES
-    })
+    crate::ffi::Guard::run(move || Challenge::MAX_CHALLENGES)
 }
 
 /// The most parameters one challenge may carry.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_challenge_max_params() -> usize {
-    crate::ffi::Guard::run(move || {
-        Challenge::MAX_PARAMS
-    })
+    crate::ffi::Guard::run(move || Challenge::MAX_PARAMS)
 }
 
 /// Reads every challenge in a `WWW-Authenticate` or `Proxy-Authenticate`
@@ -99,20 +95,16 @@ pub unsafe extern "C" fn soyokaze_challenges_free(list: *mut Challenges) {
 /// How many challenges the list holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_challenges_count(list: Option<&Challenges>) -> usize {
-    crate::ffi::Guard::run(move || {
-        list.map_or(0, |list| list.0.len())
-    })
+    crate::ffi::Guard::run(move || list.map_or(0, |list| list.0.len()))
 }
 
 /// A copy of the challenge at `index`, owned by the caller and freed with
 /// [`soyokaze_challenge_free`], or null past the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_challenges_get(list: Option<&Challenges>, index: usize) -> *mut Challenge {
-    crate::ffi::Guard::run(move || {
-        match list.and_then(|list| list.0.get(index)) {
-            Some(challenge) => Box::into_raw(Box::new(challenge.clone())),
-            None => std::ptr::null_mut(),
-        }
+    crate::ffi::Guard::run(move || match list.and_then(|list| list.0.get(index)) {
+        Some(challenge) => Box::into_raw(Box::new(challenge.clone())),
+        None => std::ptr::null_mut(),
     })
 }
 
@@ -178,12 +170,20 @@ pub unsafe extern "C" fn soyokaze_challenge_free(challenge: *mut Challenge) {
 /// and `name` and `value` must either be null or point to their stated
 /// number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_challenge_append_param(challenge: Option<&mut Challenge>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_challenge_append_param(
+    challenge: Option<&mut Challenge>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
         // octets; all of which outlive this call.
-        let (Some(challenge), Some(name), Some(value)) = (challenge, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) }) else {
+        let (Some(challenge), Some(name), Some(value)) =
+            (challenge, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(value, value_len) })
+        else {
             return false;
         };
 
@@ -195,42 +195,32 @@ pub unsafe extern "C" fn soyokaze_challenge_append_param(challenge: Option<&mut 
 /// The authentication scheme, borrowed from `challenge`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_challenge_scheme(challenge: Option<&Challenge>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(challenge.map(|challenge| challenge.scheme.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(challenge.map(|challenge| challenge.scheme.as_str())))
 }
 
 /// The `token68` the challenge carries, borrowed from `challenge`, or absent
 /// when it carries parameters instead.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_challenge_token68(challenge: Option<&Challenge>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(challenge.and_then(|challenge| challenge.token68.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(challenge.and_then(|challenge| challenge.token68.as_deref())))
 }
 
 /// How many parameters the challenge carries.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_challenge_param_count(challenge: Option<&Challenge>) -> usize {
-    crate::ffi::Guard::run(move || {
-        challenge.map_or(0, |challenge| challenge.params.len())
-    })
+    crate::ffi::Guard::run(move || challenge.map_or(0, |challenge| challenge.params.len()))
 }
 
 /// The name of the parameter at `index`, borrowed from `challenge`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_challenge_param_name(challenge: Option<&Challenge>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(challenge.and_then(|challenge| challenge.params.get(index)).map(|(name, _)| name.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(challenge.and_then(|challenge| challenge.params.get(index)).map(|(name, _)| name.as_str())))
 }
 
 /// The value of the parameter at `index`, borrowed from `challenge`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_challenge_param_value(challenge: Option<&Challenge>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(challenge.and_then(|challenge| challenge.params.get(index)).map(|(_, value)| value.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(challenge.and_then(|challenge| challenge.params.get(index)).map(|(_, value)| value.as_str())))
 }
 
 /// The value of the parameter `name`, compared case-insensitively, borrowed
@@ -315,7 +305,8 @@ pub unsafe extern "C" fn soyokaze_credentials_new(username: *const u8, username_
         // SAFETY: the caller promises `username` is null or points to
         // `username_len` readable octets; `password` is null or points to
         // `password_len` readable octets; all of which outlive this call.
-        let (Some(username), Some(password)) = (unsafe { Slice::borrow_text(username, username_len) }, unsafe { Slice::borrow_text(password, password_len) }) else {
+        let (Some(username), Some(password)) = (unsafe { Slice::borrow_text(username, username_len) }, unsafe { Slice::borrow_text(password, password_len) })
+        else {
             return std::ptr::null_mut();
         };
 
@@ -341,23 +332,23 @@ pub unsafe extern "C" fn soyokaze_credentials_free(credentials: *mut Credentials
 /// The user name, borrowed from `credentials`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_credentials_username(credentials: Option<&Credentials>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(credentials.map(|credentials| credentials.username.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(credentials.map(|credentials| credentials.username.as_str())))
 }
 
 /// The password, borrowed from `credentials`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_credentials_password(credentials: Option<&Credentials>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(credentials.map(|credentials| credentials.password.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(credentials.map(|credentials| credentials.password.as_str())))
 }
 
 /// The whole `Authorization` value for the Basic scheme, owned by the
 /// caller, as [`Credentials::basic`] writes it.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_credentials_basic(credentials: Option<&Credentials>, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_credentials_basic(
+    credentials: Option<&Credentials>,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(credentials), Some(out)) = (credentials, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -389,27 +380,21 @@ pub unsafe extern "C" fn soyokaze_digest_algorithm_parse(name: *const u8, name_l
 /// for a number that names none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_algorithm_name(algorithm: i32) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(DigestAlgorithm::from_code(algorithm).map(DigestAlgorithm::name))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(DigestAlgorithm::from_code(algorithm).map(DigestAlgorithm::name)))
 }
 
 /// Whether the algorithm is a session variant; false for a number that
 /// names none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_algorithm_is_session(algorithm: i32) -> bool {
-    crate::ffi::Guard::run(move || {
-        DigestAlgorithm::from_code(algorithm).is_some_and(DigestAlgorithm::is_session)
-    })
+    crate::ffi::Guard::run(move || DigestAlgorithm::from_code(algorithm).is_some_and(DigestAlgorithm::is_session))
 }
 
 /// How strong the algorithm's hash is, higher being stronger; zero for a
 /// number that names none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_algorithm_strength(algorithm: i32) -> u8 {
-    crate::ffi::Guard::run(move || {
-        DigestAlgorithm::from_code(algorithm).map_or(0, DigestAlgorithm::strength)
-    })
+    crate::ffi::Guard::run(move || DigestAlgorithm::from_code(algorithm).map_or(0, DigestAlgorithm::strength))
 }
 
 /// `H(data)` in lowercase hex, where `data` is the `count` parts joined by
@@ -450,9 +435,7 @@ pub unsafe extern "C" fn soyokaze_digest_algorithm_digest(algorithm: i32, parts:
 /// How many random octets [`soyokaze_digest_cnonce`] draws.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_cnonce_size() -> usize {
-    crate::ffi::Guard::run(move || {
-        Digest::CNONCE_SIZE
-    })
+    crate::ffi::Guard::run(move || Digest::CNONCE_SIZE)
 }
 
 /// A fresh client nonce in lowercase hex, owned by the caller
@@ -471,7 +454,11 @@ pub extern "C" fn soyokaze_digest_cnonce(out: Option<&mut MaybeUninit<Buffer>>, 
 /// Reads a Digest challenge ([`Digest::from_challenge`]), handing back a
 /// [`Digest`] the caller frees with [`soyokaze_digest_free`].
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_digest_from_challenge(challenge: Option<&Challenge>, out: Option<&mut MaybeUninit<*mut Digest>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_digest_from_challenge(
+    challenge: Option<&Challenge>,
+    out: Option<&mut MaybeUninit<*mut Digest>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(challenge), Some(out)) = (challenge, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -499,74 +486,56 @@ pub unsafe extern "C" fn soyokaze_digest_free(digest: *mut Digest) {
 /// The protection space, borrowed from `digest`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_realm(digest: Option<&Digest>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(digest.map(|digest| digest.realm.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(digest.map(|digest| digest.realm.as_str())))
 }
 
 /// The server's nonce, borrowed from `digest`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_nonce(digest: Option<&Digest>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(digest.map(|digest| digest.nonce.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(digest.map(|digest| digest.nonce.as_str())))
 }
 
 /// The `opaque` value, borrowed from `digest`, or absent when the server
 /// sent none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_opaque(digest: Option<&Digest>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(digest.and_then(|digest| digest.opaque.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(digest.and_then(|digest| digest.opaque.as_deref())))
 }
 
 /// The `charset` the server named, borrowed from `digest`, or absent.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_charset(digest: Option<&Digest>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(digest.and_then(|digest| digest.charset.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(digest.and_then(|digest| digest.charset.as_deref())))
 }
 
 /// The hash algorithm, or `-1` for a null `digest`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_algorithm(digest: Option<&Digest>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        digest.map_or(-1, |digest| digest.algorithm.code())
-    })
+    crate::ffi::Guard::run(move || digest.map_or(-1, |digest| digest.algorithm.code()))
 }
 
 /// How many `qop` values the server offered; zero when it offered none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_qop_count(digest: Option<&Digest>) -> usize {
-    crate::ffi::Guard::run(move || {
-        digest.map_or(0, |digest| digest.qop.len())
-    })
+    crate::ffi::Guard::run(move || digest.map_or(0, |digest| digest.qop.len()))
 }
 
 /// The `qop` value at `index`, lowercased, borrowed from `digest`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_qop(digest: Option<&Digest>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(digest.and_then(|digest| digest.qop.get(index)).map(String::as_str))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(digest.and_then(|digest| digest.qop.get(index)).map(String::as_str)))
 }
 
 /// Whether the server asks for the user name to be hashed.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_userhash(digest: Option<&Digest>) -> bool {
-    crate::ffi::Guard::run(move || {
-        digest.is_some_and(|digest| digest.userhash)
-    })
+    crate::ffi::Guard::run(move || digest.is_some_and(|digest| digest.userhash))
 }
 
 /// Whether the server says the previous nonce was stale.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_digest_stale(digest: Option<&Digest>) -> bool {
-    crate::ffi::Guard::run(move || {
-        digest.is_some_and(|digest| digest.stale)
-    })
+    crate::ffi::Guard::run(move || digest.is_some_and(|digest| digest.stale))
 }
 
 /// The whole `Authorization` value answering the challenge for a request of

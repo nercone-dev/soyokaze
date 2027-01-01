@@ -254,7 +254,8 @@ impl InitialKeys {
         let body = &packet[header.pn_offset + pn_len..end];
         let (sealed, tag) = body.split_at(body.len() - Self::TAG_LEN);
         let nonce = self.nonce(pn);
-        let payload = boring::symm::decrypt_aead(boring::symm::Cipher::aes_128_gcm(), &self.key, Some(&nonce), &aad, sealed, tag).map_err(|_| Error::Protocol("the packet does not authenticate".into()))?;
+        let payload = boring::symm::decrypt_aead(boring::symm::Cipher::aes_128_gcm(), &self.key, Some(&nonce), &aad, sealed, tag)
+            .map_err(|_| Error::Protocol("the packet does not authenticate".into()))?;
 
         Ok((pn, payload))
     }
@@ -417,7 +418,14 @@ impl InitialHeader {
     /// here.
     pub fn parse_long(packet: &[u8]) -> Option<Self> {
         let header = LongHeader::parse(packet)?;
-        Some(Self { version: header.version, dcid: header.dcid.to_vec(), scid: header.scid.to_vec(), token: header.token.to_vec(), pn_offset: header.pn_offset, length: header.length })
+        Some(Self {
+            version: header.version,
+            dcid: header.dcid.to_vec(),
+            scid: header.scid.to_vec(),
+            token: header.token.to_vec(),
+            pn_offset: header.pn_offset,
+            length: header.length,
+        })
     }
 }
 

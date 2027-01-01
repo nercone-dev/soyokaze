@@ -302,11 +302,7 @@ impl HSTSStore {
             return;
         };
 
-        let victim = entries
-            .iter()
-            .filter(|(host, _)| Self::group(host) == largest)
-            .min_by_key(|(_, (expiry, _))| *expiry)
-            .map(|(host, _)| host.clone());
+        let victim = entries.iter().filter(|(host, _)| Self::group(host) == largest).min_by_key(|(_, (expiry, _))| *expiry).map(|(host, _)| host.clone());
 
         if let Some(victim) = victim {
             entries.remove(&victim);

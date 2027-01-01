@@ -49,7 +49,16 @@ pub fn message(data: &[u8], role: Role) {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime");
 
     runtime.block_on(async {
-        let limits = Limits { read_timeout: 1.0, write_timeout: 1.0, receive_timeout: 1.0, send_timeout: 1.0, max_message_size: 64 * 1024, max_message_body_size: 16 * 1024, max_decompressed_body_size: 64 * 1024, ..Limits::default() };
+        let limits = Limits {
+            read_timeout: 1.0,
+            write_timeout: 1.0,
+            receive_timeout: 1.0,
+            send_timeout: 1.0,
+            max_message_size: 64 * 1024,
+            max_message_body_size: 16 * 1024,
+            max_decompressed_body_size: 64 * 1024,
+            ..Limits::default()
+        };
         let transport = Scripted { input: data.to_vec(), offset: 0 };
         let mut connection = H1Connection::new(transport, role, ConnectionID(bytes::Bytes::from_static(b"fuzz")), limits);
 

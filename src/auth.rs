@@ -557,7 +557,8 @@ impl Digest {
         let qop: Vec<String> = match challenge.param("qop") {
             None => Vec::new(),
             Some(list) => {
-                let offered: Vec<String> = list.split(',').map(|value| value.trim_matches([' ', '\t']).to_ascii_lowercase()).filter(|value| !value.is_empty()).collect();
+                let offered: Vec<String> =
+                    list.split(',').map(|value| value.trim_matches([' ', '\t']).to_ascii_lowercase()).filter(|value| !value.is_empty()).collect();
                 if !offered.iter().any(|value| value == "auth") {
                     return Err(Error::Protocol("a Digest challenge offers no qop this client implements (only auth is)".into()));
                 }
@@ -657,7 +658,13 @@ impl Digest {
             return Err(Error::Invalid("a control character cannot be sent in a Digest user name".into()));
         };
 
-        let mut value = format!("Digest {username}, realm={}, uri={}, algorithm={}, nonce={}", Challenge::quote(&self.realm)?, Challenge::quote(uri)?, algorithm.name(), Challenge::quote(&self.nonce)?);
+        let mut value = format!(
+            "Digest {username}, realm={}, uri={}, algorithm={}, nonce={}",
+            Challenge::quote(&self.realm)?,
+            Challenge::quote(uri)?,
+            algorithm.name(),
+            Challenge::quote(&self.nonce)?
+        );
         if qop {
             value.push_str(&format!(", nc={count}, cnonce={}, qop=auth", Challenge::quote(cnonce)?));
         }

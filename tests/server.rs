@@ -6,9 +6,9 @@ use std::thread::ThreadId;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use soyokaze::api::server::{AcceptBackoff, AcceptFailure, Socket};
 use soyokaze::types::{Message, Port};
 use soyokaze::versions::connection::{AnyConnection, Connection};
-use soyokaze::api::server::{AcceptBackoff, AcceptFailure, Socket};
 use soyokaze::{Cluster, Handler, Request, Response, Server, ServerConfig};
 
 #[derive(Clone)]
@@ -38,10 +38,7 @@ async fn probe(port: u16) -> String {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = tokio::net::TcpStream::connect(address).await.expect("the worker refused a connection");
 
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .expect("the request did not go out");
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.expect("the request did not go out");
 
     let mut response = Vec::new();
     let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut response));
@@ -98,11 +95,7 @@ fn workers_share_one_reused_port() {
 #[test]
 fn workers_share_one_descriptor_without_reuseport() {
     let recorder = Recorder::new();
-    let server = Server::new(ServerConfig {
-        versions: vec![soyokaze::Version::V1_1],
-        reuseport: false,
-        ..ServerConfig::default()
-    });
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], reuseport: false, ..ServerConfig::default() });
 
     let cluster = server.run(recorder.clone(), &[Port::TCP(0)], 2).expect("the cluster did not start");
 
@@ -188,17 +181,12 @@ async fn a_plaintext_port_speaks_http_2_only_when_the_preface_arrives() {
 async fn a_plaintext_port_offering_only_http_2_refuses_a_peer_that_sends_no_preface() {
     let outcome = sniff(vec![soyokaze::Version::V2_0], b"GET / HTTP/1.1\r\n\r\n").await;
 
-    assert!(
-        matches!(outcome, Err(soyokaze::Error::Version(_))),
-        "a port offering only HTTP/2 must refuse a peer that did not send the preface",
-    );
+    assert!(matches!(outcome, Err(soyokaze::Error::Version(_))), "a port offering only HTTP/2 must refuse a peer that did not send the preface",);
 }
 
 #[tokio::test]
 async fn a_plaintext_port_offering_only_http_1_never_settles_on_http_2() {
-    let connection = sniff(vec![soyokaze::Version::V1_1], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
-        .await
-        .expect("a port offering HTTP/1.1 refused a connection");
+    let connection = sniff(vec![soyokaze::Version::V1_1], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.expect("a port offering HTTP/1.1 refused a connection");
 
     assert_eq!(connection.version(), soyokaze::Version::V1_1);
 }
@@ -223,10 +211,7 @@ fn a_stream_port_offered_no_stream_version_is_refused_at_bind() {
 #[test]
 fn a_client_pins_the_one_stream_version_it_was_configured_with() {
     for pinned in [soyokaze::Version::V1_0, soyokaze::Version::V1_1, soyokaze::Version::V2_0] {
-        let client = soyokaze::Client::new(soyokaze::ClientConfig {
-            versions: vec![pinned],
-            ..soyokaze::ClientConfig::default()
-        });
+        let client = soyokaze::Client::new(soyokaze::ClientConfig { versions: vec![pinned], ..soyokaze::ClientConfig::default() });
 
         assert_eq!(client.prior_version().expect("a stream version was refused"), pinned);
     }
@@ -244,23 +229,15 @@ fn a_client_offered_several_versions_falls_back_to_http_1_x_only() {
 
 #[test]
 fn a_client_pinned_to_http_3_refuses_a_stream_rather_than_speaking_http_1_1() {
-    let client = soyokaze::Client::new(soyokaze::ClientConfig {
-        versions: vec![soyokaze::Version::V3_0],
-        ..soyokaze::ClientConfig::default()
-    });
+    let client = soyokaze::Client::new(soyokaze::ClientConfig { versions: vec![soyokaze::Version::V3_0], ..soyokaze::ClientConfig::default() });
 
-    assert!(
-        matches!(client.prior_version(), Err(soyokaze::Error::Version(_))),
-        "a client pinned to HTTP/3 must not silently speak HTTP/1.1 over a stream",
-    );
+    assert!(matches!(client.prior_version(), Err(soyokaze::Error::Version(_))), "a client pinned to HTTP/3 must not silently speak HTTP/1.1 over a stream",);
 }
 
 #[test]
 fn http_3_being_configured_does_not_stop_a_stream_version_being_pinned() {
-    let client = soyokaze::Client::new(soyokaze::ClientConfig {
-        versions: vec![soyokaze::Version::V3_0, soyokaze::Version::V2_0],
-        ..soyokaze::ClientConfig::default()
-    });
+    let client =
+        soyokaze::Client::new(soyokaze::ClientConfig { versions: vec![soyokaze::Version::V3_0, soyokaze::Version::V2_0], ..soyokaze::ClientConfig::default() });
 
     assert_eq!(
         client.prior_version().expect("the only stream version was refused"),
@@ -307,11 +284,7 @@ async fn a_client_supplies_the_authority_it_dialled_on_every_version() {
         let handle = server.serve(seen.clone(), &[Port::TCP(0)]).await.expect("the port did not bind");
         let port = handle.address().expect("the port reported no address").port();
 
-        let client = soyokaze::Client::new(soyokaze::ClientConfig {
-            versions: vec![version],
-            secure: false,
-            ..soyokaze::ClientConfig::default()
-        });
+        let client = soyokaze::Client::new(soyokaze::ClientConfig { versions: vec![version], secure: false, ..soyokaze::ClientConfig::default() });
 
         let mut connection = client.connect("127.0.0.1", Port::TCP(port)).await.expect("the dial failed");
         let request = Message::request(soyokaze::Method::GET, "/", connection.version());
@@ -319,10 +292,7 @@ async fn a_client_supplies_the_authority_it_dialled_on_every_version() {
         assert_eq!(response.status_code, Some(200));
         connection.close().await;
 
-        client
-            .get(&format!("http://127.0.0.1:{port}/"))
-            .await
-            .expect("the one-off request failed");
+        client.get(&format!("http://127.0.0.1:{port}/")).await.expect("the one-off request failed");
 
         handle.close(Some(5.0)).await;
 
@@ -330,11 +300,7 @@ async fn a_client_supplies_the_authority_it_dialled_on_every_version() {
         assert_eq!(seen.len(), 2, "{version}: the server did not see both requests: {seen:?}");
 
         for line in &seen {
-            assert_eq!(
-                line,
-                &format!("{version} 127.0.0.1:{port}"),
-                "{version}: a request left without the authority the connection was dialled with",
-            );
+            assert_eq!(line, &format!("{version} 127.0.0.1:{port}"), "{version}: a request left without the authority the connection was dialled with",);
         }
     }
 }
@@ -367,10 +333,7 @@ fn a_served_request_carries_the_address_it_came_from() {
         let mut stream = tokio::net::TcpStream::connect(address).await.expect("the worker refused a connection");
         let dialled = stream.local_addr().expect("the socket has no local address");
 
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("the request did not go out");
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n").await.expect("the request did not go out");
 
         let mut response = Vec::new();
         let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut response));
@@ -400,19 +363,14 @@ fn a_unix_socket_connection_reports_no_client_address() {
     let _ = std::fs::remove_file(&path);
 
     let server = Server::new(ServerConfig::default());
-    let cluster = server
-        .run(Reflector, &[Port::UDS(path.to_string_lossy().into_owned())], 1)
-        .expect("the unix socket did not open");
+    let cluster = server.run(Reflector, &[Port::UDS(path.to_string_lossy().into_owned())], 1).expect("the unix socket did not open");
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
 
     runtime.block_on(async {
         let mut stream = tokio::net::UnixStream::connect(&path).await.expect("the worker refused a connection");
 
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("the request did not go out");
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.expect("the request did not go out");
 
         let mut response = Vec::new();
         let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut response));
@@ -552,10 +510,7 @@ fn plaintext(limits: soyokaze::ServerLimits) -> Server {
 /// Limits that leave a silent connection pending for as long as a test runs,
 /// so what refuses it is the gate rather than the handshake deadline.
 fn patient(limits: soyokaze::ServerLimits) -> soyokaze::ServerLimits {
-    soyokaze::ServerLimits {
-        message: soyokaze::Limits { handshake_timeout: 30.0, ..limits.message },
-        ..limits
-    }
+    soyokaze::ServerLimits { message: soyokaze::Limits { handshake_timeout: 30.0, ..limits.message }, ..limits }
 }
 
 /// Opens a connection and says nothing on it, as a flood does.
@@ -696,10 +651,8 @@ async fn a_refused_connection_spends_no_handshake_slot() {
 /// path would leak the ceiling away one silent connection at a time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handshake_that_times_out_gives_its_slot_back() {
-    let limits = soyokaze::ServerLimits {
-        message: soyokaze::Limits { handshake_timeout: 0.25, ..soyokaze::Limits::default() },
-        ..soyokaze::ServerLimits::default()
-    };
+    let limits =
+        soyokaze::ServerLimits { message: soyokaze::Limits { handshake_timeout: 0.25, ..soyokaze::Limits::default() }, ..soyokaze::ServerLimits::default() };
 
     let watched = watch(plaintext(limits), Port::TCP(0)).await;
 
@@ -815,10 +768,7 @@ fn negotiating_is_given_less_patience_than_reading() {
     let limits = soyokaze::Limits::default();
 
     assert!(limits.handshake_timeout > 0.0, "a handshake left without a deadline holds its slot forever");
-    assert!(
-        limits.handshake_timeout <= limits.read_timeout,
-        "a peer that has not begun speaking must not be given more patience than one that has",
-    );
+    assert!(limits.handshake_timeout <= limits.read_timeout, "a peer that has not begun speaking must not be given more patience than one that has",);
 }
 
 /// Admission must reach a QUIC port too.
@@ -1040,7 +990,11 @@ async fn the_default_address_is_loopback() {
 /// IPv4 peers reach it as well, whatever the system default is.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_unspecified_ipv6_address_serves_both_families() {
-    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], address: std::net::IpAddr::from(Ipv6Addr::UNSPECIFIED), ..ServerConfig::default() });
+    let server = Server::new(ServerConfig {
+        versions: vec![soyokaze::Version::V1_1],
+        address: std::net::IpAddr::from(Ipv6Addr::UNSPECIFIED),
+        ..ServerConfig::default()
+    });
     let listener = server.bind(Port::TCP(0)).await.expect("the port did not bind");
     let port = listener.address().expect("the port has no address").port();
 
@@ -1251,7 +1205,8 @@ fn a_unix_socket_leaves_nothing_but_itself_behind() {
     let server = Server::new(ServerConfig { uds_mode: 0o600, ..ServerConfig::default() });
     let socket = server.open(&Port::UDS(path.to_string_lossy().into_owned())).expect("the unix socket did not open");
 
-    let entries: Vec<String> = std::fs::read_dir(&parent).expect("unreadable").map(|entry| entry.expect("unreadable").file_name().to_string_lossy().into_owned()).collect();
+    let entries: Vec<String> =
+        std::fs::read_dir(&parent).expect("unreadable").map(|entry| entry.expect("unreadable").file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(entries, vec!["server.sock".to_owned()], "only the socket may be left behind");
     assert_eq!(mode_of(&path), 0o600);
     assert!(std::os::unix::net::UnixStream::connect(&path).is_ok(), "the socket linked into place must be the one listening");
@@ -1306,7 +1261,10 @@ fn a_unix_socket_path_too_long_for_the_private_name_is_refused() {
         assert!(!path.exists(), "a refused bind must leave nothing at the path");
     }
 
-    let leftovers = std::fs::read_dir(&parent).expect("unreadable").filter(|entry| entry.as_ref().is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with(".uds-"))).count();
+    let leftovers = std::fs::read_dir(&parent)
+        .expect("unreadable")
+        .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with(".uds-")))
+        .count();
     assert_eq!(leftovers, 0, "the private directory must be removed whatever happened");
 
     drop(opened);
@@ -1425,7 +1383,8 @@ fn the_default_limits_bound_connections_per_address_and_in_total() {
 
     // RFC 6177: one end site is a /64, so the addresses inside it are one peer.
     let site = |host: u16| std::net::IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 1, 0, 0, 0, host));
-    let in_site: Vec<_> = (0..limits.max_connections_per_ip).map(|host| gate.admit(Some(site(host as u16)), now).expect("under the per-address ceiling")).collect();
+    let in_site: Vec<_> =
+        (0..limits.max_connections_per_ip).map(|host| gate.admit(Some(site(host as u16)), now).expect("under the per-address ceiling")).collect();
     assert!(gate.admit(Some(site(0xffff)), now).is_none(), "a /64 is one peer by default");
 
     drop((held, in_site));
@@ -1462,7 +1421,8 @@ fn the_default_total_ceiling_holds_across_addresses() {
 #[test]
 fn a_nat64_address_counts_as_the_ipv4_client_it_carries() {
     let gate = soyokaze::ServerLimits::default().gate();
-    let embedded = |a: u8, b: u8, c: u8, d: u8| std::net::IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])));
+    let embedded =
+        |a: u8, b: u8, c: u8, d: u8| std::net::IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])));
 
     assert_eq!(gate.key(embedded(192, 0, 2, 33)), std::net::IpAddr::from([192, 0, 2, 33]));
     assert_ne!(gate.key(embedded(192, 0, 2, 33)), gate.key(embedded(198, 51, 100, 7)), "two IPv4 clients behind the translator are two peers");
@@ -1834,8 +1794,8 @@ async fn a_unix_socket_handed_over_by_descriptor_is_served() {
 /// mistake is refused rather than served as something it is not.
 #[test]
 fn a_descriptor_that_does_not_fit_the_transport_is_refused() {
-    use std::os::fd::AsFd;
     use soyokaze::{RawSocket, TransportKind};
+    use std::os::fd::AsFd;
 
     let file = std::fs::File::open("Cargo.toml").expect("no file to hand over");
     assert!(matches!(RawSocket::from_descriptor(TransportKind::Stream, file.as_fd()), Err(soyokaze::Error::Invalid(_))), "a file is not a socket");
@@ -1848,14 +1808,20 @@ fn a_descriptor_that_does_not_fit_the_transport_is_refused() {
     assert!(matches!(RawSocket::from_descriptor(TransportKind::QUIC, tcp.as_fd()), Err(soyokaze::Error::Invalid(_))), "a TCP socket carries no QUIC");
 
     let unix = std::os::unix::net::UnixDatagram::unbound().expect("no unix datagram socket");
-    assert!(matches!(RawSocket::from_descriptor(TransportKind::QUIC, unix.as_fd()), Err(soyokaze::Error::Invalid(_))), "a unix datagram socket carries no QUIC");
+    assert!(
+        matches!(RawSocket::from_descriptor(TransportKind::QUIC, unix.as_fd()), Err(soyokaze::Error::Invalid(_))),
+        "a unix datagram socket carries no QUIC"
+    );
 
     let unbound = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).expect("no socket");
     unbound.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).expect("the socket did not bind");
     // Where the platform cannot say (macOS), the socket is let through.
     if let Some(listening) = RawSocket::listening(unbound.as_fd()).expect("SO_ACCEPTCONN could not be read") {
         assert!(!listening, "a bound socket that never listened is not listening");
-        assert!(matches!(RawSocket::from_descriptor(TransportKind::Stream, unbound.as_fd()), Err(soyokaze::Error::Invalid(_))), "a socket that is not listening cannot be accepted from");
+        assert!(
+            matches!(RawSocket::from_descriptor(TransportKind::Stream, unbound.as_fd()), Err(soyokaze::Error::Invalid(_))),
+            "a socket that is not listening cannot be accepted from"
+        );
     }
 }
 

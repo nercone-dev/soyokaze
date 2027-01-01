@@ -14,10 +14,10 @@ use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::codecs::fields::HeaderField;
+use crate::codecs::{hpack, qpack};
 use crate::helpers::scan::Scan;
 use crate::helpers::sync::Timeout;
 use crate::helpers::text::Text;
-use crate::codecs::{hpack, qpack};
 use crate::tls::Security;
 use crate::types::{Body, ConnectionID, Headers, Message, Method, Role, URL, Version};
 
@@ -343,7 +343,6 @@ impl Buffer {
 
         Ok(&self.data[..count])
     }
-
 }
 
 impl Default for Buffer {
@@ -677,11 +676,7 @@ impl Fields {
             return Text::from_string(status_code.to_string());
         }
 
-        let digits = [
-            b'0' + (status_code / 100) as u8,
-            b'0' + (status_code / 10 % 10) as u8,
-            b'0' + (status_code % 10) as u8,
-        ];
+        let digits = [b'0' + (status_code / 100) as u8, b'0' + (status_code / 10 % 10) as u8, b'0' + (status_code % 10) as u8];
 
         Text::from_utf8_lossy(&digits)
     }
@@ -914,7 +909,9 @@ impl Fields {
                     // of RFC 9110 §9.1: any token. One this end cannot hold
                     // (past ExtensionMethod::CAPACITY) is refused like a
                     // malformed one: there is no message to hand a handler.
-                    let method = Method::from_bytes(value.as_bytes()).map_err(|_| Error::Protocol(format!("method {value:?} is not a token of at most {} octets", crate::types::ExtensionMethod::CAPACITY)))?;
+                    let method = Method::from_bytes(value.as_bytes()).map_err(|_| {
+                        Error::Protocol(format!("method {value:?} is not a token of at most {} octets", crate::types::ExtensionMethod::CAPACITY))
+                    })?;
                     message.method = Some(method);
                 }
                 PSEUDO_STATUS => {
@@ -956,15 +953,9 @@ impl Fields {
         let stray = if message.method.is_some() {
             (seen & PSEUDO_STATUS != 0).then_some(":status")
         } else {
-            [
-                (PSEUDO_METHOD, ":method"),
-                (PSEUDO_SCHEME, ":scheme"),
-                (PSEUDO_PATH, ":path"),
-                (PSEUDO_AUTHORITY, ":authority"),
-                (PSEUDO_PROTOCOL, ":protocol"),
-            ]
-            .into_iter()
-            .find_map(|(bit, name)| (seen & bit != 0).then_some(name))
+            [(PSEUDO_METHOD, ":method"), (PSEUDO_SCHEME, ":scheme"), (PSEUDO_PATH, ":path"), (PSEUDO_AUTHORITY, ":authority"), (PSEUDO_PROTOCOL, ":protocol")]
+                .into_iter()
+                .find_map(|(bit, name)| (seen & bit != 0).then_some(name))
         };
 
         if let Some(name) = stray {

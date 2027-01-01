@@ -8,9 +8,7 @@ fn case_count() -> usize {
     std::env::var("SOYOKAZE_FUZZ_CASES").ok().and_then(|value| value.parse().ok()).unwrap_or(CASES)
 }
 
-const ALPHABET: &[u8] = &[
-    0x00, 0x01, 0x0f, 0x10, 0x1f, 0x20, 0x3f, 0x40, 0x7f, 0x80, 0x81, 0xc0, 0xfe, 0xff, b'a', b':',
-];
+const ALPHABET: &[u8] = &[0x00, 0x01, 0x0f, 0x10, 0x1f, 0x20, 0x3f, 0x40, 0x7f, 0x80, 0x81, 0xc0, 0xfe, 0xff, b'a', b':'];
 
 const SEEDS: &[&[u8]] = &[
     b"",
@@ -71,9 +69,7 @@ const CAPSULE_SEEDS: &[&[u8]] = &[
 fn cases(seed: u64) -> impl Iterator<Item = Vec<u8>> {
     let mut rng = Rng::new(seed);
 
-    SEEDS.iter().map(|seed| seed.to_vec()).chain((0..case_count()).map(move |index| {
-        if index % 2 == 0 { rng.bytes(256) } else { rng.biased(256, ALPHABET) }
-    }))
+    SEEDS.iter().map(|seed| seed.to_vec()).chain((0..case_count()).map(move |index| if index % 2 == 0 { rng.bytes(256) } else { rng.biased(256, ALPHABET) }))
 }
 
 #[test]
@@ -159,9 +155,5 @@ fn the_generator_is_deterministic() {
     let second: Vec<Vec<u8>> = cases(0x5eed_0001).take(32).collect();
 
     assert_eq!(first, second, "the same seed produced different cases");
-    assert_ne!(
-        first,
-        cases(0x5eed_0002).take(32).collect::<Vec<_>>(),
-        "different seeds produced the same cases",
-    );
+    assert_ne!(first, cases(0x5eed_0002).take(32).collect::<Vec<_>>(), "different seeds produced the same cases",);
 }

@@ -106,10 +106,13 @@ impl Metrics {
         out.push_str("# HELP soyox_responses_total Responses sent, by status class.\n# TYPE soyox_responses_total counter\n");
         for (name, metrics) in &listeners {
             for (class, count) in metrics.responses.iter().enumerate() {
-                let _ = writeln!(out, "soyox_responses_total{{listener=\"{}\",class=\"{}xx\"}} {}", Self::label(name), class + 1, count.load(Ordering::Relaxed));
+                let _ =
+                    writeln!(out, "soyox_responses_total{{listener=\"{}\",class=\"{}xx\"}} {}", Self::label(name), class + 1, count.load(Ordering::Relaxed));
             }
         }
-        out.push_str("# HELP soyox_request_duration_seconds Time from a request's arrival to its response's end.\n# TYPE soyox_request_duration_seconds histogram\n");
+        out.push_str(
+            "# HELP soyox_request_duration_seconds Time from a request's arrival to its response's end.\n# TYPE soyox_request_duration_seconds histogram\n",
+        );
         for (name, metrics) in &listeners {
             let name = Self::label(name);
             for (bucket, bound) in metrics.duration_buckets.iter().zip(Self::BUCKETS) {
@@ -125,19 +128,37 @@ impl Metrics {
         for group in upstreams {
             let now = group.now();
             for peer in &group.peers {
-                let _ = writeln!(out, "soyox_upstream_up{{upstream=\"{}\",server=\"{}\"}} {}", Self::label(&group.name), Self::label(&peer.label), u8::from(peer.available(now)));
+                let _ = writeln!(
+                    out,
+                    "soyox_upstream_up{{upstream=\"{}\",server=\"{}\"}} {}",
+                    Self::label(&group.name),
+                    Self::label(&peer.label),
+                    u8::from(peer.available(now))
+                );
             }
         }
         out.push_str("# HELP soyox_upstream_requests_total Requests sent to an upstream server.\n# TYPE soyox_upstream_requests_total counter\n");
         for group in upstreams {
             for peer in &group.peers {
-                let _ = writeln!(out, "soyox_upstream_requests_total{{upstream=\"{}\",server=\"{}\"}} {}", Self::label(&group.name), Self::label(&peer.label), peer.requests.load(Ordering::Relaxed));
+                let _ = writeln!(
+                    out,
+                    "soyox_upstream_requests_total{{upstream=\"{}\",server=\"{}\"}} {}",
+                    Self::label(&group.name),
+                    Self::label(&peer.label),
+                    peer.requests.load(Ordering::Relaxed)
+                );
             }
         }
         out.push_str("# HELP soyox_upstream_errors_total Requests an upstream server did not answer.\n# TYPE soyox_upstream_errors_total counter\n");
         for group in upstreams {
             for peer in &group.peers {
-                let _ = writeln!(out, "soyox_upstream_errors_total{{upstream=\"{}\",server=\"{}\"}} {}", Self::label(&group.name), Self::label(&peer.label), peer.errors.load(Ordering::Relaxed));
+                let _ = writeln!(
+                    out,
+                    "soyox_upstream_errors_total{{upstream=\"{}\",server=\"{}\"}} {}",
+                    Self::label(&group.name),
+                    Self::label(&peer.label),
+                    peer.errors.load(Ordering::Relaxed)
+                );
             }
         }
 

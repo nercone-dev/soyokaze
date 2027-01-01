@@ -15,8 +15,8 @@
 
 use std::sync::Arc;
 
-use crate::types::{ConnectionID, Method, StreamID, Version};
 use crate::helpers::text::Text;
+use crate::types::{ConnectionID, Method, StreamID, Version};
 
 /// What happened; see [`ServerEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,7 +115,11 @@ pub struct Observation {
 
 impl std::fmt::Debug for Observation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Observation").field("connection_id", &self.connection_id).field("client", &self.client).field("version", &self.version).finish_non_exhaustive()
+        f.debug_struct("Observation")
+            .field("connection_id", &self.connection_id)
+            .field("client", &self.client)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
     }
 }
 
@@ -152,7 +156,13 @@ impl Observation {
     /// returns, and also when the future this returns is dropped before
     /// then — a connection aborted at the end of a shutdown's grace
     /// period — or `work` panics. See [`ObservedConnection`].
-    pub async fn watch<F: std::future::Future<Output = ()>>(observer: Arc<dyn Observer>, connection_id: ConnectionID, client: Option<std::net::SocketAddr>, version: Version, work: F) {
+    pub async fn watch<F: std::future::Future<Output = ()>>(
+        observer: Arc<dyn Observer>,
+        connection_id: ConnectionID,
+        client: Option<std::net::SocketAddr>,
+        version: Version,
+        work: F,
+    ) {
         let observation = Self { observer, connection_id, client, version };
         let connection = ObservedConnection::open(observation.clone());
 
@@ -253,7 +263,14 @@ impl ObservedRequest {
     /// Tells `observation`'s observer the request started, and starts timing
     /// it. `held` is the octets of request body already here, and `progress`
     /// counts those of one still arriving.
-    pub fn open(observation: Observation, stream_id: Option<StreamID>, method: Method, target: Text, held: u64, progress: Option<crate::body::BodyProgress>) -> Self {
+    pub fn open(
+        observation: Observation,
+        stream_id: Option<StreamID>,
+        method: Method,
+        target: Text,
+        held: u64,
+        progress: Option<crate::body::BodyProgress>,
+    ) -> Self {
         let mut started = observation.event(EventKind::RequestStarted);
         started.stream_id = stream_id;
         started.method = Some(method);

@@ -28,16 +28,16 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
-use crate::helpers::sync::Timeout;
 use crate::codecs::base64::Base64;
 use crate::helpers::scan::Scan;
 use crate::helpers::sha1::SHA1;
+use crate::helpers::sync::Timeout;
 use crate::types::{ConnectionID, Headers, Limits, Message, Method, Role, Version};
-use crate::versions::connection::{AnyConnection, Connection, Transport};
 use crate::versions::common::{Buffer, Error};
+use crate::versions::connection::{AnyConnection, Connection, Transport};
 
-pub mod extension;
 pub mod deflate;
+pub mod extension;
 
 use deflate::{Deflate, DeflateConfig, MessageDeflater, MessageInflater};
 
@@ -288,8 +288,7 @@ impl FrameHead {
         }
 
         let fin = data[0] & 0x80 != 0;
-        let opcode = Opcode::from_code(data[0] & 0x0f)
-            .ok_or_else(|| Error::Protocol(format!("opcode {:#x} is reserved", data[0] & 0x0f)))?;
+        let opcode = Opcode::from_code(data[0] & 0x0f).ok_or_else(|| Error::Protocol(format!("opcode {:#x} is reserved", data[0] & 0x0f)))?;
 
         let masked = data[1] & 0x80 != 0;
         let Some((mut start, length)) = Self::length_field(data) else {
@@ -736,9 +735,7 @@ impl Upgrade {
             return Err(Error::Protocol("a WebSocket handshake is a GET".into()));
         }
 
-        if !Handshake::token_present(headers, "upgrade", PROTOCOL)
-            || !Handshake::token_present(headers, "connection", "upgrade")
-        {
+        if !Handshake::token_present(headers, "upgrade", PROTOCOL) || !Handshake::token_present(headers, "connection", "upgrade") {
             return Err(Error::Protocol("the request does not ask for an upgrade to WebSocket".into()));
         }
 
@@ -784,16 +781,19 @@ impl Upgrade {
     ///
     /// As [`Upgrade::verify_response`], and as [`Deflate::accepted`] for the
     /// extension the server selected.
-    pub fn verify_response_with<'a>(response: &Message, key: &str, offered: &[&'a str], deflate: Option<&DeflateConfig>) -> Result<(Option<&'a str>, Option<Deflate>), Error> {
+    pub fn verify_response_with<'a>(
+        response: &Message,
+        key: &str,
+        offered: &[&'a str],
+        deflate: Option<&DeflateConfig>,
+    ) -> Result<(Option<&'a str>, Option<Deflate>), Error> {
         let headers = &response.headers;
 
         if response.status_code != Some(101) {
             return Err(Error::Protocol(format!("the server answered {:?} rather than 101", response.status_code)));
         }
 
-        if !Handshake::token_present(headers, "upgrade", PROTOCOL)
-            || !Handshake::token_present(headers, "connection", "upgrade")
-        {
+        if !Handshake::token_present(headers, "upgrade", PROTOCOL) || !Handshake::token_present(headers, "connection", "upgrade") {
             return Err(Error::Protocol("the response does not confirm the upgrade".into()));
         }
 
@@ -891,7 +891,11 @@ impl Connect {
     /// # Errors
     ///
     /// As [`Connect::verify_response`], and as [`Deflate::accepted`].
-    pub fn verify_response_with<'a>(response: &Message, offered: &[&'a str], deflate: Option<&DeflateConfig>) -> Result<(Option<&'a str>, Option<Deflate>), Error> {
+    pub fn verify_response_with<'a>(
+        response: &Message,
+        offered: &[&'a str],
+        deflate: Option<&DeflateConfig>,
+    ) -> Result<(Option<&'a str>, Option<Deflate>), Error> {
         match response.status_code {
             Some(200..=299) => {}
             status_code => return Err(Error::Protocol(format!("the server answered {status_code:?} rather than 2xx"))),
@@ -1124,10 +1128,7 @@ impl Handshake {
     ///
     /// Matching ignores case, as these tokens are case-insensitive.
     pub fn token_present(headers: &Headers, name: &str, token: &str) -> bool {
-        headers
-            .get_all(name)
-            .flat_map(|value| value.split(','))
-            .any(|value| value.trim().eq_ignore_ascii_case(token))
+        headers.get_all(name).flat_map(|value| value.split(',')).any(|value| value.trim().eq_ignore_ascii_case(token))
     }
 }
 
@@ -1231,9 +1232,15 @@ impl AnyConnection {
     /// and HTTP/3 — which waits up to [`WebSocketLimits::read_timeout`] for
     /// the server to allow the handshake — and otherwise as
     /// [`AnyConnection::request_switch`] and [`AnyConnection::into_transport`].
-    pub async fn open_websocket(self, authority: &str, target: &str, limits: impl Into<WebSocketLimits>) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
+    pub async fn open_websocket(
+        self,
+        authority: &str,
+        target: &str,
+        limits: impl Into<WebSocketLimits>,
+    ) -> Result<WebSocketConnection<Box<dyn Transport>>, Error> {
         let limits = limits.into();
-        let options = WebSocketOptions { protocols: limits.subprotocols.iter().map(|protocol| (*protocol).to_owned()).collect(), ..WebSocketOptions::default() };
+        let options =
+            WebSocketOptions { protocols: limits.subprotocols.iter().map(|protocol| (*protocol).to_owned()).collect(), ..WebSocketOptions::default() };
         let (socket, _) = self.open_websocket_with(authority, target, limits, &options).await?;
         Ok(socket)
     }
@@ -1253,7 +1260,13 @@ impl AnyConnection {
     /// `options` names a field the handshake sets itself
     /// ([`WebSocketOptions::RESERVED`]) or a subprotocol that is not a token
     /// (RFC 6455 §4.1 item 10).
-    pub async fn open_websocket_with(self, authority: &str, target: &str, limits: impl Into<WebSocketLimits>, options: &WebSocketOptions) -> Result<(WebSocketConnection<Box<dyn Transport>>, Message), Error> {
+    pub async fn open_websocket_with(
+        self,
+        authority: &str,
+        target: &str,
+        limits: impl Into<WebSocketLimits>,
+        options: &WebSocketOptions,
+    ) -> Result<(WebSocketConnection<Box<dyn Transport>>, Message), Error> {
         options.check()?;
 
         let id = self.id();
@@ -1308,7 +1321,6 @@ impl AnyConnection {
         Ok((socket.with_subprotocol(subprotocol).with_deflate(agreed), response))
     }
 }
-
 
 /// What a client adds to the WebSocket handshake it opens: fields of its
 /// own and the subprotocols it offers. See
@@ -2446,19 +2458,7 @@ where
         let mut buffer = buffer;
         buffer.set_chunk_size(limits.read_chunk_size as usize);
 
-        Self {
-            source: half,
-            writer,
-            id,
-            limits,
-            buffer,
-            fragments: None,
-            text: None,
-            checked: 0,
-            scratch: Vec::new(),
-            inflater: None,
-            inflating: None,
-        }
+        Self { source: half, writer, id, limits, buffer, fragments: None, text: None, checked: 0, scratch: Vec::new(), inflater: None, inflating: None }
     }
 
     /// Decompresses the data messages received as `deflate` agreed, or

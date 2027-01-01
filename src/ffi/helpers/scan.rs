@@ -9,33 +9,25 @@ use crate::ffi::Slice;
 /// How many octets one word holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_scan_lanes() -> usize {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::scan::LANES
-    })
+    crate::ffi::Guard::run(move || crate::helpers::scan::LANES)
 }
 
 /// The word with the low bit of every octet set.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_scan_low() -> u64 {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::scan::LOW
-    })
+    crate::ffi::Guard::run(move || crate::helpers::scan::LOW)
 }
 
 /// The word with the high bit of every octet set.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_scan_high() -> u64 {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::scan::HIGH
-    })
+    crate::ffi::Guard::run(move || crate::helpers::scan::HIGH)
 }
 
 /// A word marking which octets of `word` are zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_scan_holds_zero(word: u64) -> u64 {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::scan::Scan::holds_zero(word)
-    })
+    crate::ffi::Guard::run(move || crate::helpers::scan::Scan::holds_zero(word))
 }
 
 /// A word marking which octets of `word` are below `bound`.
@@ -56,9 +48,7 @@ pub extern "C" fn soyokaze_scan_holds_less(word: u64, bound: u64) -> u64 {
 /// A word marking which octets of `word` are exactly zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_scan_marks_zero(word: u64) -> u64 {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::scan::Scan::marks_zero(word)
-    })
+    crate::ffi::Guard::run(move || crate::helpers::scan::Scan::marks_zero(word))
 }
 
 /// The word at `offset`, read in native order.
@@ -161,17 +151,13 @@ pub unsafe extern "C" fn soyokaze_scan_same(left: *const u8, left_len: usize, ri
 /// [`soyokaze_scan_classify_field_value`]: an octet below space, or delete.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_scan_value_control() -> u8 {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::scan::VALUE_CONTROL
-    })
+    crate::ffi::Guard::run(move || crate::helpers::scan::VALUE_CONTROL)
 }
 
 /// [`soyokaze_scan_classify_field_value`]: an octet at or above `0x80`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_scan_value_obs_text() -> u8 {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::scan::VALUE_OBS_TEXT
-    })
+    crate::ffi::Guard::run(move || crate::helpers::scan::VALUE_OBS_TEXT)
 }
 
 /// The or of [`soyokaze_scan_value_control`] and

@@ -275,7 +275,18 @@ fn an_entry_is_reached_only_by_its_stored_name() {
         for path in ["/docs/guide.txt", "/caf%C3%A9.txt", "/Linked/guide.txt", "/inside.txt"] {
             assert_eq!(status(path).await, 200, "{path}");
         }
-        for path in ["/DOCS/guide.txt", "/docs/Guide.txt", "/Docs/", "/Docs", "/INDEX.html", "/cafe%CC%81.txt", "/CAF%C3%89.txt", "/linked/guide.txt", "/Linked/GUIDE.txt", "/Inside.txt"] {
+        for path in [
+            "/DOCS/guide.txt",
+            "/docs/Guide.txt",
+            "/Docs/",
+            "/Docs",
+            "/INDEX.html",
+            "/cafe%CC%81.txt",
+            "/CAF%C3%89.txt",
+            "/linked/guide.txt",
+            "/Linked/GUIDE.txt",
+            "/Inside.txt",
+        ] {
             assert_eq!(status(path).await, 404, "{path}");
         }
         soyox.shutdown(Some(1.0)).await;

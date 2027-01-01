@@ -25,12 +25,12 @@ use crate::body::{BodyFeed, BodySignal};
 
 use crate::codecs::compression::{Compression, EncoderSettings};
 use crate::helpers::scan::{self, Scan};
-use crate::helpers::text::Text;
-use crate::types::{Body, BodyReader, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Piece, Role, Version};
-use crate::tls::Security;
-use crate::versions::connection::Connection;
-use crate::versions::common::{self, Authority, Buffer, Error};
 use crate::helpers::sync::{self, Lock, Pace};
+use crate::helpers::text::Text;
+use crate::tls::Security;
+use crate::types::{Body, BodyReader, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Piece, Role, Version};
+use crate::versions::common::{self, Authority, Buffer, Error};
+use crate::versions::connection::Connection;
 
 /// The ceilings an [`H1Connection`] holds itself to.
 ///
@@ -609,10 +609,7 @@ impl Octets {
             let byte = value as u8;
 
             let token = byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-                );
+                || matches!(byte, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
 
             let field = byte == b'\t' || (byte >= 0x20 && byte != 0x7f);
             let target = byte > 0x20 && byte != 0x7f;
@@ -949,7 +946,9 @@ impl Routing {
         let authority = match TargetForm::of(target) {
             Some(TargetForm::Absolute) => TargetForm::authority(target),
             Some(TargetForm::Authority) if method == Method::CONNECT => Some(target),
-            None if target.contains("://") => return Err(Error::Invalid(format!("the absolute-form target {target:?} has no authority a Host can be taken from"))),
+            None if target.contains("://") => {
+                return Err(Error::Invalid(format!("the absolute-form target {target:?} has no authority a Host can be taken from")));
+            }
             _ => None,
         };
 
@@ -960,7 +959,9 @@ impl Routing {
         let mut hosts = message.headers.get_all_bytes("host");
         match (hosts.next(), hosts.next()) {
             (Some(_), Some(_)) => Err(Error::Invalid("a request cannot carry more than one Host".into())),
-            (None, _) if message.version != Version::V1_0 => Err(Error::Invalid("an HTTP/1.1 request needs a Host, and neither its target nor the connection names an authority".into())),
+            (None, _) if message.version != Version::V1_0 => {
+                Err(Error::Invalid("an HTTP/1.1 request needs a Host, and neither its target nor the connection names an authority".into()))
+            }
             _ => Ok(()),
         }
     }
@@ -1171,10 +1172,7 @@ impl Field {
         let end = rest.iter().rposition(|byte| !matches!(byte, b' ' | b'\t')).map_or(start, |index| index + 1);
 
         if Scan::classify_field_value(&rest[start..end]) & scan::VALUE_CONTROL != 0 {
-            return Err(Error::Protocol(format!(
-                "field value of {:?} contains a control character",
-                String::from_utf8_lossy(&line[..colon])
-            )));
+            return Err(Error::Protocol(format!("field value of {:?} contains a control character", String::from_utf8_lossy(&line[..colon]))));
         }
 
         let value = colon + 1;
@@ -1695,7 +1693,14 @@ impl OutboundFraming {
     /// a 2xx to `CONNECT` (RFC 9112 §6.1, RFC 9110 §8.6), a `Content-Length`
     /// that is not the length of the body, and a trailer RFC 9110 §6.5.1
     /// forbids; and as [`common::Fields::content_length`].
-    pub fn plan(message: &Message, answering: Option<Method>, request_version: Option<Version>, stream: Option<&BodyReader>, length: Option<u64>, carried: bool) -> Result<Self, Error> {
+    pub fn plan(
+        message: &Message,
+        answering: Option<Method>,
+        request_version: Option<Version>,
+        stream: Option<&BodyReader>,
+        length: Option<u64>,
+        carried: bool,
+    ) -> Result<Self, Error> {
         let headers = &message.headers;
         let encoded = headers.contains("transfer-encoding");
         let declared = common::Fields::content_length(headers)?;
@@ -1923,7 +1928,10 @@ where
                     // The size line, the data and the CRLF after it.
                     let occupied = match size {
                         0 => start as u64,
-                        _ => (start as u64).checked_add(size as u64).and_then(|end| end.checked_add(2)).ok_or_else(|| Error::Limit("chunk size is too large to address".into()))?,
+                        _ => (start as u64)
+                            .checked_add(size as u64)
+                            .and_then(|end| end.checked_add(2))
+                            .ok_or_else(|| Error::Limit("chunk size is too large to address".into()))?,
                     };
 
                     if occupied > *budget {
@@ -3202,7 +3210,14 @@ where
     /// Returns [`Error::IO`] when the source fails or ends short of its
     /// length, and otherwise as [`H1Connection::write`]. The body is then
     /// left unfinished, which is what tells the peer it is incomplete.
-    pub async fn send_stream(&mut self, out: &mut BytesMut, reader: BodyReader, chunked: bool, trailers: Option<&Headers>, case: HeaderCase) -> Result<(), Error> {
+    pub async fn send_stream(
+        &mut self,
+        out: &mut BytesMut,
+        reader: BodyReader,
+        chunked: bool,
+        trailers: Option<&Headers>,
+        case: HeaderCase,
+    ) -> Result<(), Error> {
         let mut reader = reader;
         let gather = self.limits.inline_body_size as usize;
 
@@ -3571,7 +3586,9 @@ where
             let expecting = self.role.is_server() && Expectation::requested(Some(&message.headers), message.version);
             let whole = match length {
                 BodyLength::None => true,
-                BodyLength::Fixed(size) => (size <= limits.inline_body_size && !expecting) || self.input.as_ref().is_some_and(|input| input.buffer.len() as u64 >= size),
+                BodyLength::Fixed(size) => {
+                    (size <= limits.inline_body_size && !expecting) || self.input.as_ref().is_some_and(|input| input.buffer.len() as u64 >= size)
+                }
                 BodyLength::Chunked => match self.input.as_mut() {
                     Some(input) => input.arrived_whole(limits.inline_body_size).await,
                     None => false,

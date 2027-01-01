@@ -36,9 +36,7 @@ impl From<Priority> for crate::priority::Priority {
 /// incremental (RFC 9218 §4).
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_priority_default() -> Priority {
-    crate::ffi::Guard::run(move || {
-        crate::priority::Priority::DEFAULT.into()
-    })
+    crate::ffi::Guard::run(move || crate::priority::Priority::DEFAULT.into())
 }
 
 /// The priority a `Priority` field value states:
@@ -79,9 +77,7 @@ pub unsafe extern "C" fn soyokaze_priority_merged(priority: Priority, value: *co
 /// it has none: [`crate::priority::Priority::of`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_priority_of(message: Option<&Message>) -> Priority {
-    crate::ffi::Guard::run(move || {
-        message.map_or(crate::priority::Priority::DEFAULT, |message| crate::priority::Priority::of(&message.headers)).into()
-    })
+    crate::ffi::Guard::run(move || message.map_or(crate::priority::Priority::DEFAULT, |message| crate::priority::Priority::of(&message.headers)).into())
 }
 
 /// The `Priority` field value that states `priority`, leaving out the
@@ -89,9 +85,7 @@ pub extern "C" fn soyokaze_priority_of(message: Option<&Message>) -> Priority {
 /// need not be sent for. Free with `soyokaze_buffer_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_priority_to_field(priority: Priority) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        Buffer::new(crate::priority::Priority::from(priority).to_field().into_bytes())
-    })
+    crate::ffi::Guard::run(move || Buffer::new(crate::priority::Priority::from(priority).to_field().into_bytes()))
 }
 
 /// Reprioritizes the response on stream `stream_id` of `connection`:
@@ -106,7 +100,14 @@ pub extern "C" fn soyokaze_priority_to_field(priority: Priority) -> Buffer {
 /// `runtime` and `connection` must be handles that have not been freed, and
 /// `sent` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_connection_prioritize(runtime: Option<&Runtime>, connection: Option<&ConnectionHandle>, stream_id: u64, priority: Priority, sent: Option<&mut MaybeUninit<bool>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_connection_prioritize(
+    runtime: Option<&Runtime>,
+    connection: Option<&ConnectionHandle>,
+    stream_id: u64,
+    priority: Priority,
+    sent: Option<&mut MaybeUninit<bool>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(runtime), Some(connection), Some(sent)) = (runtime, connection, sent) else {
             return ErrorHandle::refuse(error, Status::Invalid);

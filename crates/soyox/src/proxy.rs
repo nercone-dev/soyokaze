@@ -25,11 +25,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use soyokaze::versions::common::Buffer;
-use soyokaze::versions::Transport;
-use soyokaze::{Body, Connection, Error, Headers, Interim, Message, Method, Response, Version};
 use soyokaze::tunnel::Tunnel;
+use soyokaze::versions::Transport;
+use soyokaze::versions::common::Buffer;
 use soyokaze::websocket::Upgrade;
+use soyokaze::{Body, Connection, Error, Headers, Interim, Message, Method, Response, Version};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::{ForwardedMode, ProxySection};
@@ -288,7 +288,12 @@ impl ProxyRoute {
                 Ok(Ok(response)) => {
                     self.group.succeeded(index);
                     self.group.release(&self.pool_keys[index], connection, &response).await;
-                    return Proxied { response: self.inbound(response, &outbound.via_name), upstream: Some(peer.label.clone()), in_flight: Some(in_flight), error: None };
+                    return Proxied {
+                        response: self.inbound(response, &outbound.via_name),
+                        upstream: Some(peer.label.clone()),
+                        in_flight: Some(in_flight),
+                        error: None,
+                    };
                 }
                 Ok(Err(Error::Timeout(_))) => {
                     // The connection's own receive timeout, which is the
@@ -354,7 +359,11 @@ impl ProxyRoute {
     /// response to send instead (the upstream's own refusal, or a `502`),
     /// the server's label, and why there is no tunnel, for the error log,
     /// when that is not the upstream's own answer.
-    pub async fn open_tunnel(&self, request: &Message, outbound: &Outbound) -> Result<(Box<dyn Transport>, Option<Buffer>, Message, String, InFlight), Box<(Response, Option<String>, Option<String>)>> {
+    pub async fn open_tunnel(
+        &self,
+        request: &Message,
+        outbound: &Outbound,
+    ) -> Result<(Box<dyn Transport>, Option<Buffer>, Message, String, InFlight), Box<(Response, Option<String>, Option<String>)>> {
         let protocol = Tunnel::requested(request).unwrap_or("").to_owned();
         if !protocol.eq_ignore_ascii_case("websocket") {
             return Err(Box::new((Response::new(501), None, None)));
@@ -443,7 +452,9 @@ impl ProxyRoute {
         }
 
         let accepted = Tunnel::verify_response(&response, "websocket").is_ok()
-            && generated.as_ref().is_none_or(|key| response.headers.get("sec-websocket-accept").is_some_and(|accept| accept.trim() == Upgrade::accept_key(key)));
+            && generated
+                .as_ref()
+                .is_none_or(|key| response.headers.get("sec-websocket-accept").is_some_and(|accept| accept.trim() == Upgrade::accept_key(key)));
         if !accepted {
             connection.close().await;
             let reason = format!("{label}: its answer does not confirm the upgrade");
@@ -498,7 +509,14 @@ impl Relay {
     /// are delivered to the other side first. When one side ends its
     /// writing, the other's writing half is shut down, and the other
     /// direction carries on.
-    pub async fn run(a: Box<dyn Transport>, a_early: Option<Buffer>, b: Box<dyn Transport>, b_early: Option<Buffer>, idle: f64, shutdown: Option<soyokaze::Shutdown>) {
+    pub async fn run(
+        a: Box<dyn Transport>,
+        a_early: Option<Buffer>,
+        b: Box<dyn Transport>,
+        b_early: Option<Buffer>,
+        idle: f64,
+        shutdown: Option<soyokaze::Shutdown>,
+    ) {
         let (a_read, a_write) = tokio::io::split(a);
         let (b_read, b_write) = tokio::io::split(b);
         let idle = soyokaze::helpers::sync::Timeout::duration(idle).map(|idle| idle.min(Self::MAX_IDLE));
@@ -506,7 +524,9 @@ impl Relay {
         let activity = AtomicU64::new(0);
 
         let early = |buffer: Option<Buffer>| buffer.map(|buffer| Bytes::copy_from_slice(buffer.as_slice())).unwrap_or_default();
-        let both = async { tokio::join!(Self::copy(a_read, b_write, early(a_early), &activity, start), Self::copy(b_read, a_write, early(b_early), &activity, start)) };
+        let both = async {
+            tokio::join!(Self::copy(a_read, b_write, early(a_early), &activity, start), Self::copy(b_read, a_write, early(b_early), &activity, start))
+        };
         let watchdog = async {
             let Some(idle) = idle else {
                 return std::future::pending::<()>().await;
@@ -537,7 +557,13 @@ impl Relay {
     /// One direction of [`Relay::run`]: `early`, then everything `from`
     /// sends, to `to`, noting the time of each piece in `activity`
     /// (milliseconds since `start`). Shuts `to` down when `from` ends.
-    pub async fn copy<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(from: R, to: W, early: Bytes, activity: &AtomicU64, start: tokio::time::Instant) {
+    pub async fn copy<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+        from: R,
+        to: W,
+        early: Bytes,
+        activity: &AtomicU64,
+        start: tokio::time::Instant,
+    ) {
         let (mut from, mut to) = (from, to);
         if !early.is_empty() && (to.write_all(&early).await.is_err() || to.flush().await.is_err()) {
             return;

@@ -48,7 +48,9 @@ impl HostPattern {
 
         let valid = !rest.is_empty()
             && rest.len() <= 253
-            && rest.split('.').all(|label| !label.is_empty() && label.len() <= 63 && label.bytes().all(|octet| octet.is_ascii_alphanumeric() || octet == b'-' || octet == b'_'));
+            && rest.split('.').all(|label| {
+                !label.is_empty() && label.len() <= 63 && label.bytes().all(|octet| octet.is_ascii_alphanumeric() || octet == b'-' || octet == b'_')
+            });
         if !valid {
             return Err(format!("{name:?} is not a host name (or a `*.` wildcard of one)"));
         }
@@ -140,7 +142,12 @@ impl<T> VirtualHosts<T> {
     pub fn find(&self, host: Option<&str>) -> Option<&T> {
         let index = host.and_then(|host| {
             self.exact.get(host).copied().or_else(|| {
-                self.wildcards.iter().find(|(suffix, _)| host.len() > suffix.len() + 1 && host.ends_with(suffix.as_str()) && host.as_bytes()[host.len() - suffix.len() - 1] == b'.').map(|(_, index)| *index)
+                self.wildcards
+                    .iter()
+                    .find(|(suffix, _)| {
+                        host.len() > suffix.len() + 1 && host.ends_with(suffix.as_str()) && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                    })
+                    .map(|(_, index)| *index)
             })
         });
         self.hosts.get(index.or(self.default)?)

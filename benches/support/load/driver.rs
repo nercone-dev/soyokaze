@@ -3,9 +3,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use soyokaze::Client;
 use soyokaze::types::{Body, Port};
 use soyokaze::versions::connection::{AnyConnection, Connection};
-use soyokaze::Client;
 
 use crate::support::load::latency::Latency;
 use crate::support::load::target::{Certificate, Target};

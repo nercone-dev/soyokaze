@@ -33,20 +33,20 @@ use bytes::Bytes;
 use tokio::net::TcpListener;
 use tokio::net::UnixListener;
 
-use crate::api::common::VERSIONS;
-use crate::types::{Body, ConnectionID, Limits, Message, Port, Request, Response, TransportKind, Version};
-use crate::websocket::{Answer, CloseCode, Handshake, WebSocketConnection, WebSocketLimits};
-use crate::connectudp::{ConnectUDP, UDPProxyRequest, UDPTemplate};
-use crate::versions::connection::{AnyConnection, Connection};
-use crate::versions::common::Error;
 use crate::api::cluster::Cluster;
+use crate::api::common::VERSIONS;
 use crate::api::gate::{Gate, Permit};
 use crate::api::observer::{Observation, ObservedRequest, Observer};
+use crate::connectudp::{ConnectUDP, UDPProxyRequest, UDPTemplate};
+use crate::helpers::sync;
+use crate::tls::{Identity, TicketKeys};
+use crate::types::{Body, ConnectionID, Limits, Message, Port, Request, Response, TransportKind, Version};
+use crate::versions::common::Error;
+use crate::versions::connection::{AnyConnection, Connection};
 use crate::versions::negotiation::{Incoming, Negotiation};
 #[cfg(feature = "http3")]
 use crate::versions::quic::{self, QUICIncomingStream};
-use crate::tls::{Identity, TicketKeys};
-use crate::helpers::sync;
+use crate::websocket::{Answer, CloseCode, Handshake, WebSocketConnection, WebSocketLimits};
 
 /// How a [`Server`] is configured.
 ///
@@ -279,7 +279,13 @@ impl ServerConfig {
     /// worker.
     pub fn gate(&self) -> Arc<Gate> {
         let limits = &self.limits;
-        Gate::with_prefix(limits.max_connections, limits.max_connections_per_ip, limits.max_connection_rate.clone(), limits.max_connection_history, self.ipv6_prefix)
+        Gate::with_prefix(
+            limits.max_connections,
+            limits.max_connections_per_ip,
+            limits.max_connection_rate.clone(),
+            limits.max_connection_history,
+            self.ipv6_prefix,
+        )
     }
 }
 
@@ -644,7 +650,8 @@ impl Server {
                         std::future::pending::<()>().await;
                     }
                     let timeout = *receiver.borrow_and_update();
-                    let deadline = sync::Timeout::duration(timeout.unwrap_or(handle.shutdown_timeout)).and_then(|wait| std::time::Instant::now().checked_add(wait));
+                    let deadline =
+                        sync::Timeout::duration(timeout.unwrap_or(handle.shutdown_timeout)).and_then(|wait| std::time::Instant::now().checked_add(wait));
 
                     handle.close(timeout).await;
                     deadline
@@ -953,7 +960,13 @@ impl Server {
             (true, Port::TCP(_)) => {
                 self.load_identities()?;
                 let versions = target.offers(&self.config.versions);
-                Ok(Some(Arc::new(self.config.tls.server_selecting(&self.identities, &versions, self.config.ech.as_ref(), Some(&self.tickets), self.config.client_auth.as_ref())?)))
+                Ok(Some(Arc::new(self.config.tls.server_selecting(
+                    &self.identities,
+                    &versions,
+                    self.config.ech.as_ref(),
+                    Some(&self.tickets),
+                    self.config.client_auth.as_ref(),
+                )?)))
             }
             #[cfg(not(feature = "tls"))]
             (true, Port::TCP(_)) => Err(Error::without("tls", "a TCP port with an identity")),
@@ -1297,7 +1310,8 @@ impl PrivateDirectory {
         use std::os::unix::ffi::OsStrExt;
 
         let entry = Self::entry(name).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))?;
-        let target = std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path holds a NUL"))?;
+        let target =
+            std::ffi::CString::new(target.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path holds a NUL"))?;
 
         // SAFETY: `entry` and `target` are NUL-terminated strings that
         // outlive the call, and the descriptor is open for as long as `self`
@@ -2066,14 +2080,7 @@ impl ServerLimits {
     /// would overflow on handlers that nest futures deeply, and the size is
     /// address space reserved, of which only what is touched takes memory.
     pub fn compact() -> Self {
-        Self {
-            message: Limits::compact(),
-            backlog: 128,
-            max_connections: 1024,
-            max_connections_per_ip: 64,
-            max_connection_history: 256,
-            ..Self::default()
-        }
+        Self { message: Limits::compact(), backlog: 128, max_connections: 1024, max_connections_per_ip: 64, max_connection_history: 256, ..Self::default() }
     }
 }
 
@@ -2592,7 +2599,13 @@ impl Exchange {
     /// A `100 Continue` that cannot be sent is not reported: the client goes
     /// on to send the body once its own wait runs out (RFC 9110 §10.1.1), and
     /// a connection that has failed fails the read that asked for it.
-    pub async fn relay<F: std::future::Future<Output = Response>>(connection: &mut AnyConnection, stream_id: Option<crate::types::StreamID>, answering: F, interims: &crate::types::InterimReceiver, expecting: Option<&crate::body::BodyProgress>) -> Response {
+    pub async fn relay<F: std::future::Future<Output = Response>>(
+        connection: &mut AnyConnection,
+        stream_id: Option<crate::types::StreamID>,
+        answering: F,
+        interims: &crate::types::InterimReceiver,
+        expecting: Option<&crate::body::BodyProgress>,
+    ) -> Response {
         let mut answering = std::pin::pin!(answering);
         let mut expecting = expecting;
 
@@ -2629,7 +2642,13 @@ impl Exchange {
     /// [`Interim`](crate::types::Interim) on `connection`, on `stream_id`,
     /// and tells the handler how that went. A `100 Continue` already sent is
     /// not sent again.
-    pub async fn send_interim(connection: &mut AnyConnection, stream_id: Option<crate::types::StreamID>, interims: &crate::types::InterimReceiver, message: Message, reply: tokio::sync::oneshot::Sender<Result<(), Error>>) {
+    pub async fn send_interim(
+        connection: &mut AnyConnection,
+        stream_id: Option<crate::types::StreamID>,
+        interims: &crate::types::InterimReceiver,
+        message: Message,
+        reply: tokio::sync::oneshot::Sender<Result<(), Error>>,
+    ) {
         let mut message = message;
         let continuing = message.status_code == Some(crate::versions::h1::Expectation::STATUS);
         let sent = match continuing && interims.mark_continued() {
@@ -2666,7 +2685,12 @@ impl Exchange {
     /// Answers a request to proxy UDP that the handler took on: reads its
     /// target against [`Handler::udp_proxy_template`], answering `400` when
     /// it does not fit, and hands it to [`Handler::on_udp_proxy`].
-    pub async fn udp_proxy<H: Handler + ?Sized>(handler: Arc<H>, connection: AnyConnection, request: Request, stream_id: Option<crate::types::StreamID>) -> Self {
+    pub async fn udp_proxy<H: Handler + ?Sized>(
+        handler: Arc<H>,
+        connection: AnyConnection,
+        request: Request,
+        stream_id: Option<crate::types::StreamID>,
+    ) -> Self {
         let mut message = Message::from(request);
         message.stream_id = stream_id;
 
@@ -2701,7 +2725,13 @@ impl Exchange {
     /// The socket is closed with `1001 Going Away` when the server starts
     /// closing first (see [`Shutdown::run_websocket`]). A refused handshake
     /// leaves the connection to carry on; an accepted one takes it over.
-    pub async fn websocket<H: Handler + ?Sized>(handler: Arc<H>, connection: AnyConnection, request: Request, stream_id: Option<crate::types::StreamID>, shutdown: Option<Shutdown>) -> Self {
+    pub async fn websocket<H: Handler + ?Sized>(
+        handler: Arc<H>,
+        connection: AnyConnection,
+        request: Request,
+        stream_id: Option<crate::types::StreamID>,
+        shutdown: Option<Shutdown>,
+    ) -> Self {
         let mut message = Message::from(request);
         message.stream_id = stream_id;
 
@@ -2956,9 +2986,7 @@ impl ServerHandle {
         }
 
         let mut tasks = self.tasks.lock().await;
-        let drain = async {
-            while tasks.join_next().await.is_some() {}
-        };
+        let drain = async { while tasks.join_next().await.is_some() {} };
 
         match sync::Timeout::duration(timeout) {
             Some(wait) => {
@@ -2971,4 +2999,3 @@ impl ServerHandle {
         }
     }
 }
-

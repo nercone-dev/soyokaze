@@ -11,17 +11,9 @@ pub fn decode(data: &[u8]) {
     };
 
     let reencoded = Huffman::encode(&decoded);
-    assert_eq!(
-        reencoded.len(),
-        Huffman::encoded_len(&decoded),
-        "encoded_len disagreed with encode for {decoded:?}",
-    );
+    assert_eq!(reencoded.len(), Huffman::encoded_len(&decoded), "encoded_len disagreed with encode for {decoded:?}",);
 
-    assert_eq!(
-        Huffman::decode(&reencoded).as_deref(),
-        Ok(&decoded[..]),
-        "re-encoding a decoded string did not decode back to it",
-    );
+    assert_eq!(Huffman::decode(&reencoded).as_deref(), Ok(&decoded[..]), "re-encoding a decoded string did not decode back to it",);
 }
 
 pub fn roundtrip(data: &[u8]) {

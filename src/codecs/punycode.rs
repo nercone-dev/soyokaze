@@ -78,7 +78,13 @@ impl Punycode {
                     let mut k = Self::BASE;
 
                     loop {
-                        let t = if k <= bias { Self::T_MIN } else if k >= bias + Self::T_MAX { Self::T_MAX } else { k - bias };
+                        let t = if k <= bias {
+                            Self::T_MIN
+                        } else if k >= bias + Self::T_MAX {
+                            Self::T_MAX
+                        } else {
+                            k - bias
+                        };
                         if q < t {
                             break;
                         }

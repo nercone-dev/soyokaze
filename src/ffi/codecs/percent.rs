@@ -17,18 +17,14 @@ pub type Keep = extern "C" fn(context: *mut std::ffi::c_void, octet: u8) -> bool
 /// [`Percent::hex_value`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_percent_hex_value(digit: u8) -> i32 {
-    crate::ffi::Guard::run(move || {
-        Percent::hex_value(digit).map_or(-1, i32::from)
-    })
+    crate::ffi::Guard::run(move || Percent::hex_value(digit).map_or(-1, i32::from))
 }
 
 /// Whether the `application/x-www-form-urlencoded` encode set leaves an octet
 /// as it is: [`Percent::form_safe`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_percent_form_safe(octet: u8) -> bool {
-    crate::ffi::Guard::run(move || {
-        Percent::form_safe(octet)
-    })
+    crate::ffi::Guard::run(move || Percent::form_safe(octet))
 }
 
 /// Decodes every `%XX` triplet: [`Percent::decode`]. Never fails; a null

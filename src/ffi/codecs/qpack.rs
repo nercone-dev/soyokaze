@@ -8,20 +8,18 @@
 
 use std::mem::MaybeUninit;
 
-use crate::errors::Error;
-use crate::ffi::errors::{ErrorHandle, Status};
-use crate::ffi::codecs::fields::{Field, Fields};
-use crate::ffi::{Buffer, Slice};
 use crate::codecs::fields::HeaderField;
 use crate::codecs::qpack::{Decoder, DecoderInstruction, DynamicTable, Encoder, EncoderInstruction, Prefix, StaticTable};
+use crate::errors::Error;
+use crate::ffi::codecs::fields::{Field, Fields};
+use crate::ffi::errors::{ErrorHandle, Status};
+use crate::ffi::{Buffer, Slice};
 
 /// Builds a QPACK encoder that references only the static table until it is
 /// given capacity.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_new() -> *mut Encoder {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Encoder::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Encoder::new())))
 }
 
 /// Releases a QPACK encoder.
@@ -47,7 +45,11 @@ pub unsafe extern "C" fn soyokaze_qpack_encoder_free(encoder: *mut Encoder) {
 /// down the encoder stream.
 ///
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_qpack_encoder_set_max_capacity(encoder: Option<&mut Encoder>, max_capacity: usize, instructions: Option<&mut MaybeUninit<Buffer>>) -> bool {
+pub extern "C" fn soyokaze_qpack_encoder_set_max_capacity(
+    encoder: Option<&mut Encoder>,
+    max_capacity: usize,
+    instructions: Option<&mut MaybeUninit<Buffer>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         let (Some(encoder), Some(instructions)) = (encoder, instructions) else {
             return false;
@@ -67,7 +69,11 @@ pub extern "C" fn soyokaze_qpack_encoder_set_max_capacity(encoder: Option<&mut E
 /// The instruction octets announcing a shrunk capacity go through
 /// `instructions`, and are empty when the capacity did not change.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_qpack_encoder_set_capacity_limit(encoder: Option<&mut Encoder>, capacity_limit: usize, instructions: Option<&mut MaybeUninit<Buffer>>) -> bool {
+pub extern "C" fn soyokaze_qpack_encoder_set_capacity_limit(
+    encoder: Option<&mut Encoder>,
+    capacity_limit: usize,
+    instructions: Option<&mut MaybeUninit<Buffer>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         let (Some(encoder), Some(instructions)) = (encoder, instructions) else {
             return false;
@@ -122,7 +128,14 @@ pub extern "C" fn soyokaze_qpack_encoder_set_max_instruction_size(encoder: Optio
 /// `block` and `instructions` must be writable. One pointer for both is
 /// refused (false) before the encoder changes, since the block would be lost.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_encode(encoder: Option<&mut Encoder>, stream_id: u64, fields: *const Field, field_count: usize, block: *mut Buffer, instructions: *mut Buffer) -> bool {
+pub unsafe extern "C" fn soyokaze_qpack_encode(
+    encoder: Option<&mut Encoder>,
+    stream_id: u64,
+    fields: *const Field,
+    field_count: usize,
+    block: *mut Buffer,
+    instructions: *mut Buffer,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `fields` is null or points to `field_count`
         // readable fields whose slices are null or point to their stated number of
@@ -167,7 +180,13 @@ pub unsafe extern "C" fn soyokaze_qpack_encode(encoder: Option<&mut Encoder>, st
 /// `instructions` must be writable. One pointer for both is refused (false)
 /// before the encoder changes, since the block would be lost.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_encode_fields(encoder: Option<&mut Encoder>, stream_id: u64, fields: Option<&Fields>, block: *mut Buffer, instructions: *mut Buffer) -> bool {
+pub unsafe extern "C" fn soyokaze_qpack_encode_fields(
+    encoder: Option<&mut Encoder>,
+    stream_id: u64,
+    fields: Option<&Fields>,
+    block: *mut Buffer,
+    instructions: *mut Buffer,
+) -> bool {
     crate::ffi::Guard::run(move || {
         let (Some(encoder), Some(fields)) = (encoder, fields) else {
             return false;
@@ -205,7 +224,12 @@ pub unsafe extern "C" fn soyokaze_qpack_encode_fields(encoder: Option<&mut Encod
 /// `encoder` must be a handle that has not been freed, and `data` must point
 /// to `data_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_encoder_on_decoder_instructions(encoder: Option<&mut Encoder>, data: *const u8, data_len: usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_qpack_encoder_on_decoder_instructions(
+    encoder: Option<&mut Encoder>,
+    data: *const u8,
+    data_len: usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(encoder) = encoder else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -240,9 +264,7 @@ pub extern "C" fn soyokaze_qpack_encoder_cancel(encoder: Option<&mut Encoder>, s
 /// Builds a QPACK decoder with the default ceilings.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_new() -> *mut Decoder {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Decoder::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Decoder::new())))
 }
 
 /// Releases a QPACK decoder.
@@ -325,7 +347,13 @@ pub extern "C" fn soyokaze_qpack_decoder_set_max_blocked_streams(decoder: Option
 /// `decoder` must be a handle that has not been freed, `data` must point to
 /// `data_len` readable octets, and `instructions` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_decoder_on_encoder_instructions(decoder: Option<&mut Decoder>, data: *const u8, data_len: usize, instructions: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_qpack_decoder_on_encoder_instructions(
+    decoder: Option<&mut Decoder>,
+    data: *const u8,
+    data_len: usize,
+    instructions: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(decoder) = decoder else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -361,7 +389,15 @@ pub unsafe extern "C" fn soyokaze_qpack_decoder_on_encoder_instructions(decoder:
 ///
 /// `block` must either be null or point to `block_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_decode(decoder: Option<&mut Decoder>, stream_id: u64, block: *const u8, block_len: usize, out: Option<&mut MaybeUninit<*mut Fields>>, instructions: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_qpack_decode(
+    decoder: Option<&mut Decoder>,
+    stream_id: u64,
+    block: *const u8,
+    block_len: usize,
+    out: Option<&mut MaybeUninit<*mut Fields>>,
+    instructions: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(decoder), Some(out), Some(instructions)) = (decoder, out, instructions) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -390,73 +426,55 @@ pub unsafe extern "C" fn soyokaze_qpack_decode(decoder: Option<&mut Decoder>, st
 /// The capacity a dynamic table starts at: none, until the peer allows one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_default_capacity() -> usize {
-    crate::ffi::Guard::run(move || {
-        DynamicTable::DEFAULT_CAPACITY
-    })
+    crate::ffi::Guard::run(move || DynamicTable::DEFAULT_CAPACITY)
 }
 
 /// The capacity an encoder bounds itself to unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_default_capacity_limit() -> usize {
-    crate::ffi::Guard::run(move || {
-        Encoder::DEFAULT_CAPACITY_LIMIT
-    })
+    crate::ffi::Guard::run(move || Encoder::DEFAULT_CAPACITY_LIMIT)
 }
 
 /// How many unacknowledged sections an encoder allows unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_default_max_outstanding_sections() -> usize {
-    crate::ffi::Guard::run(move || {
-        Encoder::DEFAULT_MAX_OUTSTANDING_SECTIONS
-    })
+    crate::ffi::Guard::run(move || Encoder::DEFAULT_MAX_OUTSTANDING_SECTIONS)
 }
 
 /// How large one buffered instruction may grow unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_default_max_instruction_size() -> usize {
-    crate::ffi::Guard::run(move || {
-        Encoder::DEFAULT_MAX_INSTRUCTION_SIZE
-    })
+    crate::ffi::Guard::run(move || Encoder::DEFAULT_MAX_INSTRUCTION_SIZE)
 }
 
 /// How much of a drained stream buffer is kept for reuse.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_default_idle_capacity() -> usize {
-    crate::ffi::Guard::run(move || {
-        Encoder::DEFAULT_IDLE_CAPACITY
-    })
+    crate::ffi::Guard::run(move || Encoder::DEFAULT_IDLE_CAPACITY)
 }
 
 /// The table capacity a decoder advertises unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_default_max_capacity() -> usize {
-    crate::ffi::Guard::run(move || {
-        Decoder::DEFAULT_MAX_CAPACITY
-    })
+    crate::ffi::Guard::run(move || Decoder::DEFAULT_MAX_CAPACITY)
 }
 
 /// How large one decoded section may grow unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_default_max_decoded_size() -> usize {
-    crate::ffi::Guard::run(move || {
-        Decoder::DEFAULT_MAX_DECODED_SIZE
-    })
+    crate::ffi::Guard::run(move || Decoder::DEFAULT_MAX_DECODED_SIZE)
 }
 
 /// How many streams may block on the encoder stream unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_default_max_blocked_streams() -> usize {
-    crate::ffi::Guard::run(move || {
-        Decoder::DEFAULT_MAX_BLOCKED_STREAMS
-    })
+    crate::ffi::Guard::run(move || Decoder::DEFAULT_MAX_BLOCKED_STREAMS)
 }
 
 /// How many entries the static table holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_static_count() -> usize {
-    crate::ffi::Guard::run(move || {
-        StaticTable::entries().len()
-    })
+    crate::ffi::Guard::run(move || StaticTable::entries().len())
 }
 
 /// The lowest index the static table is numbered from.
@@ -465,25 +483,19 @@ pub extern "C" fn soyokaze_qpack_static_count() -> usize {
 /// from HPACK here.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_static_base() -> usize {
-    crate::ffi::Guard::run(move || {
-        0
-    })
+    crate::ffi::Guard::run(move || 0)
 }
 
 /// The name of the static table entry at `index`, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_static_name(index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(StaticTable::entries().get(index).map(|field| field.name.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(StaticTable::entries().get(index).map(|field| field.name.as_str())))
 }
 
 /// The value of the static table entry at `index`, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_static_value(index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(StaticTable::entries().get(index).map(|field| field.value.as_bytes()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(StaticTable::entries().get(index).map(|field| field.value.as_bytes())))
 }
 
 /// The reverse index over the static table, borrowed from the library.
@@ -504,7 +516,14 @@ pub extern "C" fn soyokaze_qpack_static_index() -> *const crate::ffi::codecs::fi
 /// `name` and `value` must point to their stated number of readable octets,
 /// and `out` and `exact` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_static_find(name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<u64>>, exact: Option<&mut MaybeUninit<bool>>) -> bool {
+pub unsafe extern "C" fn soyokaze_qpack_static_find(
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+    out: Option<&mut MaybeUninit<u64>>,
+    exact: Option<&mut MaybeUninit<bool>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
@@ -532,58 +551,44 @@ pub unsafe extern "C" fn soyokaze_qpack_static_find(name: *const u8, name_len: u
 /// How many octets the entries in a dynamic table add up to.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_table_size(table: Option<&DynamicTable>) -> usize {
-    crate::ffi::Guard::run(move || {
-        table.map_or(0, |table| table.size())
-    })
+    crate::ffi::Guard::run(move || table.map_or(0, |table| table.size()))
 }
 
 /// What the dynamic table is currently sized to.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_table_capacity(table: Option<&DynamicTable>) -> usize {
-    crate::ffi::Guard::run(move || {
-        table.map_or(0, |table| table.capacity())
-    })
+    crate::ffi::Guard::run(move || table.map_or(0, |table| table.capacity()))
 }
 
 /// How many entries the dynamic table holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_table_len(table: Option<&DynamicTable>) -> usize {
-    crate::ffi::Guard::run(move || {
-        table.map_or(0, |table| table.len())
-    })
+    crate::ffi::Guard::run(move || table.map_or(0, |table| table.len()))
 }
 
 /// Whether the dynamic table holds nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_table_is_empty(table: Option<&DynamicTable>) -> bool {
-    crate::ffi::Guard::run(move || {
-        table.is_none_or(|table| table.is_empty())
-    })
+    crate::ffi::Guard::run(move || table.is_none_or(|table| table.is_empty()))
 }
 
 /// How many entries have ever been inserted, which is what absolute indices
 /// count against.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_table_inserted_count(table: Option<&DynamicTable>) -> u64 {
-    crate::ffi::Guard::run(move || {
-        table.map_or(0, |table| table.inserted_count())
-    })
+    crate::ffi::Guard::run(move || table.map_or(0, |table| table.inserted_count()))
 }
 
 /// The name of the entry at `absolute_index`, borrowed from the table.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_table_name(table: Option<&DynamicTable>, absolute_index: u64) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(table.and_then(|table| table.get(absolute_index)).map(|field| field.name.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(table.and_then(|table| table.get(absolute_index)).map(|field| field.name.as_str())))
 }
 
 /// The value of the entry at `absolute_index`, borrowed from the table.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_table_value(table: Option<&DynamicTable>, absolute_index: u64) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(table.and_then(|table| table.get(absolute_index)).map(|field| field.value.as_bytes()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(table.and_then(|table| table.get(absolute_index)).map(|field| field.value.as_bytes())))
 }
 
 /// Whether a field would fit in the table as it is sized now.
@@ -609,33 +614,27 @@ pub unsafe extern "C" fn soyokaze_qpack_table_fits(table: Option<&DynamicTable>,
 /// live entry.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_table_relative(table: Option<&DynamicTable>, index: u64) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match table.and_then(|table| table.relative(index)) {
-            Some(relative) => relative as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match table.and_then(|table| table.relative(index)) {
+        Some(relative) => relative as i64,
+        None => -1,
     })
 }
 
 /// The absolute index a block's indexed reference names, or `-1`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_table_indexed(table: Option<&DynamicTable>, base: u64, index: u64) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match table.and_then(|table| table.indexed(base, index)) {
-            Some(absolute) => absolute as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match table.and_then(|table| table.indexed(base, index)) {
+        Some(absolute) => absolute as i64,
+        None => -1,
     })
 }
 
 /// The absolute index a block's post-base reference names, or `-1`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_table_post_base(table: Option<&DynamicTable>, base: u64, index: u64) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match table.and_then(|table| table.post_base(base, index)) {
-            Some(absolute) => absolute as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match table.and_then(|table| table.post_base(base, index)) {
+        Some(absolute) => absolute as i64,
+        None => -1,
     })
 }
 
@@ -649,7 +648,15 @@ pub extern "C" fn soyokaze_qpack_table_post_base(table: Option<&DynamicTable>, b
 /// As [`soyokaze_qpack_table_fits`], and `out` and `exact` must either be null
 /// or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_table_find(table: Option<&DynamicTable>, name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<u64>>, exact: Option<&mut MaybeUninit<bool>>) -> bool {
+pub unsafe extern "C" fn soyokaze_qpack_table_find(
+    table: Option<&DynamicTable>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+    out: Option<&mut MaybeUninit<u64>>,
+    exact: Option<&mut MaybeUninit<bool>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
@@ -686,7 +693,17 @@ pub unsafe extern "C" fn soyokaze_qpack_table_find(table: Option<&DynamicTable>,
 /// As [`soyokaze_qpack_table_find`], and `blocked` must either be null or be
 /// writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_table_probe(table: Option<&DynamicTable>, name: *const u8, name_len: usize, value: *const u8, value_len: usize, below: u64, out: *mut u64, exact: *mut bool, blocked: *mut bool) -> bool {
+pub unsafe extern "C" fn soyokaze_qpack_table_probe(
+    table: Option<&DynamicTable>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+    below: u64,
+    out: *mut u64,
+    exact: *mut bool,
+    blocked: *mut bool,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
@@ -726,26 +743,20 @@ pub unsafe extern "C" fn soyokaze_qpack_table_probe(table: Option<&DynamicTable>
 /// The most entries a table of this capacity could ever hold.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_prefix_max_entries(max_capacity: usize) -> u64 {
-    crate::ffi::Guard::run(move || {
-        Prefix::max_entries(max_capacity)
-    })
+    crate::ffi::Guard::run(move || Prefix::max_entries(max_capacity))
 }
 
 /// The index a field block names an absolute entry by, counted back from
 /// `base`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_prefix_relative(base: u64, absolute: u64) -> u64 {
-    crate::ffi::Guard::run(move || {
-        Prefix::relative(base, absolute)
-    })
+    crate::ffi::Guard::run(move || Prefix::relative(base, absolute))
 }
 
 /// Encodes the required insert count that leads a field block.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_prefix_encode_insert_count(required: u64, max_capacity: usize) -> u64 {
-    crate::ffi::Guard::run(move || {
-        Prefix::encode_insert_count(required, max_capacity)
-    })
+    crate::ffi::Guard::run(move || Prefix::encode_insert_count(required, max_capacity))
 }
 
 /// Recovers the required insert count from its wrapped form.
@@ -786,9 +797,7 @@ pub enum EncoderInstructionKind {
 /// Builds a `SetDynamicTableCapacity` instruction.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_instruction_set_capacity(capacity: usize) -> *mut EncoderInstruction {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(EncoderInstruction::SetDynamicTableCapacity { capacity }))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(EncoderInstruction::SetDynamicTableCapacity { capacity })))
 }
 
 /// Builds an `InsertWithNameReference` instruction.
@@ -797,7 +806,12 @@ pub extern "C" fn soyokaze_qpack_encoder_instruction_set_capacity(capacity: usiz
 ///
 /// `value` must either be null or point to `value_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_encoder_instruction_insert_with_name_reference(from_static: bool, name_index: u64, value: *const u8, value_len: usize) -> *mut EncoderInstruction {
+pub unsafe extern "C" fn soyokaze_qpack_encoder_instruction_insert_with_name_reference(
+    from_static: bool,
+    name_index: u64,
+    value: *const u8,
+    value_len: usize,
+) -> *mut EncoderInstruction {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `value` is null or points to `value_len`
         // readable octets, which outlive this call.
@@ -813,7 +827,12 @@ pub unsafe extern "C" fn soyokaze_qpack_encoder_instruction_insert_with_name_ref
 /// `name` and `value` must either be null or point to their stated number of
 /// readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_encoder_instruction_insert_with_literal_name(name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> *mut EncoderInstruction {
+pub unsafe extern "C" fn soyokaze_qpack_encoder_instruction_insert_with_literal_name(
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+) -> *mut EncoderInstruction {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets, which outlive this call.
@@ -828,9 +847,7 @@ pub unsafe extern "C" fn soyokaze_qpack_encoder_instruction_insert_with_literal_
 /// Builds a `Duplicate` instruction.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_instruction_duplicate(index: u64) -> *mut EncoderInstruction {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(EncoderInstruction::Duplicate { index }))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(EncoderInstruction::Duplicate { index })))
 }
 
 /// Releases an [`EncoderInstruction`].
@@ -853,70 +870,58 @@ pub unsafe extern "C" fn soyokaze_qpack_encoder_instruction_free(instruction: *m
 /// A null handle reads as `SetDynamicTableCapacity`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_instruction_kind(instruction: Option<&EncoderInstruction>) -> EncoderInstructionKind {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(EncoderInstruction::SetDynamicTableCapacity { .. }) | None => EncoderInstructionKind::SetDynamicTableCapacity,
-            Some(EncoderInstruction::InsertWithNameReference { .. }) => EncoderInstructionKind::InsertWithNameReference,
-            Some(EncoderInstruction::InsertWithLiteralName { .. }) => EncoderInstructionKind::InsertWithLiteralName,
-            Some(EncoderInstruction::Duplicate { .. }) => EncoderInstructionKind::Duplicate,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(EncoderInstruction::SetDynamicTableCapacity { .. }) | None => EncoderInstructionKind::SetDynamicTableCapacity,
+        Some(EncoderInstruction::InsertWithNameReference { .. }) => EncoderInstructionKind::InsertWithNameReference,
+        Some(EncoderInstruction::InsertWithLiteralName { .. }) => EncoderInstructionKind::InsertWithLiteralName,
+        Some(EncoderInstruction::Duplicate { .. }) => EncoderInstructionKind::Duplicate,
     })
 }
 
 /// The capacity a `SetDynamicTableCapacity` asks for, or zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_instruction_capacity(instruction: Option<&EncoderInstruction>) -> usize {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(EncoderInstruction::SetDynamicTableCapacity { capacity }) => *capacity,
-            _ => 0,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(EncoderInstruction::SetDynamicTableCapacity { capacity }) => *capacity,
+        _ => 0,
     })
 }
 
 /// Whether an `InsertWithNameReference` addresses the static table.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_instruction_from_static(instruction: Option<&EncoderInstruction>) -> bool {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(EncoderInstruction::InsertWithNameReference { from_static, .. }) => *from_static,
-            _ => false,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(EncoderInstruction::InsertWithNameReference { from_static, .. }) => *from_static,
+        _ => false,
     })
 }
 
 /// The entry an `InsertWithNameReference` or a `Duplicate` names, or zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_instruction_index(instruction: Option<&EncoderInstruction>) -> u64 {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(EncoderInstruction::InsertWithNameReference { name_index, .. }) => *name_index,
-            Some(EncoderInstruction::Duplicate { index }) => *index,
-            _ => 0,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(EncoderInstruction::InsertWithNameReference { name_index, .. }) => *name_index,
+        Some(EncoderInstruction::Duplicate { index }) => *index,
+        _ => 0,
     })
 }
 
 /// The name an `InsertWithLiteralName` spells out, borrowed from the handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_instruction_name(instruction: Option<&EncoderInstruction>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(EncoderInstruction::InsertWithLiteralName { name, .. }) => Slice::new(name),
-            _ => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(EncoderInstruction::InsertWithLiteralName { name, .. }) => Slice::new(name),
+        _ => Slice::ABSENT,
     })
 }
 
 /// The value an insertion spells out, borrowed from the handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_instruction_value(instruction: Option<&EncoderInstruction>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(EncoderInstruction::InsertWithNameReference { value, .. }) => Slice::new(value),
-            Some(EncoderInstruction::InsertWithLiteralName { value, .. }) => Slice::new(value),
-            _ => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(EncoderInstruction::InsertWithNameReference { value, .. }) => Slice::new(value),
+        Some(EncoderInstruction::InsertWithLiteralName { value, .. }) => Slice::new(value),
+        _ => Slice::ABSENT,
     })
 }
 
@@ -924,11 +929,9 @@ pub extern "C" fn soyokaze_qpack_encoder_instruction_value(instruction: Option<&
 /// caller.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_instruction_encode(instruction: Option<&EncoderInstruction>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(instruction) => Buffer::new(instruction.encode()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(instruction) => Buffer::new(instruction.encode()),
+        None => Buffer::EMPTY,
     })
 }
 
@@ -943,7 +946,13 @@ pub extern "C" fn soyokaze_qpack_encoder_instruction_encode(instruction: Option<
 /// `data` must either be null or point to `data_len` readable octets, and
 /// `out` and `read` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_encoder_instruction_decode(data: *const u8, data_len: usize, out: Option<&mut MaybeUninit<*mut EncoderInstruction>>, read: Option<&mut MaybeUninit<usize>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_qpack_encoder_instruction_decode(
+    data: *const u8,
+    data_len: usize,
+    out: Option<&mut MaybeUninit<*mut EncoderInstruction>>,
+    read: Option<&mut MaybeUninit<usize>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -985,25 +994,19 @@ pub enum DecoderInstructionKind {
 /// Builds a `SectionAcknowledgment` instruction.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_instruction_section_acknowledgment(stream_id: u64) -> *mut DecoderInstruction {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(DecoderInstruction::SectionAcknowledgment { stream_id }))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(DecoderInstruction::SectionAcknowledgment { stream_id })))
 }
 
 /// Builds a `StreamCancellation` instruction.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_instruction_stream_cancellation(stream_id: u64) -> *mut DecoderInstruction {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(DecoderInstruction::StreamCancellation { stream_id }))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(DecoderInstruction::StreamCancellation { stream_id })))
 }
 
 /// Builds an `InsertCountIncrement` instruction.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_instruction_insert_count_increment(increment: u64) -> *mut DecoderInstruction {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(DecoderInstruction::InsertCountIncrement { increment }))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(DecoderInstruction::InsertCountIncrement { increment })))
 }
 
 /// Releases a [`DecoderInstruction`].
@@ -1026,35 +1029,29 @@ pub unsafe extern "C" fn soyokaze_qpack_decoder_instruction_free(instruction: *m
 /// A null handle reads as `SectionAcknowledgment`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_instruction_kind(instruction: Option<&DecoderInstruction>) -> DecoderInstructionKind {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(DecoderInstruction::SectionAcknowledgment { .. }) | None => DecoderInstructionKind::SectionAcknowledgment,
-            Some(DecoderInstruction::StreamCancellation { .. }) => DecoderInstructionKind::StreamCancellation,
-            Some(DecoderInstruction::InsertCountIncrement { .. }) => DecoderInstructionKind::InsertCountIncrement,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(DecoderInstruction::SectionAcknowledgment { .. }) | None => DecoderInstructionKind::SectionAcknowledgment,
+        Some(DecoderInstruction::StreamCancellation { .. }) => DecoderInstructionKind::StreamCancellation,
+        Some(DecoderInstruction::InsertCountIncrement { .. }) => DecoderInstructionKind::InsertCountIncrement,
     })
 }
 
 /// The stream an acknowledgment or a cancellation names, or zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_instruction_stream_id(instruction: Option<&DecoderInstruction>) -> u64 {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(DecoderInstruction::SectionAcknowledgment { stream_id }) => *stream_id,
-            Some(DecoderInstruction::StreamCancellation { stream_id }) => *stream_id,
-            _ => 0,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(DecoderInstruction::SectionAcknowledgment { stream_id }) => *stream_id,
+        Some(DecoderInstruction::StreamCancellation { stream_id }) => *stream_id,
+        _ => 0,
     })
 }
 
 /// How many entries an `InsertCountIncrement` reports, or zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_instruction_increment(instruction: Option<&DecoderInstruction>) -> u64 {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(DecoderInstruction::InsertCountIncrement { increment }) => *increment,
-            _ => 0,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(DecoderInstruction::InsertCountIncrement { increment }) => *increment,
+        _ => 0,
     })
 }
 
@@ -1062,11 +1059,9 @@ pub extern "C" fn soyokaze_qpack_decoder_instruction_increment(instruction: Opti
 /// caller.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_instruction_encode(instruction: Option<&DecoderInstruction>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match instruction {
-            Some(instruction) => Buffer::new(instruction.encode()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match instruction {
+        Some(instruction) => Buffer::new(instruction.encode()),
+        None => Buffer::EMPTY,
     })
 }
 
@@ -1078,7 +1073,13 @@ pub extern "C" fn soyokaze_qpack_decoder_instruction_encode(instruction: Option<
 ///
 /// As [`soyokaze_qpack_encoder_instruction_decode`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_decoder_instruction_decode(data: *const u8, data_len: usize, out: Option<&mut MaybeUninit<*mut DecoderInstruction>>, read: Option<&mut MaybeUninit<usize>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_qpack_decoder_instruction_decode(
+    data: *const u8,
+    data_len: usize,
+    out: Option<&mut MaybeUninit<*mut DecoderInstruction>>,
+    read: Option<&mut MaybeUninit<usize>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -1146,22 +1147,18 @@ pub unsafe extern "C" fn soyokaze_qpack_encoder_queue(encoder: Option<&mut Encod
 /// the encoder is used again.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_stream(encoder: Option<&Encoder>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match encoder {
-            Some(encoder) => Slice::new(encoder.encoder_stream()),
-            None => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match encoder {
+        Some(encoder) => Slice::new(encoder.encoder_stream()),
+        None => Slice::ABSENT,
     })
 }
 
 /// Takes what the encoder has waiting on its stream, owned by the caller.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_take_stream(encoder: Option<&mut Encoder>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match encoder {
-            Some(encoder) => Buffer::new(encoder.take_encoder_stream()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match encoder {
+        Some(encoder) => Buffer::new(encoder.take_encoder_stream()),
+        None => Buffer::EMPTY,
     })
 }
 
@@ -1210,44 +1207,34 @@ pub extern "C" fn soyokaze_qpack_encoder_set_idle_capacity(encoder: Option<&mut 
 /// How many field sections are still unacknowledged.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_outstanding(encoder: Option<&Encoder>) -> usize {
-    crate::ffi::Guard::run(move || {
-        encoder.map_or(0, |encoder| encoder.outstanding())
-    })
+    crate::ffi::Guard::run(move || encoder.map_or(0, |encoder| encoder.outstanding()))
 }
 
 /// How many insertions the peer's decoder is known to have taken in.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_known_received_count(encoder: Option<&Encoder>) -> u64 {
-    crate::ffi::Guard::run(move || {
-        encoder.map_or(0, |encoder| encoder.known_received_count())
-    })
+    crate::ffi::Guard::run(move || encoder.map_or(0, |encoder| encoder.known_received_count()))
 }
 
 /// What the encoder bounds its own table to, whatever the peer permits.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_capacity_limit(encoder: Option<&Encoder>) -> usize {
-    crate::ffi::Guard::run(move || {
-        encoder.map_or(0, |encoder| encoder.capacity_limit())
-    })
+    crate::ffi::Guard::run(move || encoder.map_or(0, |encoder| encoder.capacity_limit()))
 }
 
 /// The peer's advertised table capacity, as last recorded.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_max_capacity(encoder: Option<&Encoder>) -> usize {
-    crate::ffi::Guard::run(move || {
-        encoder.map_or(0, |encoder| encoder.max_capacity())
-    })
+    crate::ffi::Guard::run(move || encoder.map_or(0, |encoder| encoder.max_capacity()))
 }
 
 /// The encoder's dynamic table, borrowed until the encoder is freed or used
 /// again.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_encoder_table(encoder: Option<&Encoder>) -> *const DynamicTable {
-    crate::ffi::Guard::run(move || {
-        match encoder {
-            Some(encoder) => encoder.dynamic_table(),
-            None => std::ptr::null(),
-        }
+    crate::ffi::Guard::run(move || match encoder {
+        Some(encoder) => encoder.dynamic_table(),
+        None => std::ptr::null(),
     })
 }
 
@@ -1261,12 +1248,22 @@ pub extern "C" fn soyokaze_qpack_encoder_table(encoder: Option<&Encoder>) -> *co
 ///
 /// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_encoder_reference(encoder: Option<&Encoder>, name: *const u8, name_len: usize, value: *const u8, value_len: usize, from_static: *mut bool, out: *mut u64, exact: *mut bool) -> bool {
+pub unsafe extern "C" fn soyokaze_qpack_encoder_reference(
+    encoder: Option<&Encoder>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+    from_static: *mut bool,
+    out: *mut u64,
+    exact: *mut bool,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
         // octets; all of which outlive this call.
-        let (Some(encoder), Some(name), Some(value)) = (encoder, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) }) else {
+        let (Some(encoder), Some(name), Some(value)) = (encoder, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) })
+        else {
             return false;
         };
 
@@ -1363,22 +1360,18 @@ pub unsafe extern "C" fn soyokaze_qpack_decoder_queue(decoder: Option<&mut Decod
 /// the decoder is used again.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_stream(decoder: Option<&Decoder>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match decoder {
-            Some(decoder) => Slice::new(decoder.decoder_stream()),
-            None => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match decoder {
+        Some(decoder) => Slice::new(decoder.decoder_stream()),
+        None => Slice::ABSENT,
     })
 }
 
 /// Takes what the decoder has waiting on its stream, owned by the caller.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_take_stream(decoder: Option<&mut Decoder>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match decoder {
-            Some(decoder) => Buffer::new(decoder.take_decoder_stream()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match decoder {
+        Some(decoder) => Buffer::new(decoder.take_decoder_stream()),
+        None => Buffer::EMPTY,
     })
 }
 
@@ -1426,9 +1419,7 @@ pub extern "C" fn soyokaze_qpack_decoder_set_idle_capacity(decoder: Option<&mut 
 /// How many streams are waiting on insertions that have not arrived.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_blocked(decoder: Option<&Decoder>) -> usize {
-    crate::ffi::Guard::run(move || {
-        decoder.map_or(0, |decoder| decoder.blocked())
-    })
+    crate::ffi::Guard::run(move || decoder.map_or(0, |decoder| decoder.blocked()))
 }
 
 /// Which streams the last insertions unblocked, owned by the caller.
@@ -1476,7 +1467,12 @@ pub extern "C" fn soyokaze_qpack_decoder_cancel(decoder: Option<&mut Decoder>, s
 /// `instruction` must either be null or be a handle from this library that
 /// has not been freed; it is consumed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_decoder_on_encoder_instruction(decoder: Option<&mut Decoder>, instruction: *mut EncoderInstruction, out: Option<&mut MaybeUninit<*mut DecoderInstruction>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_qpack_decoder_on_encoder_instruction(
+    decoder: Option<&mut Decoder>,
+    instruction: *mut EncoderInstruction,
+    out: Option<&mut MaybeUninit<*mut DecoderInstruction>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         if instruction.is_null() {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -1510,11 +1506,9 @@ pub unsafe extern "C" fn soyokaze_qpack_decoder_on_encoder_instruction(decoder: 
 /// again.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_qpack_decoder_table(decoder: Option<&Decoder>) -> *const DynamicTable {
-    crate::ffi::Guard::run(move || {
-        match decoder {
-            Some(decoder) => decoder.dynamic_table(),
-            None => std::ptr::null(),
-        }
+    crate::ffi::Guard::run(move || match decoder {
+        Some(decoder) => decoder.dynamic_table(),
+        None => std::ptr::null(),
     })
 }
 
@@ -1527,7 +1521,14 @@ pub extern "C" fn soyokaze_qpack_decoder_table(decoder: Option<&Decoder>) -> *co
 ///
 /// `name` and `value` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_qpack_decoder_resolve(decoder: Option<&Decoder>, from_static: bool, base: u64, index: u64, name: *mut Buffer, value: *mut Buffer) -> bool {
+pub unsafe extern "C" fn soyokaze_qpack_decoder_resolve(
+    decoder: Option<&Decoder>,
+    from_static: bool,
+    base: u64,
+    index: u64,
+    name: *mut Buffer,
+    value: *mut Buffer,
+) -> bool {
     crate::ffi::Guard::run(move || {
         let Some(decoder) = decoder else {
             return false;

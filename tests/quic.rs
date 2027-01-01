@@ -1,11 +1,13 @@
 use bytes::Bytes;
 
+use soyokaze::types::Limits;
 use soyokaze::types::{Body, ConnectionID, Message, Method, Port, Version};
 use soyokaze::versions::connection::Connection;
-use soyokaze::types::Limits;
+use soyokaze::versions::quic::{
+    AddressTokens, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICDialer, QUICDriver, QUICHandshake, QUICListener, QUICOutcome, QUICServerTLS,
+};
 use soyokaze::websocket::{CloseCode, Opcode};
 use soyokaze::{Client, ClientConfig, Compression, Handler, Identity, Request, Response, Server, ServerConfig};
-use soyokaze::versions::quic::{AddressTokens, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICDialer, QUICDriver, QUICHandshake, QUICListener, QUICOutcome, QUICServerTLS};
 
 #[derive(Clone)]
 struct Echo;
@@ -24,10 +26,7 @@ struct Certificate {
 fn certificate() -> Certificate {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("no certificate");
 
-    Certificate {
-        der: issued.cert.der().to_vec(),
-        key: issued.signing_key.serialize_der(),
-    }
+    Certificate { der: issued.cert.der().to_vec(), key: issued.signing_key.serialize_der() }
 }
 
 #[test]
@@ -48,17 +47,10 @@ fn many_requests_share_one_quic_connection() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
 
     let answered = runtime.block_on(async move {
-        let client = Client::new(ClientConfig {
-            versions: vec![Version::V3_0],
-            roots: Some(vec![certificate.der]),
-            ..ClientConfig::default()
-        });
+        let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![certificate.der]), ..ClientConfig::default() });
 
         let id = ConnectionID(Bytes::from_static(b"test"));
-        let mut connection = client
-            .connect_quic("localhost", port, id, "localhost")
-            .await
-            .expect("the client could not reach the server over QUIC");
+        let mut connection = client.connect_quic("localhost", port, id, "localhost").await.expect("the client could not reach the server over QUIC");
 
         let mut answered = 0;
         for _ in 0..REQUESTS {
@@ -127,22 +119,12 @@ fn a_websocket_over_quic_survives_more_writes_than_it_can_buffer() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
 
     let echoed = runtime.block_on(async move {
-        let client = Client::new(ClientConfig {
-            versions: vec![Version::V3_0],
-            roots: Some(vec![certificate.der]),
-            ..ClientConfig::default()
-        });
+        let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![certificate.der]), ..ClientConfig::default() });
 
         let id = ConnectionID(Bytes::from_static(b"test"));
-        let connection = client
-            .connect_quic("localhost", port, id, "localhost")
-            .await
-            .expect("the client could not reach the server over QUIC");
+        let connection = client.connect_quic("localhost", port, id, "localhost").await.expect("the client could not reach the server over QUIC");
 
-        let mut socket = connection
-            .open_websocket("localhost", "/chat", soyokaze::Limits::default())
-            .await
-            .expect("the tunnel did not open");
+        let mut socket = connection.open_websocket("localhost", "/chat", soyokaze::Limits::default()).await.expect("the tunnel did not open");
 
         let payload = vec![b'x'; 4096];
         let mut echoed = 0;
@@ -192,17 +174,10 @@ fn a_connection_is_wound_down_at_its_request_ceiling() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
 
     let served = runtime.block_on(async move {
-        let client = Client::new(ClientConfig {
-            versions: vec![Version::V3_0],
-            roots: Some(vec![certificate.der]),
-            ..ClientConfig::default()
-        });
+        let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![certificate.der]), ..ClientConfig::default() });
 
         let id = ConnectionID(Bytes::from_static(b"test"));
-        let mut connection = client
-            .connect_quic("localhost", port, id.clone(), "localhost")
-            .await
-            .expect("the client could not reach the server over QUIC");
+        let mut connection = client.connect_quic("localhost", port, id.clone(), "localhost").await.expect("the client could not reach the server over QUIC");
 
         let mut served = 0u64;
         for _ in 0..CEILING * 2 {
@@ -225,10 +200,7 @@ fn a_connection_is_wound_down_at_its_request_ceiling() {
 
         // Winding one connection down must not cost the peer anything but a
         // reconnect: a fresh connection is served as the first one was.
-        let mut fresh = client
-            .connect_quic("localhost", port, id, "localhost")
-            .await
-            .expect("a fresh connection was refused after the first wound down");
+        let mut fresh = client.connect_quic("localhost", port, id, "localhost").await.expect("a fresh connection was refused after the first wound down");
 
         let request = Message::request(Method::GET, "/index.html", Version::V3_0);
         let response = tokio::time::timeout(std::time::Duration::from_secs(10), client.request(&mut fresh, request))
@@ -278,17 +250,10 @@ fn an_http_3_exchange_is_compressed_and_names_the_peer() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
 
     runtime.block_on(async move {
-        let client = Client::new(ClientConfig {
-            versions: vec![Version::V3_0],
-            roots: Some(vec![certificate.der]),
-            ..ClientConfig::default()
-        });
+        let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![certificate.der]), ..ClientConfig::default() });
 
         let id = ConnectionID(Bytes::from_static(b"test"));
-        let mut connection = client
-            .connect_quic("localhost", port, id, "localhost")
-            .await
-            .expect("the client could not reach the server over QUIC");
+        let mut connection = client.connect_quic("localhost", port, id, "localhost").await.expect("the client could not reach the server over QUIC");
 
         let request = Message::request(Method::GET, "/index.html", Version::V3_0);
         let response = tokio::time::timeout(std::time::Duration::from_secs(10), client.request(&mut connection, request))
@@ -750,7 +715,9 @@ fn a_dial_that_hears_nothing_times_out_at_its_handshake_deadline() {
         let config = QUICConfig { handshake_timeout: 0.3, ..QUICConfig::default() };
 
         let started = std::time::Instant::now();
-        let dialled = tokio::time::timeout(std::time::Duration::from_secs(5), QUICDialer::connect(Some("localhost"), udp, &config, &tls, Idle::default())).await.expect("the dial outlived its deadline");
+        let dialled = tokio::time::timeout(std::time::Duration::from_secs(5), QUICDialer::connect(Some("localhost"), udp, &config, &tls, Idle::default()))
+            .await
+            .expect("the dial outlived its deadline");
 
         assert!(matches!(dialled, Err(soyokaze::Error::Timeout(_))), "a silent peer must time the dial out, got {dialled:?}");
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "the deadline must be kept, took {:?}", started.elapsed());
@@ -910,7 +877,14 @@ mod stateless_resets {
 
     fn listener(resets: Option<Arc<StatelessResets>>, idle_timeout: f64) -> (std::net::SocketAddr, soyokaze::versions::quic::QUICIncomingStream) {
         let certificate = certificate();
-        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+        let tls = QUICServerTLS {
+            identity: Identity::new(vec![certificate.der], certificate.key),
+            ech: None,
+            tls: soyokaze::tls::TLSConfig::default(),
+            tickets: None,
+            client_auth: None,
+            identities: None,
+        };
         let config = QUICConfig { address_validation: false, handshake_timeout: 10.0, idle_timeout, stateless_resets: resets, ..QUICConfig::default() };
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("no UDP socket");
         let (incoming, address) = QUICListener::bind(udp, &config, &tls).expect("the listener did not bind");
@@ -943,7 +917,8 @@ mod stateless_resets {
         let mut buffer = vec![0u8; 65535];
 
         loop {
-            let (len, from) = tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_from(&mut buffer)).await.expect("no answer").expect("no answer");
+            let (len, from) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_from(&mut buffer)).await.expect("no answer").expect("no answer");
             if from == peer {
                 return buffer[..len].to_vec();
             }
@@ -962,14 +937,19 @@ mod stateless_resets {
     }
 
     /// A client connected to `origin`, whose connection was accepted there.
-    async fn connected(origin: std::net::SocketAddr, mut incoming: soyokaze::versions::quic::QUICIncomingStream, idle: Idle) -> (quiche::Connection, tokio::net::UdpSocket, soyokaze::versions::quic::QUICIncomingStream) {
+    async fn connected(
+        origin: std::net::SocketAddr,
+        mut incoming: soyokaze::versions::quic::QUICIncomingStream,
+        idle: Idle,
+    ) -> (quiche::Connection, tokio::net::UdpSocket, soyokaze::versions::quic::QUICIncomingStream) {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
         let local = socket.local_addr().unwrap();
         let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("no client config");
         config.set_application_protos(&[b"h3"]).expect("no ALPN");
         config.verify_peer(false);
         config.set_max_idle_timeout(30_000);
-        let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x11; 16]), local, origin, &mut config).expect("no client connection");
+        let mut conn =
+            quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x11; 16]), local, origin, &mut config).expect("no client connection");
 
         let accept = tokio::spawn(async move {
             let arrived = incoming.recv().await.expect("no connection arrived");
@@ -1124,8 +1104,14 @@ mod initial_packets {
     fn the_initial_keys_are_derived_as_appendix_a_gives_them() {
         assert_eq!(&InitialKeys::SALT[..], &octets("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")[..]);
         assert_eq!(&InitialKeys::secret(&octets(DCID)).unwrap()[..], &octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44")[..]);
-        assert_eq!(&InitialKeys::expand_label::<32>(&octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"), "client in").unwrap()[..], &octets("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")[..]);
-        assert_eq!(&InitialKeys::expand_label::<32>(&octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"), "server in").unwrap()[..], &octets("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")[..]);
+        assert_eq!(
+            &InitialKeys::expand_label::<32>(&octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"), "client in").unwrap()[..],
+            &octets("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")[..]
+        );
+        assert_eq!(
+            &InitialKeys::expand_label::<32>(&octets("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"), "server in").unwrap()[..],
+            &octets("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")[..]
+        );
 
         let client = InitialKeys::client(&octets(DCID)).unwrap();
         assert_eq!(&client.key()[..], &octets("1f369613dd76d5467730efcbe3b1a22d")[..]);
@@ -1217,7 +1203,10 @@ mod initial_packets {
         let handshake = datagram.len();
         datagram.extend_from_slice(&[0x40, 1, 2, 3, 4]);
 
-        assert_eq!(InitialHeader::packets(&datagram), vec![(0..initial, false), (initial..zero_rtt, true), (zero_rtt..handshake, false), (handshake..datagram.len(), false)]);
+        assert_eq!(
+            InitialHeader::packets(&datagram),
+            vec![(0..initial, false), (initial..zero_rtt, true), (zero_rtt..handshake, false), (handshake..datagram.len(), false)]
+        );
 
         // A Length past the end, and another version, run to the end.
         assert_eq!(InitialHeader::packets(&[0xd0, 0, 0, 0, 1, 0, 0, 9, 1]), vec![(0..9, true)]);
@@ -1339,7 +1328,8 @@ mod invalid_tokens {
             let refusal = reply(&client).await.expect("an expired token must be answered");
             let header = InitialHeader::parse(&refusal).expect("the refusal is an Initial");
             let sent = InitialHeader::parse(&second).expect("the second Initial parses");
-            let (_, payload) = InitialKeys::server(&sent.dcid).unwrap().open(&refusal, &header).expect("the refusal does not open with the server's Initial keys");
+            let (_, payload) =
+                InitialKeys::server(&sent.dcid).unwrap().open(&refusal, &header).expect("the refusal does not open with the server's Initial keys");
             assert_eq!(&payload[..2], &[0x1c, 0x0b], "a CONNECTION_CLOSE with INVALID_TOKEN");
             assert!(incoming.try_recv().is_err());
         });
@@ -1468,7 +1458,12 @@ mod early_data {
     }
 
     pub(super) fn request() -> Vec<u8> {
-        let fields = [HeaderField::new(":method", "GET"), HeaderField::new(":scheme", "https"), HeaderField::new(":authority", "localhost"), HeaderField::new(":path", "/")];
+        let fields = [
+            HeaderField::new(":method", "GET"),
+            HeaderField::new(":scheme", "https"),
+            HeaderField::new(":authority", "localhost"),
+            HeaderField::new(":path", "/"),
+        ];
         let block = qpack::Encoder::new().encode(0, &fields);
         Frame::Headers(block.into()).encode().to_vec()
     }
@@ -1522,7 +1517,8 @@ mod early_data {
     async fn session(server: std::net::SocketAddr) -> Vec<u8> {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
         let mut config = config();
-        let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x21; 16]), socket.local_addr().unwrap(), server, &mut config).expect("no client connection");
+        let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x21; 16]), socket.local_addr().unwrap(), server, &mut config)
+            .expect("no client connection");
 
         drive(&mut conn, &socket, |conn| conn.is_established()).await;
         conn.stream_send(2, &control(), false).expect("no control stream");
@@ -1546,7 +1542,8 @@ mod early_data {
     async fn resumed(server: std::net::SocketAddr, session: &[u8]) -> (bool, Option<String>, Option<String>) {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
         let mut config = config();
-        let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x22; 16]), socket.local_addr().unwrap(), server, &mut config).expect("no client connection");
+        let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x22; 16]), socket.local_addr().unwrap(), server, &mut config)
+            .expect("no client connection");
         conn.set_session(session).expect("the session was refused");
 
         conn.stream_send(2, &control(), false).expect("no control stream in 0-RTT");
@@ -1631,7 +1628,8 @@ mod early_data {
             let session = session(address).await;
             let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
             let mut config = config();
-            let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x24; 16]), socket.local_addr().unwrap(), address, &mut config).expect("no client connection");
+            let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x24; 16]), socket.local_addr().unwrap(), address, &mut config)
+                .expect("no client connection");
             conn.set_session(&session).expect("the session was refused");
             conn.stream_send(2, &control(), false).expect("no control stream in 0-RTT");
             conn.stream_send(0, &request(), true).expect("no request in 0-RTT");
@@ -1674,7 +1672,8 @@ mod early_data {
             let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
             let local = socket.local_addr().unwrap();
             let mut config = config();
-            let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x25; 16]), local, address, &mut config).expect("no client connection");
+            let mut conn =
+                quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x25; 16]), local, address, &mut config).expect("no client connection");
             conn.set_session(&session).expect("the session was refused");
 
             // Only the control stream goes in 0-RTT.
@@ -1686,7 +1685,10 @@ mod early_data {
 
             // The server's flight, taken in without answering.
             while !conn.is_established() {
-                let (len, from) = tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_from(&mut buffer)).await.expect("no server flight").expect("no server flight");
+                let (len, from) = tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_from(&mut buffer))
+                    .await
+                    .expect("no server flight")
+                    .expect("no server flight");
                 let _ = conn.recv(&mut buffer[..len], quiche::RecvInfo { from, to: local });
             }
 
@@ -1851,7 +1853,8 @@ mod acknowledgement_hold {
             let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
             let local = socket.local_addr().unwrap();
             let mut config = config();
-            let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x31; 16]), local, address, &mut config).expect("no client connection");
+            let mut conn =
+                quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x31; 16]), local, address, &mut config).expect("no client connection");
 
             drive(&mut conn, &socket, |conn| conn.is_established()).await;
             conn.stream_send(2, &control(), false).expect("no control stream");
@@ -2002,7 +2005,10 @@ mod udp_batching {
 
             batching.send_from(&server, &run(), 100, Some(arrival.from), arrival.to).await.expect("the run did not go out");
             for _ in 0..6 {
-                let (_, from) = tokio::time::timeout(std::time::Duration::from_secs(1), client.recv_from(&mut buffer)).await.expect("a datagram is missing").expect("no datagram");
+                let (_, from) = tokio::time::timeout(std::time::Duration::from_secs(1), client.recv_from(&mut buffer))
+                    .await
+                    .expect("a datagram is missing")
+                    .expect("no datagram");
                 assert_eq!(from, reached);
             }
 
@@ -2250,12 +2256,12 @@ fn a_server_accepts_a_retried_connection_for_every_original_connection_id_length
             original_destination_cid: &quiche::ConnectionId::from_ref(&original),
             retry_source_cid: &quiche::ConnectionId::from_ref(&retry_scid),
         };
-        let accepted: Result<quiche::Connection, quiche::Error> = quiche::accept_with_retry(&quiche::ConnectionId::from_ref(&scid), ids, local, peer, &mut config);
+        let accepted: Result<quiche::Connection, quiche::Error> =
+            quiche::accept_with_retry(&quiche::ConnectionId::from_ref(&scid), ids, local, peer, &mut config);
 
         assert!(accepted.is_ok(), "a Retry'd connection whose original destination ID is {len} octets was refused: {:?}", accepted.err());
     }
 }
-
 
 /// Encodes a QUIC variable-length integer (RFC 9000 §16).
 fn varint(out: &mut Vec<u8>, value: u64) {
@@ -2344,7 +2350,10 @@ fn a_short_initial_for_a_connection_in_progress_is_discarded() {
         assert!(short.len() < 1200);
         client.send(&short).await.expect("the probe did not go out");
         let answers = drain(&client).await;
-        assert!(answers.iter().all(|datagram| acknowledged(datagram, &header.dcid).is_none_or(|largest| largest < 5)), "an Initial in a datagram under 1200 octets was processed");
+        assert!(
+            answers.iter().all(|datagram| acknowledged(datagram, &header.dcid).is_none_or(|largest| largest < 5)),
+            "an Initial in a datagram under 1200 octets was processed"
+        );
 
         let padded = ping_initial(&header.dcid, &header.scid, 6, 1200);
         assert!(padded.len() >= 1200);
@@ -2554,7 +2563,11 @@ mod path_mtu {
     /// made to it, one exchange after another on one connection.
     async fn exchanges(carries: usize, changes: &[&dyn Fn(&Path)]) -> usize {
         let certificate = super::certificate();
-        let server = Server::new(ServerConfig { versions: vec![Version::V3_0], identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)), ..ServerConfig::default() });
+        let server = Server::new(ServerConfig {
+            versions: vec![Version::V3_0],
+            identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)),
+            ..ServerConfig::default()
+        });
         let handle = server.serve(Large, &[Port::QUIC(0)]).await.expect("the QUIC port did not bind");
         let (path, port) = Path::to(handle.address().unwrap(), carries).await;
 
@@ -2601,7 +2614,14 @@ mod path_mtu {
         use soyokaze::versions::quic::{QUICServerTLS, QUICTransport};
 
         let certificate = super::certificate();
-        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+        let tls = QUICServerTLS {
+            identity: Identity::new(vec![certificate.der], certificate.key),
+            ech: None,
+            tls: soyokaze::tls::TLSConfig::default(),
+            tickets: None,
+            client_auth: None,
+            identities: None,
+        };
         let mut config = QUICConfig::default().quiche(tls.context().expect("no TLS context")).expect("no server config");
         let mut dialling = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("no client config");
         dialling.set_application_protos(&[b"h3"]).expect("no ALPN");
@@ -2672,7 +2692,14 @@ fn a_wildcard_listener_answers_from_the_address_it_was_reached_at() {
     runtime.block_on(async {
         for (bound, address_validation) in [("0.0.0.0:0", true), ("0.0.0.0:0", false), ("[::]:0", true)] {
             let certificate = certificate();
-            let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+            let tls = QUICServerTLS {
+                identity: Identity::new(vec![certificate.der], certificate.key),
+                ech: None,
+                tls: soyokaze::tls::TLSConfig::default(),
+                tickets: None,
+                client_auth: None,
+                identities: None,
+            };
             let Ok(udp) = std::net::UdpSocket::bind(bound) else {
                 continue;
             };
@@ -2836,7 +2863,14 @@ fn a_datagram_from_port_0_starts_nothing() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
     runtime.block_on(async {
         let certificate = certificate();
-        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+        let tls = QUICServerTLS {
+            identity: Identity::new(vec![certificate.der], certificate.key),
+            ech: None,
+            tls: soyokaze::tls::TLSConfig::default(),
+            tickets: None,
+            client_auth: None,
+            identities: None,
+        };
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("no UDP socket");
         let server = udp.local_addr().unwrap();
         let config = QUICConfig { address_validation: false, ..QUICConfig::default() };
@@ -2861,12 +2895,20 @@ fn a_server_that_is_full_refuses_without_a_handshake() {
     runtime.block_on(async {
         let certificate = certificate();
         let limits = soyokaze::ServerLimits { max_connections: 1, ..soyokaze::ServerLimits::default() };
-        let server = Server::new(ServerConfig { versions: vec![Version::V3_0], identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)), limits, ..ServerConfig::default() });
+        let server = Server::new(ServerConfig {
+            versions: vec![Version::V3_0],
+            identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)),
+            limits,
+            ..ServerConfig::default()
+        });
         let handle = server.serve(Echo, &[Port::QUIC(0)]).await.expect("the QUIC port did not bind");
         let address = handle.address().unwrap();
 
         let client = quic_client(certificate.der);
-        let _only = client.connect_quic("localhost", address.port(), ConnectionID(Bytes::from_static(b"only")), "localhost").await.expect("the first connection was refused");
+        let _only = client
+            .connect_quic("localhost", address.port(), ConnectionID(Bytes::from_static(b"only")), "localhost")
+            .await
+            .expect("the first connection was refused");
         let before = tokio::runtime::Handle::current().metrics().num_alive_tasks();
 
         for _ in 0..50 {
@@ -2877,7 +2919,10 @@ fn a_server_that_is_full_refuses_without_a_handshake() {
 
             let mut buffer = vec![0u8; 65535];
             while conn.peer_error().is_none() {
-                let (len, from) = tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_from(&mut buffer)).await.expect("the refusal never came").expect("no refusal");
+                let (len, from) = tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv_from(&mut buffer))
+                    .await
+                    .expect("the refusal never came")
+                    .expect("no refusal");
                 let _ = conn.recv(&mut buffer[..len], quiche::RecvInfo { from, to: local });
                 while let Ok((len, _)) = conn.send(&mut buffer) {
                     socket.send_to(&buffer[..len], address).await.expect("a packet did not go out");
@@ -2902,11 +2947,11 @@ mod exchanges {
 
     use std::time::Duration;
 
+    use soyokaze::Error;
     use soyokaze::types::{Role, StreamID};
     use soyokaze::versions::connection::{AnyConnection, Stream};
     use soyokaze::versions::h3::{Code, H3Connection, H3Session, H3Stream};
     use soyokaze::versions::quic::QUICIncomingStream;
-    use soyokaze::Error;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -2929,7 +2974,14 @@ mod exchanges {
     async fn connected(limits: Limits) -> (H3Connection, H3Connection, QUICIncomingStream) {
         let certificate = certificate();
         let roots = certificate.der.clone();
-        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+        let tls = QUICServerTLS {
+            identity: Identity::new(vec![certificate.der], certificate.key),
+            ech: None,
+            tls: soyokaze::tls::TLSConfig::default(),
+            tickets: None,
+            client_auth: None,
+            identities: None,
+        };
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("no UDP socket");
         let (mut incoming, address) = QUICListener::bind(udp, &QUICConfig::default(), &tls).expect("the listener did not bind");
 
@@ -2995,13 +3047,24 @@ mod exchanges {
         for (sent, stopped) in [(true, false), (true, true), (false, true)] {
             runtime().block_on(async move {
                 let certificate = certificate();
-                let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+                let tls = QUICServerTLS {
+                    identity: Identity::new(vec![certificate.der], certificate.key),
+                    ech: None,
+                    tls: soyokaze::tls::TLSConfig::default(),
+                    tickets: None,
+                    client_auth: None,
+                    identities: None,
+                };
                 let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
                 let config = QUICConfig { address_validation: false, max_streams_bidi: Some(8), ..QUICConfig::default() };
                 let (mut incoming, address) = QUICListener::bind(udp, &config, &tls).unwrap();
 
                 let (mut peer, socket) = Peer::connect(address, 100_000);
-                let (server, ()) = tokio::join!(serving(&mut incoming, Limits::default()), async { while !peer.is_established() { Peer::pump(&mut peer, &socket).await } });
+                let (server, ()) = tokio::join!(serving(&mut incoming, Limits::default()), async {
+                    while !peer.is_established() {
+                        Peer::pump(&mut peer, &socket).await
+                    }
+                });
                 let receiving = tokio::spawn(async move { while !matches!(server.receive_message().await, Err(Error::Closed)) {} });
 
                 for number in 0..40u64 {
@@ -3046,7 +3109,8 @@ mod exchanges {
             config.set_initial_max_stream_data_bidi_local(stream_credit);
             config.set_initial_max_stream_data_uni(100_000);
             config.set_initial_max_streams_uni(3);
-            let peer = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x33; 16]), socket.local_addr().unwrap(), address, &mut config).unwrap();
+            let peer =
+                quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x33; 16]), socket.local_addr().unwrap(), address, &mut config).unwrap();
             (peer, socket)
         }
 
@@ -3054,7 +3118,8 @@ mod exchanges {
         fn request() -> Vec<u8> {
             use soyokaze::codecs::{fields::HeaderField, qpack::Encoder};
 
-            let fields = [(":method", "POST"), (":scheme", "https"), (":authority", "localhost"), (":path", "/")].map(|(name, value)| HeaderField::new(name, value));
+            let fields =
+                [(":method", "POST"), (":scheme", "https"), (":authority", "localhost"), (":path", "/")].map(|(name, value)| HeaderField::new(name, value));
             soyokaze::versions::h3::Frame::Headers(Encoder::new().encode(0, &fields).into()).encode()
         }
 
@@ -3209,13 +3274,23 @@ mod exchanges {
             let (server, client, incoming) = server_runtime.block_on(async {
                 let certificate = certificate();
                 let roots = certificate.der.clone();
-                let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+                let tls = QUICServerTLS {
+                    identity: Identity::new(vec![certificate.der], certificate.key),
+                    ech: None,
+                    tls: soyokaze::tls::TLSConfig::default(),
+                    tickets: None,
+                    client_auth: None,
+                    identities: None,
+                };
                 let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
                 let (mut incoming, address) = QUICListener::bind(udp, &QUICConfig::default(), &tls).unwrap();
 
                 let asking = client_runtime.spawn(async move {
                     let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![roots]), ..ClientConfig::default() });
-                    let mut connection = client.connect_quic("localhost", address.port(), ConnectionID(Bytes::from_static(b"client")), "localhost").await.expect("the dial failed");
+                    let mut connection = client
+                        .connect_quic("localhost", address.port(), ConnectionID(Bytes::from_static(b"client")), "localhost")
+                        .await
+                        .expect("the dial failed");
                     let mut response = connection.request(get("/"), 0).await?;
                     response.collect_body(1 << 24).await?;
                     Ok::<_, Error>(response.body.as_ref().and_then(Body::len))
@@ -3251,7 +3326,11 @@ mod exchanges {
         }
 
         let certificate = certificate();
-        let server = Server::new(ServerConfig { versions: vec![Version::V3_0], identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)), ..ServerConfig::default() });
+        let server = Server::new(ServerConfig {
+            versions: vec![Version::V3_0],
+            identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)),
+            ..ServerConfig::default()
+        });
         let (asked, being_asked) = std::sync::mpsc::sync_channel(1);
         let cluster = server.run(Slow(asked), &[Port::QUIC(0)], 1).expect("the QUIC port did not open");
         let port = cluster.address().unwrap().port();
@@ -3278,13 +3357,24 @@ mod exchanges {
     fn a_peer_that_takes_nothing_neither_holds_a_response_for_good_nor_blocks_a_reset() {
         runtime().block_on(async {
             let certificate = certificate();
-            let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+            let tls = QUICServerTLS {
+                identity: Identity::new(vec![certificate.der], certificate.key),
+                ech: None,
+                tls: soyokaze::tls::TLSConfig::default(),
+                tickets: None,
+                client_auth: None,
+                identities: None,
+            };
             let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let (mut incoming, address) = QUICListener::bind(udp, &QUICConfig { address_validation: false, ..QUICConfig::default() }, &tls).unwrap();
 
             let (mut peer, socket) = Peer::connect(address, 10);
             let limits = Limits { max_connection_buffer_size: 100_000, send_timeout: 1.0, ..Limits::default() };
-            let (server, ()) = tokio::join!(serving(&mut incoming, limits), async { while !peer.is_established() { Peer::pump(&mut peer, &socket).await } });
+            let (server, ()) = tokio::join!(serving(&mut incoming, limits), async {
+                while !peer.is_established() {
+                    Peer::pump(&mut peer, &socket).await
+                }
+            });
 
             for stream_id in [0, 4, 8] {
                 peer.stream_send(stream_id, &Peer::request(), true).unwrap();
@@ -3316,11 +3406,23 @@ mod exchanges {
 
     /// A server and a peer that has opened a `CONNECT` on stream 4 beside a
     /// request on stream 0 whose answer of `body` octets it has no credit for.
-    async fn crowded(limits: Limits, body: usize, stream_credit: u64, credit: u64) -> (H3Connection, quiche::Connection, tokio::net::UdpSocket, QUICIncomingStream) {
+    async fn crowded(
+        limits: Limits,
+        body: usize,
+        stream_credit: u64,
+        credit: u64,
+    ) -> (H3Connection, quiche::Connection, tokio::net::UdpSocket, QUICIncomingStream) {
         use soyokaze::codecs::{fields::HeaderField, qpack::Encoder};
 
         let certificate = certificate();
-        let tls = QUICServerTLS { identity: Identity::new(vec![certificate.der], certificate.key), ech: None, tls: soyokaze::tls::TLSConfig::default(), tickets: None, client_auth: None, identities: None };
+        let tls = QUICServerTLS {
+            identity: Identity::new(vec![certificate.der], certificate.key),
+            ech: None,
+            tls: soyokaze::tls::TLSConfig::default(),
+            tickets: None,
+            client_auth: None,
+            identities: None,
+        };
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let (mut incoming, address) = QUICListener::bind(udp, &QUICConfig { address_validation: false, ..QUICConfig::default() }, &tls).unwrap();
         let (mut peer, socket) = Peer::connect_with(address, stream_credit, credit);

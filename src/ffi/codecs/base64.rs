@@ -87,9 +87,7 @@ impl DecodeError {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_base64_error_message(error: i32) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(DecodeError::from_code(error).map(|error| error.message()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(DecodeError::from_code(error).map(|error| error.message())))
 }
 
 /// The standard alphabet, indexed by sextet value. Always 64 octets.
@@ -97,25 +95,19 @@ pub extern "C" fn soyokaze_base64_error_message(error: i32) -> Slice {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_base64_alphabet() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::new(crate::codecs::base64::ALPHABET)
-    })
+    crate::ffi::Guard::run(move || Slice::new(crate::codecs::base64::ALPHABET))
 }
 
 /// The padding symbol.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_base64_pad() -> u8 {
-    crate::ffi::Guard::run(move || {
-        crate::codecs::base64::PAD
-    })
+    crate::ffi::Guard::run(move || crate::codecs::base64::PAD)
 }
 
 /// The [`soyokaze_base64_values`] entry for an octet outside the alphabet.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_base64_invalid() -> u8 {
-    crate::ffi::Guard::run(move || {
-        crate::codecs::base64::INVALID
-    })
+    crate::ffi::Guard::run(move || crate::codecs::base64::INVALID)
 }
 
 /// The sextet value of each octet, or [`soyokaze_base64_invalid`]. Always 256
@@ -124,27 +116,21 @@ pub extern "C" fn soyokaze_base64_invalid() -> u8 {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_base64_values() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::new(&crate::codecs::base64::VALUES)
-    })
+    crate::ffi::Guard::run(move || Slice::new(&crate::codecs::base64::VALUES))
 }
 
 /// The symbol for a sextet; only the low six bits of `value` are read.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_base64_symbol(value: u8) -> u8 {
-    crate::ffi::Guard::run(move || {
-        crate::codecs::base64::Base64::symbol(value)
-    })
+    crate::ffi::Guard::run(move || crate::codecs::base64::Base64::symbol(value))
 }
 
 /// The sextet a symbol stands for, or `-1` when it is outside the alphabet.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_base64_value(symbol: u8) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match crate::codecs::base64::Base64::value(symbol) {
-            Some(value) => value as i32,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match crate::codecs::base64::Base64::value(symbol) {
+        Some(value) => value as i32,
+        None => -1,
     })
 }
 
@@ -175,7 +161,13 @@ pub unsafe extern "C" fn soyokaze_base64_encoded_len(data: *const u8, data_len: 
 /// `group` must either be null or point to `group_len` readable octets, and
 /// `out`, `error` and `detail` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_base64_sextets(group: *const u8, group_len: usize, out: Option<&mut MaybeUninit<u32>>, error: Option<&mut MaybeUninit<DecodeError>>, detail: Option<&mut MaybeUninit<u64>>) -> bool {
+pub unsafe extern "C" fn soyokaze_base64_sextets(
+    group: *const u8,
+    group_len: usize,
+    out: Option<&mut MaybeUninit<u32>>,
+    error: Option<&mut MaybeUninit<DecodeError>>,
+    detail: Option<&mut MaybeUninit<u64>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `group` is null or points to `group_len`
         // readable octets, which outlive this call.
@@ -232,7 +224,13 @@ pub unsafe extern "C" fn soyokaze_base64_encode(data: *const u8, data_len: usize
 /// `text` must either be null or point to `text_len` readable octets, and
 /// `out`, `error` and `detail` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_base64_decode(text: *const u8, text_len: usize, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<DecodeError>>, detail: Option<&mut MaybeUninit<u64>>) -> bool {
+pub unsafe extern "C" fn soyokaze_base64_decode(
+    text: *const u8,
+    text_len: usize,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<DecodeError>>,
+    detail: Option<&mut MaybeUninit<u64>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `text` is null or points to `text_len`
         // readable octets, which outlive this call.

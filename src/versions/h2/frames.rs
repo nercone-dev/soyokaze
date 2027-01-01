@@ -147,8 +147,7 @@ impl FrameType {
     /// and `None` is `WINDOW_UPDATE`, which is valid either way.
     pub fn streamed(&self) -> Option<bool> {
         match self {
-            Self::Data | Self::Headers | Self::Priority | Self::RstStream | Self::PushPromise
-            | Self::Continuation => Some(true),
+            Self::Data | Self::Headers | Self::Priority | Self::RstStream | Self::PushPromise | Self::Continuation => Some(true),
             Self::Settings | Self::Ping | Self::GoAway | Self::PriorityUpdate => Some(false),
             Self::WindowUpdate => None,
         }
@@ -209,17 +208,7 @@ impl FrameHeader {
         let length = self.length.to_be_bytes();
         let stream_id = (self.stream_id.0 as u32 & Frame::LOW_31_BITS).to_be_bytes();
 
-        [
-            length[1],
-            length[2],
-            length[3],
-            self.kind.code(),
-            self.flags,
-            stream_id[0],
-            stream_id[1],
-            stream_id[2],
-            stream_id[3],
-        ]
+        [length[1], length[2], length[3], self.kind.code(), self.flags, stream_id[0], stream_id[1], stream_id[2], stream_id[3]]
     }
 
     /// Decodes a header.
@@ -231,12 +220,7 @@ impl FrameHeader {
         let length = u32::from_be_bytes([0, octets[0], octets[1], octets[2]]);
         let stream_id = u32::from_be_bytes([octets[5], octets[6], octets[7], octets[8]]) & Frame::LOW_31_BITS;
 
-        let header = FrameType::from_code(octets[3]).map(|kind| Self {
-            length,
-            kind,
-            flags: octets[4],
-            stream_id: StreamID(stream_id as u64),
-        });
+        let header = FrameType::from_code(octets[3]).map(|kind| Self { length, kind, flags: octets[4], stream_id: StreamID(stream_id as u64) });
 
         (length, header)
     }
@@ -373,8 +357,7 @@ impl Frame {
     ///
     /// Returns [`Error::Protocol`] when the payload is any other length.
     pub fn exact<const N: usize>(payload: &[u8], name: &str) -> Result<[u8; N], Error> {
-        <[u8; N]>::try_from(payload)
-            .map_err(|_| Error::Protocol(format!("{name} length is {} rather than {N}", payload.len())))
+        <[u8; N]>::try_from(payload).map_err(|_| Error::Protocol(format!("{name} length is {} rather than {N}", payload.len())))
     }
 
     /// The frame's type.
@@ -415,9 +398,7 @@ impl Frame {
         match self {
             Self::Data { end_stream, .. } => u8::from(*end_stream) * Flag::END_STREAM,
             Self::Headers { end_stream, end_headers, dependency, .. } => {
-                (u8::from(*end_stream) * Flag::END_STREAM)
-                    | (u8::from(*end_headers) * Flag::END_HEADERS)
-                    | (u8::from(dependency.is_some()) * Flag::PRIORITY)
+                (u8::from(*end_stream) * Flag::END_STREAM) | (u8::from(*end_headers) * Flag::END_HEADERS) | (u8::from(dependency.is_some()) * Flag::PRIORITY)
             }
             Self::Settings { ack, .. } | Self::Ping { ack, .. } => u8::from(*ack) * Flag::ACK,
             Self::PushPromise { .. } => Flag::END_HEADERS,
@@ -666,25 +647,17 @@ impl Frame {
         Self::check_size(&header, &payload)?;
 
         let stream_id = header.stream_id;
-        let payload = if header.flags & Flag::PADDED != 0 && matches!(header.kind, FrameType::Data | FrameType::Headers | FrameType::PushPromise)
-        {
+        let payload = if header.flags & Flag::PADDED != 0 && matches!(header.kind, FrameType::Data | FrameType::Headers | FrameType::PushPromise) {
             let padding = *payload.first().ok_or_else(|| Error::Protocol("padded frame is empty".into()))? as usize;
-            let end = payload
-                .len()
-                .checked_sub(padding)
-                .filter(|end| *end >= 1)
-                .ok_or_else(|| Error::Protocol("padding is longer than the frame payload".into()))?;
+            let end =
+                payload.len().checked_sub(padding).filter(|end| *end >= 1).ok_or_else(|| Error::Protocol("padding is longer than the frame payload".into()))?;
             payload.slice(1..end)
         } else {
             payload
         };
 
         match header.kind {
-            FrameType::Data => Ok(Self::Data {
-                stream_id,
-                end_stream: header.flags & Flag::END_STREAM != 0,
-                data: payload,
-            }),
+            FrameType::Data => Ok(Self::Data { stream_id, end_stream: header.flags & Flag::END_STREAM != 0, data: payload }),
 
             FrameType::Headers => {
                 let (dependency, block) = if header.flags & Flag::PRIORITY != 0 {
@@ -735,13 +708,10 @@ impl Frame {
                 }
 
                 let params = payload
-                    .as_chunks::<6>().0.iter()
-                    .map(|entry| {
-                        (
-                            u16::from_be_bytes([entry[0], entry[1]]),
-                            u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]),
-                        )
-                    })
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .map(|entry| (u16::from_be_bytes([entry[0], entry[1]]), u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]])))
                     .collect();
 
                 Ok(Self::Settings { ack, params })
@@ -753,17 +723,10 @@ impl Frame {
                 }
 
                 let promised = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                Ok(Self::PushPromise {
-                    stream_id,
-                    promised_stream_id: StreamID((promised & Frame::LOW_31_BITS) as u64),
-                    block: payload.slice(4..),
-                })
+                Ok(Self::PushPromise { stream_id, promised_stream_id: StreamID((promised & Frame::LOW_31_BITS) as u64), block: payload.slice(4..) })
             }
 
-            FrameType::Ping => Ok(Self::Ping {
-                ack: header.flags & Flag::ACK != 0,
-                payload: Self::exact::<8>(&payload, "PING")?,
-            }),
+            FrameType::Ping => Ok(Self::Ping { ack: header.flags & Flag::ACK != 0, payload: Self::exact::<8>(&payload, "PING")? }),
 
             FrameType::GoAway => {
                 if payload.len() < 8 {
@@ -793,21 +756,14 @@ impl Frame {
                 Ok(Self::WindowUpdate { stream_id, increment })
             }
 
-            FrameType::Continuation => Ok(Self::Continuation {
-                stream_id,
-                end_headers: header.flags & Flag::END_HEADERS != 0,
-                block: payload,
-            }),
+            FrameType::Continuation => Ok(Self::Continuation { stream_id, end_headers: header.flags & Flag::END_HEADERS != 0, block: payload }),
 
             FrameType::PriorityUpdate => {
                 let Some(&prioritized) = payload.first_chunk::<4>() else {
                     return Err(Error::Protocol("PRIORITY_UPDATE is too short for its stream identifier".into()));
                 };
 
-                Ok(Self::PriorityUpdate {
-                    prioritized: StreamID((u32::from_be_bytes(prioritized) & Frame::LOW_31_BITS) as u64),
-                    value: payload.slice(4..),
-                })
+                Ok(Self::PriorityUpdate { prioritized: StreamID((u32::from_be_bytes(prioritized) & Frame::LOW_31_BITS) as u64), value: payload.slice(4..) })
             }
         }
     }
@@ -1003,4 +959,3 @@ impl Default for Settings {
         }
     }
 }
-

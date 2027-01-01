@@ -15,10 +15,10 @@
 use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::hsts::HSTSPolicy;
 use crate::codecs::compression::Compression;
 use crate::codecs::date::HTTPDate;
 use crate::helpers::text::Text;
+use crate::hsts::HSTSPolicy;
 use crate::types::{Message, Method, Role};
 
 /// A handle on the per-thread HTTP date cache.

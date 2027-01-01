@@ -23,13 +23,13 @@ use std::time::Instant;
 
 use bytes::BytesMut;
 
-use soyokaze::cookies::{Cookie, CookieJar, SetCookie};
+use soyokaze::DateCache;
 use soyokaze::codecs::compression::Compression;
 use soyokaze::codecs::date::Civil;
+use soyokaze::cookies::{Cookie, CookieJar, SetCookie};
 use soyokaze::hsts::{HSTSPolicy, HSTSStore};
-use soyokaze::types::{ALPN, Body, HeaderCase, Headers, Message, Method, Port, URL, Version};
 use soyokaze::responses::Status;
-use soyokaze::DateCache;
+use soyokaze::types::{ALPN, Body, HeaderCase, Headers, Message, Method, Port, URL, Version};
 
 use support::{Fixtures, Group, Payload, Section};
 
@@ -75,19 +75,27 @@ fn headers() {
 
     let mut group = Group::new("types::Headers growth");
     group.growth("get, the first of many", Fixtures::COUNTS, Section::crowded, |held| black_box(held.get("x-forwarded-field-0")).is_some());
-    group.growth("get, the last of many", Fixtures::COUNTS, |count| (Section::crowded(count), Section::field(count - 1)), |(held, name)| {
-        black_box(held.get(name)).is_some()
-    });
+    group.growth(
+        "get, the last of many",
+        Fixtures::COUNTS,
+        |count| (Section::crowded(count), Section::field(count - 1)),
+        |(held, name)| black_box(held.get(name)).is_some(),
+    );
     group.growth("get, a name that is not there", Fixtures::COUNTS, Section::crowded, |held| black_box(held.get("x-absent")).is_some());
     group.growth("contains, a well-known name", Fixtures::COUNTS, Section::crowded, |held| black_box(held.contains("content-length")));
     group.growth("build a set of n fields", Fixtures::COUNTS, |count| count, |count| Section::crowded(*count));
     group.growth("iter", Fixtures::COUNTS, Section::crowded, |held| black_box(held.iter().count()));
     group.growth("clone", Fixtures::COUNTS, Section::crowded, |held| black_box(&*held).clone());
-    group.growth("remove, the last of many", Fixtures::COUNTS, |count| (Section::crowded(count), Section::field(count - 1)), |(held, name)| {
-        let mut held = held.clone();
-        held.remove(name);
-        held
-    });
+    group.growth(
+        "remove, the last of many",
+        Fixtures::COUNTS,
+        |count| (Section::crowded(count), Section::field(count - 1)),
+        |(held, name)| {
+            let mut held = held.clone();
+            held.remove(name);
+            held
+        },
+    );
 }
 
 fn messages() {
@@ -193,9 +201,12 @@ fn urls() {
     group.time("URL::is_authority", || URL::is_authority(black_box("www.example.com:8443")));
     group.time("URL::is_host", || URL::is_host(black_box("www.example.com")));
 
-    group.growth("parse, over the target length", Fixtures::LENGTHS, |octets| format!("https://www.example.com/{}", "a".repeat(octets)), |url| {
-        URL::parse(black_box(url))
-    });
+    group.growth(
+        "parse, over the target length",
+        Fixtures::LENGTHS,
+        |octets| format!("https://www.example.com/{}", "a".repeat(octets)),
+        |url| URL::parse(black_box(url)),
+    );
 }
 
 /// The small vocabulary every layer keys on: versions, transports, methods and
@@ -305,12 +316,8 @@ fn cookies() {
     // structure it is measured against changes what the next iteration costs,
     // so the honest reading is the total, where a linear slope means each
     // cookie cost the same as the last.
-    group.growth("cookie, over the cookies for this origin", Fixtures::PER_ORIGIN, stocked, |jar| {
-        jar.cookie(black_box(&origin()), Instant::now())
-    });
-    group.growth("cookie, over the cookies for other origins", Fixtures::STORED, elsewhere, |jar| {
-        jar.cookie(black_box(&origin()), Instant::now())
-    });
+    group.growth("cookie, over the cookies for this origin", Fixtures::PER_ORIGIN, stocked, |jar| jar.cookie(black_box(&origin()), Instant::now()));
+    group.growth("cookie, over the cookies for other origins", Fixtures::STORED, elsewhere, |jar| jar.cookie(black_box(&origin()), Instant::now()));
     group.growth("fill a jar with n cookies", Fixtures::STORED, |count| count, |count| elsewhere(*count));
 }
 

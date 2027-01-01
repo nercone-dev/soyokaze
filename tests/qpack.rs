@@ -125,11 +125,7 @@ fn the_wrapped_insert_count_recovers_inside_its_window() {
 
         for required in (floor + 1)..=inserted {
             let encoded = qpack::Prefix::encode_insert_count(required, capacity);
-            assert_eq!(
-                qpack::Prefix::decode_insert_count(encoded, inserted, capacity),
-                Ok(required),
-                "required {required} with {inserted} inserted",
-            );
+            assert_eq!(qpack::Prefix::decode_insert_count(encoded, inserted, capacity), Ok(required), "required {required} with {inserted} inserted",);
         }
     }
 }
@@ -216,10 +212,7 @@ fn an_entry_larger_than_the_table_is_refused() {
     decoder.set_max_capacity(64);
     let _ = decoder.on_encoder_instruction(EncoderInstruction::SetDynamicTableCapacity { capacity: 64 });
 
-    let oversized = EncoderInstruction::InsertWithLiteralName {
-        name: vec![b'a'; 64],
-        value: vec![b'b'; 64],
-    };
+    let oversized = EncoderInstruction::InsertWithLiteralName { name: vec![b'a'; 64], value: vec![b'b'; 64] };
 
     assert_eq!(decoder.on_encoder_instruction(oversized), Err(Error::EntryTooLarge));
 }
@@ -230,22 +223,14 @@ fn an_insert_raises_the_decoders_insert_count() {
     decoder.apply(EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }).expect("the capacity update was refused");
 
     let insert = EncoderInstruction::InsertWithLiteralName { name: b"x-a".to_vec(), value: b"1".to_vec() };
-    assert_eq!(
-        decoder.on_encoder_instruction(insert),
-        Ok(Some(DecoderInstruction::InsertCountIncrement { increment: 1 })),
-    );
+    assert_eq!(decoder.on_encoder_instruction(insert), Ok(Some(DecoderInstruction::InsertCountIncrement { increment: 1 })),);
 
     assert_eq!(decoder.dynamic_table().inserted_count(), 1);
 }
 
 #[test]
 fn round_trips_a_request_over_the_static_table() {
-    let fields = vec![
-        field(":method", "GET"),
-        field(":scheme", "https"),
-        field(":path", "/"),
-        field(":authority", "example.test"),
-    ];
+    let fields = vec![field(":method", "GET"), field(":scheme", "https"), field(":path", "/"), field(":authority", "example.test")];
 
     let mut encoder = Encoder::new();
     let mut decoder = Decoder::new();
@@ -330,11 +315,7 @@ fn the_dynamic_table_shortens_a_repeated_section() {
 
     let (decoded, acknowledgment) = decoder.decode(4, &second).expect("the second section did not decode");
     assert_eq!(decoded, fields);
-    assert_eq!(
-        acknowledgment,
-        Some(DecoderInstruction::SectionAcknowledgment { stream_id: 4 }),
-        "a section that used the dynamic table must be acknowledged",
-    );
+    assert_eq!(acknowledgment, Some(DecoderInstruction::SectionAcknowledgment { stream_id: 4 }), "a section that used the dynamic table must be acknowledged",);
 }
 
 #[test]
@@ -431,10 +412,7 @@ fn a_stream_cancellation_drops_the_pending_section() {
     // RFC 9204 §4.4.1: the cancelled section is gone, so acknowledging it is
     // a decoder stream error, and teaches the encoder nothing.
     let known = encoder.known_received_count();
-    assert_eq!(
-        encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 }),
-        Err(Error::UnexpectedAcknowledgment),
-    );
+    assert_eq!(encoder.on_decoder_instruction(DecoderInstruction::SectionAcknowledgment { stream_id: 4 }), Err(Error::UnexpectedAcknowledgment),);
     assert_eq!(encoder.known_received_count(), known);
 }
 
@@ -460,11 +438,7 @@ fn a_decoder_that_never_acknowledges_cannot_grow_the_section_queue() {
         exchange(&mut encoder, &mut decoder, &stream);
     }
 
-    assert!(
-        encoder.outstanding() <= ceiling,
-        "a silent decoder grew the queue to {} sections",
-        encoder.outstanding()
-    );
+    assert!(encoder.outstanding() <= ceiling, "a silent decoder grew the queue to {} sections", encoder.outstanding());
 }
 
 #[test]
@@ -624,11 +598,7 @@ fn the_capacity_limit_caps_what_the_peer_permits() {
         "the capacity must be clamped to the encoder's own limit",
     );
 
-    assert_eq!(
-        encoder.set_capacity_limit(64),
-        Some(EncoderInstruction::SetDynamicTableCapacity { capacity: 64 }),
-        "shrinking the limit must be announced",
-    );
+    assert_eq!(encoder.set_capacity_limit(64), Some(EncoderInstruction::SetDynamicTableCapacity { capacity: 64 }), "shrinking the limit must be announced",);
     assert_eq!(encoder.set_capacity_limit(4096), None, "raising the limit grows nothing on its own");
     assert_eq!(encoder.dynamic_table().capacity(), 64);
 }
@@ -691,10 +661,7 @@ fn a_reclaimed_buffer_that_outgrew_the_idle_capacity_is_given_up() {
     let grown = Vec::with_capacity(64 * 1024);
     encoder.reclaim_encoder_stream(grown);
 
-    assert!(
-        encoder.take_encoder_stream().capacity() <= 1024,
-        "a buffer past the idle capacity must not stay attached to an idle encoder",
-    );
+    assert!(encoder.take_encoder_stream().capacity() <= 1024, "a buffer past the idle capacity must not stay attached to an idle encoder",);
 
     let mut decoder = Decoder::new();
     decoder.set_idle_capacity(1024);
@@ -746,10 +713,7 @@ fn a_table_will_not_evict_an_entry_a_section_still_names() {
     assert_eq!(table.oldest(), 0, "the oldest entry is the one the next eviction would take");
 
     assert!(table.admits(&field("c", "3"), u64::MAX), "with nothing in flight the table may make room as it likes");
-    assert!(
-        !table.admits(&field("c", "3"), 0),
-        "RFC 9204 2.1.1.1: an entry a field block still names may not be evicted to make room"
-    );
+    assert!(!table.admits(&field("c", "3"), 0), "RFC 9204 2.1.1.1: an entry a field block still names may not be evicted to make room");
     assert!(table.admits(&field("c", "3"), 1), "an entry nothing names any longer may be");
 }
 
@@ -782,11 +746,7 @@ fn an_encoder_never_evicts_what_its_unacknowledged_sections_name() {
     // them would mean evicting what stream 4 still names.
     let _ = encoder.encode(8, &[field("cccc", "3333"), field("dddd", "4444")]);
 
-    assert_eq!(
-        encoder.dynamic_table().inserted_count(),
-        before,
-        "nothing may be inserted while doing so would evict an entry an unacknowledged section names"
-    );
+    assert_eq!(encoder.dynamic_table().inserted_count(), before, "nothing may be inserted while doing so would evict an entry an unacknowledged section names");
 
     // The peer can still read the section that is in flight.
     decoder.on_encoder_stream(&encoder.take_encoder_stream()).expect("the encoder stream was refused");
@@ -816,10 +776,7 @@ fn acknowledging_a_section_frees_what_it_named() {
     let before = encoder.dynamic_table().inserted_count();
     let _ = encoder.encode(8, &[field("cccc", "3333"), field("dddd", "4444")]);
 
-    assert!(
-        encoder.dynamic_table().inserted_count() > before,
-        "once nothing names them, the table is free to evict and insert again"
-    );
+    assert!(encoder.dynamic_table().inserted_count() > before, "once nothing names them, the table is free to evict and insert again");
 }
 
 // ---------------------------------------------------------------- RFC 9204
@@ -1045,11 +1002,16 @@ fn an_index_at_the_top_of_the_integer_range_addresses_nothing() {
     let mut decoder = Decoder::new();
     decoder.on_encoder_instruction(EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }).expect("the capacity was refused");
     for value in ["0", "1", "2", "3"] {
-        decoder.on_encoder_instruction(EncoderInstruction::InsertWithLiteralName { name: b"x-entry".to_vec(), value: value.as_bytes().to_vec() }).expect("the insertion was refused");
+        decoder
+            .on_encoder_instruction(EncoderInstruction::InsertWithLiteralName { name: b"x-entry".to_vec(), value: value.as_bytes().to_vec() })
+            .expect("the insertion was refused");
     }
 
     assert!(matches!(decoder.apply(EncoderInstruction::Duplicate { index: u64::MAX }), Err(Error::IndexOutOfRange(_))));
-    assert!(matches!(decoder.apply(EncoderInstruction::InsertWithNameReference { from_static: false, name_index: u64::MAX, value: Vec::new() }), Err(Error::IndexOutOfRange(_))));
+    assert!(matches!(
+        decoder.apply(EncoderInstruction::InsertWithNameReference { from_static: false, name_index: u64::MAX, value: Vec::new() }),
+        Err(Error::IndexOutOfRange(_))
+    ));
     assert!(decoder.resolve(false, 2, u64::MAX, u64::MAX).is_err());
 
     // Required Insert Count 4 (encoded 5 against 4096 / 32 = 128 entries),
@@ -1184,7 +1146,9 @@ fn the_reference_offered_is_the_one_encoded() {
 fn the_decoders_ceiling_leaves_the_table_to_the_encoder() {
     let mut decoder = Decoder::new();
     decoder.on_encoder_instruction(EncoderInstruction::SetDynamicTableCapacity { capacity: 4096 }).expect("the capacity was refused");
-    decoder.on_encoder_instruction(EncoderInstruction::InsertWithLiteralName { name: b"x-a".to_vec(), value: b"1".to_vec() }).expect("the insertion was refused");
+    decoder
+        .on_encoder_instruction(EncoderInstruction::InsertWithLiteralName { name: b"x-a".to_vec(), value: b"1".to_vec() })
+        .expect("the insertion was refused");
 
     decoder.set_max_capacity(0);
     assert_eq!(decoder.dynamic_table().capacity(), 4096);

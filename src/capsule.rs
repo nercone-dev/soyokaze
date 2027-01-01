@@ -160,11 +160,7 @@ impl CapsuleReader {
     /// Returns [`Error::Protocol`] when it ended inside one: RFC 9297 §3.3
     /// makes that a malformed stream.
     pub fn finish(&self) -> Result<(), Error> {
-        if self.buffer.is_empty() && self.skipping == 0 {
-            Ok(())
-        } else {
-            Err(Error::Protocol("the stream ended inside a capsule".into()))
-        }
+        if self.buffer.is_empty() && self.skipping == 0 { Ok(()) } else { Err(Error::Protocol("the stream ended inside a capsule".into())) }
     }
 }
 

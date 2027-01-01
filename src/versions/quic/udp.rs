@@ -385,7 +385,13 @@ mod system {
 
         /// Sends `data` in one call: as datagrams of `segment` octets when it
         /// is given, which only Linux takes, and as one datagram otherwise.
-        pub(super) async fn send(socket: &UdpSocket, data: &[u8], segment: Option<usize>, to: Option<SocketAddr>, source: Option<IpAddr>) -> std::io::Result<()> {
+        pub(super) async fn send(
+            socket: &UdpSocket,
+            data: &[u8],
+            segment: Option<usize>,
+            to: Option<SocketAddr>,
+            source: Option<IpAddr>,
+        ) -> std::io::Result<()> {
             let fd = socket.as_raw_fd();
             socket.async_io(Interest::WRITABLE, || Self::transmit(fd, data, segment, to, source)).await
         }

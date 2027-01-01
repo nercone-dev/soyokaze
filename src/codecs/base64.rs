@@ -80,7 +80,8 @@ impl Base64 {
         for group in input.chunks(3) {
             let octet = |index: usize| u32::from(group.get(index).copied().unwrap_or(0));
             let packed = octet(0) << 16 | octet(1) << 8 | octet(2);
-            let symbols = [Self::symbol((packed >> 18) as u8), Self::symbol((packed >> 12) as u8), Self::symbol((packed >> 6) as u8), Self::symbol(packed as u8)];
+            let symbols =
+                [Self::symbol((packed >> 18) as u8), Self::symbol((packed >> 12) as u8), Self::symbol((packed >> 6) as u8), Self::symbol(packed as u8)];
 
             // A group of `n` octets is spelled by `n + 1` symbols and padded to four.
             for (index, symbol) in symbols.into_iter().enumerate() {
@@ -168,4 +169,3 @@ impl Base64 {
         Ok(out)
     }
 }
-

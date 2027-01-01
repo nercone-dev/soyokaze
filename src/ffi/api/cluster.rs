@@ -24,9 +24,7 @@ pub struct CountedCluster {
 /// when `cluster` is.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cluster_callbacks(cluster: Option<&CountedCluster>) -> *mut CallbackCount {
-    crate::ffi::Guard::run(move || {
-        cluster.map_or(std::ptr::null_mut(), |cluster| CallbackCount::into_raw(&cluster.callbacks))
-    })
+    crate::ffi::Guard::run(move || cluster.map_or(std::ptr::null_mut(), |cluster| CallbackCount::into_raw(&cluster.callbacks)))
 }
 
 /// How many cores the machine reports, which is how many workers a cluster
@@ -35,25 +33,19 @@ pub extern "C" fn soyokaze_cluster_callbacks(cluster: Option<&CountedCluster>) -
 /// Never zero: a machine that reports nothing is treated as having one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cores() -> u32 {
-    crate::ffi::Guard::run(move || {
-        Cluster::cores() as u32
-    })
+    crate::ffi::Guard::run(move || Cluster::cores() as u32)
 }
 
 /// How many worker threads the cluster is running.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cluster_workers(cluster: Option<&CountedCluster>) -> u32 {
-    crate::ffi::Guard::run(move || {
-        cluster.map_or(0, |cluster| cluster.cluster.workers() as u32)
-    })
+    crate::ffi::Guard::run(move || cluster.map_or(0, |cluster| cluster.cluster.workers() as u32))
 }
 
 /// How many addresses the cluster is listening on.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cluster_address_count(cluster: Option<&CountedCluster>) -> usize {
-    crate::ffi::Guard::run(move || {
-        cluster.map_or(0, |cluster| cluster.cluster.addresses().len())
-    })
+    crate::ffi::Guard::run(move || cluster.map_or(0, |cluster| cluster.cluster.addresses().len()))
 }
 
 /// The port of the first address, or zero when there is none.
@@ -62,17 +54,13 @@ pub extern "C" fn soyokaze_cluster_address_count(cluster: Option<&CountedCluster
 /// operating system picked.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cluster_port(cluster: Option<&CountedCluster>) -> u16 {
-    crate::ffi::Guard::run(move || {
-        cluster.and_then(|cluster| cluster.cluster.address()).map_or(0, |address| address.port())
-    })
+    crate::ffi::Guard::run(move || cluster.and_then(|cluster| cluster.cluster.address()).map_or(0, |address| address.port()))
 }
 
 /// The port of the address at `index`, or zero past the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cluster_port_at(cluster: Option<&CountedCluster>, index: usize) -> u16 {
-    crate::ffi::Guard::run(move || {
-        cluster.and_then(|cluster| cluster.cluster.addresses().get(index)).map_or(0, |address| address.port())
-    })
+    crate::ffi::Guard::run(move || cluster.and_then(|cluster| cluster.cluster.addresses().get(index)).map_or(0, |address| address.port()))
 }
 
 /// The address at `index` as text, owned by the caller.
@@ -80,11 +68,9 @@ pub extern "C" fn soyokaze_cluster_port_at(cluster: Option<&CountedCluster>, ind
 /// An empty buffer with a null pointer means there is no address there.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cluster_address_at(cluster: Option<&CountedCluster>, index: usize) -> crate::ffi::Buffer {
-    crate::ffi::Guard::run(move || {
-        match cluster.and_then(|cluster| cluster.cluster.addresses().get(index)) {
-            Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
-            None => crate::ffi::Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match cluster.and_then(|cluster| cluster.cluster.addresses().get(index)) {
+        Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
+        None => crate::ffi::Buffer::EMPTY,
     })
 }
 
@@ -92,9 +78,7 @@ pub extern "C" fn soyokaze_cluster_address_at(cluster: Option<&CountedCluster>, 
 /// freed with `soyokaze_shutdown_free`. Null when `cluster` is.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cluster_signal(cluster: Option<&CountedCluster>) -> *mut crate::api::server::Shutdown {
-    crate::ffi::Guard::run(move || {
-        cluster.map_or(std::ptr::null_mut(), |cluster| Box::into_raw(Box::new(cluster.cluster.signal())))
-    })
+    crate::ffi::Guard::run(move || cluster.map_or(std::ptr::null_mut(), |cluster| Box::into_raw(Box::new(cluster.cluster.signal()))))
 }
 
 /// Closes every worker and waits for them to finish.

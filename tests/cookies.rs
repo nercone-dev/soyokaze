@@ -193,10 +193,7 @@ fn builds_a_set_cookie_header() {
     cookie.http_only = true;
     cookie.same_site = Some(SameSite::None);
 
-    assert_eq!(
-        cookie.build().ok().as_deref(),
-        Some("session=abc123; Max-Age=3600; Domain=example.test; Path=/; Secure; HttpOnly; SameSite=None"),
-    );
+    assert_eq!(cookie.build().ok().as_deref(), Some("session=abc123; Max-Age=3600; Domain=example.test; Path=/; Secure; HttpOnly; SameSite=None"),);
 }
 
 #[test]
@@ -245,15 +242,8 @@ fn a_default_path_is_the_directory_of_the_target() {
 fn a_stored_cookie_matches_the_host_it_was_set_for() {
     let now = Instant::now();
 
-    let host_only = StoredCookie {
-        name: "a".into(),
-        value: "1".into(),
-        domain: "example.test".into(),
-        host_only: true,
-        path: "/".into(),
-        secure: false,
-        expires: None,
-    };
+    let host_only =
+        StoredCookie { name: "a".into(), value: "1".into(), domain: "example.test".into(), host_only: true, path: "/".into(), secure: false, expires: None };
 
     assert!(host_only.matches(&url("http://example.test/"), now));
     assert!(!host_only.matches(&url("http://api.example.test/"), now));
@@ -500,11 +490,7 @@ fn a_cookie_may_only_be_scoped_to_a_domain_the_response_came_from() {
     let jar = CookieJar::new();
     let now = Instant::now();
 
-    jar.learn(&url("https://evil.test/"), &[
-        "a=1; Domain=victim.test",
-        "b=1; Domain=test",
-        "c=1; Domain=evil.test.attacker.test",
-    ], now);
+    jar.learn(&url("https://evil.test/"), &["a=1; Domain=victim.test", "b=1; Domain=test", "c=1; Domain=evil.test.attacker.test"], now);
 
     assert_eq!(
         jar.cookie(&url("https://victim.test/"), now),
@@ -689,13 +675,9 @@ fn cookie_prefixes_are_enforced() {
     let now = Instant::now();
     let secure = url("https://a.example.test/");
 
-    for refused in [
-        "__Secure-a=1",
-        "__Host-a=1; Secure",
-        "__Host-a=1; Secure; Path=/; Domain=example.test",
-        "__Host-a=1; Secure; Path=/app",
-        "__host-a=1; Path=/",
-    ] {
+    for refused in
+        ["__Secure-a=1", "__Host-a=1; Secure", "__Host-a=1; Secure; Path=/; Domain=example.test", "__Host-a=1; Secure; Path=/app", "__host-a=1; Path=/"]
+    {
         jar.learn(&secure, &[refused], now);
         assert_eq!(jar.cookie(&secure, now), None, "{refused:?} should be refused");
     }

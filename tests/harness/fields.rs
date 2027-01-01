@@ -20,11 +20,7 @@ pub fn classifier(data: &[u8]) {
         let control = tail.iter().any(|octet| (*octet < 0x20 && *octet != b'\t') || *octet == 0x7f);
         let obs_text = tail.iter().any(|octet| *octet >= 0x80);
 
-        assert_eq!(
-            Scan::classify_field_value(tail),
-            (control as u8) | (obs_text as u8) << 1,
-            "the classifier disagreed on {tail:?}",
-        );
+        assert_eq!(Scan::classify_field_value(tail), (control as u8) | (obs_text as u8) << 1, "the classifier disagreed on {tail:?}",);
     }
 }
 
@@ -44,8 +40,7 @@ pub fn field_line(data: &[u8]) {
     let expected = Scan::trim_whitespace(&data[colon + 1..]);
     assert_eq!(value.as_bytes(), expected, "the parsed value is not the octets of the line");
 
-    let line = h1::Field::encode(&name, &value, soyokaze::HeaderCase::Lower)
-        .expect("a parsed field line did not write back out");
+    let line = h1::Field::encode(&name, &value, soyokaze::HeaderCase::Lower).expect("a parsed field line did not write back out");
 
     let written = line.strip_suffix(b"\r\n").expect("a written field line is not CRLF terminated");
     let (again, value_again) = h1::Field::parse_bytes(written).expect("a written field line did not parse back");
@@ -60,9 +55,7 @@ pub fn header_block(data: &[u8]) {
     };
 
     let lines = data.split(|octet| *octet == b'\n').filter(|line| !line.is_empty());
-    let parsed: Vec<_> = lines
-        .map(|line| h1::Field::parse_bytes(&line[..line.len() - 1]).expect("a line of an accepted block did not parse"))
-        .collect();
+    let parsed: Vec<_> = lines.map(|line| h1::Field::parse_bytes(&line[..line.len() - 1]).expect("a line of an accepted block did not parse")).collect();
 
     assert_eq!(headers.len(), parsed.len(), "the block and its lines disagreed on how many fields there are");
 

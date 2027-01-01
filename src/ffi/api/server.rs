@@ -12,16 +12,16 @@ use std::mem::MaybeUninit;
 
 use crate::api::cluster::Cluster;
 use crate::api::server::{Handler, Server, ServerHandle, Shutdown};
-use crate::ffi::{CallbackSlots, Double, Owned, SendPtr};
-use crate::ffi::types::Limits;
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::hsts::HSTSPolicy;
-use crate::ffi::types::Port;
 use crate::ffi::tls::TLSConfig;
+use crate::ffi::types::Limits;
+use crate::ffi::types::Port;
 use crate::ffi::websocket::WebSocket;
+use crate::ffi::{CallbackSlots, Double, Owned, SendPtr};
 use crate::ffi::{Runtime, Slice};
-use crate::types::{Message, Request, Response, Version};
 use crate::tls::{ECHKeys, Identity};
+use crate::types::{Message, Request, Response, Version};
 
 /// Answers one request.
 ///
@@ -342,17 +342,13 @@ impl Drop for InFlight {
 /// go while others are busy.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_callbacks_in_flight() -> usize {
-    crate::ffi::Guard::run(move || {
-        InFlight::count().load(std::sync::atomic::Ordering::SeqCst)
-    })
+    crate::ffi::Guard::run(move || InFlight::count().load(std::sync::atomic::Ordering::SeqCst))
 }
 
 /// How many callbacks the server `count` belongs to has queued or running.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_callback_count_in_flight(count: Option<&CallbackCount>) -> usize {
-    crate::ffi::Guard::run(move || {
-        count.map_or(0, CallbackCount::get)
-    })
+    crate::ffi::Guard::run(move || count.map_or(0, CallbackCount::get))
 }
 
 /// Releases a reference to a [`CallbackCount`].
@@ -377,7 +373,17 @@ pub unsafe extern "C" fn soyokaze_callback_count_free(count: *mut CallbackCount)
 impl HandlerCallbacks {
     /// A handler with no callbacks, to fill in: `on_request` must be set
     /// before it is served.
-    pub const DEFAULT: Self = Self { context: std::ptr::null_mut(), on_request: None, accept_websocket: None, on_websocket: None, on_connection: None, websocket_any_origin: false, accept_udp_proxy: None, on_udp_proxy: None, udp_proxy_template: Slice::ABSENT };
+    pub const DEFAULT: Self = Self {
+        context: std::ptr::null_mut(),
+        on_request: None,
+        accept_websocket: None,
+        on_websocket: None,
+        on_connection: None,
+        websocket_any_origin: false,
+        accept_udp_proxy: None,
+        on_udp_proxy: None,
+        udp_proxy_template: Slice::ABSENT,
+    };
 }
 
 /// A handler with every field at its default — no context, no callbacks, the
@@ -385,9 +391,7 @@ impl HandlerCallbacks {
 /// out positionally, so a field added later keeps its default.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_handler_default() -> HandlerCallbacks {
-    crate::ffi::Guard::run(move || {
-        HandlerCallbacks::DEFAULT
-    })
+    crate::ffi::Guard::run(move || HandlerCallbacks::DEFAULT)
 }
 
 /// The signal a server gives its connections when it starts closing:
@@ -396,18 +400,14 @@ pub extern "C" fn soyokaze_handler_default() -> HandlerCallbacks {
 /// whether to wind down. Null when `handle` is.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_handle_signal(handle: Option<&CountedServerHandle>) -> *mut Shutdown {
-    crate::ffi::Guard::run(move || {
-        handle.map_or(std::ptr::null_mut(), |handle| Box::into_raw(Box::new(handle.handle.signal())))
-    })
+    crate::ffi::Guard::run(move || handle.map_or(std::ptr::null_mut(), |handle| Box::into_raw(Box::new(handle.handle.signal()))))
 }
 
 /// Whether the server the signal came from has started closing:
 /// [`Shutdown::signalled`]. False for a null `shutdown`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_shutdown_signalled(shutdown: Option<&Shutdown>) -> bool {
-    crate::ffi::Guard::run(move || {
-        shutdown.is_some_and(Shutdown::signalled)
-    })
+    crate::ffi::Guard::run(move || shutdown.is_some_and(Shutdown::signalled))
 }
 
 /// Releases a signal from [`soyokaze_server_handle_signal`] or
@@ -440,9 +440,7 @@ pub struct CountedServerHandle {
 /// when `handle` is.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_handle_callbacks(handle: Option<&CountedServerHandle>) -> *mut CallbackCount {
-    crate::ffi::Guard::run(move || {
-        handle.map_or(std::ptr::null_mut(), |handle| CallbackCount::into_raw(&handle.callbacks))
-    })
+    crate::ffi::Guard::run(move || handle.map_or(std::ptr::null_mut(), |handle| CallbackCount::into_raw(&handle.callbacks)))
 }
 
 impl Handler for CallbackHandler {
@@ -704,7 +702,9 @@ impl CountedObserver {
     /// reloading either reaches both.
     pub fn over(server: &Server, callbacks: &std::sync::Arc<CallbackCount>) -> Server {
         let mut server = server.clone();
-        server.config.observer = server.config.observer.take().map(|observer| -> std::sync::Arc<dyn crate::api::observer::Observer> { std::sync::Arc::new(Self { observer, callbacks: std::sync::Arc::clone(callbacks) }) });
+        server.config.observer = server.config.observer.take().map(|observer| -> std::sync::Arc<dyn crate::api::observer::Observer> {
+            std::sync::Arc::new(Self { observer, callbacks: std::sync::Arc::clone(callbacks) })
+        });
         server
     }
 }
@@ -768,7 +768,13 @@ impl NamedIdentity {
 /// null or a live handle, and `names` must be null or point to
 /// `name_count` readable entries whose own pointers are valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_reload(server: Option<&Server>, identity: *const Identity, names: *const NamedIdentity, name_count: usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_server_reload(
+    server: Option<&Server>,
+    identity: *const Identity,
+    names: *const NamedIdentity,
+    name_count: usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(server) = server else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -799,7 +805,13 @@ pub unsafe extern "C" fn soyokaze_server_reload(server: Option<&Server>, identit
 /// `response` must be a message handle the caller owns, and `sent` must be
 /// null or writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_send_interim(runtime: Option<&crate::ffi::Runtime>, request: Option<&Message>, response: *mut Message, sent: Option<&mut MaybeUninit<bool>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_message_send_interim(
+    runtime: Option<&crate::ffi::Runtime>,
+    request: Option<&Message>,
+    response: *mut Message,
+    sent: Option<&mut MaybeUninit<bool>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `response` is null or a message handle
         // from `Box::into_raw` that it hands over here.
@@ -930,9 +942,7 @@ impl ServerLimits {
 /// [`ServerLimits`]: crate::api::server::ServerLimits
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_limits_default() -> ServerLimits {
-    crate::ffi::Guard::run(move || {
-        ServerLimits::build(&crate::api::server::ServerLimits::default())
-    })
+    crate::ffi::Guard::run(move || ServerLimits::build(&crate::api::server::ServerLimits::default()))
 }
 
 /// The server limits for small memory:
@@ -943,9 +953,7 @@ pub extern "C" fn soyokaze_server_limits_default() -> ServerLimits {
 /// the default configuration with its `limits` pointing at these.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_limits_compact() -> ServerLimits {
-    crate::ffi::Guard::run(move || {
-        ServerLimits::build(&crate::api::server::ServerLimits::compact())
-    })
+    crate::ffi::Guard::run(move || ServerLimits::build(&crate::api::server::ServerLimits::compact()))
 }
 
 /// How a [`Server`] is configured.
@@ -1110,7 +1118,13 @@ impl ServerConfig {
     /// number of readable elements, themselves valid; `identity` and `ech`
     /// must be handles that have not been freed.
     pub unsafe fn build(&self) -> Option<Server> {
-        let mut config = crate::api::server::ServerConfig { reuseport: self.reuseport, uds_mode: self.uds_mode, quic_retry: !self.disable_quic_retry, server_header: !self.omit_server_header, ..Default::default() };
+        let mut config = crate::api::server::ServerConfig {
+            reuseport: self.reuseport,
+            uds_mode: self.uds_mode,
+            quic_retry: !self.disable_quic_retry,
+            server_header: !self.omit_server_header,
+            ..Default::default()
+        };
 
         // SAFETY: the caller promises `self.versions` is null or points to
         // `self.version_count` readable `i32`s that outlive this call.
@@ -1219,9 +1233,7 @@ impl ServerConfig {
 /// working when fields are added.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_config_default() -> ServerConfig {
-    crate::ffi::Guard::run(move || {
-        ServerConfig::DEFAULT
-    })
+    crate::ffi::Guard::run(move || ServerConfig::DEFAULT)
 }
 
 /// Builds a [`Server`].
@@ -1279,7 +1291,15 @@ pub unsafe extern "C" fn soyokaze_server_free(server: *mut Server) {
 /// `ports` must point to `port_count` readable [`Port`] values whose own
 /// pointers are valid, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_serve(runtime: Option<&Runtime>, server: Option<&Server>, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, out: Option<&mut MaybeUninit<*mut CountedServerHandle>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_server_serve(
+    runtime: Option<&Runtime>,
+    server: Option<&Server>,
+    handler: *const HandlerCallbacks,
+    ports: *const Port,
+    port_count: usize,
+    out: Option<&mut MaybeUninit<*mut CountedServerHandle>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(runtime), Some(server)) = (runtime, server) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -1316,9 +1336,7 @@ pub unsafe extern "C" fn soyokaze_server_serve(runtime: Option<&Runtime>, server
 /// socket.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_handle_port(handle: Option<&CountedServerHandle>) -> u16 {
-    crate::ffi::Guard::run(move || {
-        handle.and_then(|handle| handle.handle.address()).map_or(0, |address| address.port())
-    })
+    crate::ffi::Guard::run(move || handle.and_then(|handle| handle.handle.address()).map_or(0, |address| address.port()))
 }
 
 /// How many addresses the handle bound.
@@ -1326,19 +1344,13 @@ pub extern "C" fn soyokaze_server_handle_port(handle: Option<&CountedServerHandl
 /// A Unix socket has no address, so this may be fewer than the ports served.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_handle_address_count(handle: Option<&CountedServerHandle>) -> usize {
-    crate::ffi::Guard::run(move || {
-        handle.map_or(0, |handle| handle.handle.addresses.len())
-    })
+    crate::ffi::Guard::run(move || handle.map_or(0, |handle| handle.handle.addresses.len()))
 }
 
 /// The port of the address at `index`, or zero when there is no such address.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_handle_port_at(handle: Option<&CountedServerHandle>, index: usize) -> u16 {
-    crate::ffi::Guard::run(move || {
-        handle
-            .and_then(|handle| handle.handle.addresses.get(index))
-            .map_or(0, |address| address.port())
-    })
+    crate::ffi::Guard::run(move || handle.and_then(|handle| handle.handle.addresses.get(index)).map_or(0, |address| address.port()))
 }
 
 /// Stops accepting, signals every connection to finish (the callback handler
@@ -1417,7 +1429,15 @@ pub unsafe extern "C" fn soyokaze_server_handle_close(runtime: Option<&Runtime>,
 /// `port_count` readable [`Port`] values whose own pointers are valid, and
 /// `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_run(server: Option<&Server>, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, workers: u32, out: Option<&mut MaybeUninit<*mut crate::ffi::api::cluster::CountedCluster>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_server_run(
+    server: Option<&Server>,
+    handler: *const HandlerCallbacks,
+    ports: *const Port,
+    port_count: usize,
+    workers: u32,
+    out: Option<&mut MaybeUninit<*mut crate::ffi::api::cluster::CountedCluster>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller's promises are the ones
         // `soyokaze_server_run_with` asks for.
@@ -1433,7 +1453,16 @@ pub unsafe extern "C" fn soyokaze_server_run(server: Option<&Server>, handler: *
 ///
 /// As [`soyokaze_server_run`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_run_with(server: Option<&Server>, handler: *const HandlerCallbacks, ports: *const Port, port_count: usize, workers: u32, blocking_threads: u32, out: Option<&mut MaybeUninit<*mut crate::ffi::api::cluster::CountedCluster>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_server_run_with(
+    server: Option<&Server>,
+    handler: *const HandlerCallbacks,
+    ports: *const Port,
+    port_count: usize,
+    workers: u32,
+    blocking_threads: u32,
+    out: Option<&mut MaybeUninit<*mut crate::ffi::api::cluster::CountedCluster>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(server) = server else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -1496,7 +1525,12 @@ pub use crate::api::server::RawSocket;
 /// `target` must point to a readable [`Port`], and `out` must either be null
 /// or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_open(server: Option<&Server>, target: Option<&Port>, out: Option<&mut MaybeUninit<*mut RawSocket>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_server_open(
+    server: Option<&Server>,
+    target: Option<&Port>,
+    out: Option<&mut MaybeUninit<*mut RawSocket>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises the path `target` holds is null or points to
         // `path_len` readable octets.
@@ -1534,20 +1568,16 @@ pub unsafe extern "C" fn soyokaze_raw_socket_free(socket: *mut RawSocket) {
 /// is what a Unix socket always reports.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_raw_socket_address(socket: Option<&RawSocket>) -> crate::ffi::Buffer {
-    crate::ffi::Guard::run(move || {
-        match socket.and_then(|socket| socket.address().ok()) {
-            Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
-            None => crate::ffi::Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match socket.and_then(|socket| socket.address().ok()) {
+        Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
+        None => crate::ffi::Buffer::EMPTY,
     })
 }
 
 /// The port the socket is bound to, or zero when it has none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_raw_socket_port(socket: Option<&RawSocket>) -> u16 {
-    crate::ffi::Guard::run(move || {
-        socket.and_then(|socket| socket.address().ok()).map_or(0, |address| address.port())
-    })
+    crate::ffi::Guard::run(move || socket.and_then(|socket| socket.address().ok()).map_or(0, |address| address.port()))
 }
 
 /// Duplicates the descriptor, so several workers may accept from one socket.
@@ -1556,7 +1586,11 @@ pub extern "C" fn soyokaze_raw_socket_port(socket: Option<&RawSocket>) -> u16 {
 /// Unix socket, which cannot be bound twice. A null `out` is refused with
 /// [`Status::Invalid`] before anything is duplicated.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_raw_socket_share(socket: Option<&RawSocket>, out: Option<&mut MaybeUninit<*mut RawSocket>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_raw_socket_share(
+    socket: Option<&RawSocket>,
+    out: Option<&mut MaybeUninit<*mut RawSocket>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(socket) = socket else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -1601,7 +1635,12 @@ pub extern "C" fn soyokaze_raw_socket_descriptor(socket: Option<&RawSocket>) -> 
 /// An unknown `transport`, a negative `descriptor` and a null `out` are refused
 /// with [`Status::Invalid`] before anything is duplicated.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_raw_socket_from_descriptor(transport: i32, descriptor: i32, out: Option<&mut MaybeUninit<*mut RawSocket>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_raw_socket_from_descriptor(
+    transport: i32,
+    descriptor: i32,
+    out: Option<&mut MaybeUninit<*mut RawSocket>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(transport) = crate::ffi::types::TransportKind::from_code(transport) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -1639,7 +1678,15 @@ pub extern "C" fn soyokaze_raw_socket_from_descriptor(transport: i32, descriptor
 /// `sockets` must point to `socket_count` readable pointers, each null or a
 /// [`RawSocket`] that has not been freed, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_server_adopt(runtime: Option<&Runtime>, server: Option<&Server>, handler: *const HandlerCallbacks, sockets: *const *const RawSocket, socket_count: usize, out: Option<&mut MaybeUninit<*mut CountedServerHandle>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_server_adopt(
+    runtime: Option<&Runtime>,
+    server: Option<&Server>,
+    handler: *const HandlerCallbacks,
+    sockets: *const *const RawSocket,
+    socket_count: usize,
+    out: Option<&mut MaybeUninit<*mut CountedServerHandle>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(runtime), Some(server)) = (runtime, server) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -1684,38 +1731,30 @@ pub unsafe extern "C" fn soyokaze_server_adopt(runtime: Option<&Runtime>, server
 /// How many versions the server accepts.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_version_count(server: Option<&Server>) -> usize {
-    crate::ffi::Guard::run(move || {
-        server.map_or(0, |server| server.config.versions.len())
-    })
+    crate::ffi::Guard::run(move || server.map_or(0, |server| server.config.versions.len()))
 }
 
 /// The version at `index` among those the server accepts, or `-1` past the
 /// end.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_version_at(server: Option<&Server>, index: usize) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match server.and_then(|server| server.config.versions.get(index)) {
-            Some(&version) => version as i32,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match server.and_then(|server| server.config.versions.get(index)) {
+        Some(&version) => version as i32,
+        None => -1,
     })
 }
 
 /// Whether the server binds each worker's socket with `SO_REUSEPORT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_reuseport(server: Option<&Server>) -> bool {
-    crate::ffi::Guard::run(move || {
-        server.is_some_and(|server| server.config.reuseport)
-    })
+    crate::ffi::Guard::run(move || server.is_some_and(|server| server.config.reuseport))
 }
 
 /// The filesystem mode the server binds a Unix socket at, or zero for the one
 /// the process umask gives it.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_uds_mode(server: Option<&Server>) -> u32 {
-    crate::ffi::Guard::run(move || {
-        server.map_or(0, |server| server.config.uds_mode)
-    })
+    crate::ffi::Guard::run(move || server.map_or(0, |server| server.config.uds_mode))
 }
 
 /// Builds the admission gate a [`ServerLimits`] describes.
@@ -1745,10 +1784,8 @@ pub unsafe extern "C" fn soyokaze_server_limits_gate(limits: Option<&ServerLimit
 /// caller.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_server_handle_address_at(handle: Option<&CountedServerHandle>, index: usize) -> crate::ffi::Buffer {
-    crate::ffi::Guard::run(move || {
-        match handle.and_then(|handle| handle.handle.addresses().get(index)) {
-            Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
-            None => crate::ffi::Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match handle.and_then(|handle| handle.handle.addresses().get(index)) {
+        Some(address) => crate::ffi::Buffer::new(address.to_string().into_bytes()),
+        None => crate::ffi::Buffer::EMPTY,
     })
 }

@@ -134,11 +134,7 @@ impl Workload {
     /// What every run's client count is multiplied by, as the environment asks
     /// for it.
     pub fn scale() -> f64 {
-        std::env::var(Self::SCALE)
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|scale| *scale > 0.0)
-            .unwrap_or(1.0)
+        std::env::var(Self::SCALE).ok().and_then(|value| value.parse::<f64>().ok()).filter(|scale| *scale > 0.0).unwrap_or(1.0)
     }
 
     /// How many virtual clients actually run, after the environment's scale.

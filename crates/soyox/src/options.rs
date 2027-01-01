@@ -121,7 +121,13 @@ impl RouteOptions {
     /// # Errors
     ///
     /// Returns the compile error at the key's place.
-    pub fn pick<S, T>(key: &Option<Switch<S>>, inherited: Option<T>, compile: impl FnOnce(&S) -> Result<T, String>, place: &Place<'_>, name: &str) -> Result<Option<T>, crate::errors::ConfigError> {
+    pub fn pick<S, T>(
+        key: &Option<Switch<S>>,
+        inherited: Option<T>,
+        compile: impl FnOnce(&S) -> Result<T, String>,
+        place: &Place<'_>,
+        name: &str,
+    ) -> Result<Option<T>, crate::errors::ConfigError> {
         match key {
             None => Ok(inherited),
             Some(Switch::Off) => Ok(None),

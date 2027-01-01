@@ -60,16 +60,26 @@ fn frames() {
     }
 
     let mut group = Group::new("websocket frames growth");
-    group.growth("encode masked, over the payload", Fixtures::LENGTHS, |octets| {
-        let mut frame = Frame::new(Opcode::Binary, Payload::of(octets));
-        frame.mask = Some(MASK);
-        frame
-    }, |frame| black_box(&*frame).encode());
-    group.growth("take masked, over the payload", Fixtures::LENGTHS, |octets| {
-        let mut frame = Frame::new(Opcode::Binary, Payload::of(octets));
-        frame.mask = Some(MASK);
-        frame.encode()
-    }, |encoded| Frame::take(&mut BytesMut::from(&black_box(&*encoded)[..])));
+    group.growth(
+        "encode masked, over the payload",
+        Fixtures::LENGTHS,
+        |octets| {
+            let mut frame = Frame::new(Opcode::Binary, Payload::of(octets));
+            frame.mask = Some(MASK);
+            frame
+        },
+        |frame| black_box(&*frame).encode(),
+    );
+    group.growth(
+        "take masked, over the payload",
+        Fixtures::LENGTHS,
+        |octets| {
+            let mut frame = Frame::new(Opcode::Binary, Payload::of(octets));
+            frame.mask = Some(MASK);
+            frame.encode()
+        },
+        |encoded| Frame::take(&mut BytesMut::from(&black_box(&*encoded)[..])),
+    );
 
     let mut group = Group::new("websocket frame heads");
     for (name, octets) in [("a 7-bit length", 125usize), ("a 16-bit length", 65_535), ("a 64-bit length", 1 << 20)] {
@@ -220,16 +230,21 @@ fn messages() {
         });
     }
 
-    group.growth("64 KiB, over the fragment count", &[1, 8, 64, 512], |fragments| {
-        let (peer, server_io) = tokio::io::duplex(8 << 20);
-        (fragmented(MESSAGE, fragments), peer, WebSocketConnection::new(server_io, Role::Origin, id(), Limits::default()))
-    }, |(wire, peer, server)| {
-        runtime.block_on(async {
-            let writing = async { peer.write_all(black_box(wire)).await.expect("the message did not reach the server") };
-            let (_, received) = tokio::join!(writing, server.receive_message());
-            received.expect("the message did not arrive");
-        })
-    });
+    group.growth(
+        "64 KiB, over the fragment count",
+        &[1, 8, 64, 512],
+        |fragments| {
+            let (peer, server_io) = tokio::io::duplex(8 << 20);
+            (fragmented(MESSAGE, fragments), peer, WebSocketConnection::new(server_io, Role::Origin, id(), Limits::default()))
+        },
+        |(wire, peer, server)| {
+            runtime.block_on(async {
+                let writing = async { peer.write_all(black_box(wire)).await.expect("the message did not reach the server") };
+                let (_, received) = tokio::join!(writing, server.receive_message());
+                received.expect("the message did not arrive");
+            })
+        },
+    );
 }
 
 /// A masked binary message of this many octets, cut into this many frames.

@@ -205,7 +205,8 @@ fn a_blocking_websocket_carries_messages() {
 #[test]
 fn a_request_can_be_built_whole() {
     let client = blocking::Client::new(ClientConfig { secure: false, ..ClientConfig::default() }).expect("no runtime");
-    let builder = client.request(Request::new(Method::PATCH, "http://127.0.0.1:9/x")).params(&[("a", "1")]).timeout(1.0).priority(soyokaze::Priority::new(1, false));
+    let builder =
+        client.request(Request::new(Method::PATCH, "http://127.0.0.1:9/x")).params(&[("a", "1")]).timeout(1.0).priority(soyokaze::Priority::new(1, false));
     assert_eq!(builder.request().method, Method::PATCH);
     assert_eq!(builder.request().headers.get("priority"), Some("u=1"));
     assert!(builder.request().target.contains("a=1"));
@@ -217,7 +218,11 @@ fn a_request_can_be_built_whole() {
 fn dropping_a_client_does_not_wait_out_a_stuck_lookup() {
     struct Stuck;
     impl soyokaze::api::client::Resolver for Stuck {
-        fn resolve<'a>(&'a self, _host: &'a str, _port: u16) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, Error>> + Send + 'a>> {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, Error>> + Send + 'a>> {
             Box::pin(async {
                 let _ = tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(60))).await;
                 Ok(Vec::new())

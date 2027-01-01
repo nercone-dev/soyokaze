@@ -8,8 +8,8 @@
 
 use std::mem::MaybeUninit;
 
-use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::codecs::fields::Fields as FieldSection;
+use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::{Buffer as Octets, Slice};
 use crate::types::{Message, Version};
 use crate::versions::common::{Buffer, Fields};
@@ -17,42 +17,32 @@ use crate::versions::common::{Buffer, Fields};
 /// How many octets one read asks the transport for unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_default_chunk_size() -> usize {
-    crate::ffi::Guard::run(move || {
-        Buffer::DEFAULT_CHUNK_SIZE
-    })
+    crate::ffi::Guard::run(move || Buffer::DEFAULT_CHUNK_SIZE)
 }
 
 /// How many times the chunk size may double as a body keeps arriving.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_chunk_ramp() -> usize {
-    crate::ffi::Guard::run(move || {
-        Buffer::CHUNK_RAMP
-    })
+    crate::ffi::Guard::run(move || Buffer::CHUNK_RAMP)
 }
 
 /// Whether a buffer of this shape is worth shrinking back.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_oversized(capacity: usize, len: usize, idle_capacity: usize) -> bool {
-    crate::ffi::Guard::run(move || {
-        Buffer::oversized(capacity, len, idle_capacity)
-    })
+    crate::ffi::Guard::run(move || Buffer::oversized(capacity, len, idle_capacity))
 }
 
 /// Builds an empty read buffer.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_new() -> *mut Buffer {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Buffer::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Buffer::new())))
 }
 
 /// Builds an empty read buffer that asks the transport for `chunk_size`
 /// octets at a time.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_with_chunk_size(chunk_size: usize) -> *mut Buffer {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Buffer::with_chunk_size(chunk_size.min(Buffer::MAXIMUM_CHUNK_SIZE))))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Buffer::with_chunk_size(chunk_size.min(Buffer::MAXIMUM_CHUNK_SIZE)))))
 }
 
 /// Releases a read buffer.
@@ -73,9 +63,7 @@ pub unsafe extern "C" fn soyokaze_read_buffer_free(buffer: *mut Buffer) {
 /// How many octets one read asks the transport for.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_chunk_size(buffer: Option<&Buffer>) -> usize {
-    crate::ffi::Guard::run(move || {
-        buffer.map_or(0, |buffer| buffer.chunk_size())
-    })
+    crate::ffi::Guard::run(move || buffer.map_or(0, |buffer| buffer.chunk_size()))
 }
 
 /// Sets how many octets one read asks the transport for.
@@ -94,43 +82,33 @@ pub extern "C" fn soyokaze_read_buffer_set_chunk_size(buffer: Option<&mut Buffer
 /// How many octets are waiting to be read out.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_len(buffer: Option<&Buffer>) -> usize {
-    crate::ffi::Guard::run(move || {
-        buffer.map_or(0, |buffer| buffer.len())
-    })
+    crate::ffi::Guard::run(move || buffer.map_or(0, |buffer| buffer.len()))
 }
 
 /// Whether nothing is waiting to be read out.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_is_empty(buffer: Option<&Buffer>) -> bool {
-    crate::ffi::Guard::run(move || {
-        buffer.is_none_or(|buffer| buffer.is_empty())
-    })
+    crate::ffi::Guard::run(move || buffer.is_none_or(|buffer| buffer.is_empty()))
 }
 
 /// Whether the transport underneath has ended.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_eof(buffer: Option<&Buffer>) -> bool {
-    crate::ffi::Guard::run(move || {
-        buffer.is_some_and(|buffer| buffer.eof())
-    })
+    crate::ffi::Guard::run(move || buffer.is_some_and(|buffer| buffer.eof()))
 }
 
 /// How many octets the buffer has room for without growing.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_capacity(buffer: Option<&Buffer>) -> usize {
-    crate::ffi::Guard::run(move || {
-        buffer.map_or(0, |buffer| buffer.capacity())
-    })
+    crate::ffi::Guard::run(move || buffer.map_or(0, |buffer| buffer.capacity()))
 }
 
 /// What is waiting to be read out, borrowed from the buffer.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_bytes(buffer: Option<&Buffer>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match buffer {
-            Some(buffer) => Slice::new(buffer.as_slice()),
-            None => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match buffer {
+        Some(buffer) => Slice::new(buffer.as_slice()),
+        None => Slice::ABSENT,
     })
 }
 
@@ -169,11 +147,9 @@ pub extern "C" fn soyokaze_read_buffer_consume(buffer: Option<&mut Buffer>, coun
 /// Takes the first `count` octets out, owned by the caller.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_read_buffer_take(buffer: Option<&mut Buffer>, count: usize) -> Octets {
-    crate::ffi::Guard::run(move || {
-        match buffer {
-            Some(buffer) => Octets::new(buffer.take(count).to_vec()),
-            None => Octets::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match buffer {
+        Some(buffer) => Octets::new(buffer.take(count).to_vec()),
+        None => Octets::EMPTY,
     })
 }
 
@@ -193,49 +169,37 @@ pub extern "C" fn soyokaze_read_buffer_reclaim(buffer: Option<&mut Buffer>, idle
 /// How many request pseudo-fields there are.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_pseudo_request_count() -> usize {
-    crate::ffi::Guard::run(move || {
-        Fields::PSEUDO_REQUEST.len()
-    })
+    crate::ffi::Guard::run(move || Fields::PSEUDO_REQUEST.len())
 }
 
 /// The request pseudo-field at `index`, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_pseudo_request_name(index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(Fields::PSEUDO_REQUEST.get(index).copied())
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(Fields::PSEUDO_REQUEST.get(index).copied()))
 }
 
 /// How many response pseudo-fields there are.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_pseudo_response_count() -> usize {
-    crate::ffi::Guard::run(move || {
-        Fields::PSEUDO_RESPONSE.len()
-    })
+    crate::ffi::Guard::run(move || Fields::PSEUDO_RESPONSE.len())
 }
 
 /// The response pseudo-field at `index`, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_pseudo_response_name(index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(Fields::PSEUDO_RESPONSE.get(index).copied())
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(Fields::PSEUDO_RESPONSE.get(index).copied()))
 }
 
 /// How many connection-specific field names there are.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_connection_specific_count() -> usize {
-    crate::ffi::Guard::run(move || {
-        Fields::CONNECTION_SPECIFIC.len()
-    })
+    crate::ffi::Guard::run(move || Fields::CONNECTION_SPECIFIC.len())
 }
 
 /// The connection-specific field name at `index`, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_connection_specific_name(index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(Fields::CONNECTION_SPECIFIC.get(index).copied())
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(Fields::CONNECTION_SPECIFIC.get(index).copied()))
 }
 
 /// Whether a field belongs to one HTTP/1.x connection and so may not be
@@ -263,9 +227,7 @@ pub unsafe extern "C" fn soyokaze_connection_specific(name: *const u8, name_len:
 /// `soyokaze_buffer_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_pseudo_status(status_code: u16) -> Octets {
-    crate::ffi::Guard::run(move || {
-        Octets::new(Fields::status(status_code).into_bytes())
-    })
+    crate::ffi::Guard::run(move || Octets::new(Fields::status(status_code).into_bytes()))
 }
 
 /// Turns a message into the field section HTTP/2 and HTTP/3 send it as.
@@ -273,7 +235,11 @@ pub extern "C" fn soyokaze_pseudo_status(status_code: u16) -> Octets {
 /// Pseudo-fields come first, then the ordinary fields with the
 /// connection-specific ones dropped.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_fields_of_message(message: Option<&Message>, out: Option<&mut MaybeUninit<*mut FieldSection>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_fields_of_message(
+    message: Option<&Message>,
+    out: Option<&mut MaybeUninit<*mut FieldSection>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(message) = message else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -296,7 +262,12 @@ pub extern "C" fn soyokaze_fields_of_message(message: Option<&Message>, out: Opt
 ///
 /// `fields` is read, not consumed.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_fields_to_message(fields: Option<&FieldSection>, version: i32, out: Option<&mut MaybeUninit<*mut Message>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_fields_to_message(
+    fields: Option<&FieldSection>,
+    version: i32,
+    out: Option<&mut MaybeUninit<*mut Message>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let version = Version::of(version);
 

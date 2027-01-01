@@ -10,7 +10,7 @@
 use bytes::Bytes;
 
 use soyokaze::codecs::fields::HeaderField;
-use soyokaze::types::{Body, Headers, HeaderCase, Message, Method, Version};
+use soyokaze::types::{Body, HeaderCase, Headers, Message, Method, Version};
 
 /// The shapes, sizes and counts every benchmark walks.
 pub struct Fixtures;
@@ -271,10 +271,7 @@ impl Wire {
 
     /// The wire form of a header set, as a block of terminated lines.
     pub fn headers(headers: &Headers) -> Vec<u8> {
-        headers
-            .iter()
-            .flat_map(|(name, value)| format!("{}: {value}\r\n", HeaderCase::Title.apply(name)).into_bytes())
-            .collect()
+        headers.iter().flat_map(|(name, value)| format!("{}: {value}\r\n", HeaderCase::Title.apply(name)).into_bytes()).collect()
     }
 
     /// A whole request head: the request line, the fields, and the empty line.

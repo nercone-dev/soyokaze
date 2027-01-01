@@ -17,27 +17,21 @@ pub use crate::finalizer::{DateCache, RequestFinalizer, ResponseFinalizer};
 /// How many octets an HTTP-date is: `Sun, 06 Nov 1994 08:49:37 GMT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_date_length() -> usize {
-    crate::ffi::Guard::run(move || {
-        HTTPDate::LENGTH
-    })
+    crate::ffi::Guard::run(move || HTTPDate::LENGTH)
 }
 
 /// The abbreviated day name at `index`, Sunday first, borrowed from the
 /// library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_day_name(index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(HTTPDate::DAYS.get(index).copied())
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(HTTPDate::DAYS.get(index).copied()))
 }
 
 /// The abbreviated month name at `index`, January first, borrowed from the
 /// library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_month_name(index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(HTTPDate::MONTHS.get(index).copied())
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(HTTPDate::MONTHS.get(index).copied()))
 }
 
 /// The year, month and day a count of days since the epoch falls on.
@@ -75,17 +69,13 @@ pub unsafe extern "C" fn soyokaze_civil_from_days(days: i64, year: *mut i64, mon
 /// Always 29 octets: `Sun, 06 Nov 1994 08:49:37 GMT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_http_date(unix_seconds: u64) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        Buffer::new(HTTPDate::format(unix_seconds).into_bytes())
-    })
+    crate::ffi::Guard::run(move || Buffer::new(HTTPDate::format(unix_seconds).into_bytes()))
 }
 
 /// Builds a [`DateCache`], which renders at most once a second.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_date_cache_new() -> *mut DateCache {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(DateCache::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(DateCache::new())))
 }
 
 /// Releases a [`DateCache`].
@@ -218,9 +208,7 @@ pub unsafe extern "C" fn soyokaze_request_finalizer_free(finalizer: *mut Request
 /// `finalizer` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_request_finalizer_authority(finalizer: Option<&RequestFinalizer>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(finalizer.and_then(|finalizer| finalizer.authority.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(finalizer.and_then(|finalizer| finalizer.authority.as_deref())))
 }
 
 /// Sets the `Alt-Used` value the finalizer adds to every request
@@ -263,9 +251,7 @@ pub unsafe extern "C" fn soyokaze_request_finalizer_with_alt_used(finalizer: Opt
 /// `finalizer` must either be null or be a handle that has not been freed.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_request_finalizer_alt_used(finalizer: Option<&RequestFinalizer>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(finalizer.and_then(|finalizer| finalizer.alt_used.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(finalizer.and_then(|finalizer| finalizer.alt_used.as_deref())))
 }
 
 /// Puts the finishing fields on a request about to go out.
@@ -294,7 +280,12 @@ pub extern "C" fn soyokaze_request_finalizer_finalize(finalizer: Option<&Request
 /// [`soyokaze_request_finalizer_finalize`], adding `Accept-Encoding` only
 /// when `content_codings` is true as well: [`RequestFinalizer::finalize_with`].
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_request_finalizer_finalize_with(finalizer: Option<&RequestFinalizer>, role: i32, content_codings: bool, message: Option<&mut Message>) -> bool {
+pub extern "C" fn soyokaze_request_finalizer_finalize_with(
+    finalizer: Option<&RequestFinalizer>,
+    role: i32,
+    content_codings: bool,
+    message: Option<&mut Message>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         let Some(role) = Role::from_code(role) else {
             return false;
@@ -319,7 +310,11 @@ pub extern "C" fn soyokaze_request_finalizer_finalize_with(finalizer: Option<&Re
 /// `message` must be a handle that has not been freed, and `cache` and `hsts`
 /// must either be null or be readable.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_message_finalize_response(message: Option<&mut Message>, cache: Option<&DateCache>, hsts: Option<&crate::ffi::hsts::HSTSPolicy>) -> bool {
+pub extern "C" fn soyokaze_message_finalize_response(
+    message: Option<&mut Message>,
+    cache: Option<&DateCache>,
+    hsts: Option<&crate::ffi::hsts::HSTSPolicy>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         let Some(message) = message else {
             return false;

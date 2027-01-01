@@ -14,20 +14,20 @@ use std::sync::Arc;
 #[cfg(feature = "http3")]
 use bytes::Bytes;
 
+use crate::helpers::sync;
+#[cfg(feature = "tls")]
+use crate::tls::Security;
 #[cfg(feature = "tls")]
 use crate::types::ALPN;
 use crate::types::{ConnectionID, Limits, Role, Version};
-#[cfg(feature = "tls")]
-use crate::tls::Security;
-use crate::versions::connection::{AnyConnection, Transport};
 use crate::versions::common::{Buffer, Error};
+use crate::versions::connection::{AnyConnection, Transport};
 use crate::versions::h1::H1Connection;
 use crate::versions::h2::{self, H2Connection};
 #[cfg(feature = "http3")]
 use crate::versions::h3::{H3Connection, H3Session};
 #[cfg(feature = "http3")]
-use crate::versions::quic::{QUICNegotiated, QUICApplication, QUICConnection, QUICError, QUICHandshake, QUICIncoming, QUICOutcome};
-use crate::helpers::sync;
+use crate::versions::quic::{QUICApplication, QUICConnection, QUICError, QUICHandshake, QUICIncoming, QUICNegotiated, QUICOutcome};
 
 /// The application driven on one QUIC connection, behind an ALPN check.
 ///
@@ -243,7 +243,7 @@ impl Negotiation {
     ///
     /// Returns [`Error::Version`] when the port offers nothing, or offers a
     /// version that does not run over QUIC.
-#[cfg(feature = "http3")]
+    #[cfg(feature = "http3")]
     pub fn assemble_quic(&self, incoming: QUICIncoming) -> Result<AnyConnection, Error> {
         let client = incoming.peer_addr();
         let id = ConnectionID(Bytes::from(client.to_string()));
@@ -299,7 +299,13 @@ impl Negotiation {
     ///
     /// As [`Negotiation::assemble`].
     #[cfg(feature = "tls")]
-    pub async fn assemble_secure(&self, acceptor: &crate::tls::Acceptor, transport: Box<dyn Transport>, id: ConnectionID, client: Option<std::net::SocketAddr>) -> Result<AnyConnection, Error> {
+    pub async fn assemble_secure(
+        &self,
+        acceptor: &crate::tls::Acceptor,
+        transport: Box<dyn Transport>,
+        id: ConnectionID,
+        client: Option<std::net::SocketAddr>,
+    ) -> Result<AnyConnection, Error> {
         let stream = crate::tls::TLSStream::accept(acceptor, transport).await?;
         let version = ALPN::negotiated(stream.ssl().selected_alpn_protocol(), &self.versions)?;
         let security = Security::of(stream.ssl());
@@ -307,11 +313,18 @@ impl Negotiation {
         let transport = Box::new(stream) as Box<dyn Transport>;
         match version {
             Version::V1_0 | Version::V1_1 => {
-                let connection = H1Connection::new(transport, Role::Origin, id, self.limits).with_version(version).with_response_finalizer(self.response_finalizer).with_security(security).with_client(client);
+                let connection = H1Connection::new(transport, Role::Origin, id, self.limits)
+                    .with_version(version)
+                    .with_response_finalizer(self.response_finalizer)
+                    .with_security(security)
+                    .with_client(client);
                 Ok(AnyConnection::H1(connection))
             }
             Version::V2_0 => {
-                let connection = H2Connection::new(transport, Role::Origin, id, self.limits).with_response_finalizer(self.response_finalizer).with_security(security).with_client(client);
+                let connection = H2Connection::new(transport, Role::Origin, id, self.limits)
+                    .with_response_finalizer(self.response_finalizer)
+                    .with_security(security)
+                    .with_client(client);
                 Ok(AnyConnection::H2(connection))
             }
             Version::V3_0 => Err(Error::Version("HTTP/3 needs a QUIC port".into())),
@@ -334,21 +347,23 @@ impl Negotiation {
     ///
     /// As [`Buffer::fill`], and [`Error::Version`] when the port offers no
     /// version the sniffed octets match.
-    pub async fn assemble_plain(&self, mut transport: Box<dyn Transport>, id: ConnectionID, client: Option<std::net::SocketAddr>) -> Result<AnyConnection, Error> {
+    pub async fn assemble_plain(
+        &self,
+        mut transport: Box<dyn Transport>,
+        id: ConnectionID,
+        client: Option<std::net::SocketAddr>,
+    ) -> Result<AnyConnection, Error> {
         let mut buffer = Buffer::with_chunk_size(self.limits.read_chunk_size as usize);
 
         let probe = h2::PREFACE.len().min(4);
         while buffer.len() < probe && buffer.fill(&mut transport, self.limits.handshake_timeout).await? {}
 
         let sniffed = buffer.len().min(probe);
-        let h2 = self.versions.contains(&Version::V2_0)
-            && sniffed > 0
-            && buffer.as_slice()[..sniffed] == h2::PREFACE[..sniffed];
+        let h2 = self.versions.contains(&Version::V2_0) && sniffed > 0 && buffer.as_slice()[..sniffed] == h2::PREFACE[..sniffed];
 
         if h2 {
-            let connection = H2Connection::resume(transport, Role::Origin, id, self.limits, buffer)
-                .with_response_finalizer(self.response_finalizer)
-                .with_client(client);
+            let connection =
+                H2Connection::resume(transport, Role::Origin, id, self.limits, buffer).with_response_finalizer(self.response_finalizer).with_client(client);
 
             return Ok(AnyConnection::H2(connection));
         }

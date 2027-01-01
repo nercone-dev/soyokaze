@@ -65,7 +65,8 @@ impl Session {
     ///
     /// A failure reading a file the options named.
     pub fn new(operation: &Operation, trace: Arc<Trace>) -> Result<Session, Failure> {
-        let mut config = ClientConfig { cookies: false, hsts: false, alt_svc: false, max_redirects: 0, proxy_from_environment: false, ..ClientConfig::default() };
+        let mut config =
+            ClientConfig { cookies: false, hsts: false, alt_svc: false, max_redirects: 0, proxy_from_environment: false, ..ClientConfig::default() };
         // What TLS offers in ALPN follows the version options, so --http1.1
         // and -0 are not talked into HTTP/2 by the server.
         config.versions = crate::dialer::Dialer::versions(operation.http, true, operation.no_alpn);
@@ -151,7 +152,8 @@ impl Session {
     pub fn save(&self, operation: &Operation) {
         if let (Some(jar), Some(path)) = (&self.jar, &operation.cookie_jar) {
             let text = crate::cookiefile::CookieFile::save(jar);
-            let result = if path == "-" { std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()) } else { crate::caches::CacheFile::write(path, &text) };
+            let result =
+                if path == "-" { std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()) } else { crate::caches::CacheFile::write(path, &text) };
             if result.is_err() {
                 crate::report::Report::warn(&format!("Failed to save cookies in {}", path));
             }
@@ -289,7 +291,10 @@ impl Transfer {
             let attempt = match self.operation.max_time {
                 Some(milliseconds) if milliseconds > 0 => match tokio::time::timeout(Duration::from_millis(milliseconds), self.attempt()).await {
                     Ok(result) => result,
-                    Err(_) => Err(Failure::new(Failure::OPERATION_TIMEDOUT, format!("Operation timed out after {} milliseconds with {} bytes received", milliseconds, self.info.size_download))),
+                    Err(_) => Err(Failure::new(
+                        Failure::OPERATION_TIMEDOUT,
+                        format!("Operation timed out after {} milliseconds with {} bytes received", milliseconds, self.info.size_download),
+                    )),
                 },
                 _ => self.attempt().await,
             };
@@ -323,7 +328,14 @@ impl Transfer {
                 Err(failure) if failure.code == Failure::OPERATION_TIMEDOUT => "timeout".to_string(),
                 Err(_) => "connection failure".to_string(),
             };
-            crate::report::Report::warn(&format!("Problem : {}. Will retry in {} second{}. {} retr{} left.", reason, wait.as_secs(), if wait.as_secs() == 1 { "" } else { "s" }, retries_left, if retries_left == 1 { "y" } else { "ies" }));
+            crate::report::Report::warn(&format!(
+                "Problem : {}. Will retry in {} second{}. {} retr{} left.",
+                reason,
+                wait.as_secs(),
+                if wait.as_secs() == 1 { "" } else { "s" },
+                retries_left,
+                if retries_left == 1 { "y" } else { "ies" }
+            ));
             tokio::time::sleep(wait).await;
             if self.operation.retry_delay.is_none() {
                 delay = (delay * 2).min(Duration::from_secs(600));
@@ -385,8 +397,10 @@ impl Transfer {
             && upload != "-"
         {
             let name = std::path::Path::new(upload).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            let (path, query) = address.target.split_once('?').map_or((address.target.clone(), None), |(path, query)| (path.to_string(), Some(query.to_string())));
-            address.target = format!("{}{}{}", path, crate::variables::Variables::url_escape(name.as_bytes()), query.map(|query| format!("?{}", query)).unwrap_or_default());
+            let (path, query) =
+                address.target.split_once('?').map_or((address.target.clone(), None), |(path, query)| (path.to_string(), Some(query.to_string())));
+            address.target =
+                format!("{}{}{}", path, crate::variables::Variables::url_escape(name.as_bytes()), query.map(|query| format!("?{}", query)).unwrap_or_default());
         }
         self.secure(&mut address);
 
@@ -418,11 +432,14 @@ impl Transfer {
             self.info.content_type = response.headers.get("content-type").map(str::to_string);
             self.learn(&address, &response, connection.version());
 
-            let location = response.headers.get("location").and_then(|value| soyokaze::URL::parse(&address.url()).ok().and_then(|base| base.resolve(value).ok())).map(|url| {
-                let port = if url.port == soyokaze::URL::default_port(&url.scheme) { String::new() } else { format!(":{}", url.port) };
-                let host = if url.host.contains(':') { format!("[{}]", url.host) } else { url.host.clone() };
-                format!("{}://{}{}{}", url.scheme, host, port, url.target)
-            });
+            let location =
+                response.headers.get("location").and_then(|value| soyokaze::URL::parse(&address.url()).ok().and_then(|base| base.resolve(value).ok())).map(
+                    |url| {
+                        let port = if url.port == soyokaze::URL::default_port(&url.scheme) { String::new() } else { format!(":{}", url.port) };
+                        let host = if url.host.contains(':') { format!("[{}]", url.host) } else { url.host.clone() };
+                        format!("{}://{}{}{}", url.scheme, host, port, url.target)
+                    },
+                );
             self.info.redirect_url = if (300..400).contains(&status) { location.clone() } else { None };
 
             if status == 401
@@ -527,7 +544,8 @@ impl Transfer {
         let mut start = self.resume_offset()?;
         let mut wanted = u64::MAX;
         if let Some(range) = &operation.range {
-            (start, wanted) = Transfer::file_range(range, metadata.len()).ok_or_else(|| Failure::new(Failure::RANGE_ERROR, format!("Invalid range {} for a file", range)))?;
+            (start, wanted) =
+                Transfer::file_range(range, metadata.len()).ok_or_else(|| Failure::new(Failure::RANGE_ERROR, format!("Invalid range {} for a file", range)))?;
         }
         if start > 0 {
             if start > metadata.len() {
@@ -574,7 +592,8 @@ impl Transfer {
         let mut copied: u64 = 0;
         while copied < most {
             let room = usize::try_from(most - copied).unwrap_or(usize::MAX).min(buffer.len());
-            let count = tokio::io::AsyncReadExt::read(source, &mut buffer[..room]).await.map_err(|error| Failure::new(Failure::READ_ERROR, error.to_string()))?;
+            let count =
+                tokio::io::AsyncReadExt::read(source, &mut buffer[..room]).await.map_err(|error| Failure::new(Failure::READ_ERROR, error.to_string()))?;
             if count == 0 {
                 break;
             }
@@ -695,13 +714,16 @@ impl Transfer {
             if upload == "-" || upload == "." {
                 body = DraftBody::Stdin;
             } else {
-                let length = std::fs::metadata(upload).map_err(|_| Failure::new(Failure::READ_ERROR, "Failed to open/read local data from file/application".to_string()))?.len();
+                let length = std::fs::metadata(upload)
+                    .map_err(|_| Failure::new(Failure::READ_ERROR, "Failed to open/read local data from file/application".to_string()))?
+                    .len();
                 body = DraftBody::File(upload.clone(), length);
             }
         } else if !operation.form.is_empty() {
             let form = match self.form.take() {
                 Some(form) => form,
-                None => crate::form::MultipartForm::parse(&operation.form, operation.form_escape).map_err(|error| Failure::new(Failure::READ_ERROR, error.reason()))?,
+                None => crate::form::MultipartForm::parse(&operation.form, operation.form_escape)
+                    .map_err(|error| Failure::new(Failure::READ_ERROR, error.reason()))?,
             };
             self.form = Some(form.clone());
             body = DraftBody::Form(Box::new(form));
@@ -720,7 +742,8 @@ impl Transfer {
                 Some((access, secret)) => (access.to_string(), secret.to_string()),
                 None => return Err(Failure::new(Failure::LOGIN_DENIED, "--aws-sigv4 needs the access key and secret in -u")),
             };
-            let signer = crate::aws::AWSSigner::parse(if value.is_empty() { "aws:amz" } else { value }, &address.host).ok_or_else(|| Failure::new(Failure::FAILED_INIT, "cannot tell the region and service for --aws-sigv4"))?;
+            let signer = crate::aws::AWSSigner::parse(if value.is_empty() { "aws:amz" } else { value }, &address.host)
+                .ok_or_else(|| Failure::new(Failure::FAILED_INIT, "cannot tell the region and service for --aws-sigv4"))?;
             let payload: Vec<u8> = match &body {
                 DraftBody::Data(data) => data.clone(),
                 _ => Vec::new(),
@@ -730,7 +753,8 @@ impl Transfer {
                 Some(port) if port != soyokaze::URL::default_port(&address.scheme) => format!("{}:{}", address.host_literal(), port),
                 _ => address.host_literal(),
             };
-            let signed: Vec<(String, String)> = headers.iter().filter(|(name, _)| !matches!(name.to_ascii_lowercase().as_str(), "user-agent" | "accept")).cloned().collect();
+            let signed: Vec<(String, String)> =
+                headers.iter().filter(|(name, _)| !matches!(name.to_ascii_lowercase().as_str(), "user-agent" | "accept")).cloned().collect();
             for (name, value) in signer.sign(&method, &authority, &address.target, &signed, &payload, &access, &secret, std::time::SystemTime::now()) {
                 headers.push((name, value));
             }
@@ -751,7 +775,21 @@ impl Transfer {
         let Some((name, value)) = line.split_once(':') else { return };
         let name = name.trim();
         let value = value.trim();
-        let builtin = ["user-agent", "accept", "referer", "authorization", "cookie", "content-type", "range", "host", "accept-encoding", "if-modified-since", "if-unmodified-since", "if-none-match", "te"];
+        let builtin = [
+            "user-agent",
+            "accept",
+            "referer",
+            "authorization",
+            "cookie",
+            "content-type",
+            "range",
+            "host",
+            "accept-encoding",
+            "if-modified-since",
+            "if-unmodified-since",
+            "if-none-match",
+            "te",
+        ];
         if builtin.contains(&name.to_ascii_lowercase().as_str()) {
             headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
         }
@@ -835,7 +873,9 @@ impl Transfer {
         {
             let digest = soyokaze::auth::Digest::from_challenge(challenge).map_err(|error| Failure::new(Failure::LOGIN_DENIED, error.to_string()))?;
             let cnonce = soyokaze::auth::Digest::cnonce().map_err(|error| Failure::new(Failure::LOGIN_DENIED, error.to_string()))?;
-            let value = digest.authorization(&credentials, &draft.method, &address.target, 1, &cnonce).map_err(|error| Failure::new(Failure::LOGIN_DENIED, error.to_string()))?;
+            let value = digest
+                .authorization(&credentials, &draft.method, &address.target, 1, &cnonce)
+                .map_err(|error| Failure::new(Failure::LOGIN_DENIED, error.to_string()))?;
             return Ok(Some(value));
         }
         let basic = challenges.iter().any(|challenge| challenge.scheme.eq_ignore_ascii_case("basic"));
@@ -852,7 +892,11 @@ impl Transfer {
         let operation = &*shared;
         let port = address.port();
         let key = format!("{}://{}:{}|{}", address.scheme, address.host, port, operation.unix_socket.clone().unwrap_or_default());
-        let upgraded = self.session.alt_svc.as_ref().is_some_and(|alt| address.scheme == "https" && operation.http == crate::operation::HTTPChoice::Default && alt.lock().unwrap_or_else(std::sync::PoisonError::into_inner).h3(&address.host, port).is_some());
+        let upgraded = self.session.alt_svc.as_ref().is_some_and(|alt| {
+            address.scheme == "https"
+                && operation.http == crate::operation::HTTPChoice::Default
+                && alt.lock().unwrap_or_else(std::sync::PoisonError::into_inner).h3(&address.host, port).is_some()
+        });
         let modified;
         let operation_ref: &Operation = if upgraded {
             let mut copy = operation.clone();
@@ -875,11 +919,15 @@ impl Transfer {
                     let dialer = Dialer::new(&self.session.client, operation_ref, &self.session.trace, self.spec.number);
                     let dial = dialer.open(&address.scheme, &address.host, port, self.started);
                     let connected: Result<Connected, Failure> = match operation.connect_timeout {
-                        Some(milliseconds) if milliseconds > 0 => tokio::time::timeout(Duration::from_millis(milliseconds), dial).await.map_err(|_| Failure::new(Failure::OPERATION_TIMEDOUT, format!("Connection timed out after {} milliseconds", milliseconds)))?,
+                        Some(milliseconds) if milliseconds > 0 => tokio::time::timeout(Duration::from_millis(milliseconds), dial)
+                            .await
+                            .map_err(|_| Failure::new(Failure::OPERATION_TIMEDOUT, format!("Connection timed out after {} milliseconds", milliseconds)))?,
                         _ => dial.await,
                     };
                     let connected = connected.map_err(|failure| {
-                        if matches!(failure.code, Failure::SSL_CONNECT_ERROR | Failure::PEER_FAILED_VERIFICATION) && self.session.pin_mismatch.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        if matches!(failure.code, Failure::SSL_CONNECT_ERROR | Failure::PEER_FAILED_VERIFICATION)
+                            && self.session.pin_mismatch.swap(false, std::sync::atomic::Ordering::Relaxed)
+                        {
                             Failure::new(Failure::SSL_PINNEDPUBKEYNOTMATCH, "SSL: public key does not match pinned public key")
                         } else {
                             failure
@@ -942,8 +990,19 @@ impl Transfer {
     }
 
     /// The [`Message`] for a draft.
-    fn message(&mut self, address: &Address, draft: &Draft, version: Version, forwarding: Option<&ProxyChoice>, resume_from: u64, send_cookies: bool) -> Result<Message, Failure> {
-        let method: Method = draft.method.parse().map_err(|()| Failure::new(Failure::NOT_BUILT_IN, format!("the request method {} is not supported by this build", draft.method)))?;
+    fn message(
+        &mut self,
+        address: &Address,
+        draft: &Draft,
+        version: Version,
+        forwarding: Option<&ProxyChoice>,
+        resume_from: u64,
+        send_cookies: bool,
+    ) -> Result<Message, Failure> {
+        let method: Method = draft
+            .method
+            .parse()
+            .map_err(|()| Failure::new(Failure::NOT_BUILT_IN, format!("the request method {} is not supported by this build", draft.method)))?;
         let target = if let Some(target) = &self.operation.request_target {
             target.clone()
         } else if forwarding.is_some() {
@@ -1069,7 +1128,8 @@ impl Transfer {
             Version::V2_0 => format!("HTTP/2 {} ", status),
             Version::V3_0 => format!("HTTP/3 {} ", status),
         };
-        let mut text = format!("{}\r\n", line.trim_end_matches(' ').to_string() + if matches!(response.version, Version::V2_0 | Version::V3_0) { " " } else { "" });
+        let mut text =
+            format!("{}\r\n", line.trim_end_matches(' ').to_string() + if matches!(response.version, Version::V2_0 | Version::V3_0) { " " } else { "" });
         for (name, value) in response.headers.iter() {
             text.push_str(&format!("{}: {}\r\n", name, value));
         }
@@ -1138,7 +1198,13 @@ impl Transfer {
                 }
                 path => {
                     let first = self.session.dumped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(path.to_string());
-                    std::fs::OpenOptions::new().create(true).write(true).append(!first).truncate(first).open(path).and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .append(!first)
+                        .truncate(first)
+                        .open(path)
+                        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
                 }
             };
             result.map_err(|error| Failure::new(Failure::WRITE_ERROR, error.to_string()))?;
@@ -1146,7 +1212,9 @@ impl Transfer {
         if self.operation.show_headers {
             match sink {
                 Some(sink) => sink.write(text.as_bytes())?,
-                None => std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()).map_err(|error| Failure::new(Failure::WRITE_ERROR, error.to_string()))?,
+                None => {
+                    std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()).map_err(|error| Failure::new(Failure::WRITE_ERROR, error.to_string()))?
+                }
             }
         }
         Ok(())
@@ -1168,7 +1236,8 @@ impl Transfer {
             match disposition.and_then(Sink::disposition_name).filter(|_| self.operation.remote_header_name) {
                 Some(name) => name,
                 None => {
-                    let given = Address::parse(&self.spec.url, self.operation.proto_default.as_deref(), true).map_or_else(|_| address.target.clone(), |given| given.target);
+                    let given = Address::parse(&self.spec.url, self.operation.proto_default.as_deref(), true)
+                        .map_or_else(|_| address.target.clone(), |given| given.target);
                     Sink::remote_name(&given)
                 }
             }
@@ -1197,7 +1266,15 @@ impl Transfer {
     }
 
     /// Writes a response's head and body out, and finishes the transfer.
-    async fn deliver(&mut self, address: &Address, mut response: Message, connection: AnyConnection, route: Route, sink: &mut Option<Sink>, resume_from: u64) -> Result<Option<Duration>, Failure> {
+    async fn deliver(
+        &mut self,
+        address: &Address,
+        mut response: Message,
+        connection: AnyConnection,
+        route: Route,
+        sink: &mut Option<Sink>,
+        resume_from: u64,
+    ) -> Result<Option<Duration>, Failure> {
         let shared = Arc::clone(&self.operation);
         let operation = &*shared;
         let status = response.status_code.unwrap_or(0);
@@ -1274,7 +1351,10 @@ impl Transfer {
                 window_bytes = 0;
             };
             let Some(next) = next else {
-                failed = Some(Failure::new(Failure::OPERATION_TIMEDOUT, format!("Operation too slow. Less than {} bytes/sec transferred the last {} seconds", operation.speed_limit, operation.speed_time)));
+                failed = Some(Failure::new(
+                    Failure::OPERATION_TIMEDOUT,
+                    format!("Operation too slow. Less than {} bytes/sec transferred the last {} seconds", operation.speed_limit, operation.speed_time),
+                ));
                 break;
             };
             let piece = match next {
@@ -1282,7 +1362,9 @@ impl Transfer {
                 Ok(None) => break,
                 Err(error) => {
                     failed = Some(match error {
-                        soyokaze::Error::Closed if total.is_some_and(|total| received < total) => Failure::new(Failure::PARTIAL_FILE, format!("transfer closed with {} bytes remaining to read", total.unwrap_or(0) - received)),
+                        soyokaze::Error::Closed if total.is_some_and(|total| received < total) => {
+                            Failure::new(Failure::PARTIAL_FILE, format!("transfer closed with {} bytes remaining to read", total.unwrap_or(0) - received))
+                        }
                         other => Failure::from_error(&other, Stage::Receive),
                     });
                     break;
@@ -1296,13 +1378,16 @@ impl Transfer {
             if let Some(maximum) = operation.max_filesize
                 && received > maximum
             {
-                failed = Some(Failure::new(Failure::FILESIZE_EXCEEDED, format!("Exceeded the maximum allowed file size ({}) with {} bytes", maximum, received)));
+                failed =
+                    Some(Failure::new(Failure::FILESIZE_EXCEEDED, format!("Exceeded the maximum allowed file size ({}) with {} bytes", maximum, received)));
                 break;
             }
             if !checked_binary {
                 checked_binary = true;
                 if std::io::IsTerminal::is_terminal(&std::io::stdout()) && piece.contains(&0) {
-                    crate::report::Report::warn("Binary output can mess up your terminal. Use \"--output -\" to tell curl to output it to your terminal anyway, or consider \"--output <FILE>\" to save to a file.");
+                    crate::report::Report::warn(
+                        "Binary output can mess up your terminal. Use \"--output -\" to tell curl to output it to your terminal anyway, or consider \"--output <FILE>\" to save to a file.",
+                    );
                     failed = Some(Failure::new(Failure::WRITE_ERROR, "Failure writing output to destination"));
                     break;
                 }
@@ -1332,7 +1417,10 @@ impl Transfer {
                 let window = window_start.elapsed();
                 if window >= Duration::from_secs(operation.speed_time) {
                     if window_bytes / window.as_secs().max(1) < operation.speed_limit {
-                        failed = Some(Failure::new(Failure::OPERATION_TIMEDOUT, format!("Operation too slow. Less than {} bytes/sec transferred the last {} seconds", operation.speed_limit, operation.speed_time)));
+                        failed = Some(Failure::new(
+                            Failure::OPERATION_TIMEDOUT,
+                            format!("Operation too slow. Less than {} bytes/sec transferred the last {} seconds", operation.speed_limit, operation.speed_time),
+                        ));
                         break;
                     }
                     window_start = Instant::now();

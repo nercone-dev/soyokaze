@@ -27,7 +27,13 @@ pub struct ForwardedList(pub Vec<ForwardedElement>);
 /// `networks` must either be null or point to `network_count` readable
 /// slices whose own pointers are valid, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_trusted_proxies_new(networks: *const Slice, network_count: usize, unix: bool, out: Option<&mut MaybeUninit<*mut TrustedProxies>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_trusted_proxies_new(
+    networks: *const Slice,
+    network_count: usize,
+    unix: bool,
+    out: Option<&mut MaybeUninit<*mut TrustedProxies>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -153,46 +159,36 @@ pub unsafe extern "C" fn soyokaze_forwarded_client_free(client: *mut ForwardedCl
 /// known.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_forwarded_client_address(client: Option<&ForwardedClient>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match client.and_then(|client| client.address) {
-            Some(address) => Buffer::new(address.to_string().into_bytes()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match client.and_then(|client| client.address) {
+        Some(address) => Buffer::new(address.to_string().into_bytes()),
+        None => Buffer::EMPTY,
     })
 }
 
 /// The client's port, or -1 when it is not known.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_forwarded_client_port(client: Option<&ForwardedClient>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        client.and_then(|client| client.port).map_or(-1, i32::from)
-    })
+    crate::ffi::Guard::run(move || client.and_then(|client| client.port).map_or(-1, i32::from))
 }
 
 /// The scheme the client used, lent by the handle; absent when no trusted
 /// proxy reported one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_forwarded_client_proto(client: Option<&ForwardedClient>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(client.and_then(|client| client.proto.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(client.and_then(|client| client.proto.as_deref())))
 }
 
 /// The `Host` the client asked for, lent by the handle; absent when no
 /// trusted proxy reported one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_forwarded_client_host(client: Option<&ForwardedClient>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(client.and_then(|client| client.host.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(client.and_then(|client| client.host.as_deref())))
 }
 
 /// How many trusted proxies the request passed through.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_forwarded_client_hops(client: Option<&ForwardedClient>) -> usize {
-    crate::ffi::Guard::run(move || {
-        client.map_or(0, |client| client.hops)
-    })
+    crate::ffi::Guard::run(move || client.map_or(0, |client| client.hops))
 }
 
 /// Reads a `Forwarded` field value (RFC 7239 §4): [`Forwarded::parse`],
@@ -203,7 +199,13 @@ pub extern "C" fn soyokaze_forwarded_client_hops(client: Option<&ForwardedClient
 /// `value` must point to `value_len` readable octets, and `out` must be
 /// writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_forwarded_parse(value: *const u8, value_len: usize, max: usize, out: Option<&mut MaybeUninit<*mut ForwardedList>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_forwarded_parse(
+    value: *const u8,
+    value_len: usize,
+    max: usize,
+    out: Option<&mut MaybeUninit<*mut ForwardedList>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -238,9 +240,7 @@ pub unsafe extern "C" fn soyokaze_forwarded_free(list: *mut ForwardedList) {
 /// How many elements the field held.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_forwarded_count(list: Option<&ForwardedList>) -> usize {
-    crate::ffi::Guard::run(move || {
-        list.map_or(0, |list| list.0.len())
-    })
+    crate::ffi::Guard::run(move || list.map_or(0, |list| list.0.len()))
 }
 
 /// One parameter of element `index`, lent by the handle: `0` for `by`, `1`

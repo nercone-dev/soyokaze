@@ -249,11 +249,13 @@ fn redirects_and_fixed_responses() {
     Harness::run(async {
         let soyox = Harness::start(ROUTES).await;
         let client = Harness::client();
-        let response = client.send(Request::new(Method::GET, Harness::url(&soyox, "web", "/go?a=1")).with_header("host", "example.com")).await.expect("response");
+        let response =
+            client.send(Request::new(Method::GET, Harness::url(&soyox, "web", "/go?a=1")).with_header("host", "example.com")).await.expect("response");
         assert_eq!(response.status_code, 308);
         assert_eq!(response.headers.get("location"), Some("https://example.com/go?a=1"));
 
-        let response = client.send(Request::new(Method::GET, Harness::url(&soyox, "web", "/teapot")).with_header("host", "example.com")).await.expect("response");
+        let response =
+            client.send(Request::new(Method::GET, Harness::url(&soyox, "web", "/teapot")).with_header("host", "example.com")).await.expect("response");
         assert_eq!(response.status_code, 418);
         assert_eq!(response.headers.get("x-kind"), Some("teapot"));
         assert_eq!(response.headers.get("content-type"), Some("text/plain; charset=utf-8"));
@@ -270,7 +272,8 @@ fn a_redirect_from_an_absolute_form_target_is_one_url() {
         let text = "[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[[server.route]]\nprefix = \"/\"\nredirect = { status = 308, to = \"https://$host$request_uri\" }\n";
         let soyox = Harness::start(text).await;
         // RFC 9112 §3.2.2: a server MUST accept the absolute form.
-        let answer = Harness::raw(soyox.addresses("web")[0], b"GET http://site.test/a%20b?c=d HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n", 5.0).await;
+        let answer =
+            Harness::raw(soyox.addresses("web")[0], b"GET http://site.test/a%20b?c=d HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n", 5.0).await;
         assert!(answer.to_ascii_lowercase().contains("location: https://site.test/a%20b?c=d\r\n"), "{answer}");
         soyox.shutdown(Some(1.0)).await;
     });
@@ -282,9 +285,15 @@ fn request_ids_are_passed_through_only_when_well_formed() {
         let soyox = Harness::start(ROUTES).await;
         let client = Harness::client();
         let url = Harness::url(&soyox, "web", "/");
-        let response = client.send(Request::new(Method::GET, url.as_str()).with_header("host", "example.com").with_header("x-request-id", "abc-123")).await.expect("response");
+        let response = client
+            .send(Request::new(Method::GET, url.as_str()).with_header("host", "example.com").with_header("x-request-id", "abc-123"))
+            .await
+            .expect("response");
         assert_eq!(response.headers.get("x-request-id"), Some("abc-123"));
-        let response = client.send(Request::new(Method::GET, url.as_str()).with_header("host", "example.com").with_header("x-request-id", "a b\"c")).await.expect("response");
+        let response = client
+            .send(Request::new(Method::GET, url.as_str()).with_header("host", "example.com").with_header("x-request-id", "a b\"c"))
+            .await
+            .expect("response");
         assert_ne!(response.headers.get("x-request-id"), Some("a b\"c"));
         soyox.shutdown(Some(1.0)).await;
     });
@@ -303,13 +312,19 @@ fn semantic_errors_name_their_place() {
     let error = Harness::refuse(text);
     assert!(error.starts_with("test.toml:9: server[0].route[0].proxy.upstream:"), "{error}");
 
-    let error = Harness::refuse("[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[[server.route]]\nprefix = \"/\"\nredirect = { status = 200, to = \"/\" }\n");
+    let error = Harness::refuse(
+        "[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[[server.route]]\nprefix = \"/\"\nredirect = { status = 200, to = \"/\" }\n",
+    );
     assert!(error.contains("redirect.status"), "{error}");
 
-    let error = Harness::refuse("[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[[server.route]]\nprefix = \"/\"\nredirect = { status = 302, to = \"$nope\" }\n");
+    let error = Harness::refuse(
+        "[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[[server.route]]\nprefix = \"/\"\nredirect = { status = 302, to = \"$nope\" }\n",
+    );
     assert!(error.contains("unknown variable"), "{error}");
 
-    let error = Harness::refuse("[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[[server]]\ndefault = true\n");
+    let error = Harness::refuse(
+        "[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[[server]]\ndefault = true\n",
+    );
     assert!(error.contains("default"), "{error}");
 
     let error = Harness::refuse("[[listener]]\nname = \"web\"\nprotocol = \"https\"\naddress = \"127.0.0.1:0\"\n");

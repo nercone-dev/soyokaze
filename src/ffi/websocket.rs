@@ -103,7 +103,11 @@ impl WebSocket {
 
     /// Runs `work` on the socket's runtime, giving up when `interrupt` is
     /// raised.
-    pub fn block_on<T>(&self, interrupt: &Interrupt, work: impl std::future::Future<Output = Result<T, crate::errors::Error>>) -> Result<T, crate::errors::Error> {
+    pub fn block_on<T>(
+        &self,
+        interrupt: &Interrupt,
+        work: impl std::future::Future<Output = Result<T, crate::errors::Error>>,
+    ) -> Result<T, crate::errors::Error> {
         crate::ffi::Runtime::block_on_handle(&self.handle, interrupt.guard(work))
     }
 }
@@ -225,7 +229,14 @@ pub unsafe extern "C" fn soyokaze_websocket_id(socket: *const WebSocket) -> Buff
 /// `socket` must be a handle that has not been freed, and `payload` must
 /// either be null or point to `payload_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_send(socket: *mut WebSocket, fin: bool, opcode: u8, payload: *const u8, payload_len: usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_websocket_send(
+    socket: *mut WebSocket,
+    fin: bool,
+    opcode: u8,
+    payload: *const u8,
+    payload_len: usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `socket` is null or a live handle; every call
         // reaches it only shared, and each half sits behind its own lock.
@@ -259,7 +270,13 @@ pub unsafe extern "C" fn soyokaze_websocket_send(socket: *mut WebSocket, fin: bo
 /// `socket` must be a handle that has not been freed, `out` must be writable,
 /// and `fin` and `opcode` must each either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_receive(socket: *mut WebSocket, fin: Option<&mut MaybeUninit<bool>>, opcode: Option<&mut MaybeUninit<u8>>, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_websocket_receive(
+    socket: *mut WebSocket,
+    fin: Option<&mut MaybeUninit<bool>>,
+    opcode: Option<&mut MaybeUninit<u8>>,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `socket` is null or a live handle; every call
         // reaches it only shared, and each half sits behind its own lock.
@@ -293,7 +310,13 @@ pub unsafe extern "C" fn soyokaze_websocket_receive(socket: *mut WebSocket, fin:
 ///
 /// As [`soyokaze_websocket_send`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_send_message(socket: *mut WebSocket, opcode: u8, payload: *const u8, payload_len: usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_websocket_send_message(
+    socket: *mut WebSocket,
+    opcode: u8,
+    payload: *const u8,
+    payload_len: usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the arguments are this call's own, under the same contract
         // `soyokaze_websocket_send` asks for.
@@ -312,7 +335,12 @@ pub unsafe extern "C" fn soyokaze_websocket_send_message(socket: *mut WebSocket,
 ///
 /// As [`soyokaze_websocket_receive`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_receive_message(socket: *mut WebSocket, opcode: Option<&mut MaybeUninit<u8>>, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_websocket_receive_message(
+    socket: *mut WebSocket,
+    opcode: Option<&mut MaybeUninit<u8>>,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `socket` is null or a live handle; every call
         // reaches it only shared, and each half sits behind its own lock.
@@ -476,7 +504,12 @@ pub unsafe extern "C" fn soyokaze_websocket_interrupt_receive(socket: *const Web
 /// says — or point to `origin_count` readable slices whose own pointers are
 /// valid UTF-8 text.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_origin_allowed(request: Option<&crate::types::Message>, origins: *const Slice, origin_count: usize, absent: bool) -> bool {
+pub unsafe extern "C" fn soyokaze_websocket_origin_allowed(
+    request: Option<&crate::types::Message>,
+    origins: *const Slice,
+    origin_count: usize,
+    absent: bool,
+) -> bool {
     crate::ffi::Guard::run(move || {
         let Some(request) = request else {
             return false;
@@ -507,11 +540,9 @@ pub unsafe extern "C" fn soyokaze_websocket_origin_allowed(request: Option<&crat
 /// [`Handshake::same_origin`]: crate::websocket::Handshake::same_origin
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_same_origin(request: Option<&crate::types::Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        match request {
-            Some(request) => crate::websocket::Handshake::same_origin(&request.headers, request.security.secure),
-            None => false,
-        }
+    crate::ffi::Guard::run(move || match request {
+        Some(request) => crate::websocket::Handshake::same_origin(&request.headers, request.security.secure),
+        None => false,
     })
 }
 
@@ -528,62 +559,47 @@ pub extern "C" fn soyokaze_websocket_forbidden(request: Option<&crate::types::Me
     })
 }
 
-
 /// The fixed string a `Sec-WebSocket-Accept` is derived with, borrowed from
 /// the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_guid() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(crate::websocket::GUID)
-    })
+    crate::ffi::Guard::run(move || Slice::text(crate::websocket::GUID))
 }
 
 /// The one protocol version this library speaks, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_version() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(crate::websocket::VERSION)
-    })
+    crate::ffi::Guard::run(move || Slice::text(crate::websocket::VERSION))
 }
 
 /// The token an upgrade names the protocol by, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_protocol() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(crate::websocket::PROTOCOL)
-    })
+    crate::ffi::Guard::run(move || Slice::text(crate::websocket::PROTOCOL))
 }
 
 /// How large a control frame's payload may be.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_maximum_control_payload() -> usize {
-    crate::ffi::Guard::run(move || {
-        crate::websocket::MAXIMUM_CONTROL_PAYLOAD
-    })
+    crate::ffi::Guard::run(move || crate::websocket::MAXIMUM_CONTROL_PAYLOAD)
 }
 
 /// Whether an opcode names a frame at all.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_opcode_known(opcode: u8) -> bool {
-    crate::ffi::Guard::run(move || {
-        Opcode::from_code(opcode).is_some()
-    })
+    crate::ffi::Guard::run(move || Opcode::from_code(opcode).is_some())
 }
 
 /// Whether an opcode names a control frame, which is never fragmented.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_opcode_control(opcode: u8) -> bool {
-    crate::ffi::Guard::run(move || {
-        Opcode::from_code(opcode).is_some_and(|opcode| opcode.control())
-    })
+    crate::ffi::Guard::run(move || Opcode::from_code(opcode).is_some_and(|opcode| opcode.control()))
 }
 
 /// Whether a close code names one this library knows.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_close_code_known(code: u16) -> bool {
-    crate::ffi::Guard::run(move || {
-        CloseCode::from_code(code).is_some()
-    })
+    crate::ffi::Guard::run(move || CloseCode::from_code(code).is_some())
 }
 
 /// Whether a close code may be sent on the wire.
@@ -593,9 +609,7 @@ pub extern "C" fn soyokaze_websocket_close_code_known(code: u16) -> bool {
 /// protocol sets aside.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_close_code_permitted(code: u16) -> bool {
-    crate::ffi::Guard::run(move || {
-        CloseCode::permitted(code)
-    })
+    crate::ffi::Guard::run(move || CloseCode::permitted(code))
 }
 
 /// Fills `out` with cryptographically secure random octets.
@@ -624,11 +638,9 @@ pub unsafe extern "C" fn soyokaze_websocket_random(out: *mut u8, out_len: usize)
 /// An empty buffer with a null pointer means no randomness was reachable.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_masking_key() -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match Frame::masking_key() {
-            Ok(key) => Buffer::new(key.to_vec()),
-            Err(_) => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match Frame::masking_key() {
+        Ok(key) => Buffer::new(key.to_vec()),
+        Err(_) => Buffer::EMPTY,
     })
 }
 
@@ -708,7 +720,12 @@ impl FrameHead {
 ///
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_frame_head(data: *const u8, data_len: usize, out: Option<&mut MaybeUninit<FrameHead>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_websocket_frame_head(
+    data: *const u8,
+    data_len: usize,
+    out: Option<&mut MaybeUninit<FrameHead>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -777,7 +794,14 @@ pub unsafe extern "C" fn soyokaze_websocket_frame_encode(fin: bool, opcode: u8, 
 ///
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_frame_decode(data: *const u8, data_len: usize, out: Option<&mut MaybeUninit<FrameHead>>, payload: Option<&mut MaybeUninit<Buffer>>, read: Option<&mut MaybeUninit<usize>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_websocket_frame_decode(
+    data: *const u8,
+    data_len: usize,
+    out: Option<&mut MaybeUninit<FrameHead>>,
+    payload: Option<&mut MaybeUninit<Buffer>>,
+    read: Option<&mut MaybeUninit<usize>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -840,11 +864,9 @@ pub unsafe extern "C" fn soyokaze_websocket_accept_key(key: *const u8, key_len: 
 /// pointer means no randomness was reachable.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_nonce() -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match crate::websocket::Upgrade::nonce() {
-            Ok(nonce) => Buffer::new(nonce.into_bytes()),
-            Err(_) => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match crate::websocket::Upgrade::nonce() {
+        Ok(nonce) => Buffer::new(nonce.into_bytes()),
+        Err(_) => Buffer::EMPTY,
     })
 }
 
@@ -855,13 +877,23 @@ pub extern "C" fn soyokaze_websocket_nonce() -> Buffer {
 /// `host`, `target` and `key` must point to their stated number of readable
 /// octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_upgrade_request(host: *const u8, host_len: usize, target: *const u8, target_len: usize, key: *const u8, key_len: usize, version: i32) -> *mut crate::types::Message {
+pub unsafe extern "C" fn soyokaze_websocket_upgrade_request(
+    host: *const u8,
+    host_len: usize,
+    target: *const u8,
+    target_len: usize,
+    key: *const u8,
+    key_len: usize,
+    version: i32,
+) -> *mut crate::types::Message {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `host` is null or points to `host_len`
         // readable octets; `target` is null or points to `target_len` readable
         // octets; `key` is null or points to `key_len` readable octets; all of
         // which outlive this call.
-        let (Some(host), Some(target), Some(key)) = (unsafe { Slice::borrow_text(host, host_len) }, unsafe { Slice::borrow_text(target, target_len) }, unsafe { Slice::borrow_text(key, key_len) }) else {
+        let (Some(host), Some(target), Some(key)) =
+            (unsafe { Slice::borrow_text(host, host_len) }, unsafe { Slice::borrow_text(target, target_len) }, unsafe { Slice::borrow_text(key, key_len) })
+        else {
             return std::ptr::null_mut();
         };
 
@@ -891,7 +923,11 @@ pub unsafe extern "C" fn soyokaze_websocket_upgrade_response(key: *const u8, key
 ///
 /// The key comes back through `key`, owned by the caller.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_websocket_verify_upgrade_request(request: Option<&crate::types::Message>, key: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_websocket_verify_upgrade_request(
+    request: Option<&crate::types::Message>,
+    key: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(request) = request else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -917,7 +953,12 @@ pub extern "C" fn soyokaze_websocket_verify_upgrade_request(request: Option<&cra
 /// `response` must either be null or be a handle that has not been freed, and
 /// `key` must point to `key_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_verify_upgrade_response(response: Option<&crate::types::Message>, key: *const u8, key_len: usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_websocket_verify_upgrade_response(
+    response: Option<&crate::types::Message>,
+    key: *const u8,
+    key_len: usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `key` is null or points to `key_len` readable
         // octets, which outlive this call.
@@ -939,12 +980,19 @@ pub unsafe extern "C" fn soyokaze_websocket_verify_upgrade_response(response: Op
 /// `authority` and `target` must point to their stated number of readable
 /// octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_connect_request(authority: *const u8, authority_len: usize, target: *const u8, target_len: usize, version: i32) -> *mut crate::types::Message {
+pub unsafe extern "C" fn soyokaze_websocket_connect_request(
+    authority: *const u8,
+    authority_len: usize,
+    target: *const u8,
+    target_len: usize,
+    version: i32,
+) -> *mut crate::types::Message {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `authority` is null or points to
         // `authority_len` readable octets; `target` is null or points to
         // `target_len` readable octets; all of which outlive this call.
-        let (Some(authority), Some(target)) = (unsafe { Slice::borrow_text(authority, authority_len) }, unsafe { Slice::borrow_text(target, target_len) }) else {
+        let (Some(authority), Some(target)) = (unsafe { Slice::borrow_text(authority, authority_len) }, unsafe { Slice::borrow_text(target, target_len) })
+        else {
             return std::ptr::null_mut();
         };
 
@@ -955,14 +1003,15 @@ pub unsafe extern "C" fn soyokaze_websocket_connect_request(authority: *const u8
 /// The `200 OK` that accepts an extended CONNECT.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_connect_response(version: i32) -> *mut crate::types::Message {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(crate::websocket::Connect::response(crate::types::Version::of(version))))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(crate::websocket::Connect::response(crate::types::Version::of(version)))))
 }
 
 /// Checks an extended CONNECT request.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_websocket_verify_connect_request(request: Option<&crate::types::Message>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_websocket_verify_connect_request(
+    request: Option<&crate::types::Message>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(request) = request else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -975,7 +1024,10 @@ pub extern "C" fn soyokaze_websocket_verify_connect_request(request: Option<&cra
 
 /// Checks the response to an extended CONNECT.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_websocket_verify_connect_response(response: Option<&crate::types::Message>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_websocket_verify_connect_response(
+    response: Option<&crate::types::Message>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(response) = response else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -992,9 +1044,7 @@ pub extern "C" fn soyokaze_websocket_verify_connect_response(response: Option<&c
 /// extended CONNECT above it.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_requested(request: Option<&crate::types::Message>) -> bool {
-    crate::ffi::Guard::run(move || {
-        request.is_some_and(crate::websocket::Handshake::requested)
-    })
+    crate::ffi::Guard::run(move || request.is_some_and(crate::websocket::Handshake::requested))
 }
 
 /// Checks a handshake request, whichever shape it takes.
@@ -1030,12 +1080,20 @@ pub extern "C" fn soyokaze_websocket_refusal(request: Option<&crate::types::Mess
 /// `headers` must either be null or be a section that has not been freed, and
 /// `name` and `token` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_websocket_token_present(headers: Option<&crate::types::Headers>, name: *const u8, name_len: usize, token: *const u8, token_len: usize) -> bool {
+pub unsafe extern "C" fn soyokaze_websocket_token_present(
+    headers: Option<&crate::types::Headers>,
+    name: *const u8,
+    name_len: usize,
+    token: *const u8,
+    token_len: usize,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `token` is null or points to `token_len` readable
         // octets; all of which outlive this call.
-        let (Some(headers), Some(name), Some(token)) = (headers, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(token, token_len) }) else {
+        let (Some(headers), Some(name), Some(token)) =
+            (headers, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow_text(token, token_len) })
+        else {
             return false;
         };
 
@@ -1104,9 +1162,7 @@ impl WebSocketLimits {
 /// The limits a WebSocket connection takes when nothing narrows them.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_limits_default() -> WebSocketLimits {
-    crate::ffi::Guard::run(move || {
-        WebSocketLimits::build(&crate::websocket::WebSocketLimits::default())
-    })
+    crate::ffi::Guard::run(move || WebSocketLimits::build(&crate::websocket::WebSocketLimits::default()))
 }
 
 /// The limits a [`Limits`] narrows a WebSocket connection to.
@@ -1114,9 +1170,7 @@ pub extern "C" fn soyokaze_websocket_limits_default() -> WebSocketLimits {
 /// [`Limits`]: crate::ffi::types::Limits
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_websocket_limits_of(limits: Option<&crate::ffi::types::Limits>) -> WebSocketLimits {
-    crate::ffi::Guard::run(move || {
-        WebSocketLimits::build(&crate::websocket::WebSocketLimits::from(crate::ffi::types::Limits::parse_or_default(limits)))
-    })
+    crate::ffi::Guard::run(move || WebSocketLimits::build(&crate::websocket::WebSocketLimits::from(crate::ffi::types::Limits::parse_or_default(limits))))
 }
 
 /// The limits this connection is running under.

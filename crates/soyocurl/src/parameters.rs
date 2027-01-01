@@ -92,14 +92,25 @@ impl ParameterError {
             ParameterError::BlankString => "blank argument where content is expected",
             ParameterError::VariableSyntax => "syntax error in --variable argument",
             ParameterError::Recursion => "config file recursion level reached",
-            ParameterError::HelpRequested(_) | ParameterError::ManualRequested | ParameterError::VersionRequested | ParameterError::EnginesRequested | ParameterError::CAEmbedRequested => "",
+            ParameterError::HelpRequested(_)
+            | ParameterError::ManualRequested
+            | ParameterError::VersionRequested
+            | ParameterError::EnginesRequested
+            | ParameterError::CAEmbedRequested => "",
         }
     }
 
     /// Whether this ends reading without being a failure: the user asked
     /// for help, the manual or the version.
     pub fn is_request(&self) -> bool {
-        matches!(self, ParameterError::HelpRequested(_) | ParameterError::ManualRequested | ParameterError::VersionRequested | ParameterError::EnginesRequested | ParameterError::CAEmbedRequested)
+        matches!(
+            self,
+            ParameterError::HelpRequested(_)
+                | ParameterError::ManualRequested
+                | ParameterError::VersionRequested
+                | ParameterError::EnginesRequested
+                | ParameterError::CAEmbedRequested
+        )
     }
 
     /// The exit status curl ends with for this error (`tool_operate.c`):
@@ -464,13 +475,19 @@ impl ConfigFile {
             return Some(ConfigFile::unquote(quoted));
         }
         if rest.starts_with('\'') {
-            crate::report::Report::warn(&format!("{}:{} Option '{}' uses argument with leading single quote. It is probably a mistake. Consider double quotes.", display, number, option));
+            crate::report::Report::warn(&format!(
+                "{}:{} Option '{}' uses argument with leading single quote. It is probably a mistake. Consider double quotes.",
+                display, number, option
+            ));
         }
         let end = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
         let value = &rest[..end];
         let after = rest[end..].trim_start_matches([' ', '\t']);
         if !after.is_empty() && !after.starts_with(['\r', '\n', '#']) {
-            crate::report::Report::warn(&format!("{}:{} Option '{}' uses argument with unquoted whitespace. This may cause side-effects. Consider double quotes.", display, number, option));
+            crate::report::Report::warn(&format!(
+                "{}:{} Option '{}' uses argument with unquoted whitespace. This may cause side-effects. Consider double quotes.",
+                display, number, option
+            ));
         }
         if value.is_empty() { None } else { Some(value.to_string()) }
     }

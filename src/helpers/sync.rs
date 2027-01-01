@@ -344,7 +344,12 @@ impl Counter {
         {
             let mut current = self.value.load(std::sync::atomic::Ordering::Relaxed);
             loop {
-                match self.value.compare_exchange_weak(current, current.saturating_sub(amount), std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
+                match self.value.compare_exchange_weak(
+                    current,
+                    current.saturating_sub(amount),
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
                     Ok(before) => return before,
                     Err(actual) => current = actual,
                 }

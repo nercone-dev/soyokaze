@@ -131,7 +131,8 @@ pub unsafe extern "C" fn soyokaze_identity_new(certificates: *const Slice, certi
 
         // SAFETY: each slice points to its stated number of readable octets, as
         // the caller promises.
-        let Some(chain) = certificates.iter().map(|slice| unsafe { Slice::borrow(slice.data, slice.len) }.map(<[u8]>::to_vec)).collect::<Option<Vec<_>>>() else {
+        let Some(chain) = certificates.iter().map(|slice| unsafe { Slice::borrow(slice.data, slice.len) }.map(<[u8]>::to_vec)).collect::<Option<Vec<_>>>()
+        else {
             return std::ptr::null_mut();
         };
 
@@ -149,7 +150,14 @@ pub unsafe extern "C" fn soyokaze_identity_new(certificates: *const Slice, certi
 /// `data` and `passphrase` must point to their stated number of readable
 /// octets, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_identity_from_pkcs12(data: *const u8, data_len: usize, passphrase: *const u8, passphrase_len: usize, out: Option<&mut MaybeUninit<*mut Identity>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_identity_from_pkcs12(
+    data: *const u8,
+    data_len: usize,
+    passphrase: *const u8,
+    passphrase_len: usize,
+    out: Option<&mut MaybeUninit<*mut Identity>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -196,7 +204,13 @@ pub unsafe extern "C" fn soyokaze_identity_free(identity: *mut Identity) {
 /// `public_name` must point to `public_name_len` readable octets, and `out`
 /// must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_ech_keys_generate(public_name: *const u8, public_name_len: usize, config_id: u8, out: Option<&mut MaybeUninit<*mut ECHKeys>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_ech_keys_generate(
+    public_name: *const u8,
+    public_name_len: usize,
+    config_id: u8,
+    out: Option<&mut MaybeUninit<*mut ECHKeys>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -265,11 +279,9 @@ pub unsafe extern "C" fn soyokaze_ech_keys_free(keys: *mut ECHKeys) {
 /// The raw ECHConfig, borrowed from `keys`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_keys_config(keys: Option<&ECHKeys>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match keys {
-            Some(keys) => Slice::new(&keys.config),
-            None => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match keys {
+        Some(keys) => Slice::new(&keys.config),
+        None => Slice::ABSENT,
     })
 }
 
@@ -278,11 +290,9 @@ pub extern "C" fn soyokaze_ech_keys_config(keys: Option<&ECHKeys>) -> Slice {
 /// Handle with care: this is the secret half.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_keys_private_key(keys: Option<&ECHKeys>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match keys {
-            Some(keys) => Slice::new(&keys.private_key),
-            None => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match keys {
+        Some(keys) => Slice::new(&keys.private_key),
+        None => Slice::ABSENT,
     })
 }
 
@@ -311,7 +321,12 @@ pub extern "C" fn soyokaze_ech_keys_config_list(keys: Option<&ECHKeys>) -> Buffe
 /// `data` must point to `data_len` readable octets, and `out` must be
 /// writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_ech_config_list_parse(data: *const u8, data_len: usize, out: Option<&mut MaybeUninit<*mut ECHConfigList>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_ech_config_list_parse(
+    data: *const u8,
+    data_len: usize,
+    out: Option<&mut MaybeUninit<*mut ECHConfigList>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -346,35 +361,25 @@ pub unsafe extern "C" fn soyokaze_ech_config_list_free(list: *mut ECHConfigList)
 /// How many configurations the list holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_config_list_count(list: Option<&ECHConfigList>) -> usize {
-    crate::ffi::Guard::run(move || {
-        list.map_or(0, |list| list.configs.len())
-    })
+    crate::ffi::Guard::run(move || list.map_or(0, |list| list.configs.len()))
 }
 
 /// The config version at `index`, or zero when there is no such config.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_config_version(list: Option<&ECHConfigList>, index: usize) -> u16 {
-    crate::ffi::Guard::run(move || {
-        list.and_then(|list| list.configs.get(index)).map_or(0, |config| config.version)
-    })
+    crate::ffi::Guard::run(move || list.and_then(|list| list.configs.get(index)).map_or(0, |config| config.version))
 }
 
 /// The public name at `index`, borrowed from `list`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_config_public_name(list: Option<&ECHConfigList>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(list.and_then(|list| list.configs.get(index)).map(|config| config.public_name.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(list.and_then(|list| list.configs.get(index)).map(|config| config.public_name.as_str())))
 }
 
 /// The padded name length at `index`, or `-1` when there is no such config.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_config_maximum_name_length(list: Option<&ECHConfigList>, index: usize) -> i32 {
-    crate::ffi::Guard::run(move || {
-        list
-            .and_then(|list| list.configs.get(index))
-            .map_or(-1, |config| config.maximum_name_length as i32)
-    })
+    crate::ffi::Guard::run(move || list.and_then(|list| list.configs.get(index)).map_or(-1, |config| config.maximum_name_length as i32))
 }
 
 /// One host's ECH configuration list.
@@ -397,9 +402,7 @@ pub struct ECHEntry {
 /// Nothing below TLS 1.3 is offered or accepted.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_tls_version_1_3() -> u16 {
-    crate::ffi::Guard::run(move || {
-        crate::tls::TLSVersion::V1_3.0
-    })
+    crate::ffi::Guard::run(move || crate::tls::TLSVersion::V1_3.0)
 }
 
 /// Which encoding a certificate or key blob is in.
@@ -431,9 +434,7 @@ impl Format {
 /// The ASN.1 tag every DER object read here opens with: a SEQUENCE.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_format_sequence() -> u8 {
-    crate::ffi::Guard::run(move || {
-        crate::tls::Format::SEQUENCE
-    })
+    crate::ffi::Guard::run(move || crate::tls::Format::SEQUENCE)
 }
 
 /// The format a blob is in, recognised from its contents.
@@ -589,9 +590,7 @@ impl Security {
 /// What a plain connection reports: nothing negotiated at all.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_security_default() -> Security {
-    crate::ffi::Guard::run(move || {
-        Security::build(&crate::tls::Security::default())
-    })
+    crate::ffi::Guard::run(move || Security::build(&crate::tls::Security::default()))
 }
 
 /// What a QUIC connection reports.
@@ -601,9 +600,7 @@ pub extern "C" fn soyokaze_security_default() -> Security {
 /// `quic_version` stands for a handshake that has not settled one yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_security_quic(quic_version: i64) -> Security {
-    crate::ffi::Guard::run(move || {
-        Security::build(&crate::tls::Security::quic(u32::try_from(quic_version).ok()))
-    })
+    crate::ffi::Guard::run(move || Security::build(&crate::tls::Security::quic(u32::try_from(quic_version).ok())))
 }
 
 /// Stamps what the transport turned out to be onto a message.
@@ -625,52 +622,40 @@ pub extern "C" fn soyokaze_security_apply(security: Option<&Security>, message: 
 /// call.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_message_security(message: Option<&crate::types::Message>) -> Security {
-    crate::ffi::Guard::run(move || {
-        match message {
-            Some(message) => Security::build(&message.security),
-            None => Security::build(&crate::tls::Security::default()),
-        }
+    crate::ffi::Guard::run(move || match message {
+        Some(message) => Security::build(&message.security),
+        None => Security::build(&crate::tls::Security::default()),
     })
 }
 
 /// The version an ECH configuration must carry to be understood.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_config_supported_version() -> u16 {
-    crate::ffi::Guard::run(move || {
-        crate::tls::ECHConfig::VERSION
-    })
+    crate::ffi::Guard::run(move || crate::tls::ECHConfig::VERSION)
 }
 
 /// The one key encapsulation mechanism this library generates keys for.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_kem_x25519_hkdf_sha256() -> u16 {
-    crate::ffi::Guard::run(move || {
-        ECHKeys::KEM_X25519_HKDF_SHA256
-    })
+    crate::ffi::Guard::run(move || ECHKeys::KEM_X25519_HKDF_SHA256)
 }
 
 /// The one key derivation function this library offers.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_kdf_hkdf_sha256() -> u16 {
-    crate::ffi::Guard::run(move || {
-        ECHKeys::KDF_HKDF_SHA256
-    })
+    crate::ffi::Guard::run(move || ECHKeys::KDF_HKDF_SHA256)
 }
 
 /// The one AEAD this library offers.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_aead_aes_128_gcm() -> u16 {
-    crate::ffi::Guard::run(move || {
-        ECHKeys::AEAD_AES_128_GCM
-    })
+    crate::ffi::Guard::run(move || ECHKeys::AEAD_AES_128_GCM)
 }
 
 /// How long a name a generated configuration says it can cover.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_ech_maximum_name_length() -> u8 {
-    crate::ffi::Guard::run(move || {
-        ECHKeys::MAXIMUM_NAME_LENGTH
-    })
+    crate::ffi::Guard::run(move || ECHKeys::MAXIMUM_NAME_LENGTH)
 }
 
 /// The configuration list an ECH key pair advertises, encoded, owned by the
@@ -687,7 +672,13 @@ pub extern "C" fn soyokaze_ech_maximum_name_length() -> u8 {
 /// `public_key` must either be null or point to `public_key_len` readable
 /// octets, and `public_name` to `public_name_len` of them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_ech_keys_encode(public_name: *const u8, public_name_len: usize, config_id: u8, public_key: *const u8, public_key_len: usize) -> Buffer {
+pub unsafe extern "C" fn soyokaze_ech_keys_encode(
+    public_name: *const u8,
+    public_name_len: usize,
+    config_id: u8,
+    public_key: *const u8,
+    public_key_len: usize,
+) -> Buffer {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `public_name` is null or points to
         // `public_name_len` readable octets, which outlive this call.

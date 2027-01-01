@@ -73,7 +73,14 @@ impl ProxyProtocol {
 /// `data` must point to `data_len` readable octets, and `out` and `used`
 /// must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_proxy_header_parse(data: *const u8, data_len: usize, max: usize, out: Option<&mut MaybeUninit<*mut ProxyHeader>>, used: Option<&mut MaybeUninit<usize>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_proxy_header_parse(
+    data: *const u8,
+    data_len: usize,
+    max: usize,
+    out: Option<&mut MaybeUninit<*mut ProxyHeader>>,
+    used: Option<&mut MaybeUninit<usize>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(out), Some(used)) = (out, used) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -112,7 +119,14 @@ pub unsafe extern "C" fn soyokaze_proxy_header_parse(data: *const u8, data_len: 
 /// `source` and `destination` must either be null or point to their stated
 /// number of readable octets, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_proxy_header_new(source: *const u8, source_len: usize, destination: *const u8, destination_len: usize, out: Option<&mut MaybeUninit<*mut ProxyHeader>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_proxy_header_new(
+    source: *const u8,
+    source_len: usize,
+    destination: *const u8,
+    destination_len: usize,
+    out: Option<&mut MaybeUninit<*mut ProxyHeader>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -152,59 +166,45 @@ pub unsafe extern "C" fn soyokaze_proxy_header_free(header: *mut ProxyHeader) {
 /// The header's version: 1 for the text form, 2 for the binary one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_header_version(header: Option<&ProxyHeader>) -> u8 {
-    crate::ffi::Guard::run(move || {
-        header.map_or(0, |header| header.version)
-    })
+    crate::ffi::Guard::run(move || header.map_or(0, |header| header.version))
 }
 
 /// Whether the header relays a client's connection.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_header_relayed(header: Option<&ProxyHeader>) -> bool {
-    crate::ffi::Guard::run(move || {
-        header.is_some_and(|header| header.relayed)
-    })
+    crate::ffi::Guard::run(move || header.is_some_and(|header| header.relayed))
 }
 
 /// The client's address and port as text, owned by the caller; empty when
 /// the header relays none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_header_source(header: Option<&ProxyHeader>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        header.and_then(|header| header.source).map_or(Buffer::EMPTY, |address| Buffer::new(address.to_string().into_bytes()))
-    })
+    crate::ffi::Guard::run(move || header.and_then(|header| header.source).map_or(Buffer::EMPTY, |address| Buffer::new(address.to_string().into_bytes())))
 }
 
 /// The address and port the client connected to, as text, owned by the
 /// caller; empty when the header relays none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_header_destination(header: Option<&ProxyHeader>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        header.and_then(|header| header.destination).map_or(Buffer::EMPTY, |address| Buffer::new(address.to_string().into_bytes()))
-    })
+    crate::ffi::Guard::run(move || header.and_then(|header| header.destination).map_or(Buffer::EMPTY, |address| Buffer::new(address.to_string().into_bytes())))
 }
 
 /// How many type-length-value records the header carries.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_header_tlv_count(header: Option<&ProxyHeader>) -> usize {
-    crate::ffi::Guard::run(move || {
-        header.map_or(0, |header| header.tlvs.len())
-    })
+    crate::ffi::Guard::run(move || header.map_or(0, |header| header.tlvs.len()))
 }
 
 /// The type of record `index`, or -1 past the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_header_tlv_type(header: Option<&ProxyHeader>, index: usize) -> i32 {
-    crate::ffi::Guard::run(move || {
-        header.and_then(|header| header.tlvs.get(index)).map_or(-1, |(kind, _)| i32::from(*kind))
-    })
+    crate::ffi::Guard::run(move || header.and_then(|header| header.tlvs.get(index)).map_or(-1, |(kind, _)| i32::from(*kind)))
 }
 
 /// The value of record `index`, lent by the handle; absent past the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_header_tlv_value(header: Option<&ProxyHeader>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(header.and_then(|header| header.tlvs.get(index)).map(|(_, value)| value.as_ref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(header.and_then(|header| header.tlvs.get(index)).map(|(_, value)| value.as_ref())))
 }
 
 /// Adds a record of `kind` to the end of the header, for version 2.
@@ -233,7 +233,12 @@ pub unsafe extern "C" fn soyokaze_proxy_header_add_tlv(header: Option<&mut Proxy
 ///
 /// `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_proxy_header_encode(header: Option<&ProxyHeader>, version: u8, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_proxy_header_encode(
+    header: Option<&ProxyHeader>,
+    version: u8,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(header), Some(out)) = (header, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -252,7 +257,5 @@ pub unsafe extern "C" fn soyokaze_proxy_header_encode(header: Option<&ProxyHeade
 /// The settings [`ProxyProtocol`] holds by default, to be adjusted.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_protocol_default() -> ProxyProtocol {
-    crate::ffi::Guard::run(move || {
-        <ProxyProtocol as crate::ffi::Fallback>::fallback()
-    })
+    crate::ffi::Guard::run(<ProxyProtocol as crate::ffi::Fallback>::fallback)
 }

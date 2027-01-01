@@ -1,18 +1,18 @@
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use soyokaze::types::Limits;
-use soyokaze::hsts::HSTSPolicy;
-use soyokaze::types::{Body, ConnectionID, HeaderCase, Headers, Message, Method, Role, Version};
-use soyokaze::tls::Security;
-use soyokaze::tunnel::Tunnel;
-use soyokaze::versions::connection::{AnyConnection, Connection, Transport};
-use soyokaze::versions::common::{self, Buffer};
-use soyokaze::versions::h1::{self, BodyLength, H1Connection};
+use bytes::Bytes;
 use soyokaze::Error;
 use soyokaze::codecs::compression::Compression;
 use soyokaze::helpers::sync;
-use bytes::Bytes;
+use soyokaze::hsts::HSTSPolicy;
+use soyokaze::tls::Security;
+use soyokaze::tunnel::Tunnel;
+use soyokaze::types::Limits;
+use soyokaze::types::{Body, ConnectionID, HeaderCase, Headers, Message, Method, Role, Version};
+use soyokaze::versions::common::{self, Buffer};
+use soyokaze::versions::connection::{AnyConnection, Connection, Transport};
+use soyokaze::versions::h1::{self, BodyLength, H1Connection};
 
 fn limits() -> Limits {
     Limits { read_timeout: 5.0, write_timeout: 5.0, receive_timeout: 5.0, send_timeout: 5.0, ..Limits::default() }
@@ -28,8 +28,7 @@ fn dialled<T>(transport: T, limits: impl Into<h1::H1Limits>) -> H1Connection<T>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    H1Connection::new(transport, Role::UserAgent, id(), limits)
-        .with_request_finalizer(soyokaze::finalizer::RequestFinalizer::new(Some("example.test")))
+    H1Connection::new(transport, Role::UserAgent, id(), limits).with_request_finalizer(soyokaze::finalizer::RequestFinalizer::new(Some("example.test")))
 }
 
 /// Sends a request, so that a response written by hand has one to answer:
@@ -291,13 +290,7 @@ fn parses_a_field_line_and_lowercases_the_name() {
 
 #[test]
 fn refuses_a_malformed_field_line() {
-    for line in [
-        "no-colon",
-        ": value",
-        "bad name: value",
-        "x-a\u{7f}: value",
-        "x-a: va\u{1}lue",
-    ] {
+    for line in ["no-colon", ": value", "bad name: value", "x-a\u{7f}: value", "x-a: va\u{1}lue"] {
         assert!(h1::Field::parse(line).is_err(), "{line:?} should not parse");
     }
 }
@@ -514,18 +507,12 @@ async fn a_chunked_body_and_its_trailers_arrive() {
 
     let response = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nx-checksum: deadbeef\r\n\r\n";
 
-    server_pipe
-        .write_all(response)
-        .await
-        .expect("the fixture did not write");
+    server_pipe.write_all(response).await.expect("the fixture did not write");
 
     let response = client.receive().await.expect("the response did not arrive");
 
     assert_eq!(response.body, Some(Body::Data(bytes::Bytes::from_static(b"hello world"))));
-    assert_eq!(
-        response.trailers.as_ref().and_then(|trailers| trailers.get("x-checksum")),
-        Some("deadbeef"),
-    );
+    assert_eq!(response.trailers.as_ref().and_then(|trailers| trailers.get("x-checksum")), Some("deadbeef"),);
 }
 
 #[tokio::test]
@@ -536,10 +523,7 @@ async fn a_connection_close_field_ends_the_connection() {
     assert!(client.reusable());
     ask(&mut client, Method::GET).await;
 
-    server_pipe
-        .write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n")
-        .await
-        .expect("the fixture did not write");
+    server_pipe.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n").await.expect("the fixture did not write");
 
     let _ = client.receive().await.expect("the response did not arrive");
     assert!(!client.reusable(), "a connection that said close must not be reused");
@@ -557,10 +541,7 @@ async fn a_head_response_is_not_mistaken_for_a_body() {
     let mut scratch = [0u8; 512];
     let _ = server_pipe.read(&mut scratch).await.expect("the request did not arrive");
 
-    server_pipe
-        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 12345\r\n\r\n")
-        .await
-        .expect("the fixture did not write");
+    server_pipe.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 12345\r\n\r\n").await.expect("the fixture did not write");
 
     let response = client.receive().await.expect("the response did not arrive");
     assert_eq!(response.body, None, "a response to HEAD must not be read as a body");
@@ -744,7 +725,11 @@ struct Counting<T> {
 }
 
 impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Counting<T> {
-    fn poll_read(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, buffer: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.inner).poll_read(context, buffer)
     }
 }
@@ -782,11 +767,7 @@ async fn a_response_and_its_body_leave_in_one_write() {
 
     server.send_message(response).await.expect("the response did not send");
 
-    assert_eq!(
-        writes.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "a head and a small body belong in the same write"
-    );
+    assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1, "a head and a small body belong in the same write");
 
     drop(client_pipe);
 }
@@ -804,11 +785,7 @@ async fn a_body_too_large_to_copy_is_not_copied() {
 
     server.send_message(response).await.expect("the response did not send");
 
-    assert_eq!(
-        writes.load(std::sync::atomic::Ordering::Relaxed),
-        2,
-        "a body past the inline limit is handed over on its own rather than copied"
-    );
+    assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 2, "a body past the inline limit is handed over on its own rather than copied");
 
     drop(client_pipe);
 }
@@ -949,10 +926,7 @@ async fn a_small_request_does_not_reserve_a_large_read_buffer() {
     let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
 
     for _ in 0..8 {
-        client_pipe
-            .write_all(b"GET /index.html HTTP/1.1\r\nhost: example.test\r\naccept: */*\r\n\r\n")
-            .await
-            .expect("the request did not reach the server");
+        client_pipe.write_all(b"GET /index.html HTTP/1.1\r\nhost: example.test\r\naccept: */*\r\n\r\n").await.expect("the request did not reach the server");
 
         server.receive().await.expect("the request did not parse");
     }
@@ -1028,11 +1002,7 @@ fn a_connection_refuses_a_version_it_cannot_speak() {
         let (_client_pipe, server_pipe) = tokio::io::duplex(1024);
         let connection = H1Connection::new(server_pipe, Role::Origin, id(), limits()).with_version(version);
 
-        assert_eq!(
-            connection.version().major(),
-            1,
-            "an HTTP/1.x connection must not claim to speak {version}",
-        );
+        assert_eq!(connection.version().major(), 1, "an HTTP/1.x connection must not claim to speak {version}",);
     }
 }
 
@@ -1047,11 +1017,7 @@ async fn a_request_originated_on_a_1_0_connection_carries_http_1_0() {
     let mut read = vec![0u8; 64];
     let taken = server_pipe.read(&mut read).await.expect("nothing arrived");
 
-    assert!(
-        read[..taken].starts_with(b"GET / HTTP/1.0\r\n"),
-        "a connection pinned to HTTP/1.0 sent {:?}",
-        String::from_utf8_lossy(&read[..taken]),
-    );
+    assert!(read[..taken].starts_with(b"GET / HTTP/1.0\r\n"), "a connection pinned to HTTP/1.0 sent {:?}", String::from_utf8_lossy(&read[..taken]),);
 }
 
 #[tokio::test]
@@ -1064,11 +1030,7 @@ async fn a_rejection_carries_the_version_the_connection_speaks() {
     let mut read = vec![0u8; 64];
     let taken = client_pipe.read(&mut read).await.expect("nothing arrived");
 
-    assert!(
-        read[..taken].starts_with(b"HTTP/1.0 400 "),
-        "a rejection went out as {:?}",
-        String::from_utf8_lossy(&read[..taken]),
-    );
+    assert!(read[..taken].starts_with(b"HTTP/1.0 400 "), "a rejection went out as {:?}", String::from_utf8_lossy(&read[..taken]),);
 }
 #[test]
 fn http_1_1_persists_unless_told_otherwise() {
@@ -1794,24 +1756,15 @@ fn a_chunk_size_is_hexadecimal_digits_and_nothing_else() {
     assert_eq!(h1::Chunk::size(b"00F").expect("a padded size did not parse"), 15);
 
     for probe in [&b"+5"[..], b"-5", b" 5", b"5 ", b"5\t", b"0x5", b"", b"5;"] {
-        assert!(
-            h1::Chunk::size(probe).is_err(),
-            "RFC 9112 7.1: a chunk size is 1*HEXDIG, so {:?} names none",
-            String::from_utf8_lossy(probe)
-        );
+        assert!(h1::Chunk::size(probe).is_err(), "RFC 9112 7.1: a chunk size is 1*HEXDIG, so {:?} names none", String::from_utf8_lossy(probe));
     }
 }
 
 #[test]
 fn a_chunk_size_line_refuses_a_signed_size() {
-    assert!(
-        h1::Chunk::parse_size(b"+5\r\nhello\r\n").is_err(),
-        "a size the next hop would refuse must be refused here, or one stream reads as two messages"
-    );
+    assert!(h1::Chunk::parse_size(b"+5\r\nhello\r\n").is_err(), "a size the next hop would refuse must be refused here, or one stream reads as two messages");
 
-    let (start, size) = h1::Chunk::parse_size(b"5;ext=1\r\nhello\r\n")
-        .expect("a chunk extension did not parse")
-        .expect("the size line had not arrived");
+    let (start, size) = h1::Chunk::parse_size(b"5;ext=1\r\nhello\r\n").expect("a chunk extension did not parse").expect("the size line had not arrived");
 
     assert_eq!((start, size), (9, 5), "an extension is read past and discarded");
 }
@@ -1835,10 +1788,7 @@ fn the_chunked_coding_may_not_be_applied_twice() {
     headers.append("transfer-encoding", "chunked");
     headers.append("transfer-encoding", "chunked");
 
-    assert!(
-        matches!(BodyLength::of(&message, None), Err(Error::Protocol(_))),
-        "RFC 9112 6.1: a sender must not apply the chunked coding more than once"
-    );
+    assert!(matches!(BodyLength::of(&message, None), Err(Error::Protocol(_))), "RFC 9112 6.1: a sender must not apply the chunked coding more than once");
 }
 
 #[test]
@@ -1869,10 +1819,7 @@ async fn a_continue_expectation_is_answered_before_the_content_is_read() {
     let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
 
     // The head alone: the client is waiting to be told to go ahead.
-    client
-        .write_all(b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
-        .await
-        .expect("the head did not send");
+    client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n").await.expect("the head did not send");
 
     // RFC 9110 10.1.1: the server answers before the content arrives, so
     // taking the request in must not wait for the content. Whether to send
@@ -1908,10 +1855,7 @@ fn an_expectation_is_read_across_repeats_and_lists() {
     headers.append("expect", "100-Continue");
 
     assert!(h1::Expectation::requested(Some(&headers), Version::V1_1), "the token is matched ignoring case");
-    assert!(
-        !h1::Expectation::requested(Some(&headers), Version::V1_0),
-        "HTTP/1.0 has no interim response to build on, so the field is ignored there"
-    );
+    assert!(!h1::Expectation::requested(Some(&headers), Version::V1_0), "HTTP/1.0 has no interim response to build on, so the field is ignored there");
 
     let mut listed = Headers::new();
     listed.append("expect", "other, 100-continue");
@@ -1992,7 +1936,9 @@ async fn the_final_response_after_an_interim_one_is_framed_for_the_request_that_
     ask(&mut client, Method::GET).await;
 
     server_pipe
-        .write_all(b"HTTP/1.1 103 Early Hints\r\nlink: </style.css>\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+        .write_all(
+            b"HTTP/1.1 103 Early Hints\r\nlink: </style.css>\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+        )
         .await
         .expect("the fixture did not write");
 
@@ -2015,10 +1961,7 @@ async fn a_tunnel_opened_after_an_interim_response_reads_no_body() {
 
     client.send(Message::request(Method::CONNECT, "example.test:443", Version::V1_1)).await.expect("the request did not send");
 
-    server_pipe
-        .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
-        .await
-        .expect("the fixture did not write");
+    server_pipe.write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n").await.expect("the fixture did not write");
 
     client.receive().await.expect("the interim response did not arrive");
     let tunnel = client.receive().await.expect("the response to CONNECT did not arrive");
@@ -2179,7 +2122,9 @@ fn an_authority_is_read_to_rfc_3986() {
 /// arrive after its body.
 #[tokio::test]
 async fn a_trailer_that_would_reframe_or_reroute_the_message_is_refused() {
-    for trailer in ["content-length: 5", "host: evil.test", "transfer-encoding: chunked", "trailer: x", "te: trailers", "expect: 100-continue", "connection: close"] {
+    for trailer in
+        ["content-length: 5", "host: evil.test", "transfer-encoding: chunked", "trailer: x", "te: trailers", "expect: 100-continue", "connection: close"]
+    {
         let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
         let mut client = dialled(client_pipe, limits());
         ask(&mut client, Method::GET).await;
@@ -2244,12 +2189,7 @@ async fn a_server_does_not_decode_a_request_body() {
 #[test]
 fn chunk_extensions_are_read_to_their_grammar() {
     for line in [&b"5;a\r\n"[..], b"5;a=b\r\n", b"5 ; a = b\r\n", b"5\t;\ta\t=\tb\r\n", b"5;a=\"q \\\" x\"\r\n", b"5;a;b=c;d=\"\"\r\n", b"5;a=\"\xff\"\r\n"] {
-        assert_eq!(
-            h1::Chunk::parse_size(line).ok(),
-            Some(Some((line.len(), 5))),
-            "{:?} is a size line",
-            String::from_utf8_lossy(line)
-        );
+        assert_eq!(h1::Chunk::parse_size(line).ok(), Some(Some((line.len(), 5))), "{:?} is a size line", String::from_utf8_lossy(line));
     }
 
     for line in [
@@ -2303,10 +2243,9 @@ async fn chunk_framing_counts_against_the_message_size() {
 /// faulty, even beside a Content-Length.
 #[tokio::test]
 async fn transfer_encoding_in_http_1_0_is_faulty_framing() {
-    for request in [
-        &b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
-        b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
-    ] {
+    for request in
+        [&b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..], b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n"]
+    {
         let wire = refused(request, limits()).await;
         assert!(wire.starts_with("HTTP/1.1 400 "), "{:?} must get a 400, got {wire:?}", String::from_utf8_lossy(request));
     }
@@ -2329,10 +2268,7 @@ async fn a_transfer_coding_other_than_chunked_is_refused() {
     let mut client = dialled(client_pipe, limits());
     ask(&mut client, Method::GET).await;
 
-    server_pipe
-        .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n")
-        .await
-        .expect("the fixture did not write");
+    server_pipe.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n").await.expect("the fixture did not write");
 
     assert!(client.receive().await.is_err(), "a body still coded in a transfer coding cannot be handed over as content");
 }
@@ -2843,7 +2779,11 @@ fn raw_fields(head: &str, name: &str) -> Vec<String> {
 /// The options a raw head's `Connection` lines list, as one list (RFC 9110
 /// §7.6.1, §5.3).
 fn raw_options(head: &str) -> Vec<String> {
-    raw_fields(head, "connection").iter().flat_map(|value| value.split(',').map(|option| option.trim().to_owned())).filter(|option| !option.is_empty()).collect()
+    raw_fields(head, "connection")
+        .iter()
+        .flat_map(|value| value.split(',').map(|option| option.trim().to_owned()))
+        .filter(|option| !option.is_empty())
+        .collect()
 }
 
 /// RFC 9110 §7.8 and §15.2.2: after a 101 the connection speaks the protocol
@@ -3054,14 +2994,9 @@ async fn a_request_after_close_is_not_processed() {
 /// SHOULD NOT send it when the method anticipates no content.
 #[tokio::test]
 async fn an_empty_request_says_content_length_only_where_its_method_anticipates_content() {
-    for (method, expected) in [
-        (Method::POST, Some("0")),
-        (Method::PUT, Some("0")),
-        (Method::PATCH, Some("0")),
-        (Method::GET, None),
-        (Method::DELETE, None),
-        (Method::OPTIONS, None),
-    ] {
+    for (method, expected) in
+        [(Method::POST, Some("0")), (Method::PUT, Some("0")), (Method::PATCH, Some("0")), (Method::GET, None), (Method::DELETE, None), (Method::OPTIONS, None)]
+    {
         let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
         let mut client = dialled(client_pipe, limits());
 
@@ -3189,8 +3124,8 @@ fn a_finalized_205_carries_no_content() {
 #[tokio::test]
 async fn a_proxy_neither_asks_for_nor_undoes_a_content_coding() {
     let (client_pipe, mut server_pipe) = tokio::io::duplex(64 * 1024);
-    let mut proxy = H1Connection::new(client_pipe, Role::Proxy, id(), limits())
-        .with_request_finalizer(soyokaze::finalizer::RequestFinalizer::new(Some("origin.example")));
+    let mut proxy =
+        H1Connection::new(client_pipe, Role::Proxy, id(), limits()).with_request_finalizer(soyokaze::finalizer::RequestFinalizer::new(Some("origin.example")));
 
     proxy.send(Message::request(Method::GET, "/", Version::V1_1)).await.expect("the request did not send");
     let head = raw_head(&mut server_pipe).await;
@@ -3198,7 +3133,8 @@ async fn a_proxy_neither_asks_for_nor_undoes_a_content_coding() {
     assert_eq!(raw_fields(&head, "host"), vec!["origin.example".to_owned()], "{head:?}");
 
     let coded = Compression::Gzip.encode(b"hello").expect("the fixture did not encode");
-    let mut response = format!("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncache-control: no-transform\r\ncontent-length: {}\r\n\r\n", coded.len()).into_bytes();
+    let mut response =
+        format!("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncache-control: no-transform\r\ncontent-length: {}\r\n\r\n", coded.len()).into_bytes();
     response.extend_from_slice(&coded);
     server_pipe.write_all(&response).await.expect("the fixture did not write");
 
@@ -3304,12 +3240,7 @@ async fn splitting_a_terminator_at_the_limit_preserves_the_message() {
     let chunks = b"1;key=v\r\nx\r\n0\r\nX-End: yes\r\n\r\n";
     let wire = [&head[..], &chunks[..]].concat();
     let line = b"POST / HTTP/1.1".len();
-    let exact = Limits {
-        max_start_line_size: line as u32,
-        max_headers_size: (head.len() - line - 4) as u64,
-        max_chunk_header_size: 7,
-        ..limits()
-    };
+    let exact = Limits { max_start_line_size: line as u32, max_headers_size: (head.len() - line - 4) as u64, max_chunk_header_size: 7, ..limits() };
     for split in 0..=wire.len() {
         let mut buffer = Buffer::new();
         buffer.as_bytes_mut().extend_from_slice(&wire[..split]);
@@ -3458,7 +3389,11 @@ impl Drop for Watched {
 }
 
 impl tokio::io::AsyncRead for Watched {
-    fn poll_read(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, room: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        room: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.pipe).poll_read(context, room)
     }
 }
@@ -3485,7 +3420,8 @@ impl tokio::io::AsyncWrite for Watched {
 #[tokio::test]
 async fn closing_does_not_wait_forever_for_the_peer() {
     let (_client_pipe, pipe) = tokio::io::duplex(1024);
-    let mut server = H1Connection::new(Watched { pipe, stuck: true, dropped: Default::default() }, Role::Origin, id(), Limits { write_timeout: 0.1, ..limits() });
+    let mut server =
+        H1Connection::new(Watched { pipe, stuck: true, dropped: Default::default() }, Role::Origin, id(), Limits { write_timeout: 0.1, ..limits() });
 
     tokio::time::timeout(std::time::Duration::from_secs(2), server.close()).await.expect("the close waited on a peer that takes nothing");
 }
@@ -3627,7 +3563,17 @@ async fn nothing_follows_a_response_that_was_cut_off() {
 /// begins no escape (RFC 9112 §3.2.2, §3).
 #[tokio::test]
 async fn an_absolute_form_target_is_held_to_the_path_grammar() {
-    for (target, valid) in [("", true), ("/", true), ("?a=1", true), ("/a%20b?c[]={d}", true), ("/a#b", false), ("#b", false), ("?a#b", false), ("/a\\..\\b", false), ("/%zz", false)] {
+    for (target, valid) in [
+        ("", true),
+        ("/", true),
+        ("?a=1", true),
+        ("/a%20b?c[]={d}", true),
+        ("/a#b", false),
+        ("#b", false),
+        ("?a#b", false),
+        ("/a\\..\\b", false),
+        ("/%zz", false),
+    ] {
         let target = format!("http://example.test{target}");
         let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
         let mut server = H1Connection::new(server_pipe, Role::Origin, id(), limits());
@@ -3678,7 +3624,10 @@ async fn a_tunnel_begins_where_the_body_of_its_request_ends() {
         let (mut client_pipe, server_pipe) = tokio::io::duplex(1 << 20);
         let mut connection = any(server_pipe, Role::Origin);
 
-        client_pipe.write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: example\r\nContent-Length: 70000\r\n\r\n").await.expect("the fixture did not write");
+        client_pipe
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: example\r\nContent-Length: 70000\r\n\r\n")
+            .await
+            .expect("the fixture did not write");
         let mut request = connection.receive().await.expect("the request did not arrive");
         client_pipe.write_all(&[&[b'x'; 70_000][..], b"tunnelled"].concat()).await.expect("the fixture did not write");
         if read {

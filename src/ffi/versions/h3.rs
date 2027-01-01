@@ -138,9 +138,7 @@ impl H3Limits {
 /// The limits an HTTP/3 connection takes when nothing narrows them.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_limits_default() -> H3Limits {
-    crate::ffi::Guard::run(move || {
-        H3Limits::build(&crate::versions::h3::H3Limits::default())
-    })
+    crate::ffi::Guard::run(move || H3Limits::build(&crate::versions::h3::H3Limits::default()))
 }
 
 /// The limits a [`Limits`] narrows an HTTP/3 connection to.
@@ -148,9 +146,7 @@ pub extern "C" fn soyokaze_h3_limits_default() -> H3Limits {
 /// [`Limits`]: crate::ffi::types::Limits
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_limits_of(limits: Option<&crate::ffi::types::Limits>) -> H3Limits {
-    crate::ffi::Guard::run(move || {
-        H3Limits::build(&crate::versions::h3::H3Limits::from(crate::ffi::types::Limits::parse_or_default(limits)))
-    })
+    crate::ffi::Guard::run(move || H3Limits::build(&crate::versions::h3::H3Limits::from(crate::ffi::types::Limits::parse_or_default(limits))))
 }
 
 /// What a unidirectional stream announces itself as.
@@ -212,22 +208,18 @@ impl Kind {
 /// kind.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_stream_kind_code(kind: i32) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match Kind::parse(kind).and_then(|kind| kind.code()) {
-            Some(code) => code as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match Kind::parse(kind).and_then(|kind| kind.code()) {
+        Some(code) => code as i64,
+        None => -1,
     })
 }
 
 /// The stream kind a code names, or `-1` for one this library does not know.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_stream_kind_from_code(code: u64) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match StreamKind::from_code(code) {
-            Some(kind) => Kind::build(kind) as i32,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match StreamKind::from_code(code) {
+        Some(kind) => Kind::build(kind) as i32,
+        None => -1,
     })
 }
 
@@ -279,17 +271,13 @@ impl FrameKind {
 /// Whether a wire number names a frame this library knows.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_type_known(code: u64) -> bool {
-    crate::ffi::Guard::run(move || {
-        FrameType::from_code(code).is_some()
-    })
+    crate::ffi::Guard::run(move || FrameType::from_code(code).is_some())
 }
 
 /// How many frame types are reserved to catch an HTTP/2 peer.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_reserved_frame_count() -> usize {
-    crate::ffi::Guard::run(move || {
-        FrameType::RESERVED.len()
-    })
+    crate::ffi::Guard::run(move || FrameType::RESERVED.len())
 }
 
 /// The reserved frame type at `index`, or `-1` past the end.
@@ -298,11 +286,9 @@ pub extern "C" fn soyokaze_h3_reserved_frame_count() -> usize {
 /// the connection rather than being ignored.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_reserved_frame(index: usize) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match FrameType::RESERVED.get(index) {
-            Some(&code) => code as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match FrameType::RESERVED.get(index) {
+        Some(&code) => code as i64,
+        None => -1,
     })
 }
 
@@ -361,9 +347,7 @@ impl Frame {
 /// Null when `push_id` is past what a variable-length integer holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_cancel_push(push_id: u64) -> *mut Frame {
-    crate::ffi::Guard::run(move || {
-        Frame::boxed(&[push_id], || Frame::CancelPush { push_id })
-    })
+    crate::ffi::Guard::run(move || Frame::boxed(&[push_id], || Frame::CancelPush { push_id }))
 }
 
 /// Builds a `SETTINGS` frame.
@@ -418,9 +402,7 @@ pub unsafe extern "C" fn soyokaze_h3_frame_push_promise(push_id: u64, block: *co
 /// Null when `id` is past what a variable-length integer holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_goaway(id: u64) -> *mut Frame {
-    crate::ffi::Guard::run(move || {
-        Frame::boxed(&[id], || Frame::GoAway { id })
-    })
+    crate::ffi::Guard::run(move || Frame::boxed(&[id], || Frame::GoAway { id }))
 }
 
 /// Builds a `MAX_PUSH_ID` frame.
@@ -428,9 +410,7 @@ pub extern "C" fn soyokaze_h3_frame_goaway(id: u64) -> *mut Frame {
 /// Null when `push_id` is past what a variable-length integer holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_max_push_id(push_id: u64) -> *mut Frame {
-    crate::ffi::Guard::run(move || {
-        Frame::boxed(&[push_id], || Frame::MaxPushID { push_id })
-    })
+    crate::ffi::Guard::run(move || Frame::boxed(&[push_id], || Frame::MaxPushID { push_id }))
 }
 
 /// Builds a `PRIORITY_UPDATE` frame for the request stream, or the push
@@ -472,11 +452,9 @@ pub unsafe extern "C" fn soyokaze_h3_frame_free(frame: *mut Frame) {
 /// A null handle reads as `DATA`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_kind(frame: Option<&Frame>) -> FrameKind {
-    crate::ffi::Guard::run(move || {
-        match frame {
-            Some(frame) => FrameKind::build(frame.kind()),
-            None => FrameKind::Data,
-        }
+    crate::ffi::Guard::run(move || match frame {
+        Some(frame) => FrameKind::build(frame.kind()),
+        None => FrameKind::Data,
     })
 }
 
@@ -485,14 +463,12 @@ pub extern "C" fn soyokaze_h3_frame_kind(frame: Option<&Frame>) -> FrameKind {
 /// Value.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_bytes(frame: Option<&Frame>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match frame {
-            Some(Frame::Data(data)) => Slice::new(data),
-            Some(Frame::Headers(block)) => Slice::new(block),
-            Some(Frame::PushPromise { block, .. }) => Slice::new(block),
-            Some(Frame::PriorityUpdate { value, .. }) => Slice::new(value),
-            _ => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match frame {
+        Some(Frame::Data(data)) => Slice::new(data),
+        Some(Frame::Headers(block)) => Slice::new(block),
+        Some(Frame::PushPromise { block, .. }) => Slice::new(block),
+        Some(Frame::PriorityUpdate { value, .. }) => Slice::new(value),
+        _ => Slice::ABSENT,
     })
 }
 
@@ -500,70 +476,58 @@ pub extern "C" fn soyokaze_h3_frame_bytes(frame: Option<&Frame>) -> Slice {
 /// or `PRIORITY_UPDATE` carries, or `-1`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_id(frame: Option<&Frame>) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match frame {
-            Some(Frame::CancelPush { push_id }) => *push_id as i64,
-            Some(Frame::PushPromise { push_id, .. }) => *push_id as i64,
-            Some(Frame::GoAway { id }) => *id as i64,
-            Some(Frame::MaxPushID { push_id }) => *push_id as i64,
-            Some(Frame::PriorityUpdate { id, .. }) => *id as i64,
-            _ => -1,
-        }
+    crate::ffi::Guard::run(move || match frame {
+        Some(Frame::CancelPush { push_id }) => *push_id as i64,
+        Some(Frame::PushPromise { push_id, .. }) => *push_id as i64,
+        Some(Frame::GoAway { id }) => *id as i64,
+        Some(Frame::MaxPushID { push_id }) => *push_id as i64,
+        Some(Frame::PriorityUpdate { id, .. }) => *id as i64,
+        _ => -1,
     })
 }
 
 /// How many parameters a `SETTINGS` frame carries.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_parameter_count(frame: Option<&Frame>) -> usize {
-    crate::ffi::Guard::run(move || {
-        match frame {
-            Some(Frame::Settings(params)) => params.len(),
-            _ => 0,
-        }
+    crate::ffi::Guard::run(move || match frame {
+        Some(Frame::Settings(params)) => params.len(),
+        _ => 0,
     })
 }
 
 /// The parameter at `index` in a `SETTINGS` frame.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_parameter(frame: Option<&Frame>, index: usize) -> Parameter {
-    crate::ffi::Guard::run(move || {
-        match frame {
-            Some(Frame::Settings(params)) => match params.get(index) {
-                Some(&(id, value)) => Parameter { id, value },
-                None => Parameter { id: 0, value: 0 },
-            },
-            _ => Parameter { id: 0, value: 0 },
-        }
+    crate::ffi::Guard::run(move || match frame {
+        Some(Frame::Settings(params)) => match params.get(index) {
+            Some(&(id, value)) => Parameter { id, value },
+            None => Parameter { id: 0, value: 0 },
+        },
+        _ => Parameter { id: 0, value: 0 },
     })
 }
 
 /// How long the frame's payload is.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_payload_len(frame: Option<&Frame>) -> usize {
-    crate::ffi::Guard::run(move || {
-        frame.map_or(0, |frame| frame.payload_len())
-    })
+    crate::ffi::Guard::run(move || frame.map_or(0, |frame| frame.payload_len()))
 }
 
 /// Encodes the frame, type and length included, owned by the caller.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_encode(frame: Option<&Frame>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match frame {
-            Some(frame) => Buffer::new(frame.encode()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match frame {
+        Some(frame) => Buffer::new(frame.encode()),
+        None => Buffer::EMPTY,
     })
 }
 
 /// Encodes the frame's payload alone, owned by the caller.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_frame_payload(frame: Option<&Frame>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match frame {
-            Some(frame) => Buffer::new(frame.payload()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match frame {
+        Some(frame) => Buffer::new(frame.payload()),
+        None => Buffer::EMPTY,
     })
 }
 
@@ -595,7 +559,13 @@ impl FrameHeader {
 /// `data` must either be null or point to `data_len` readable octets, and
 /// `out` and `read` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h3_frame_decode(data: *const u8, data_len: usize, out: Option<&mut MaybeUninit<*mut Frame>>, read: Option<&mut MaybeUninit<usize>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_h3_frame_decode(
+    data: *const u8,
+    data_len: usize,
+    out: Option<&mut MaybeUninit<*mut Frame>>,
+    read: Option<&mut MaybeUninit<usize>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -690,27 +660,21 @@ impl H3Settings {
 /// The settings this end starts from.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_settings_default() -> H3Settings {
-    crate::ffi::Guard::run(move || {
-        H3Settings::build(&Settings::default())
-    })
+    crate::ffi::Guard::run(move || H3Settings::build(&Settings::default()))
 }
 
 /// The settings a peer is assumed to hold until it says otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_settings_peer() -> H3Settings {
-    crate::ffi::Guard::run(move || {
-        H3Settings::build(&Settings::peer())
-    })
+    crate::ffi::Guard::run(move || H3Settings::build(&Settings::peer()))
 }
 
 /// How many parameters these settings would be sent as.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_settings_parameter_count(settings: Option<&H3Settings>) -> usize {
-    crate::ffi::Guard::run(move || {
-        match settings {
-            Some(settings) => settings.parse().parameters().len(),
-            None => 0,
-        }
+    crate::ffi::Guard::run(move || match settings {
+        Some(settings) => settings.parse().parameters().len(),
+        None => 0,
     })
 }
 
@@ -735,7 +699,12 @@ pub extern "C" fn soyokaze_h3_settings_parameter(settings: Option<&H3Settings>, 
 /// what the protocol asks for; a reserved one ends the connection, since it
 /// means the peer is speaking HTTP/2.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_h3_settings_apply(settings: Option<&mut H3Settings>, id: u64, value: u64, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_h3_settings_apply(
+    settings: Option<&mut H3Settings>,
+    id: u64,
+    value: u64,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(settings) = settings else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -756,59 +725,45 @@ pub extern "C" fn soyokaze_h3_settings_apply(settings: Option<&mut H3Settings>, 
 /// The identifier `SETTINGS_QPACK_MAX_TABLE_CAPACITY` travels under.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_setting_qpack_max_table_capacity() -> u64 {
-    crate::ffi::Guard::run(move || {
-        Settings::QPACK_MAX_TABLE_CAPACITY
-    })
+    crate::ffi::Guard::run(move || Settings::QPACK_MAX_TABLE_CAPACITY)
 }
 
 /// The identifier `SETTINGS_MAX_FIELD_SECTION_SIZE` travels under.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_setting_max_field_section_size() -> u64 {
-    crate::ffi::Guard::run(move || {
-        Settings::MAX_FIELD_SECTION_SIZE
-    })
+    crate::ffi::Guard::run(move || Settings::MAX_FIELD_SECTION_SIZE)
 }
 
 /// The identifier `SETTINGS_QPACK_BLOCKED_STREAMS` travels under.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_setting_qpack_blocked_streams() -> u64 {
-    crate::ffi::Guard::run(move || {
-        Settings::QPACK_BLOCKED_STREAMS
-    })
+    crate::ffi::Guard::run(move || Settings::QPACK_BLOCKED_STREAMS)
 }
 
 /// The identifier `SETTINGS_ENABLE_CONNECT_PROTOCOL` travels under.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_setting_enable_connect_protocol() -> u64 {
-    crate::ffi::Guard::run(move || {
-        Settings::ENABLE_CONNECT_PROTOCOL
-    })
+    crate::ffi::Guard::run(move || Settings::ENABLE_CONNECT_PROTOCOL)
 }
 
 /// The identifier `SETTINGS_H3_DATAGRAM` travels under.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_setting_h3_datagram() -> u64 {
-    crate::ffi::Guard::run(move || {
-        Settings::H3_DATAGRAM
-    })
+    crate::ffi::Guard::run(move || Settings::H3_DATAGRAM)
 }
 
 /// How many settings identifiers are reserved to catch an HTTP/2 peer.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_reserved_setting_count() -> usize {
-    crate::ffi::Guard::run(move || {
-        Settings::RESERVED.len()
-    })
+    crate::ffi::Guard::run(move || Settings::RESERVED.len())
 }
 
 /// The reserved settings identifier at `index`, or `-1` past the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h3_reserved_setting(index: usize) -> i64 {
-    crate::ffi::Guard::run(move || {
-        match Settings::RESERVED.get(index) {
-            Some(&id) => id as i64,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match Settings::RESERVED.get(index) {
+        Some(&id) => id as i64,
+        None => -1,
     })
 }
 

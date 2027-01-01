@@ -1,9 +1,9 @@
 use bytes::Bytes;
 
-use soyokaze::tls;
 use soyokaze::codecs::base64::Base64;
-use soyokaze::types::{Body, ConnectionID, Message, Method, Port, Version};
+use soyokaze::tls;
 use soyokaze::tls::Security;
+use soyokaze::types::{Body, ConnectionID, Message, Method, Port, Version};
 use soyokaze::versions::connection::Connection;
 use soyokaze::{Client, ClientConfig, Format, Handler, Identity, Request, Response, Server, ServerConfig};
 
@@ -116,12 +116,7 @@ const CERT_ONLY_PKCS12: &str = "MIICtwIBAzCCAmUGCSqGSIb3DQEHAaCCAlYEggJSMIICTjCC
 /// This is the RFC 7468 encoding in reverse: drop the encapsulation
 /// boundaries, run the lines together and undo the Base64.
 fn der(pem: &str) -> Vec<u8> {
-    let body: String = pem
-        .lines()
-        .skip_while(|line| !line.starts_with("-----BEGIN"))
-        .skip(1)
-        .take_while(|line| !line.starts_with("-----END"))
-        .collect();
+    let body: String = pem.lines().skip_while(|line| !line.starts_with("-----BEGIN")).skip(1).take_while(|line| !line.starts_with("-----END")).collect();
 
     Base64::decode(&body).expect("the test material is not PEM")
 }
@@ -138,17 +133,9 @@ fn issue(name: &str) -> Issued {
     // rcgen 0.14.11 changed KeyPair::generate() to prefer P-384 over P-256. These tests reason
     // about a P-256 key (signature-algorithm lists, curve mismatches), so the curve is pinned.
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("no key");
-    let cert = rcgen::CertificateParams::new(vec![name.to_owned()])
-        .expect("no certificate parameters")
-        .self_signed(&key)
-        .expect("no certificate");
+    let cert = rcgen::CertificateParams::new(vec![name.to_owned()]).expect("no certificate parameters").self_signed(&key).expect("no certificate");
 
-    Issued {
-        certificate_pem: cert.pem(),
-        certificate_der: cert.der().to_vec(),
-        key_pem: key.serialize_pem(),
-        key_der: key.serialize_der(),
-    }
+    Issued { certificate_pem: cert.pem(), certificate_der: cert.der().to_vec(), key_pem: key.serialize_pem(), key_der: key.serialize_der() }
 }
 
 /// The DER of every certificate in a parsed chain, for comparing chains.
@@ -228,11 +215,7 @@ fn a_chain_may_be_split_across_blobs_in_any_mixture_of_formats() {
 
     let bundled = format!("{}{}", intermediate.certificate_pem, root.certificate_pem);
     let mixed = vec![leaf.certificate_der.clone(), bundled.into_bytes()];
-    let apiece = vec![
-        leaf.certificate_pem.clone().into_bytes(),
-        intermediate.certificate_der.clone(),
-        root.certificate_pem.clone().into_bytes(),
-    ];
+    let apiece = vec![leaf.certificate_pem.clone().into_bytes(), intermediate.certificate_der.clone(), root.certificate_pem.clone().into_bytes()];
 
     let expected = vec![leaf.certificate_der, intermediate.certificate_der, root.certificate_der];
 
@@ -444,10 +427,7 @@ fn a_message_over_plaintext_carries_nothing_underneath() {
         let client = Client::new(ClientConfig { versions: vec![Version::V1_1], secure: false, ..ClientConfig::default() });
         let mut connection = client.connect("127.0.0.1", Port::TCP(port)).await.expect("the client could not reach the server");
 
-        let response = client
-            .request(&mut connection, Message::request(Method::GET, "/index.html", Version::V1_1))
-            .await
-            .expect("the exchange failed");
+        let response = client.request(&mut connection, Message::request(Method::GET, "/index.html", Version::V1_1)).await.expect("the exchange failed");
 
         connection.close().await;
         response
@@ -477,19 +457,12 @@ fn a_connection_reports_the_same_facts_it_stamps_on_its_messages() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
 
     let (security, response) = runtime.block_on(async move {
-        let client = Client::new(ClientConfig {
-            versions: vec![Version::V1_1],
-            roots: Some(vec![issued.certificate_der]),
-            ..ClientConfig::default()
-        });
+        let client = Client::new(ClientConfig { versions: vec![Version::V1_1], roots: Some(vec![issued.certificate_der]), ..ClientConfig::default() });
 
         let mut connection = client.connect("localhost", Port::TCP(port)).await.expect("the client could not reach the server");
         let security = connection.security();
 
-        let response = client
-            .request(&mut connection, Message::request(Method::GET, "/index.html", Version::V1_1))
-            .await
-            .expect("the exchange failed");
+        let response = client.request(&mut connection, Message::request(Method::GET, "/index.html", Version::V1_1)).await.expect("the exchange failed");
 
         connection.close().await;
         (security, response)
@@ -531,12 +504,7 @@ fn tls_exchange(server_tls: tls::TLSConfig, client_tls: tls::TLSConfig, version:
     let identity = Identity::new(vec![issued.certificate_pem.into_bytes()], issued.key_pem.into_bytes());
     let roots = vec![issued.certificate_der];
 
-    let server = Server::new(ServerConfig {
-        versions: vec![version],
-        identity: Some(identity),
-        tls: server_tls,
-        ..ServerConfig::default()
-    });
+    let server = Server::new(ServerConfig { versions: vec![version], identity: Some(identity), tls: server_tls, ..ServerConfig::default() });
 
     let cluster = server.run(Echo, std::slice::from_ref(&port), 1).expect("the port did not open");
     let address = cluster.address().expect("the cluster has no address");
@@ -554,9 +522,8 @@ fn tls_exchange(server_tls: tls::TLSConfig, client_tls: tls::TLSConfig, version:
         let mut connection = client.connect("localhost", target).await?;
         let request = Message::request(Method::GET, "/index.html", version);
 
-        let response = tokio::time::timeout(std::time::Duration::from_secs(10), client.request(&mut connection, request))
-            .await
-            .expect("the server did not answer")?;
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(10), client.request(&mut connection, request)).await.expect("the server did not answer")?;
 
         connection.close().await;
         Ok(response)
@@ -575,8 +542,8 @@ const SECP384R1: u16 = 0x0018;
 fn a_server_restricted_to_one_group_settles_the_handshake_on_it() {
     let server_tls = tls::TLSConfig { groups: Some("P-384".into()), ..tls::TLSConfig::default() };
 
-    let response = tls_exchange(server_tls, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0))
-        .expect("a group the client also supports must not fail the handshake");
+    let response =
+        tls_exchange(server_tls, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).expect("a group the client also supports must not fail the handshake");
 
     assert_eq!(
         response.security.tls_group.map(|group| group.0),
@@ -589,8 +556,8 @@ fn a_server_restricted_to_one_group_settles_the_handshake_on_it() {
 fn a_client_preferring_one_group_settles_the_handshake_on_it() {
     let client_tls = tls::TLSConfig { groups: Some("P-256".into()), ..tls::TLSConfig::default() };
 
-    let response = tls_exchange(tls::TLSConfig::default(), client_tls, Version::V2_0, Port::TCP(0))
-        .expect("a group the server also supports must not fail the handshake");
+    let response =
+        tls_exchange(tls::TLSConfig::default(), client_tls, Version::V2_0, Port::TCP(0)).expect("a group the server also supports must not fail the handshake");
 
     assert_eq!(response.security.tls_group.map(|group| group.0), Some(SECP256R1));
 }
@@ -611,8 +578,8 @@ fn a_restricted_group_reaches_a_quic_handshake_too() {
 fn a_signature_algorithm_matching_the_key_completes_the_handshake() {
     let server_tls = tls::TLSConfig { signature_algorithms: Some("ecdsa_secp256r1_sha256".into()), ..tls::TLSConfig::default() };
 
-    let response = tls_exchange(server_tls, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0))
-        .expect("the algorithm the key signs with must not fail the handshake");
+    let response =
+        tls_exchange(server_tls, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).expect("the algorithm the key signs with must not fail the handshake");
 
     assert_eq!(response.status_code, Some(200));
 }
@@ -632,8 +599,8 @@ fn a_signature_algorithm_the_key_cannot_sign_with_is_refused_when_the_server_sta
 fn a_compressed_certificate_serves_tls() {
     let compressed = tls::TLSConfig { certificate_compression: true, ..tls::TLSConfig::default() };
 
-    let response = tls_exchange(compressed.clone(), compressed, Version::V2_0, Port::TCP(0))
-        .expect("RFC 8879 compression must not fail a handshake both sides support");
+    let response =
+        tls_exchange(compressed.clone(), compressed, Version::V2_0, Port::TCP(0)).expect("RFC 8879 compression must not fail a handshake both sides support");
 
     assert_eq!(response.status_code, Some(200));
 }
@@ -705,8 +672,8 @@ fn a_compressing_server_still_serves_a_client_that_does_not_join_in() {
 fn tickets_off_and_server_preference_still_complete_a_handshake() {
     let server_tls = tls::TLSConfig { session_tickets: false, prefer_server_ciphers: true, ..tls::TLSConfig::default() };
 
-    let response = tls_exchange(server_tls, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0))
-        .expect("declining tickets changes resumption, not the handshake");
+    let response =
+        tls_exchange(server_tls, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).expect("declining tickets changes resumption, not the handshake");
 
     assert_eq!(response.status_code, Some(200));
 }
@@ -752,10 +719,7 @@ fn a_cipher_list_the_profile_recognises_is_accepted() {
     let issued = issue("localhost");
     let identity = Identity::new(vec![issued.certificate_pem.into_bytes()], issued.key_pem.into_bytes());
 
-    let tls = tls::TLSConfig {
-        ciphers: Some("ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305".into()),
-        ..tls::TLSConfig::default()
-    };
+    let tls = tls::TLSConfig { ciphers: Some("ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305".into()), ..tls::TLSConfig::default() };
 
     assert!(tls.server(&identity, &[Version::V2_0], None, None, None).is_ok());
     assert!(tls.client(&[], &[Version::V2_0], None).is_ok());
@@ -773,19 +737,13 @@ fn a_pkcs12_identity_serves_tls() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
 
     let response = runtime.block_on(async move {
-        let client = Client::new(ClientConfig {
-            versions: vec![Version::V1_1],
-            roots: Some(vec![LEAF.as_bytes().to_vec()]),
-            ..ClientConfig::default()
-        });
+        let client = Client::new(ClientConfig { versions: vec![Version::V1_1], roots: Some(vec![LEAF.as_bytes().to_vec()]), ..ClientConfig::default() });
 
         let transport = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("the port refused a connection");
         let id = ConnectionID(Bytes::from_static(b"test"));
 
-        let mut connection = client
-            .connect_stream("soyokaze.test", Box::new(transport), id, "soyokaze.test")
-            .await
-            .expect("the archived identity did not complete a handshake");
+        let mut connection =
+            client.connect_stream("soyokaze.test", Box::new(transport), id, "soyokaze.test").await.expect("the archived identity did not complete a handshake");
 
         let request = Message::request(Method::GET, "/index.html", Version::V1_1);
         let response = tokio::time::timeout(std::time::Duration::from_secs(10), client.request(&mut connection, request))
@@ -921,7 +879,10 @@ fn a_client_offering_no_protocol_the_server_speaks_is_refused() {
     });
 
     let error = result.expect_err("a handshake that agreed on no protocol must fail");
-    assert!(error.to_lowercase().contains("no_application_protocol") || error.to_lowercase().contains("no application protocol"), "the failure must be the no_application_protocol alert: {error}");
+    assert!(
+        error.to_lowercase().contains("no_application_protocol") || error.to_lowercase().contains("no application protocol"),
+        "the failure must be the no_application_protocol alert: {error}"
+    );
 
     cluster.close(Some(1.0));
 }
@@ -1261,9 +1222,8 @@ fn offer_to(server_tls: tls::TLSConfig, configure: impl FnOnce(&mut boring::ssl:
         let transport = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("the port refused a connection");
         let config = builder.build().configure().expect("no configuration");
 
-        let stream = tokio::time::timeout(std::time::Duration::from_secs(10), tokio_boring::connect(config, "localhost", transport))
-            .await
-            .expect("the handshake hung");
+        let stream =
+            tokio::time::timeout(std::time::Duration::from_secs(10), tokio_boring::connect(config, "localhost", transport)).await.expect("the handshake hung");
 
         stream.ok().map(|stream| Security::of(stream.ssl()))
     });
@@ -1274,7 +1234,6 @@ fn offer_to(server_tls: tls::TLSConfig, configure: impl FnOnce(&mut boring::ssl:
 
 /// Sets the TLS 1.3 suites a bare client offers, in its order of preference.
 fn offer_tls13(builder: &mut boring::ssl::SslConnectorBuilder, ciphers: &[u16]) {
-
     let set = unsafe { boring_sys::SSL_CTX_set1_tls13_ciphers(builder.as_ptr(), ciphers.as_ptr(), std::ptr::null(), ciphers.len()) };
     assert_eq!(set, 1, "BoringSSL refused the test's TLS 1.3 suites");
 }
@@ -1287,8 +1246,8 @@ fn offer_tls12(builder: &mut boring::ssl::SslConnectorBuilder, ciphers: &str) {
 
 #[test]
 fn the_defaults_settle_on_the_most_preferred_suite_and_group() {
-    let response = tls_exchange(tls::TLSConfig::default(), tls::TLSConfig::default(), Version::V2_0, Port::TCP(0))
-        .expect("two default ends must complete a handshake");
+    let response =
+        tls_exchange(tls::TLSConfig::default(), tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).expect("two default ends must complete a handshake");
 
     assert_eq!(response.security.tls_version.map(|version| version.0), Some(TLS_1_3));
     assert_eq!(response.security.tls_cipher.map(|cipher| cipher.0), Some(TLS_AES_256_GCM_SHA384), "AES-256-GCM is listed first");
@@ -1313,7 +1272,8 @@ fn a_default_server_admits_only_the_listed_tls12_suites() {
     // The server holds an ECDSA certificate, so the ECDHE-ECDSA half of the
     // list is what it can use.
     for (suite, code) in [("ECDHE-ECDSA-AES256-GCM-SHA384", ECDHE_ECDSA_AES256_GCM_SHA384), ("ECDHE-ECDSA-AES128-GCM-SHA256", ECDHE_ECDSA_AES128_GCM_SHA256)] {
-        let settled = offer_to(tls::TLSConfig::default(), |builder| offer_tls12(builder, suite)).unwrap_or_else(|| panic!("{suite} is on the default list (RFC 9325 §4.2)"));
+        let settled = offer_to(tls::TLSConfig::default(), |builder| offer_tls12(builder, suite))
+            .unwrap_or_else(|| panic!("{suite} is on the default list (RFC 9325 §4.2)"));
 
         assert_eq!(settled.tls_version.map(|version| version.0), Some(TLS_1_2));
         assert_eq!(settled.tls_cipher.map(|cipher| cipher.0), Some(code));
@@ -1424,10 +1384,8 @@ fn issue_rsa() -> (Vec<u8>, Vec<u8>) {
     let key_pem = String::from_utf8(rsa.private_key_to_pem_pkcs8().expect("no key PEM")).expect("PEM is ASCII");
 
     let key = rcgen::KeyPair::from_pkcs8_pem_and_sign_algo(&key_pem, &rcgen::PKCS_RSA_SHA256).expect("rcgen refused the RSA key");
-    let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
-        .expect("no certificate parameters")
-        .self_signed(&key)
-        .expect("no certificate");
+    let certificate =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("no certificate parameters").self_signed(&key).expect("no certificate");
 
     (certificate.pem().into_bytes(), key_pem.into_bytes())
 }
@@ -1439,7 +1397,8 @@ fn dial(port: u16, root: &[u8], tls: tls::TLSConfig) -> Result<Security, soyokaz
 
     runtime.block_on(async move {
         let client = Client::new(ClientConfig { versions: vec![Version::V1_1], roots: Some(vec![root.to_vec()]), tls, ..ClientConfig::default() });
-        let mut connection = tokio::time::timeout(std::time::Duration::from_secs(10), client.connect("localhost", Port::TCP(port))).await.expect("the dial hung")?;
+        let mut connection =
+            tokio::time::timeout(std::time::Duration::from_secs(10), client.connect("localhost", Port::TCP(port))).await.expect("the dial hung")?;
         let security = connection.security();
         connection.close().await;
         Ok(security)
@@ -1482,11 +1441,8 @@ fn a_default_client_reaches_a_default_server_holding_an_rsa_certificate() {
 fn a_default_server_signs_tls12_with_an_rsa_key_too() {
     let (certificate, key) = issue_rsa();
 
-    let server = Server::new(ServerConfig {
-        versions: vec![Version::V1_1],
-        identity: Some(Identity::new(vec![certificate.clone()], key)),
-        ..ServerConfig::default()
-    });
+    let server =
+        Server::new(ServerConfig { versions: vec![Version::V1_1], identity: Some(Identity::new(vec![certificate.clone()], key)), ..ServerConfig::default() });
     let cluster = server.run(Echo, &[Port::TCP(0)], 1).expect("the port did not open");
     let port = cluster.address().expect("the cluster has no address").port();
 
@@ -1500,7 +1456,11 @@ fn a_default_server_signs_tls12_with_an_rsa_key_too() {
 
     cluster.close(Some(1.0));
 
-    assert_eq!(handshake.expect("a TLS 1.2 client must reach a default RSA server").as_deref(), Some("ECDHE-RSA-AES256-GCM-SHA384"), "the server's first RSA suite wins");
+    assert_eq!(
+        handshake.expect("a TLS 1.2 client must reach a default RSA server").as_deref(),
+        Some("ECDHE-RSA-AES256-GCM-SHA384"),
+        "the server's first RSA suite wins"
+    );
 }
 
 /// A bare BoringSSL server that speaks nothing newer than TLS 1.2, holds an
@@ -1614,7 +1574,10 @@ fn a_default_client_offers_only_the_listed_suites_and_groups() {
     assert_eq!(settled.security.tls_group.map(|group| group.0), Some(X25519));
 
     let p521 = tls::TLSConfig { groups: Some("P-521".into()), ..tls::TLSConfig::default() };
-    assert!(tls_exchange(p521, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).is_err(), "a default client must not settle on a group it does not list");
+    assert!(
+        tls_exchange(p521, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).is_err(),
+        "a default client must not settle on a group it does not list"
+    );
 
     let mlkem = tls::TLSConfig { groups: Some("MLKEM1024".into()), ..tls::TLSConfig::default() };
     let settled = tls_exchange(mlkem, tls::TLSConfig::default(), Version::V2_0, Port::TCP(0)).expect("a default client offers MLKEM1024");
@@ -1667,7 +1630,8 @@ fn a_cipher_list_that_names_nothing_is_refused() {
 
 #[test]
 fn a_rule_on_a_tls13_suite_is_refused_rather_than_ignored() {
-    for rule in ["!TLS_CHACHA20_POLY1305_SHA256", "-TLS_CHACHA20_POLY1305_SHA256", "+TLS_AES_128_GCM_SHA256", "[TLS_AES_128_GCM_SHA256|TLS_AES_256_GCM_SHA384]"] {
+    for rule in ["!TLS_CHACHA20_POLY1305_SHA256", "-TLS_CHACHA20_POLY1305_SHA256", "+TLS_AES_128_GCM_SHA256", "[TLS_AES_128_GCM_SHA256|TLS_AES_256_GCM_SHA384]"]
+    {
         let tls = tls::TLSConfig { ciphers: Some(format!("{rule}:ECDHE-ECDSA-AES256-GCM-SHA384")), ..tls::TLSConfig::default() };
 
         assert!(tls.client(&[], &[Version::V2_0], None).is_err(), "{rule} would have no effect on TLS 1.3 and must be refused");
@@ -1755,7 +1719,8 @@ fn an_obs_text_value_crosses_every_version_octet_for_octet() {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("no runtime");
 
         let response = runtime.block_on(async {
-            let client = Client::new(ClientConfig { versions: vec![version], roots: Some(vec![issued.certificate_pem.into_bytes()]), ..ClientConfig::default() });
+            let client =
+                Client::new(ClientConfig { versions: vec![version], roots: Some(vec![issued.certificate_pem.into_bytes()]), ..ClientConfig::default() });
 
             let target = match port {
                 Port::QUIC(_) => Port::QUIC(address.port()),
@@ -1843,7 +1808,11 @@ fn a_probe_reads_the_first_file_that_exists_and_every_directory_that_does() {
     let missing_directory = scratch.0.join("missing");
     let roots = tls::PlatformRoots::probe(&[&missing, &first_file, &second_file], &[&missing_directory, &directory]).expect("the probe found nothing");
 
-    assert_eq!(roots_der(&roots), vec![first.der().to_vec(), in_directory.der().to_vec()], "the first existing file, then the directory; never the second file");
+    assert_eq!(
+        roots_der(&roots),
+        vec![first.der().to_vec(), in_directory.der().to_vec()],
+        "the first existing file, then the directory; never the second file"
+    );
 }
 
 #[test]
@@ -1891,10 +1860,12 @@ fn a_named_location_that_cannot_be_read_is_an_error() {
     let (root, _) = issue_ca("root");
     let file = scratch.write("root.pem", root.pem().as_bytes());
 
-    let missing_file = tls::PlatformRoots::from_locations::<&std::path::Path>(Some(&scratch.0.join("missing.pem")), &[]).expect_err("a missing SSL_CERT_FILE must be refused");
+    let missing_file =
+        tls::PlatformRoots::from_locations::<&std::path::Path>(Some(&scratch.0.join("missing.pem")), &[]).expect_err("a missing SSL_CERT_FILE must be refused");
     assert!(missing_file.to_string().contains("SSL_CERT_FILE"), "{missing_file}");
 
-    let missing_directory = tls::PlatformRoots::from_locations(Some(&file), &[scratch.0.join("missing")]).expect_err("a missing SSL_CERT_DIR entry must be refused");
+    let missing_directory =
+        tls::PlatformRoots::from_locations(Some(&file), &[scratch.0.join("missing")]).expect_err("a missing SSL_CERT_DIR entry must be refused");
     assert!(missing_directory.to_string().contains("SSL_CERT_DIR"), "{missing_directory}");
 
     let not_certificates = scratch.write("junk.pem", b"-----BEGIN NOTHING-----\n-----END NOTHING-----\n");
@@ -1991,7 +1962,11 @@ fn the_platform_roots_load_on_this_machine() {
     #[cfg(target_os = "macos")]
     {
         let keychain = tls::PlatformRoots::keychain().expect("the macOS trust settings did not load");
-        let names: Vec<String> = keychain.certificates.iter().filter_map(|certificate| certificate.subject_name().entries().last().and_then(|entry| entry.data().as_utf8().ok()).map(|name| name.to_string())).collect();
+        let names: Vec<String> = keychain
+            .certificates
+            .iter()
+            .filter_map(|certificate| certificate.subject_name().entries().last().and_then(|entry| entry.data().as_utf8().ok()).map(|name| name.to_string()))
+            .collect();
         println!("{} roots in the macOS trust settings", names.len());
         assert!(names.iter().any(|name| name == "SSL.com TLS ECC Root CA 2022"), "a root /etc/ssl/cert.pem lacks must come from the keychain");
     }
@@ -2009,7 +1984,16 @@ fn a_default_client_reaches_the_public_web() {
     // X25519MLKEM768:X25519`), so it is also dialled with classical groups.
     let classical = tls::TLSConfig { groups: Some("X25519:P-256".into()), ..tls::TLSConfig::default() };
     for tls in [tls::TLSConfig::default(), classical] {
-        for url in ["https://example.com/", "https://www.google.com/", "https://rsa2048.badssl.com/", "https://rsa4096.badssl.com/", "https://ecc256.badssl.com/", "https://tls-v1-2.badssl.com:1012/", "https://self-signed.badssl.com/", "https://sha1-intermediate.badssl.com/"] {
+        for url in [
+            "https://example.com/",
+            "https://www.google.com/",
+            "https://rsa2048.badssl.com/",
+            "https://rsa4096.badssl.com/",
+            "https://ecc256.badssl.com/",
+            "https://tls-v1-2.badssl.com:1012/",
+            "https://self-signed.badssl.com/",
+            "https://sha1-intermediate.badssl.com/",
+        ] {
             let result = runtime.block_on(async {
                 let client = Client::new(ClientConfig { tls: tls.clone(), ..ClientConfig::default() });
                 tokio::time::timeout(std::time::Duration::from_secs(20), client.get(url).send()).await.expect("the request hung")

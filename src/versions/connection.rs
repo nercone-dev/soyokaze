@@ -11,11 +11,11 @@
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::errors::Error;
-use crate::types::{ConnectionID, Message, Role, StreamID, Version};
 use crate::tls::Security;
-use crate::versions::{h1::H1Connection, h2::H2Connection};
+use crate::types::{ConnectionID, Message, Role, StreamID, Version};
 #[cfg(feature = "http3")]
 use crate::versions::h3::H3Connection;
+use crate::versions::{h1::H1Connection, h2::H2Connection};
 
 /// What every HTTP connection can do, whichever version it speaks.
 ///

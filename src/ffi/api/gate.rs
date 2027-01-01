@@ -51,7 +51,13 @@ pub struct Rate {
 /// `rates` must either be null or point to `rate_count` readable [`Rate`]
 /// values. A null `rates` carries none whatever `rate_count` says.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_gate_new(max_connections: u32, max_connections_per_ip: u32, rates: *const Rate, rate_count: usize, max_connection_history: usize) -> *mut GateHandle {
+pub unsafe extern "C" fn soyokaze_gate_new(
+    max_connections: u32,
+    max_connections_per_ip: u32,
+    rates: *const Rate,
+    rate_count: usize,
+    max_connection_history: usize,
+) -> *mut GateHandle {
     crate::ffi::Guard::run(move || {
         // SAFETY: `rates` is null or points to `rate_count` rates, as the caller
         // promises.
@@ -81,41 +87,31 @@ pub unsafe extern "C" fn soyokaze_gate_free(gate: *mut GateHandle) {
 /// How many connections are open through this gate.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_gate_count(gate: Option<&GateHandle>) -> u32 {
-    crate::ffi::Guard::run(move || {
-        gate.map_or(0, |gate| gate.0.count())
-    })
+    crate::ffi::Guard::run(move || gate.map_or(0, |gate| gate.0.count()))
 }
 
 /// How many connections may be open at once, or zero for no ceiling.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_gate_max_connections(gate: Option<&GateHandle>) -> u32 {
-    crate::ffi::Guard::run(move || {
-        gate.map_or(0, |gate| gate.0.max_connections)
-    })
+    crate::ffi::Guard::run(move || gate.map_or(0, |gate| gate.0.max_connections))
 }
 
 /// How many connections one address may hold, or zero for no ceiling.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_gate_max_connections_per_ip(gate: Option<&GateHandle>) -> u32 {
-    crate::ffi::Guard::run(move || {
-        gate.map_or(0, |gate| gate.0.max_connections_per_ip)
-    })
+    crate::ffi::Guard::run(move || gate.map_or(0, |gate| gate.0.max_connections_per_ip))
 }
 
 /// How many addresses the gate remembers for rate limiting.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_gate_max_connection_history(gate: Option<&GateHandle>) -> usize {
-    crate::ffi::Guard::run(move || {
-        gate.map_or(0, |gate| gate.0.max_connection_history)
-    })
+    crate::ffi::Guard::run(move || gate.map_or(0, |gate| gate.0.max_connection_history))
 }
 
 /// How many rate limits the gate applies.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_gate_rate_count(gate: Option<&GateHandle>) -> usize {
-    crate::ffi::Guard::run(move || {
-        gate.map_or(0, |gate| gate.0.max_connection_rate.len())
-    })
+    crate::ffi::Guard::run(move || gate.map_or(0, |gate| gate.0.max_connection_rate.len()))
 }
 
 /// The rate limit at `index`.
@@ -123,11 +119,9 @@ pub extern "C" fn soyokaze_gate_rate_count(gate: Option<&GateHandle>) -> usize {
 /// An index past the end reads as a period and count of zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_gate_rate(gate: Option<&GateHandle>, index: usize) -> Rate {
-    crate::ffi::Guard::run(move || {
-        match gate.and_then(|gate| gate.0.max_connection_rate.get(index)) {
-            Some(&(period, count)) => Rate { period, count },
-            None => Rate { period: 0.0, count: 0 },
-        }
+    crate::ffi::Guard::run(move || match gate.and_then(|gate| gate.0.max_connection_rate.get(index)) {
+        Some(&(period, count)) => Rate { period, count },
+        None => Rate { period: 0.0, count: 0 },
     })
 }
 
@@ -136,9 +130,7 @@ pub extern "C" fn soyokaze_gate_rate(gate: Option<&GateHandle>, index: usize) ->
 /// Nothing older than this matters, which is what bounds the history.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_gate_window(gate: Option<&GateHandle>) -> f64 {
-    crate::ffi::Guard::run(move || {
-        gate.map_or(0.0, |gate| gate.0.window())
-    })
+    crate::ffi::Guard::run(move || gate.map_or(0.0, |gate| gate.0.window()))
 }
 
 /// How many connections `ip` currently holds.
@@ -216,11 +208,9 @@ pub unsafe extern "C" fn soyokaze_permit_free(permit: *mut PermitHandle) {
 /// An empty buffer with a null pointer means it was admitted without one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_permit_address(permit: Option<&PermitHandle>) -> crate::ffi::Buffer {
-    crate::ffi::Guard::run(move || {
-        match permit.and_then(|permit| permit.0.ip()) {
-            Some(ip) => crate::ffi::Buffer::new(ip.to_string().into_bytes()),
-            None => crate::ffi::Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match permit.and_then(|permit| permit.0.ip()) {
+        Some(ip) => crate::ffi::Buffer::new(ip.to_string().into_bytes()),
+        None => crate::ffi::Buffer::EMPTY,
     })
 }
 
@@ -230,10 +220,8 @@ pub extern "C" fn soyokaze_permit_address(permit: Option<&PermitHandle>) -> crat
 /// permit does.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_permit_gate(permit: Option<&PermitHandle>) -> *mut GateHandle {
-    crate::ffi::Guard::run(move || {
-        match permit {
-            Some(permit) => Box::into_raw(Box::new(GateHandle(Arc::clone(permit.0.gate())))),
-            None => std::ptr::null_mut(),
-        }
+    crate::ffi::Guard::run(move || match permit {
+        Some(permit) => Box::into_raw(Box::new(GateHandle(Arc::clone(permit.0.gate())))),
+        None => std::ptr::null_mut(),
     })
 }

@@ -1,9 +1,9 @@
 //! Structured Field Values (RFC 9651) and the Extensible Prioritization
 //! Scheme (RFC 9218).
 
+use soyokaze::Priority;
 use soyokaze::codecs::structured::{BareItem, Dictionary, InnerList, Item, List, Member, Parameters};
 use soyokaze::types::Headers;
-use soyokaze::Priority;
 
 fn item(bare: BareItem) -> Item {
     Item { bare, parameters: Parameters::default() }

@@ -35,7 +35,5 @@ pub unsafe extern "C" fn soyokaze_punycode_encode(input: *const u8, input_len: u
 /// [`Punycode::digit`]. Zero for a value past 35, which has none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_punycode_digit(value: u32) -> u8 {
-    crate::ffi::Guard::run(move || {
-        if value < Punycode::BASE { Punycode::digit(value) as u8 } else { 0 }
-    })
+    crate::ffi::Guard::run(move || if value < Punycode::BASE { Punycode::digit(value) as u8 } else { 0 })
 }

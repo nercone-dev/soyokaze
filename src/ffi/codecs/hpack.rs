@@ -7,41 +7,33 @@
 
 use std::mem::MaybeUninit;
 
-use crate::ffi::errors::{ErrorHandle, Status};
-use crate::ffi::codecs::fields::{Field, Fields};
-use crate::ffi::{Buffer, Slice};
 use crate::codecs::hpack::{Decoder, DynamicTable, Encoder, StaticTable};
+use crate::ffi::codecs::fields::{Field, Fields};
+use crate::ffi::errors::{ErrorHandle, Status};
+use crate::ffi::{Buffer, Slice};
 
 /// The capacity a dynamic table starts at.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_default_capacity() -> usize {
-    crate::ffi::Guard::run(move || {
-        DynamicTable::DEFAULT_CAPACITY
-    })
+    crate::ffi::Guard::run(move || DynamicTable::DEFAULT_CAPACITY)
 }
 
 /// The capacity an encoder bounds itself to unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_default_capacity_limit() -> usize {
-    crate::ffi::Guard::run(move || {
-        Encoder::DEFAULT_CAPACITY_LIMIT
-    })
+    crate::ffi::Guard::run(move || Encoder::DEFAULT_CAPACITY_LIMIT)
 }
 
 /// How large one decoded section may grow unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_default_max_decoded_size() -> usize {
-    crate::ffi::Guard::run(move || {
-        Decoder::DEFAULT_MAX_DECODED_SIZE
-    })
+    crate::ffi::Guard::run(move || Decoder::DEFAULT_MAX_DECODED_SIZE)
 }
 
 /// How many entries the static table holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_static_count() -> usize {
-    crate::ffi::Guard::run(move || {
-        StaticTable::entries().len()
-    })
+    crate::ffi::Guard::run(move || StaticTable::entries().len())
 }
 
 /// The lowest index the static table is numbered from.
@@ -50,9 +42,7 @@ pub extern "C" fn soyokaze_hpack_static_count() -> usize {
 /// from QPACK here.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_static_base() -> usize {
-    crate::ffi::Guard::run(move || {
-        1
-    })
+    crate::ffi::Guard::run(move || 1)
 }
 
 /// The name of the static table entry at `index`, borrowed from the library.
@@ -60,9 +50,7 @@ pub extern "C" fn soyokaze_hpack_static_base() -> usize {
 /// `index` is the wire index, so it starts at [`soyokaze_hpack_static_base`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_static_name(index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(index.checked_sub(1).and_then(|offset| StaticTable::entries().get(offset)).map(|field| field.name.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(index.checked_sub(1).and_then(|offset| StaticTable::entries().get(offset)).map(|field| field.name.as_str())))
 }
 
 /// The value of the static table entry at `index`, borrowed from the library.
@@ -70,9 +58,7 @@ pub extern "C" fn soyokaze_hpack_static_name(index: usize) -> Slice {
 /// As [`soyokaze_hpack_static_name`] for how `index` is numbered.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_static_value(index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(index.checked_sub(1).and_then(|offset| StaticTable::entries().get(offset)).map(|field| field.value.as_bytes()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(index.checked_sub(1).and_then(|offset| StaticTable::entries().get(offset)).map(|field| field.value.as_bytes())))
 }
 
 /// The reverse index over the static table, borrowed from the library.
@@ -93,7 +79,14 @@ pub extern "C" fn soyokaze_hpack_static_index() -> *const crate::ffi::codecs::fi
 /// `name` and `value` must point to their stated number of readable octets,
 /// and `out` and `exact` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_static_find(name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<usize>>, exact: Option<&mut MaybeUninit<bool>>) -> bool {
+pub unsafe extern "C" fn soyokaze_hpack_static_find(
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+    out: Option<&mut MaybeUninit<usize>>,
+    exact: Option<&mut MaybeUninit<bool>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
@@ -121,33 +114,25 @@ pub unsafe extern "C" fn soyokaze_hpack_static_find(name: *const u8, name_len: u
 /// How many octets the entries in a dynamic table add up to.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_table_size(table: Option<&DynamicTable>) -> usize {
-    crate::ffi::Guard::run(move || {
-        table.map_or(0, |table| table.size())
-    })
+    crate::ffi::Guard::run(move || table.map_or(0, |table| table.size()))
 }
 
 /// What the dynamic table is currently sized to.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_table_capacity(table: Option<&DynamicTable>) -> usize {
-    crate::ffi::Guard::run(move || {
-        table.map_or(0, |table| table.capacity())
-    })
+    crate::ffi::Guard::run(move || table.map_or(0, |table| table.capacity()))
 }
 
 /// How many entries the dynamic table holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_table_len(table: Option<&DynamicTable>) -> usize {
-    crate::ffi::Guard::run(move || {
-        table.map_or(0, |table| table.len())
-    })
+    crate::ffi::Guard::run(move || table.map_or(0, |table| table.len()))
 }
 
 /// Whether the dynamic table holds nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_table_is_empty(table: Option<&DynamicTable>) -> bool {
-    crate::ffi::Guard::run(move || {
-        table.is_none_or(|table| table.is_empty())
-    })
+    crate::ffi::Guard::run(move || table.is_none_or(|table| table.is_empty()))
 }
 
 /// The name of the dynamic table entry at `index`, borrowed from the table.
@@ -156,17 +141,13 @@ pub extern "C" fn soyokaze_hpack_table_is_empty(table: Option<&DynamicTable>) ->
 /// the static table is passed.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_table_name(table: Option<&DynamicTable>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(table.and_then(|table| table.get(index)).map(|field| field.name.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(table.and_then(|table| table.get(index)).map(|field| field.name.as_str())))
 }
 
 /// The value of the dynamic table entry at `index`, borrowed from the table.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_table_value(table: Option<&DynamicTable>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(table.and_then(|table| table.get(index)).map(|field| field.value.as_bytes()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(table.and_then(|table| table.get(index)).map(|field| field.value.as_bytes())))
 }
 
 /// Looks a field up in a dynamic table.
@@ -177,7 +158,15 @@ pub extern "C" fn soyokaze_hpack_table_value(table: Option<&DynamicTable>, index
 ///
 /// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_table_find(table: Option<&DynamicTable>, name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<usize>>, exact: Option<&mut MaybeUninit<bool>>) -> bool {
+pub unsafe extern "C" fn soyokaze_hpack_table_find(
+    table: Option<&DynamicTable>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+    out: Option<&mut MaybeUninit<usize>>,
+    exact: Option<&mut MaybeUninit<bool>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
@@ -205,9 +194,7 @@ pub unsafe extern "C" fn soyokaze_hpack_table_find(table: Option<&DynamicTable>,
 /// Builds an HPACK encoder with the default dynamic table capacity.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_encoder_new() -> *mut Encoder {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Encoder::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Encoder::new())))
 }
 
 /// Releases an HPACK encoder.
@@ -299,28 +286,22 @@ pub extern "C" fn soyokaze_hpack_encode_fields(encoder: Option<&mut Encoder>, fi
 /// What the encoder bounds its own table to, whatever the peer permits.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_encoder_capacity_limit(encoder: Option<&Encoder>) -> usize {
-    crate::ffi::Guard::run(move || {
-        encoder.map_or(0, |encoder| encoder.capacity_limit())
-    })
+    crate::ffi::Guard::run(move || encoder.map_or(0, |encoder| encoder.capacity_limit()))
 }
 
 /// The peer's `SETTINGS_HEADER_TABLE_SIZE`, as last recorded.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_encoder_max_capacity(encoder: Option<&Encoder>) -> usize {
-    crate::ffi::Guard::run(move || {
-        encoder.map_or(0, |encoder| encoder.max_capacity())
-    })
+    crate::ffi::Guard::run(move || encoder.map_or(0, |encoder| encoder.max_capacity()))
 }
 
 /// The encoder's dynamic table, borrowed until the encoder is freed or
 /// encodes again.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_encoder_table(encoder: Option<&Encoder>) -> *const DynamicTable {
-    crate::ffi::Guard::run(move || {
-        match encoder {
-            Some(encoder) => encoder.dynamic_table(),
-            None => std::ptr::null(),
-        }
+    crate::ffi::Guard::run(move || match encoder {
+        Some(encoder) => encoder.dynamic_table(),
+        None => std::ptr::null(),
     })
 }
 
@@ -333,12 +314,21 @@ pub extern "C" fn soyokaze_hpack_encoder_table(encoder: Option<&Encoder>) -> *co
 ///
 /// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encoder_reference(encoder: Option<&Encoder>, name: *const u8, name_len: usize, value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<usize>>, exact: Option<&mut MaybeUninit<bool>>) -> bool {
+pub unsafe extern "C" fn soyokaze_hpack_encoder_reference(
+    encoder: Option<&Encoder>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+    out: Option<&mut MaybeUninit<usize>>,
+    exact: Option<&mut MaybeUninit<bool>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
         // octets; all of which outlive this call.
-        let (Some(encoder), Some(name), Some(value)) = (encoder, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) }) else {
+        let (Some(encoder), Some(name), Some(value)) = (encoder, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) })
+        else {
             return false;
         };
 
@@ -369,12 +359,19 @@ pub unsafe extern "C" fn soyokaze_hpack_encoder_reference(encoder: Option<&Encod
 /// `encoder` must either be null or be a handle that has not been freed, and
 /// `name` and `value` must point to their stated number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_encode_field(encoder: Option<&mut Encoder>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> Buffer {
+pub unsafe extern "C" fn soyokaze_hpack_encode_field(
+    encoder: Option<&mut Encoder>,
+    name: *const u8,
+    name_len: usize,
+    value: *const u8,
+    value_len: usize,
+) -> Buffer {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `name` is null or points to `name_len`
         // readable octets; `value` is null or points to `value_len` readable
         // octets; all of which outlive this call.
-        let (Some(encoder), Some(name), Some(value)) = (encoder, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) }) else {
+        let (Some(encoder), Some(name), Some(value)) = (encoder, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) })
+        else {
             return Buffer::EMPTY;
         };
 
@@ -387,9 +384,7 @@ pub unsafe extern "C" fn soyokaze_hpack_encode_field(encoder: Option<&mut Encode
 /// Builds an HPACK decoder with the default ceilings.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_decoder_new() -> *mut Decoder {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Decoder::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Decoder::new())))
 }
 
 /// Releases an HPACK decoder.
@@ -448,7 +443,13 @@ pub extern "C" fn soyokaze_hpack_decoder_set_max_capacity(decoder: Option<&mut D
 /// `decoder` must be a handle that has not been freed, `block` must point to
 /// `block_len` readable octets, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_hpack_decode(decoder: Option<&mut Decoder>, block: *const u8, block_len: usize, out: Option<&mut MaybeUninit<*mut Fields>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_hpack_decode(
+    decoder: Option<&mut Decoder>,
+    block: *const u8,
+    block_len: usize,
+    out: Option<&mut MaybeUninit<*mut Fields>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(decoder) = decoder else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -478,11 +479,9 @@ pub unsafe extern "C" fn soyokaze_hpack_decode(decoder: Option<&mut Decoder>, bl
 /// again.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_hpack_decoder_table(decoder: Option<&Decoder>) -> *const DynamicTable {
-    crate::ffi::Guard::run(move || {
-        match decoder {
-            Some(decoder) => decoder.dynamic_table(),
-            None => std::ptr::null(),
-        }
+    crate::ffi::Guard::run(move || match decoder {
+        Some(decoder) => decoder.dynamic_table(),
+        None => std::ptr::null(),
     })
 }
 

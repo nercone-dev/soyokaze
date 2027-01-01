@@ -94,9 +94,8 @@ async fn a_request_is_held_to_its_deadline() {
     let mut connection = client.connect("127.0.0.1", Port::TCP(port)).await.expect("the origin could not be reached");
     let request = Message::request(Method::GET, "/", Version::V1_1);
 
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), client.request(&mut connection, request))
-        .await
-        .expect("the request outlived its deadline");
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(10), client.request(&mut connection, request)).await.expect("the request outlived its deadline");
 
     assert!(matches!(result, Err(soyokaze::Error::Timeout(_))), "a request past its deadline must time out: {result:?}");
 }
@@ -192,8 +191,8 @@ impl Drop for Abandoned {
 /// are cancelled (§5: "all other connection attempts are canceled").
 #[tokio::test(start_paused = true)]
 async fn attempts_are_staggered_by_the_delay_and_the_losers_cancelled() {
-    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     let addresses = [v4(1), v4(2), v4(3), v4(4)];
     let begun = tokio::time::Instant::now();
@@ -302,7 +301,13 @@ async fn a_failure_restarts_the_delay_for_the_next_attempt() {
 #[tokio::test]
 async fn a_race_every_attempt_loses_reports_the_last_failure() {
     let addresses = [v4(1), v4(2)];
-    let failure = Client::race(&addresses, 0.01, |address: std::net::SocketAddr| async move { Err::<(), _>(soyokaze::Error::Protocol(format!("{}", address.port()))) }, || soyokaze::Error::Closed).await;
+    let failure = Client::race(
+        &addresses,
+        0.01,
+        |address: std::net::SocketAddr| async move { Err::<(), _>(soyokaze::Error::Protocol(format!("{}", address.port()))) },
+        || soyokaze::Error::Closed,
+    )
+    .await;
     assert!(matches!(failure, Err(soyokaze::Error::Protocol(ref port)) if port == "2"), "{failure:?}");
 
     let empty = Client::race(&[], 0.01, |_: std::net::SocketAddr| async { Ok(()) }, || soyokaze::Error::Version("none".into())).await;
@@ -328,7 +333,8 @@ async fn a_tcp_dial_moves_past_an_address_that_does_not_answer() {
     let blackhole = std::net::SocketAddr::from(([192, 0, 2, 1], port));
     let started = std::time::Instant::now();
 
-    let stream = tokio::time::timeout(std::time::Duration::from_secs(5), client.dial_tcp_to("localhost", &[blackhole, v4(port)])).await.expect("the dial stalled");
+    let stream =
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.dial_tcp_to("localhost", &[blackhole, v4(port)])).await.expect("the dial stalled");
     assert_eq!(stream.expect("the live address must be reached").peer_addr().expect("no peer").port(), port);
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
 }
@@ -420,9 +426,14 @@ mod pooling_and_redirects {
                 let mut lines = head.split("\r\n");
                 let mut start = lines.next().unwrap_or("").split(' ');
                 let (method, target) = (start.next().unwrap_or("").to_owned(), start.next().unwrap_or("").to_owned());
-                let headers: Vec<(String, String)> = lines.filter_map(|line| line.split_once(':')).map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned())).collect();
+                let headers: Vec<(String, String)> =
+                    lines.filter_map(|line| line.split_once(':')).map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned())).collect();
 
-                let length = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-length")).and_then(|(_, value)| value.parse::<usize>().ok()).unwrap_or(0);
+                let length = headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.parse::<usize>().ok())
+                    .unwrap_or(0);
                 while buffer.len() < length {
                     let mut chunk = [0u8; 4096];
                     match stream.read(&mut chunk).await {
@@ -571,7 +582,11 @@ mod pooling_and_redirects {
         let client = client(ClientConfig::default());
 
         text(&client, Request::new(Method::GET, origin.url("/"))).await;
-        assert_eq!(text(&client, Request::new(Method::PUT, origin.url("/")).with_body("again")).await, (200, "answered".to_owned()), "an idempotent request must be retried on a fresh connection");
+        assert_eq!(
+            text(&client, Request::new(Method::PUT, origin.url("/")).with_body("again")).await,
+            (200, "answered".to_owned()),
+            "an idempotent request must be retried on a fresh connection"
+        );
 
         assert_eq!(origin.accepted(), 2);
         let puts: Vec<Seen> = origin.seen().into_iter().filter(|seen| seen.method == "PUT").collect();
@@ -682,7 +697,11 @@ mod pooling_and_redirects {
                         buffer.extend_from_slice(&chunk[..read]);
                         if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
                             let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
-                            let length = head.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|value| value.trim().parse::<usize>().ok()).unwrap_or(0);
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
                             if buffer.len() >= end + 4 + length {
                                 buffer.drain(..end + 4 + length);
                                 let _ = stream.write_all(&ok("fresh")).await;
@@ -724,7 +743,11 @@ mod pooling_and_redirects {
         text(&client, Request::new(Method::GET, url.clone())).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-        assert_eq!(text(&client, Request::new(Method::POST, url).with_body("data")).await, (200, "fresh".to_owned()), "a 408 written to an idle connection must not answer the next request");
+        assert_eq!(
+            text(&client, Request::new(Method::POST, url).with_body("data")).await,
+            (200, "fresh".to_owned()),
+            "a 408 written to an idle connection must not answer the next request"
+        );
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
@@ -786,7 +809,9 @@ mod pooling_and_redirects {
         let origin = Origin::start(Arc::new(|seen: &Seen, _| {
             let status = seen.target.trim_start_matches('/');
             match status {
-                "301" | "302" | "303" | "307" | "308" => (format!("HTTP/1.1 {status} Moved\r\nlocation: /landed\r\ncontent-length: 0\r\n\r\n").into_bytes(), false),
+                "301" | "302" | "303" | "307" | "308" => {
+                    (format!("HTTP/1.1 {status} Moved\r\nlocation: /landed\r\ncontent-length: 0\r\n\r\n").into_bytes(), false)
+                }
                 // RFC 9110 §9.3.2: a response to HEAD carries no content.
                 _ if seen.method == "HEAD" => (b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_vec(), false),
                 _ => (ok(&seen.method), false),
@@ -846,7 +871,12 @@ mod pooling_and_redirects {
         }))
         .await;
         let following = client(ClientConfig { max_redirects: 2, cookies: false, ..ClientConfig::default() });
-        let request = |path: &str| Request::new(Method::GET, origin.url(path)).with_header("authorization", "Bearer secret").with_header("cookie", "session=1").with_header("accept", "text/plain");
+        let request = |path: &str| {
+            Request::new(Method::GET, origin.url(path))
+                .with_header("authorization", "Bearer secret")
+                .with_header("cookie", "session=1")
+                .with_header("accept", "text/plain")
+        };
 
         assert_eq!(text(&following, request("/same")).await, (200, "here".to_owned()));
         let landed = origin.seen().into_iter().find(|seen| seen.target == "/landed").expect("the redirect was not followed");
@@ -899,7 +929,8 @@ mod pooling_and_redirects {
         let origin = Origin::start(Arc::new(|_, _| (ok("done"), false))).await;
         let client = client(ClientConfig::default());
 
-        let mut response = client.post(&origin.url("/search?page=2"), "payload").header("x-probe", "value").params(&[("q", "a b&c")]).await.expect("the request failed");
+        let mut response =
+            client.post(&origin.url("/search?page=2"), "payload").header("x-probe", "value").params(&[("q", "a b&c")]).await.expect("the request failed");
         assert_eq!(response.text().await.expect("no body"), "done");
 
         let seen = origin.seen();
@@ -919,7 +950,9 @@ mod pooling_and_redirects {
         let origin = Origin::start(Arc::new(|_, _| (Vec::new(), false))).await;
         let client = client(ClientConfig { request_timeout: 60.0, ..ClientConfig::default() });
 
-        let result = tokio::time::timeout(std::time::Duration::from_secs(10), client.get(&origin.url("/")).timeout(0.3)).await.expect("the request outlived its own timeout");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), client.get(&origin.url("/")).timeout(0.3))
+            .await
+            .expect("the request outlived its own timeout");
         assert!(matches!(result, Err(soyokaze::Error::Timeout(_))), "{result:?}");
     }
 

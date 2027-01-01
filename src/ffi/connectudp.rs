@@ -8,10 +8,10 @@
 
 use std::mem::MaybeUninit;
 
+use crate::api::client::Client;
 use crate::capsule::{Capsule, CapsuleProtocol, CapsuleReader};
 use crate::connectudp::{UDPForwarder, UDPProxyPolicy, UDPProxyRequest, UDPProxySession, UDPTarget, UDPTemplate};
 use crate::errors::Error;
-use crate::api::client::Client;
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::{Buffer, Interrupt, Owned, Runtime, Slice};
 use crate::forwarded::IPNetwork;
@@ -47,7 +47,15 @@ pub unsafe extern "C" fn soyokaze_capsule_encode(kind: u64, value: *const u8, va
 /// `data` must be null or point to `data_len` readable octets, and `kind`,
 /// `value` and `read` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_capsule_decode(data: *const u8, data_len: usize, max_capsule_size: u64, kind: Option<&mut MaybeUninit<u64>>, value: Option<&mut MaybeUninit<Slice>>, read: Option<&mut MaybeUninit<usize>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_capsule_decode(
+    data: *const u8,
+    data_len: usize,
+    max_capsule_size: u64,
+    kind: Option<&mut MaybeUninit<u64>>,
+    value: Option<&mut MaybeUninit<Slice>>,
+    read: Option<&mut MaybeUninit<usize>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(kind), Some(value), Some(read)) = (kind, value, read) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -81,9 +89,7 @@ pub unsafe extern "C" fn soyokaze_capsule_decode(data: *const u8, data_len: usiz
 /// of `?1` (RFC 9297 §3.4). False for a null `headers`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_capsule_protocol_present(headers: Option<&Headers>) -> bool {
-    crate::ffi::Guard::run(move || {
-        headers.is_some_and(CapsuleProtocol::present)
-    })
+    crate::ffi::Guard::run(move || headers.is_some_and(CapsuleProtocol::present))
 }
 
 /// Says in `headers` that the stream carries capsules.
@@ -100,9 +106,7 @@ pub extern "C" fn soyokaze_capsule_protocol_announce(headers: Option<&mut Header
 /// [`UDPTemplate::DEFAULT_PATH`]. Static.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_template_default() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(UDPTemplate::DEFAULT_PATH)
-    })
+    crate::ffi::Guard::run(move || Slice::text(UDPTemplate::DEFAULT_PATH))
 }
 
 /// `template` with `host` and `port` put in: [`UDPTemplate::expand`].
@@ -112,11 +116,21 @@ pub extern "C" fn soyokaze_udp_template_default() -> Slice {
 /// `template` and `host` must be null or point to as many readable octets
 /// as their lengths say, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_udp_template_expand(template: *const u8, template_len: usize, host: *const u8, host_len: usize, port: u16, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_udp_template_expand(
+    template: *const u8,
+    template_len: usize,
+    host: *const u8,
+    host_len: usize,
+    port: u16,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises both are null or point to as many
         // readable octets as their lengths say.
-        let (Some(template), Some(host), Some(out)) = (unsafe { Slice::borrow_text(template, template_len) }, unsafe { Slice::borrow_text(host, host_len) }, out) else {
+        let (Some(template), Some(host), Some(out)) =
+            (unsafe { Slice::borrow_text(template, template_len) }, unsafe { Slice::borrow_text(host, host_len) }, out)
+        else {
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
@@ -135,11 +149,20 @@ pub unsafe extern "C" fn soyokaze_udp_template_expand(template: *const u8, templ
 /// `template` and `target` must be null or point to as many readable octets
 /// as their lengths say, and `host` and `port` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_udp_template_match(template: *const u8, template_len: usize, target: *const u8, target_len: usize, host: Option<&mut MaybeUninit<Buffer>>, port: Option<&mut MaybeUninit<u16>>) -> bool {
+pub unsafe extern "C" fn soyokaze_udp_template_match(
+    template: *const u8,
+    template_len: usize,
+    target: *const u8,
+    target_len: usize,
+    host: Option<&mut MaybeUninit<Buffer>>,
+    port: Option<&mut MaybeUninit<u16>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises both are null or point to as many
         // readable octets as their lengths say.
-        let (Some(template), Some(target), Some(host), Some(port)) = (unsafe { Slice::borrow_text(template, template_len) }, unsafe { Slice::borrow_text(target, target_len) }, host, port) else {
+        let (Some(template), Some(target), Some(host), Some(port)) =
+            (unsafe { Slice::borrow_text(template, template_len) }, unsafe { Slice::borrow_text(target, target_len) }, host, port)
+        else {
             return false;
         };
 
@@ -187,11 +210,23 @@ impl UDPSession {
 /// `template` and `host` null or as many readable octets as their lengths
 /// say, and `out` writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_client_udp_proxy(runtime: Option<&Runtime>, client: Option<&Client>, template: *const u8, template_len: usize, host: *const u8, host_len: usize, port: u16, out: Option<&mut MaybeUninit<*mut UDPSession>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_client_udp_proxy(
+    runtime: Option<&Runtime>,
+    client: Option<&Client>,
+    template: *const u8,
+    template_len: usize,
+    host: *const u8,
+    host_len: usize,
+    port: u16,
+    out: Option<&mut MaybeUninit<*mut UDPSession>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises both are null or point to as many
         // readable octets as their lengths say.
-        let (Some(runtime), Some(client), Some(template), Some(host), Some(out)) = (runtime, client, unsafe { Slice::borrow_text(template, template_len) }, unsafe { Slice::borrow_text(host, host_len) }, out) else {
+        let (Some(runtime), Some(client), Some(template), Some(host), Some(out)) =
+            (runtime, client, unsafe { Slice::borrow_text(template, template_len) }, unsafe { Slice::borrow_text(host, host_len) }, out)
+        else {
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
@@ -207,7 +242,12 @@ pub unsafe extern "C" fn soyokaze_client_udp_proxy(runtime: Option<&Runtime>, cl
 /// `session` must be a live handle, and `data` null or `data_len` readable
 /// octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_udp_session_send(session: Option<&UDPSession>, data: *const u8, data_len: usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_udp_session_send(
+    session: Option<&UDPSession>,
+    data: *const u8,
+    data_len: usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to
         // `data_len` readable octets; an empty payload may come as null.
@@ -232,7 +272,12 @@ pub unsafe extern "C" fn soyokaze_udp_session_send(session: Option<&UDPSession>,
 ///
 /// `session` must be a live handle and `out` writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_udp_session_receive(session: Option<&UDPSession>, timeout: f64, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_udp_session_receive(
+    session: Option<&UDPSession>,
+    timeout: f64,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(session), Some(out)) = (session, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -291,26 +336,20 @@ pub extern "C" fn soyokaze_udp_session_interrupt(session: Option<&UDPSession>) {
 /// The host the session relays to. Borrowed from the session.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_session_host(session: Option<&UDPSession>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(session.map(|session| session.session.target().host.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(session.map(|session| session.session.target().host.as_str())))
 }
 
 /// The port the session relays to; 0 for a null `session`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_session_port(session: Option<&UDPSession>) -> u16 {
-    crate::ffi::Guard::run(move || {
-        session.map_or(0, |session| session.session.target().port)
-    })
+    crate::ffi::Guard::run(move || session.map_or(0, |session| session.session.target().port))
 }
 
 /// Whether payloads may travel in QUIC DATAGRAM frames: the tunnel runs over
 /// HTTP/3.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_session_unreliable(session: Option<&UDPSession>) -> bool {
-    crate::ffi::Guard::run(move || {
-        session.is_some_and(|session| session.session.unreliable())
-    })
+    crate::ffi::Guard::run(move || session.is_some_and(|session| session.session.unreliable()))
 }
 
 /// Releases a session, closing its tunnel.
@@ -372,25 +411,19 @@ impl Drop for UDPRequest {
 /// client; null for a null `request`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_request_message(request: Option<&UDPRequest>) -> *const Message {
-    crate::ffi::Guard::run(move || {
-        request.and_then(|request| request.request.as_ref()).map_or(std::ptr::null(), |request| request.request() as *const Message)
-    })
+    crate::ffi::Guard::run(move || request.and_then(|request| request.request.as_ref()).map_or(std::ptr::null(), |request| request.request() as *const Message))
 }
 
 /// The host the client wants its UDP relayed to. Borrowed from `request`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_request_host(request: Option<&UDPRequest>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(request.and_then(|request| request.request.as_ref()).map(|request| request.target().host.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(request.and_then(|request| request.request.as_ref()).map(|request| request.target().host.as_str())))
 }
 
 /// The port the client wants its UDP relayed to; 0 for a null `request`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_request_port(request: Option<&UDPRequest>) -> u16 {
-    crate::ffi::Guard::run(move || {
-        request.and_then(|request| request.request.as_ref()).map_or(0, |request| request.target().port)
-    })
+    crate::ffi::Guard::run(move || request.and_then(|request| request.request.as_ref()).map_or(0, |request| request.target().port))
 }
 
 /// Accepts the request and opens the tunnel: [`UDPProxyRequest::accept`].
@@ -401,7 +434,11 @@ pub extern "C" fn soyokaze_udp_request_port(request: Option<&UDPRequest>) -> u16
 /// `request` must be null or a live handle the caller owns, and `out`
 /// writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_udp_request_accept(request: *mut UDPRequest, out: Option<&mut MaybeUninit<*mut UDPSession>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_udp_request_accept(
+    request: *mut UDPRequest,
+    out: Option<&mut MaybeUninit<*mut UDPSession>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `request` is null or a live handle it
         // owns, which is taken back here.
@@ -466,18 +503,14 @@ pub unsafe extern "C" fn soyokaze_udp_request_free(request: *mut UDPRequest) {
 /// [`soyokaze_udp_policy_free`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_policy_new() -> *mut UDPProxyPolicy {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(UDPProxyPolicy::default()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(UDPProxyPolicy::default())))
 }
 
 /// A policy that permits every address outside the internal ranges:
 /// [`UDPProxyPolicy::internet`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_policy_internet() -> *mut UDPProxyPolicy {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(UDPProxyPolicy::internet()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(UDPProxyPolicy::internet())))
 }
 
 /// Adds the network `network` (an address, or an address with a `/prefix`)
@@ -600,7 +633,11 @@ pub extern "C" fn soyokaze_udp_forwarder_new(policy: Option<&UDPProxyPolicy>, id
 /// `forwarder` must be a live handle, and `request` null or a live handle
 /// the caller owns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_udp_forwarder_serve(forwarder: Option<&UDPForwarder>, request: *mut UDPRequest, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_udp_forwarder_serve(
+    forwarder: Option<&UDPForwarder>,
+    request: *mut UDPRequest,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `request` is null or a live handle it
         // owns, which is taken back here.

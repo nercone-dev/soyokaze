@@ -15,7 +15,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use soyokaze::{Body, BodyReader, BodyStream, Client, ClientConfig, Error, Handler, Headers, Identity, Interim, Method, Piece, Port, Request, Response, Role, Server, ServerConfig, ServerHandle, Version};
+use soyokaze::{
+    Body, BodyReader, BodyStream, Client, ClientConfig, Error, Handler, Headers, Identity, Interim, Method, Piece, Port, Request, Response, Role, Server,
+    ServerConfig, ServerHandle, Version,
+};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -43,7 +46,11 @@ async fn serve<H: Handler + Clone>(version: Version, handler: H, config: ClientC
     match version {
         Version::V3_0 => {
             let certificate = certificate();
-            let server = Server::new(ServerConfig { versions: vec![Version::V3_0], identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)), ..ServerConfig::default() });
+            let server = Server::new(ServerConfig {
+                versions: vec![Version::V3_0],
+                identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)),
+                ..ServerConfig::default()
+            });
             let handle = server.serve(handler, &[Port::QUIC(0)]).await.expect("the QUIC port did not bind");
             let port = handle.address().expect("no address").port();
             let client = Client::new(ClientConfig { roots: Some(vec![certificate.der]), ..base });
@@ -113,7 +120,10 @@ async fn an_interim_response_is_delivered_before_the_final_one() {
 
         let sending = tokio::spawn(async move { client.send(request).await });
 
-        let hint = tokio::time::timeout(WAIT, hints.recv()).await.unwrap_or_else(|_| panic!("{version}: no interim response before the final one")).expect("the hook is gone");
+        let hint = tokio::time::timeout(WAIT, hints.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{version}: no interim response before the final one"))
+            .expect("the hook is gone");
         assert_eq!(hint.status_code, 103, "{version}");
         assert_eq!(hint.headers.get("link"), Some("</style.css>; rel=preload; as=style"), "{version}");
         assert!(hint.body.is_none(), "{version}: a 1xx carries no content (RFC 9110 §15.2)");
@@ -173,7 +183,10 @@ async fn a_gateway_passes_an_interim_response_on_as_it_arrives() {
         let mut received = Vec::new();
         let mut buffer = [0u8; 4096];
         while !received.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = tokio::time::timeout(WAIT, stream.read(&mut buffer)).await.unwrap_or_else(|_| panic!("{version}: the hint was not passed on before the final response")).expect("the read failed");
+            let read = tokio::time::timeout(WAIT, stream.read(&mut buffer))
+                .await
+                .unwrap_or_else(|_| panic!("{version}: the hint was not passed on before the final response"))
+                .expect("the read failed");
             assert_ne!(read, 0, "{version}: the gateway closed");
             received.extend_from_slice(&buffer[..read]);
         }
@@ -246,7 +259,8 @@ fn a_hook_is_handed_each_interim_response_without_its_body() {
     // RFC 9110 §7.6.1: connection-specific fields, and those `Connection`
     // names, belonged to the connection it arrived on and are not handed on.
     fields.lock().expect("poisoned").clear();
-    let hop = Response::new(103).with_header("connection", "x-hop").with_header("x-hop", "1").with_header("keep-alive", "timeout=5").with_header("link", "</b.css>");
+    let hop =
+        Response::new(103).with_header("connection", "x-hop").with_header("x-hop", "1").with_header("keep-alive", "timeout=5").with_header("link", "</b.css>");
     stripping.post(hop).expect("refused");
     assert_eq!(*fields.lock().expect("poisoned"), vec!["link".to_owned()]);
     assert!(matches!(interim.post(Response::new(204)), Err(Error::Invalid(_))));
@@ -456,7 +470,8 @@ async fn a_client_acting_as_a_proxy_neither_asks_for_nor_decodes_a_coding() {
             let coded = Coded::default();
             let (handle, client, base) = serve(version, coded.clone(), ClientConfig { role, ..ClientConfig::default() }).await;
 
-            let mut response = tokio::time::timeout(WAIT, client.send(Request::new(Method::GET, format!("{base}/")))).await.expect("no response").expect("the request failed");
+            let mut response =
+                tokio::time::timeout(WAIT, client.send(Request::new(Method::GET, format!("{base}/")))).await.expect("no response").expect("the request failed");
             let body = drain(&mut response.body, &mut response.trailers).await.expect("no body");
             let accepted = coded.accepted.lock().expect("poisoned").pop().expect("no request arrived");
 

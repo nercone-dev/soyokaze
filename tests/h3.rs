@@ -1,5 +1,6 @@
 use bytes::BytesMut;
 
+use soyokaze::Error;
 use soyokaze::codecs::compression::Compression;
 use soyokaze::codecs::fields::HeaderField;
 use soyokaze::codecs::qpack::{self, DecoderInstruction, Encoder, EncoderInstruction};
@@ -7,7 +8,6 @@ use soyokaze::types::Limits;
 use soyokaze::types::{Body, ConnectionID, Headers, Message, Method, Role, StreamID, Version};
 use soyokaze::versions::h3::{self, Frame, FrameType, H3Connection, H3Session, H3Worker, Settings, StreamKind};
 use soyokaze::versions::quic;
-use soyokaze::Error;
 
 fn limits() -> Limits {
     Limits::default()
@@ -94,10 +94,9 @@ fn every_frame_round_trips() {
 
 #[test]
 fn frame_types_map_to_and_from_their_codes() {
-    for kind in [
-        FrameType::Data, FrameType::Headers, FrameType::CancelPush,
-        FrameType::Settings, FrameType::PushPromise, FrameType::GoAway, FrameType::MaxPushID,
-    ] {
+    for kind in
+        [FrameType::Data, FrameType::Headers, FrameType::CancelPush, FrameType::Settings, FrameType::PushPromise, FrameType::GoAway, FrameType::MaxPushID]
+    {
         assert_eq!(FrameType::from_code(kind.code()), Some(kind));
     }
 
@@ -157,10 +156,14 @@ fn a_frame_reader_takes_frames_split_anywhere() {
 
     let pieces = read_by_octet(&wire, 64);
 
-    let data: Vec<u8> = pieces.iter().filter_map(|piece| match piece {
-        h3::FramePiece::Data(data) => Some(data.to_vec()),
-        _ => None,
-    }).flatten().collect();
+    let data: Vec<u8> = pieces
+        .iter()
+        .filter_map(|piece| match piece {
+            h3::FramePiece::Data(data) => Some(data.to_vec()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     assert_eq!(data, b"abc", "DATA payload was lost or invented");
 
     let others: Vec<&h3::FramePiece> = pieces.iter().filter(|piece| !matches!(piece, h3::FramePiece::Data(_))).collect();
@@ -469,10 +472,7 @@ fn a_body_and_its_trailers_arrive_with_the_request() {
 
     let message = session.take_ready().expect("no request arrived");
     assert_eq!(message.body, Some(Body::Data(bytes::Bytes::from_static(b"hello"))));
-    assert_eq!(
-        message.trailers.as_ref().and_then(|trailers| trailers.get("x-checksum")),
-        Some("deadbeef"),
-    );
+    assert_eq!(message.trailers.as_ref().and_then(|trailers| trailers.get("x-checksum")), Some("deadbeef"),);
 }
 
 #[test]
@@ -554,10 +554,7 @@ fn the_peers_settings_open_the_encoders_table() {
 
     let update = EncoderInstruction::SetDynamicTableCapacity { capacity: qpack::Decoder::DEFAULT_MAX_CAPACITY };
     let queued = session.take_encoder_out();
-    assert!(
-        queued.starts_with(&update.encode()),
-        "the capacity update must reach the peer before anything is inserted",
-    );
+    assert!(queued.starts_with(&update.encode()), "the capacity update must reach the peer before anything is inserted",);
 }
 
 #[test]
@@ -789,9 +786,7 @@ fn referencing(stream: StreamID) -> H3Session {
 
     session.encode_message(stream, &mut response).expect("the response did not encode");
     let inserted = session.encoder().dynamic_table().inserted_count();
-    session
-        .on_decoder_bytes(&DecoderInstruction::InsertCountIncrement { increment: inserted }.encode())
-        .expect("the increment was refused");
+    session.on_decoder_bytes(&DecoderInstruction::InsertCountIncrement { increment: inserted }.encode()).expect("the increment was refused");
 
     session.encode_message(stream, &mut response).expect("the second response did not encode");
     assert!(session.encoder().outstanding() > 0, "nothing referenced the dynamic table");
@@ -1151,10 +1146,7 @@ fn the_encoder_table_is_held_to_this_ends_own_ceiling() {
     session.on_control_bytes(&settings).expect("the peer settings were refused");
 
     let update = EncoderInstruction::SetDynamicTableCapacity { capacity: 512 };
-    assert!(
-        session.take_encoder_out().starts_with(&update.encode()),
-        "the encoder announced a capacity above the one it was configured to keep",
-    );
+    assert!(session.take_encoder_out().starts_with(&update.encode()), "the encoder announced a capacity above the one it was configured to keep",);
 
     // A peer that permits less than the ceiling still wins: the capacity is the
     // smaller of the two, never the larger.
@@ -1163,10 +1155,7 @@ fn the_encoder_table_is_held_to_this_ends_own_ceiling() {
     modest.on_control_bytes(&settings).expect("the peer settings were refused");
 
     let update = EncoderInstruction::SetDynamicTableCapacity { capacity: 128 };
-    assert!(
-        modest.take_encoder_out().starts_with(&update.encode()),
-        "the encoder must not keep more than the peer permits",
-    );
+    assert!(modest.take_encoder_out().starts_with(&update.encode()), "the encoder must not keep more than the peer permits",);
 }
 
 #[test]
@@ -1530,10 +1519,7 @@ fn a_message_that_ends_at_its_field_section_frames_no_trailers() {
         response.trailers = Some(trailers);
     });
 
-    assert!(
-        !wire.windows(16).any(|window| window == b"UNFRAMED-TRAILER"),
-        "RFC 9112 6.3: a response to HEAD carries no trailer section either"
-    );
+    assert!(!wire.windows(16).any(|window| window == b"UNFRAMED-TRAILER"), "RFC 9112 6.3: a response to HEAD carries no trailer section either");
 }
 
 #[test]
@@ -1544,10 +1530,7 @@ fn a_trailer_section_may_not_frame_or_route_the_message() {
         requested(&mut session, stream_id, "POST");
 
         let refused = session.absorb_headers(stream_id, vec![HeaderField::new(name, value)]);
-        assert!(
-            refused.is_err(),
-            "RFC 9110 6.5.1: {name:?} arrives after the message has been framed and routed, so it may not appear in a trailer"
-        );
+        assert!(refused.is_err(), "RFC 9110 6.5.1: {name:?} arrives after the message has been framed and routed, so it may not appear in a trailer");
     }
 }
 
@@ -1556,17 +1539,10 @@ fn a_field_a_binary_version_may_not_carry_is_refused() {
     for (name, value) in [("x-evil", "a\r\nInjected: yes"), ("bad name", "v"), ("", "v"), ("x", "\0nul"), ("x", " leading")] {
         let mut session = server();
 
-        let fields = vec![
-            HeaderField::new(":method", "GET"),
-            HeaderField::new(":scheme", "https"),
-            HeaderField::new(":path", "/"),
-            HeaderField::new(name, value),
-        ];
+        let fields =
+            vec![HeaderField::new(":method", "GET"), HeaderField::new(":scheme", "https"), HeaderField::new(":path", "/"), HeaderField::new(name, value)];
 
-        assert!(
-            session.absorb_headers(StreamID(0), fields).is_err(),
-            "RFC 9114 4.2: a field of {name:?}: {value:?} is malformed and must be refused"
-        );
+        assert!(session.absorb_headers(StreamID(0), fields).is_err(), "RFC 9114 4.2: a field of {name:?}: {value:?} is malformed and must be refused");
     }
 }
 
@@ -2236,7 +2212,10 @@ fn resets_the_peer_provokes_draw_on_the_premature_reset_budget() {
             break;
         }
 
-        assert!(wire.stopped.iter().any(|(stream, code)| *stream == stream_id && *code == h3::Code::MESSAGE_ERROR), "stream {stream_id} was not reset with H3_MESSAGE_ERROR");
+        assert!(
+            wire.stopped.iter().any(|(stream, code)| *stream == stream_id && *code == h3::Code::MESSAGE_ERROR),
+            "stream {stream_id} was not reset with H3_MESSAGE_ERROR"
+        );
         provoked += 1;
     }
 
@@ -2491,7 +2470,10 @@ fn acknowledging(limits: Limits) -> (H3Worker, Vec<u8>) {
 
     let owed = worker.session().decoder().decoder_stream().to_vec();
     let acknowledgment = DecoderInstruction::SectionAcknowledgment { stream_id: 4 }.encode();
-    assert!(owed.ends_with(&acknowledgment), "decoding a section that references the dynamic table owes no Section Acknowledgment: {owed:02x?} {acknowledgment:02x?}");
+    assert!(
+        owed.ends_with(&acknowledgment),
+        "decoding a section that references the dynamic table owes no Section Acknowledgment: {owed:02x?} {acknowledgment:02x?}"
+    );
 
     (worker, owed)
 }
@@ -2564,7 +2546,8 @@ fn held_feedback_rides_on_a_pass_that_read_stream_data() {
 /// unread QPACK stream still applies.
 #[test]
 fn held_feedback_never_outgrows_the_connection_buffer() {
-    let (_connection, mut worker) = H3Connection::pair(H3Session::new(Role::Origin, id(), Limits { max_connection_buffer_size: 64, qpack_feedback_timeout: 60.0, ..limits() }));
+    let (_connection, mut worker) =
+        H3Connection::pair(H3Session::new(Role::Origin, id(), Limits { max_connection_buffer_size: 64, qpack_feedback_timeout: 60.0, ..limits() }));
     worker.open_streams(&mut Wire::default()).expect("the streams did not open");
     let mut wire = Wire::default();
 
@@ -3338,7 +3321,6 @@ mod stop_sending {
     }
 }
 
-
 // ------------------------------------------------- unknown and critical streams
 
 /// RFC 9114 §6.2: a recipient of a unidirectional stream of unknown type
@@ -3523,7 +3505,15 @@ fn settings_carry_a_reserved_setting_unless_told_not_to() {
 
     let quiet = H3Session::new(Role::Origin, id(), Limits { grease: false, ..limits() });
     assert!(sent_settings(&quiet).iter().all(|(id, _)| !Settings::is_grease(*id)));
-    assert_eq!(sent_settings(&quiet), Settings { max_field_section_size: Some(limits().max_headers_size), qpack_blocked_streams: u64::from(limits().max_blocked_streams), ..Settings::default() }.parameters());
+    assert_eq!(
+        sent_settings(&quiet),
+        Settings {
+            max_field_section_size: Some(limits().max_headers_size),
+            qpack_blocked_streams: u64::from(limits().max_blocked_streams),
+            ..Settings::default()
+        }
+        .parameters()
+    );
 }
 
 /// RFC 9114 §7.2.4.1: endpoints MUST NOT consider reserved settings to have
@@ -3720,8 +3710,7 @@ fn the_message_limit_is_independent_of_read_boundaries_and_includes_trailers() {
     for split in 0..=wire.len() {
         for limit in [size - 1, size] {
             let mut session = H3Session::new(Role::Origin, id(), Limits { max_message_size: limit, ..limits() });
-            let result = session.on_stream_bytes(StreamID(0), &wire[..split], false)
-                .and_then(|()| session.on_stream_bytes(StreamID(0), &wire[split..], true));
+            let result = session.on_stream_bytes(StreamID(0), &wire[..split], false).and_then(|()| session.on_stream_bytes(StreamID(0), &wire[split..], true));
             if limit == size {
                 result.unwrap();
                 let message = session.take_ready().unwrap();

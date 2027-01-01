@@ -167,18 +167,18 @@ impl From<Limits> for H2Limits {
 
 pub mod frames;
 
-pub use frames::{Code, Flag, Frame, FrameHeader, FrameType, Settings, PREFACE};
+pub use frames::{Code, Flag, Frame, FrameHeader, FrameType, PREFACE, Settings};
 
 use crate::body::{BodyFeed, BodySignal, IncomingBody};
 use crate::codecs::compression::{Compression, EncoderSettings};
 use crate::codecs::fields::HeaderField;
 use crate::codecs::hpack::{Decoder as HPACKDecoder, Encoder as HPACKEncoder, Error as HPACKError};
-use crate::priority::Priority;
-use crate::types::{Body, BodyStream, ConnectionID, Headers, Limits, Message, Method, Piece, Role, StreamID, Version};
-use crate::tls::Security;
-use crate::versions::connection::Connection;
-use crate::versions::common::{self, Buffer, Error};
 use crate::helpers::sync::{self, Pace};
+use crate::priority::Priority;
+use crate::tls::Security;
+use crate::types::{Body, BodyStream, ConnectionID, Headers, Limits, Message, Method, Piece, Role, StreamID, Version};
+use crate::versions::common::{self, Buffer, Error};
+use crate::versions::connection::Connection;
 
 /// Where a stream is in its lifetime.
 ///
@@ -919,7 +919,8 @@ impl H2Session {
                 // Waiting on the peer only while it has credit to send with:
                 // a reader that has stopped has stopped the peer too, and
                 // that is not the peer's delay.
-                let receiving = stream.state.receivable() && stream.final_head && stream.receive_window > 0 && stream.feed.as_ref().is_some_and(|feed| !feed.abandoned());
+                let receiving =
+                    stream.state.receivable() && stream.final_head && stream.receive_window > 0 && stream.feed.as_ref().is_some_and(|feed| !feed.abandoned());
                 let blocked = !stream.outgoing.is_empty() && (self.send_window <= 0 || stream.send_window <= 0);
                 receiving || blocked
             })
@@ -1021,7 +1022,9 @@ impl H2Session {
                 (Err(kind), true) => return Err(Error::Protocol(format!("a frame of type {kind:#x} interrupted a field block"))),
                 // RFC 9113 §3.4: not even a frame of unknown type may come
                 // before the peer's SETTINGS.
-                (Err(kind), false) if !self.settings_received => return Err(Error::Protocol(format!("the peer opened with a frame of type {kind:#x} rather than SETTINGS"))),
+                (Err(kind), false) if !self.settings_received => {
+                    return Err(Error::Protocol(format!("the peer opened with a frame of type {kind:#x} rather than SETTINGS")));
+                }
                 (Err(_), false) => {}
             }
         }
@@ -1238,18 +1241,15 @@ impl H2Session {
         // for no more of the request with NO_ERROR. That ends the exchange as
         // it should end, so it is not counted as a stream cut short.
         let answered = self.role.is_client() && error_code == Code::NO_ERROR;
-        let premature = self.streams.get(&stream_id).is_some_and(|stream| {
-            stream.state.sendable() && !(answered && stream.state == StreamState::HalfClosedRemote)
-        });
+        let premature =
+            self.streams.get(&stream_id).is_some_and(|stream| stream.state.sendable() && !(answered && stream.state == StreamState::HalfClosedRemote));
         self.remember_peer_reset(stream_id, error_code);
 
         // A message the peer finished before resetting with NO_ERROR is
         // whole, and is handed over now, before the stream is forgotten: the
         // reset and the message's end often arrive in one read, and the reset
         // ends only what was still to be sent.
-        if error_code == Code::NO_ERROR
-            && self.streams.get(&stream_id).is_some_and(|stream| !stream.state.receivable() && stream.pending.is_some())
-        {
+        if error_code == Code::NO_ERROR && self.streams.get(&stream_id).is_some_and(|stream| !stream.state.receivable() && stream.pending.is_some()) {
             self.deliver();
         }
         if !self.streams.contains_key(&stream_id) {
@@ -2063,7 +2063,11 @@ impl H2Session {
                 message.body = Some(Body::Data(early));
             }
 
-            match self.streams.get_mut(&stream_id).and_then(|stream| stream.responder.take().map(|responder| (responder, std::mem::take(&mut stream.informational)))) {
+            match self
+                .streams
+                .get_mut(&stream_id)
+                .and_then(|stream| stream.responder.take().map(|responder| (responder, std::mem::take(&mut stream.informational))))
+            {
                 // Whoever waits on its own stream takes the message at once,
                 // with the interim responses that came before it.
                 Some((responder, informational)) => {
@@ -2814,11 +2818,7 @@ impl H2Session {
     /// closed stream by the identifier alone, since every identifier below
     /// the highest each end has used is spent.
     pub fn idle_stream(&self, stream_id: StreamID) -> bool {
-        if self.ours(stream_id) {
-            stream_id.0 >= self.next_stream_id
-        } else {
-            stream_id.0 > self.highest_peer_stream_id
-        }
+        if self.ours(stream_id) { stream_id.0 >= self.next_stream_id } else { stream_id.0 > self.highest_peer_stream_id }
     }
 
     /// Records the error code the GOAWAY for `error` should carry, where the
@@ -2888,7 +2888,8 @@ impl H2Session {
         // A stream the peer opened that no receiver took was not processed,
         // and GOAWAY just said so: it is refused, so the peer retries it
         // rather than waiting on it.
-        let unprocessed: Vec<StreamID> = self.streams.keys().copied().filter(|stream_id| self.peer_initiated(*stream_id) && stream_id.0 > last_stream_id.0).collect();
+        let unprocessed: Vec<StreamID> =
+            self.streams.keys().copied().filter(|stream_id| self.peer_initiated(*stream_id) && stream_id.0 > last_stream_id.0).collect();
         for stream_id in unprocessed {
             self.reset(stream_id, Code::REFUSED_STREAM);
         }
@@ -3041,7 +3042,10 @@ impl H2Session {
     /// back to the budget [`H2Session::spend_reset`] draws on.
     fn retire(&mut self, stream_id: StreamID) {
         let finished = self.streams.get(&stream_id).is_some_and(|stream| {
-            stream.state == StreamState::Closed && stream.pending.is_none() && stream.outgoing.is_empty() && stream.feed.as_ref().is_none_or(|feed| feed.queued() == 0)
+            stream.state == StreamState::Closed
+                && stream.pending.is_none()
+                && stream.outgoing.is_empty()
+                && stream.feed.as_ref().is_none_or(|feed| feed.queued() == 0)
         });
 
         if finished && let Some(stream) = self.streams.remove(&stream_id) {
@@ -3555,10 +3559,28 @@ impl H2Connection {
         let (commands, receiver) = mpsc::channel(limits.command_backlog.max(1) as usize);
         let (events, deliveries) = mpsc::unbounded_channel();
         let ceiling = u64::from(limits.max_concurrent_streams);
-        let shared = Arc::new(Shared { reusable: AtomicBool::new(true), released: crate::helpers::sync::Counter::new(0), taken: crate::helpers::sync::Counter::new(0), open: crate::helpers::sync::Counter::new(0), ceiling: crate::helpers::sync::Counter::new(ceiling), reserved: crate::helpers::sync::Counter::new(0), tickets: crate::helpers::sync::Counter::new(0) });
+        let shared = Arc::new(Shared {
+            reusable: AtomicBool::new(true),
+            released: crate::helpers::sync::Counter::new(0),
+            taken: crate::helpers::sync::Counter::new(0),
+            open: crate::helpers::sync::Counter::new(0),
+            ceiling: crate::helpers::sync::Counter::new(ceiling),
+            reserved: crate::helpers::sync::Counter::new(0),
+            tickets: crate::helpers::sync::Counter::new(0),
+        });
 
         let (reader, writer) = tokio::io::split(transport);
-        let driver = H2Driver { session, reader, writer, commands: receiver, events, signal: signal.clone(), shared: shared.clone(), announcing: Vec::new(), unreserved: 0 };
+        let driver = H2Driver {
+            session,
+            reader,
+            writer,
+            commands: receiver,
+            events,
+            signal: signal.clone(),
+            shared: shared.clone(),
+            announcing: Vec::new(),
+            unreserved: 0,
+        };
         tokio::spawn(driver.run());
 
         Self {
@@ -4028,21 +4050,23 @@ impl H2Connection {
             })
         });
 
-        let sending = sending.or_else(|| reader.map(|reader| -> Sending {
-            // Whatever ends the body other than its own end — the deadline
-            // dropping the send, say, even before it was first polled —
-            // resets the stream.
-            let abandon = self.abandon(stream_id);
-            let commands = self.commands.clone();
-            let role = self.role;
+        let sending = sending.or_else(|| {
+            reader.map(|reader| -> Sending {
+                // Whatever ends the body other than its own end — the deadline
+                // dropping the send, say, even before it was first polled —
+                // resets the stream.
+                let abandon = self.abandon(stream_id);
+                let commands = self.commands.clone();
+                let role = self.role;
 
-            Box::pin(async move {
-                let mut abandon = abandon;
-                Self::send_stream(&commands, role, stream_id, reader, later, open).await?;
-                abandon.disarm();
-                Ok(())
+                Box::pin(async move {
+                    let mut abandon = abandon;
+                    Self::send_stream(&commands, role, stream_id, reader, later, open).await?;
+                    abandon.disarm();
+                    Ok(())
+                })
             })
-        }));
+        });
 
         Ok((stream_id, sending))
     }
@@ -4078,7 +4102,14 @@ impl H2Connection {
     /// itself carries on. A stream gone before the body ended returns why,
     /// as [`Error::Stream`] or [`Error::Closed`] — except a server's
     /// `NO_ERROR` to a client (RFC 9113 §8.1), which ends the body cleanly.
-    async fn send_stream(commands: &mpsc::Sender<Command>, role: Role, stream_id: StreamID, reader: crate::types::BodyReader, trailers: Option<Vec<HeaderField>>, open: bool) -> Result<(), Error> {
+    async fn send_stream(
+        commands: &mpsc::Sender<Command>,
+        role: Role,
+        stream_id: StreamID,
+        reader: crate::types::BodyReader,
+        trailers: Option<Vec<HeaderField>>,
+        open: bool,
+    ) -> Result<(), Error> {
         let mut reader = reader;
 
         let ended = |result: Result<StreamID, Error>| Self::body_ended(role, result);
@@ -4109,10 +4140,12 @@ impl H2Connection {
         }
 
         // The message's own section, then the one the source ended with.
-        let held = trailers.map(|fields| fields.into_iter().fold(crate::types::Headers::new(), |mut held, field| {
-            held.append(field.name, field.value);
-            held
-        }));
+        let held = trailers.map(|fields| {
+            fields.into_iter().fold(crate::types::Headers::new(), |mut held, field| {
+                held.append(field.name, field.value);
+                held
+            })
+        });
         let trailers = reader.end_trailers(held).map(|trailers| trailers.fields().to_vec());
 
         ended(match trailers {
@@ -4223,7 +4256,11 @@ impl H2Tunnel {
 }
 
 impl AsyncRead for H2Tunnel {
-    fn poll_read(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, buffer: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         let this = &mut *self;
 
         if this.pending.is_empty() {

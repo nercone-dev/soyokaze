@@ -122,12 +122,18 @@ impl CompressionPolicy {
         if bodyless || headers.contains("content-encoding") || headers.contains("content-range") {
             return false;
         }
-        let no_transform = headers.get_all("cache-control").flat_map(|value| value.split(',')).any(|directive| directive.trim().eq_ignore_ascii_case("no-transform"));
+        let no_transform =
+            headers.get_all("cache-control").flat_map(|value| value.split(',')).any(|directive| directive.trim().eq_ignore_ascii_case("no-transform"));
         if no_transform {
             return false;
         }
         let covered = headers.get("content-type").is_some_and(|media| self.covers(media));
-        let length = response.body.as_ref().and_then(soyokaze::Body::len).map(|length| length as u64).or_else(|| headers.get("content-length").and_then(|value| value.trim().parse().ok()));
+        let length = response
+            .body
+            .as_ref()
+            .and_then(soyokaze::Body::len)
+            .map(|length| length as u64)
+            .or_else(|| headers.get("content-length").and_then(|value| value.trim().parse().ok()));
         covered && length.is_none_or(|length| length >= self.min_size)
     }
 

@@ -509,7 +509,9 @@ async fn a_response_that_needs_no_request_body_arrives_while_the_body_is_still_o
             Ok::<_, soyokaze::Error>((response.status_code, text))
         };
         let answered = tokio::time::timeout(std::time::Duration::from_secs(5), exchange).await;
-        let (status, text) = answered.unwrap_or_else(|_| panic!("{version}: the response waited for a request body that never ends")).unwrap_or_else(|error| panic!("{version}: {error}"));
+        let (status, text) = answered
+            .unwrap_or_else(|_| panic!("{version}: the response waited for a request body that never ends"))
+            .unwrap_or_else(|error| panic!("{version}: {error}"));
         assert_eq!((status, text.as_str()), (200, "early"), "{version}");
 
         drop(sender);

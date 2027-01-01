@@ -19,15 +19,9 @@ pub fn block(data: &[u8]) {
     };
 
     let decoded: usize = fields.iter().map(HeaderField::size).sum();
-    assert!(
-        decoded <= Decoder::DEFAULT_MAX_DECODED_SIZE,
-        "the decoder returned {decoded} octets past its own ceiling",
-    );
+    assert!(decoded <= Decoder::DEFAULT_MAX_DECODED_SIZE, "the decoder returned {decoded} octets past its own ceiling",);
 
-    assert!(
-        decoder.dynamic_table().size() <= decoder.dynamic_table().capacity(),
-        "the dynamic table grew past its maximum size",
-    );
+    assert!(decoder.dynamic_table().size() <= decoder.dynamic_table().capacity(), "the dynamic table grew past its maximum size",);
 }
 
 pub fn integers(data: &[u8]) {
@@ -78,10 +72,6 @@ pub fn roundtrip(sections: &[Vec<HeaderField>]) {
         // (RFC 7541 §6.2.3); everything else arrives as it was sent.
         let expected: Vec<HeaderField> = fields.iter().map(|field| field.clone().with_never_indexed(!field.indexable())).collect();
         assert_eq!(decoded, expected, "a field section changed in transit");
-        assert_eq!(
-            encoder.dynamic_table().len(),
-            decoder.dynamic_table().len(),
-            "the two dynamic tables drifted apart",
-        );
+        assert_eq!(encoder.dynamic_table().len(), decoder.dynamic_table().len(), "the two dynamic tables drifted apart",);
     }
 }

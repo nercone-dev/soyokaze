@@ -133,10 +133,15 @@ fn admission() {
         black_box(&*gate).admit(Some(CLIENT), Instant::now()).is_some()
     });
     group.growth("sweep, over the addresses remembered", Fixtures::COUNTS, capped, |gate| black_box(&*gate).sweep(Instant::now()));
-    group.growth("admit a new address, over the addresses remembered", Fixtures::COUNTS, |count| (capped(count), count), |(gate, count)| {
-        *count += 1;
-        black_box(&*gate).admit(Some(address(*count)), Instant::now()).is_some()
-    });
+    group.growth(
+        "admit a new address, over the addresses remembered",
+        Fixtures::COUNTS,
+        |count| (capped(count), count),
+        |(gate, count)| {
+            *count += 1;
+            black_box(&*gate).admit(Some(address(*count)), Instant::now()).is_some()
+        },
+    );
 }
 
 /// What a client and a server cost to configure, before either has opened
@@ -150,9 +155,7 @@ fn configuring() {
     group.time("ServerLimits::default", ServerLimits::default);
     group.time("ServerLimits::gate", || black_box(&ServerLimits::default()).gate());
 
-    group.time("Client::new (plaintext)", || {
-        Client::new(ClientConfig { secure: false, versions: vec![Version::V1_1], ..ClientConfig::default() })
-    });
+    group.time("Client::new (plaintext)", || Client::new(ClientConfig { secure: false, versions: vec![Version::V1_1], ..ClientConfig::default() }));
 
     group.time("Client::new (TLS, one root)", || {
         Client::new(ClientConfig { roots: Some(certificate.roots()), versions: vec![Version::V1_1], ..ClientConfig::default() })
@@ -161,11 +164,7 @@ fn configuring() {
     group.time("Server::new (plaintext)", || Server::new(ServerConfig { versions: vec![Version::V1_1], ..ServerConfig::default() }));
 
     group.time("Server::new (TLS)", || {
-        Server::new(ServerConfig {
-            versions: vec![Version::V1_1],
-            identity: Some(certificate.identity()),
-            ..ServerConfig::default()
-        })
+        Server::new(ServerConfig { versions: vec![Version::V1_1], identity: Some(certificate.identity()), ..ServerConfig::default() })
     });
 }
 
@@ -193,32 +192,29 @@ fn starting() {
 
     let certificate = Certificate::localhost();
     group.time("start and stop, TLS", || {
-        let server = Server::new(ServerConfig {
-            versions: vec![Version::V1_1],
-            identity: Some(certificate.identity()),
-            ..ServerConfig::default()
-        });
+        let server = Server::new(ServerConfig { versions: vec![Version::V1_1], identity: Some(certificate.identity()), ..ServerConfig::default() });
 
         let cluster = server.run(Responder::new(13), &[Port::TCP(0)], 1).expect("the server did not bind");
         cluster.close(Some(1.0));
     });
 
     group.time("start and stop, QUIC", || {
-        let server = Server::new(ServerConfig {
-            versions: vec![Version::V3_0],
-            identity: Some(certificate.identity()),
-            ..ServerConfig::default()
-        });
+        let server = Server::new(ServerConfig { versions: vec![Version::V3_0], identity: Some(certificate.identity()), ..ServerConfig::default() });
 
         let cluster = server.run(Responder::new(13), &[Port::QUIC(0)], 1).expect("the server did not bind");
         cluster.close(Some(1.0));
     });
 
-    group.growth("start and stop, over the workers", &[1, 2, 4, 8], |workers| workers, |workers| {
-        let server = Server::new(ServerConfig { versions: vec![Version::V1_1], ..ServerConfig::default() });
-        let cluster = server.run(Responder::new(13), &[Port::TCP(0)], *workers).expect("the server did not bind");
-        cluster.close(Some(1.0));
-    });
+    group.growth(
+        "start and stop, over the workers",
+        &[1, 2, 4, 8],
+        |workers| workers,
+        |workers| {
+            let server = Server::new(ServerConfig { versions: vec![Version::V1_1], ..ServerConfig::default() });
+            let cluster = server.run(Responder::new(13), &[Port::TCP(0)], *workers).expect("the server did not bind");
+            cluster.close(Some(1.0));
+        },
+    );
 }
 
 fn main() {

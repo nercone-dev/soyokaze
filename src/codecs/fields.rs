@@ -173,10 +173,7 @@ impl HeaderField {
             let byte = value as u8;
 
             let token = byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-                );
+                || matches!(byte, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
 
             octets[value] = token as u8 | ((token && !byte.is_ascii_uppercase()) as u8) << 1;
             value += 1;
@@ -452,11 +449,7 @@ impl StaticIndex {
             let index = base + offset;
             let name = entry.name.as_str();
 
-            by_name
-                .entry(Mark::of(name))
-                .or_insert_with(|| NameEntry { name, first: index, values: Vec::new() })
-                .values
-                .push((entry.value.as_bytes(), index));
+            by_name.entry(Mark::of(name)).or_insert_with(|| NameEntry { name, first: index, values: Vec::new() }).values.push((entry.value.as_bytes(), index));
         }
 
         Self { by_name }
@@ -602,11 +595,7 @@ impl Integer {
             consumed += 1;
 
             let bits = octet as u64 & 0x7f;
-            value = bits
-                .checked_shl(shift)
-                .filter(|part| part >> shift == bits)
-                .and_then(|part| value.checked_add(part))
-                .ok_or(Error::IntegerOverflow)?;
+            value = bits.checked_shl(shift).filter(|part| part >> shift == bits).and_then(|part| value.checked_add(part)).ok_or(Error::IntegerOverflow)?;
 
             if octet & 0x80 == 0 {
                 return Ok((consumed, value));

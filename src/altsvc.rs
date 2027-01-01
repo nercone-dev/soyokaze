@@ -505,10 +505,7 @@ impl AltSvcCache {
     /// Makes room for one more origin by removing the one whose last
     /// alternative expires soonest.
     pub fn evict(entries: &mut HashMap<String, Vec<(AltService, Instant)>>) {
-        let victim = entries
-            .iter()
-            .min_by_key(|(_, services)| services.iter().map(|(_, expiry)| *expiry).max())
-            .map(|(origin, _)| origin.clone());
+        let victim = entries.iter().min_by_key(|(_, services)| services.iter().map(|(_, expiry)| *expiry).max()).map(|(origin, _)| origin.clone());
 
         if let Some(victim) = victim {
             entries.remove(&victim);

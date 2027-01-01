@@ -30,7 +30,7 @@ All jobs run on linux x86_64/aarch64 and macOS x86_64/aarch64 unless noted.
 
 | Shared job | What it does here |
 |---|---|
-| `test-rust` | `cargo clippy --workspace --all-targets --locked --all-features -- -D warnings` and `cargo test --workspace --locked --all-features`. `cargo fmt --check` is off (`rust-fmt: false`): the sources are not formatted with `cargo fmt` yet. |
+| `test-rust` | `cargo clippy --workspace --all-targets --locked --all-features -- -D warnings` and `cargo test --workspace --locked --all-features`, after `cargo fmt --all --check` (`rustfmt.toml`). |
 | `build-rust-docs` (of the Build) | `cargo doc --workspace --no-deps --all-features` with `RUSTDOCFLAGS=-D warnings` (Linux x86_64) |
 | `test-ffi` | Builds the library, compiles `tests/ffi.c` with `-std=c11 -Wall -Wextra` and runs it against the **shared** library, then against the **static** library (native libs found with `cargo rustc --crate-type staticlib -- --print native-static-libs`; the job fails if rustc reports none, since the link would fail obscurely) |
 | `test-python` | Builds the library (`python-native: true`), then in `ports/python/`: `uv lock --check`, `uv run pytest` (Python 3.10 to 3.15). The wheel is built by the Build of a release only |

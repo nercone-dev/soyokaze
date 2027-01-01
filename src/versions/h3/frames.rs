@@ -344,9 +344,7 @@ impl Frame {
 
             Self::GoAway { id } => Varint::len(*id),
 
-            Self::Settings(params) => {
-                params.iter().map(|(id, value)| Varint::len(*id) + Varint::len(*value)).sum()
-            }
+            Self::Settings(params) => params.iter().map(|(id, value)| Varint::len(*id) + Varint::len(*value)).sum(),
 
             Self::PushPromise { push_id, block } => Varint::len(*push_id) + block.len(),
 
@@ -958,4 +956,3 @@ impl Default for Settings {
         }
     }
 }
-

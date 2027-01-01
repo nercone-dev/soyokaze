@@ -284,7 +284,10 @@ fn a_form_past_its_limits_or_without_its_close_delimiter_is_refused() {
     assert!(matches!(Form::urlencoded(b"a=1&b=2&c=3", &few), Err(Error::Limit(_))));
     let small = MultipartLimits { max_part_size: 3, ..MultipartLimits::default() };
     assert!(matches!(Form::multipart("b", b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1234\r\n--b--", &small), Err(Error::Limit(_))));
-    assert!(matches!(Form::multipart("b", b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n", &MultipartLimits::default()), Err(Error::Protocol(_))));
+    assert!(matches!(
+        Form::multipart("b", b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n", &MultipartLimits::default()),
+        Err(Error::Protocol(_))
+    ));
 }
 
 /// RFC 2046 §5.1.1: `boundary := 0*69<bchars> bcharsnospace`.
@@ -390,7 +393,14 @@ fn a_delimiter_in_the_middle_of_a_preamble_line_is_not_one() {
     for size in 1..=real.len() {
         let chunks: Vec<&[u8]> = real.chunks(size).collect();
         let events = multipart_events("XyZ", &chunks).expect("the body did not parse");
-        let content: Vec<u8> = events.iter().filter_map(|event| match event { MultipartEvent::Data(piece) => Some(piece.to_vec()), _ => None }).flatten().collect();
+        let content: Vec<u8> = events
+            .iter()
+            .filter_map(|event| match event {
+                MultipartEvent::Data(piece) => Some(piece.to_vec()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
         assert_eq!(content, b"body", "split every {size} octets");
         assert!(matches!(events.last(), Some(MultipartEvent::End)), "split every {size} octets");
     }
@@ -429,10 +439,19 @@ async fn a_handler_reads_the_form_a_request_carries() {
     let (_server, handle, port) = start(reader.clone(), http1()).await;
 
     let multipart = b"--q\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nmulti\r\n--q--\r\n";
-    let mut request = format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Type: multipart/form-data; boundary=q\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", multipart.len()).into_bytes();
+    let mut request = format!(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Type: multipart/form-data; boundary=q\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        multipart.len()
+    )
+    .into_bytes();
     request.extend_from_slice(multipart);
 
-    exchange(port, b"POST / HTTP/1.1\r\nHost: a\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nConnection: close\r\n\r\nname=url+", b"\r\n\r\n").await;
+    exchange(
+        port,
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nConnection: close\r\n\r\nname=url+",
+        b"\r\n\r\n",
+    )
+    .await;
     exchange(port, &request, b"\r\n\r\n").await;
     handle.close(Some(5.0)).await;
 
@@ -446,10 +465,13 @@ async fn a_handler_reads_the_form_a_request_carries() {
 #[test]
 fn a_forwarded_field_reads_as_rfc_7239_writes_it() {
     let elements = Forwarded::parse("for=192.0.2.60;proto=http;by=203.0.113.43, For=\"[2001:db8:cafe::17]:4711\"", Forwarded::MAX_ELEMENTS).expect("refused");
-    assert_eq!(elements, vec![
-        ForwardedElement { forwarded_by: Some("203.0.113.43".into()), forwarded_for: Some("192.0.2.60".into()), host: None, proto: Some("http".into()) },
-        ForwardedElement { forwarded_for: Some("[2001:db8:cafe::17]:4711".into()), ..ForwardedElement::default() },
-    ]);
+    assert_eq!(
+        elements,
+        vec![
+            ForwardedElement { forwarded_by: Some("203.0.113.43".into()), forwarded_for: Some("192.0.2.60".into()), host: None, proto: Some("http".into()) },
+            ForwardedElement { forwarded_for: Some("[2001:db8:cafe::17]:4711".into()), ..ForwardedElement::default() },
+        ]
+    );
 
     for broken in ["for", "for=a b", "for=1;for=2", "for=\"unterminated"] {
         assert!(Forwarded::parse(broken, Forwarded::MAX_ELEMENTS).is_err(), "{broken:?}");
@@ -598,7 +620,8 @@ fn what_a_client_writes_cannot_hide_the_address_its_proxy_adds() {
 /// PROXY protocol §2.1 and §2.2: the text form and the binary one.
 #[test]
 fn a_proxy_header_reads_and_round_trips() {
-    let (header, used) = ProxyHeader::parse(b"PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\nGET", ProxyProtocol::MAX_SIZE).expect("refused").expect("incomplete");
+    let (header, used) =
+        ProxyHeader::parse(b"PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\nGET", ProxyProtocol::MAX_SIZE).expect("refused").expect("incomplete");
     assert_eq!((header.version, header.relayed, used), (1, true, 45));
     assert_eq!(header.source, Some("192.0.2.1:56324".parse().expect("not an address")));
 
@@ -677,7 +700,13 @@ async fn a_server_takes_the_client_from_a_proxy_header_and_only_from_its_sources
     let request = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
     let mut v1 = b"PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n".to_vec();
     v1.extend_from_slice(request);
-    let header = ProxyHeader { version: 2, relayed: true, source: Some("192.0.2.2:1000".parse().expect("no")), destination: Some("198.51.100.1:443".parse().expect("no")), tlvs: Vec::new() };
+    let header = ProxyHeader {
+        version: 2,
+        relayed: true,
+        source: Some("192.0.2.2:1000".parse().expect("no")),
+        destination: Some("198.51.100.1:443".parse().expect("no")),
+        tlvs: Vec::new(),
+    };
     let mut v2 = header.encode_v2().expect("not encoded");
     v2.extend_from_slice(request);
 
@@ -763,7 +792,15 @@ async fn several_ranges_of_a_file_are_answered_as_multipart_byteranges() {
     let text = String::from_utf8_lossy(&received).into_owned();
     assert!(text.starts_with("HTTP/1.1 206"), "{text}");
     let lower = text.to_ascii_lowercase();
-    let boundary = lower.split("content-type: multipart/byteranges; boundary=").nth(1).expect("not multipart/byteranges").split("\r\n").next().expect("no boundary").trim_matches('"').to_owned();
+    let boundary = lower
+        .split("content-type: multipart/byteranges; boundary=")
+        .nth(1)
+        .expect("not multipart/byteranges")
+        .split("\r\n")
+        .next()
+        .expect("no boundary")
+        .trim_matches('"')
+        .to_owned();
     let body = &text[text.find("\r\n\r\n").expect("no body") + 4..];
     assert!(body.contains(&format!("--{boundary}\r\n")));
     assert!(body.trim_end().ends_with(&format!("--{boundary}--")), "{body}");
@@ -930,7 +967,12 @@ async fn the_observer_is_told_how_each_exchange_ended() {
     assert_eq!(started, 4);
     assert_eq!(
         finished,
-        vec![("/panic".into(), None, None, true), ("/999".into(), Some(500), None, false), ("/205".into(), Some(205), None, false), ("/malformed".into(), Some(400), None, false)],
+        vec![
+            ("/panic".into(), None, None, true),
+            ("/999".into(), Some(500), None, false),
+            ("/205".into(), Some(205), None, false),
+            ("/malformed".into(), Some(400), None, false)
+        ],
     );
 }
 
@@ -958,7 +1000,8 @@ async fn unix_socket_connections_are_told_apart() {
     let _ = std::fs::remove_file(&path);
 
     let events = events.lock().expect("poisoned");
-    let ids: std::collections::HashSet<_> = events.iter().filter(|event| event.kind == EventKind::ConnectionOpened).map(|event| event.connection_id.clone()).collect();
+    let ids: std::collections::HashSet<_> =
+        events.iter().filter(|event| event.kind == EventKind::ConnectionOpened).map(|event| event.connection_id.clone()).collect();
     assert_eq!(ids.len(), 3, "{ids:?}");
 }
 
@@ -1003,7 +1046,11 @@ mod tls {
     async fn the_certificate_follows_the_name_and_a_reload() {
         let (default, default_der) = issue("default.test");
         let (named, named_der) = issue("a.test");
-        let config = ServerConfig { identity: Some(default.clone()), server_names: vec![NamedIdentity::new("a.test", named.clone()), NamedIdentity::new("*.b.test", named.clone())], ..http1() };
+        let config = ServerConfig {
+            identity: Some(default.clone()),
+            server_names: vec![NamedIdentity::new("a.test", named.clone()), NamedIdentity::new("*.b.test", named.clone())],
+            ..http1()
+        };
         let (server, handle, port) = start(ok, config).await;
 
         assert_eq!(presented(port, "a.test").await.expect("refused").0, named_der);
@@ -1075,9 +1122,9 @@ impl Handler for Held {
 /// it arrives the peer goes on opening streams that will never be answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutting_down_sends_goaway_before_the_streams_in_flight_finish() {
+    use soyokaze::types::StreamID;
     use soyokaze::versions::common::Buffer;
     use soyokaze::versions::h2::{self, Frame, Settings};
-    use soyokaze::types::StreamID;
 
     let held = Held { entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Notify::new()) };
     let (_server, handle, port) = start(held.clone(), ServerConfig { versions: vec![Version::V2_0], ..ServerConfig::default() }).await;
@@ -1114,7 +1161,10 @@ async fn shutting_down_sends_goaway_before_the_streams_in_flight_finish() {
     }
 
     assert!(goaway(&frames), "no GOAWAY while a stream was still being answered: {frames:?}");
-    assert!(!frames.iter().any(|frame| matches!(frame, Frame::Headers { stream_id: StreamID(1), .. })), "the stream was answered before its handler finished: {frames:?}");
+    assert!(
+        !frames.iter().any(|frame| matches!(frame, Frame::Headers { stream_id: StreamID(1), .. })),
+        "the stream was answered before its handler finished: {frames:?}"
+    );
 
     // The stream taken before the GOAWAY is still answered.
     held.release.notify_one();

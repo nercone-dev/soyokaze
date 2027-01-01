@@ -14,10 +14,7 @@ struct Certificate {
 fn certificate() -> Certificate {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("no certificate");
 
-    Certificate {
-        der: issued.cert.der().to_vec(),
-        key: issued.signing_key.serialize_der(),
-    }
+    Certificate { der: issued.cert.der().to_vec(), key: issued.signing_key.serialize_der() }
 }
 
 fn quic_listener(config: QUICConfig) -> (std::net::SocketAddr, soyokaze::versions::quic::QUICIncomingStream) {

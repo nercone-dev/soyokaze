@@ -122,7 +122,13 @@ signals: SIGHUP reloads the configuration; SIGTERM and SIGINT shut down graceful
             Ok(config) if config.global.workers > 0 => config.global.workers,
             _ => soyokaze::Cluster::cores(),
         };
-        let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(workers).thread_stack_size(soyokaze::ServerLimits::default().worker_stack_size).thread_name("soyox").enable_all().build() {
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .thread_stack_size(soyokaze::ServerLimits::default().worker_stack_size)
+            .thread_name("soyox")
+            .enable_all()
+            .build()
+        {
             Ok(runtime) => runtime,
             Err(error) => {
                 eprintln!("soyox: could not start the runtime: {error}");

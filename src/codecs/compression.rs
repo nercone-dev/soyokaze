@@ -43,7 +43,10 @@ impl Compression {
     /// Which codecs this build carries, one bit each: `zstd` 8, `br` 4,
     /// `gzip` 2, `deflate` 1 (the `zstd`, `brotli`, `gzip` and `deflate`
     /// Cargo features).
-    const BUILT: usize = (cfg!(feature = "zstd") as usize) << 3 | (cfg!(feature = "brotli") as usize) << 2 | (cfg!(feature = "gzip") as usize) << 1 | cfg!(feature = "deflate") as usize;
+    const BUILT: usize = (cfg!(feature = "zstd") as usize) << 3
+        | (cfg!(feature = "brotli") as usize) << 2
+        | (cfg!(feature = "gzip") as usize) << 1
+        | cfg!(feature = "deflate") as usize;
     /// [`Compression::CODINGS`] for each value of [`Compression::BUILT`].
     const BUILT_CODINGS: [&'static [Self]; 16] = [
         &[],
@@ -563,7 +566,8 @@ impl EncoderSettings {
     /// [`EncoderSettings::brotli_window_for`] for `size`.
     #[cfg(feature = "brotli")]
     fn brotli(&self, size: Option<usize>) -> brotli::enc::BrotliEncoderParams {
-        let mut params = brotli::enc::BrotliEncoderParams { quality: self.brotli_quality() as i32, lgwin: self.brotli_window_for(size) as i32, ..Default::default() };
+        let mut params =
+            brotli::enc::BrotliEncoderParams { quality: self.brotli_quality() as i32, lgwin: self.brotli_window_for(size) as i32, ..Default::default() };
 
         if let Some(size) = size {
             params.size_hint = size;
@@ -581,7 +585,12 @@ impl EncoderSettings {
 
 impl Default for EncoderSettings {
     fn default() -> Self {
-        Self { zstd_level: Compression::ZSTD_LEVEL, brotli_quality: Compression::BROTLI_QUALITY as u32, brotli_window: Compression::BROTLI_WINDOW as u32, deflate_level: Compression::DEFLATE_LEVEL }
+        Self {
+            zstd_level: Compression::ZSTD_LEVEL,
+            brotli_quality: Compression::BROTLI_QUALITY as u32,
+            brotli_window: Compression::BROTLI_WINDOW as u32,
+            deflate_level: Compression::DEFLATE_LEVEL,
+        }
     }
 }
 
@@ -828,7 +837,9 @@ impl Encoder {
             #[cfg(feature = "zstd")]
             Compression::Zstd => EncoderState::Zstd(zstd::stream::write::Encoder::new(Vec::new(), settings.zstd()).map_err(Error::coding)?),
             #[cfg(feature = "brotli")]
-            Compression::Brotli => EncoderState::Brotli(Box::new(brotli::CompressorWriter::with_params(Vec::new(), Compression::BUFFER, &settings.brotli(None)))),
+            Compression::Brotli => {
+                EncoderState::Brotli(Box::new(brotli::CompressorWriter::with_params(Vec::new(), Compression::BUFFER, &settings.brotli(None))))
+            }
             #[cfg(feature = "gzip")]
             Compression::Gzip => EncoderState::Gzip(flate2::write::GzEncoder::new(Vec::new(), settings.deflate())),
             #[cfg(feature = "deflate")]
@@ -1255,7 +1266,8 @@ impl Decoder {
         let (mut available_in, mut input_offset) = (input.len(), 0);
         let (mut available_out, mut output_offset, mut total) = (out.len(), 0, 0);
 
-        let result = brotli::BrotliDecompressStream(&mut available_in, &mut input_offset, input, &mut available_out, &mut output_offset, out, &mut total, state);
+        let result =
+            brotli::BrotliDecompressStream(&mut available_in, &mut input_offset, input, &mut available_out, &mut output_offset, out, &mut total, state);
 
         match result {
             brotli::BrotliResult::ResultSuccess => {

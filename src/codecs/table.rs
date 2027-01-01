@@ -256,9 +256,11 @@ impl Table {
     fn find_indexed(&self, index: &TableIndex, mark: Mark, field: &HeaderField) -> Option<(usize, bool)> {
         let offset = |number: u64| (self.inserted - 1 - number) as usize;
 
-        let exact = index.valued(Mark::of_field(mark, field.value.as_bytes())).rev().map(offset).find(|offset| {
-            self.entries.get(*offset).is_some_and(|entry| entry.named(mark, field) && entry.valued(field))
-        });
+        let exact = index
+            .valued(Mark::of_field(mark, field.value.as_bytes()))
+            .rev()
+            .map(offset)
+            .find(|offset| self.entries.get(*offset).is_some_and(|entry| entry.named(mark, field) && entry.valued(field)));
 
         if let Some(offset) = exact {
             return Some((offset, true));

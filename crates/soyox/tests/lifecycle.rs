@@ -9,7 +9,9 @@ use support::Harness;
 
 /// A configuration answering `body` on listener "web" at `address`.
 fn answering(address: &str, body: &str) -> String {
-    format!("[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"{address}\"\n[[server]]\ndefault = true\n[[server.route]]\nprefix = \"/\"\nrespond = {{ status = 200, body = \"{body}\" }}\n")
+    format!(
+        "[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"{address}\"\n[[server]]\ndefault = true\n[[server.route]]\nprefix = \"/\"\nrespond = {{ status = 200, body = \"{body}\" }}\n"
+    )
 }
 
 #[test]
@@ -107,7 +109,11 @@ fn metrics_are_served_on_their_own_listener() {
         assert!(body.contains("soyox_responses_total{listener=\"web\",class=\"2xx\"} 1"), "{body}");
         assert!(body.contains("# TYPE soyox_request_duration_seconds histogram"));
         assert_eq!(Harness::client().get(&format!("http://{address}/other")).await.expect("response").status_code, 404);
-        assert_eq!(Harness::client().get(&Harness::url(&soyox, "web", "/metrics")).await.expect("response").status_code, 200, "metrics are not on the public listener");
+        assert_eq!(
+            Harness::client().get(&Harness::url(&soyox, "web", "/metrics")).await.expect("response").status_code,
+            200,
+            "metrics are not on the public listener"
+        );
         soyox.shutdown(Some(1.0)).await;
     });
 }
@@ -140,7 +146,13 @@ fn tls_listeners_pick_certificates_by_name_and_send_hsts() {
         let port = soyox.addresses("tls")[0].port();
 
         for (name, pem) in [("a.test", a_pem), ("b.test", b_pem)] {
-            let mut config = ClientConfig { cookies: false, hsts: false, versions: vec![soyokaze::Version::V2_0, soyokaze::Version::V1_1], roots: Some(vec![pem]), ..ClientConfig::default() };
+            let mut config = ClientConfig {
+                cookies: false,
+                hsts: false,
+                versions: vec![soyokaze::Version::V2_0, soyokaze::Version::V1_1],
+                roots: Some(vec![pem]),
+                ..ClientConfig::default()
+            };
             config.resolver = std::sync::Arc::new(Loopback);
             let client = Client::new(config);
             let response = client.send(Request::new(Method::GET, format!("https://{name}:{port}/"))).await.unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -157,7 +169,11 @@ fn tls_listeners_pick_certificates_by_name_and_send_hsts() {
 struct Loopback;
 
 impl soyokaze::Resolver for Loopback {
-    fn resolve<'a>(&'a self, _host: &'a str, port: u16) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, soyokaze::Error>> + Send + 'a>> {
+    fn resolve<'a>(
+        &'a self,
+        _host: &'a str,
+        port: u16,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, soyokaze::Error>> + Send + 'a>> {
         Box::pin(async move { Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))]) })
     }
 }

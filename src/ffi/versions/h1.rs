@@ -107,9 +107,7 @@ impl H1Limits {
 /// The limits an HTTP/1.x connection takes when nothing narrows them.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h1_limits_default() -> H1Limits {
-    crate::ffi::Guard::run(move || {
-        H1Limits::build(&crate::versions::h1::H1Limits::default())
-    })
+    crate::ffi::Guard::run(move || H1Limits::build(&crate::versions::h1::H1Limits::default()))
 }
 
 /// The limits a [`Limits`] narrows an HTTP/1.x connection to.
@@ -117,42 +115,32 @@ pub extern "C" fn soyokaze_h1_limits_default() -> H1Limits {
 /// [`Limits`]: crate::ffi::types::Limits
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h1_limits_of(limits: Option<&crate::ffi::types::Limits>) -> H1Limits {
-    crate::ffi::Guard::run(move || {
-        H1Limits::build(&crate::versions::h1::H1Limits::from(crate::ffi::types::Limits::parse_or_default(limits)))
-    })
+    crate::ffi::Guard::run(move || H1Limits::build(&crate::versions::h1::H1Limits::from(crate::ffi::types::Limits::parse_or_default(limits))))
 }
 
 /// The classification bit for an octet that may appear in a token.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h1_token() -> u8 {
-    crate::ffi::Guard::run(move || {
-        Octets::TOKEN
-    })
+    crate::ffi::Guard::run(move || Octets::TOKEN)
 }
 
 /// The classification bit for an octet that may appear in a field value.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h1_field() -> u8 {
-    crate::ffi::Guard::run(move || {
-        Octets::FIELD
-    })
+    crate::ffi::Guard::run(move || Octets::FIELD)
 }
 
 /// The 256-entry classification table the parsers walk, borrowed from the
 /// library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h1_octet_table() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::new(Octets::TABLE)
-    })
+    crate::ffi::Guard::run(move || Slice::new(Octets::TABLE))
 }
 
 /// Whether an octet is a control character, which no field may carry.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h1_is_control(octet: u8) -> bool {
-    crate::ffi::Guard::run(move || {
-        Octets::is_control(octet)
-    })
+    crate::ffi::Guard::run(move || Octets::is_control(octet))
 }
 
 /// Whether every octet may appear in a token.
@@ -207,7 +195,12 @@ pub extern "C" fn soyokaze_h1_start_line_encode(message: Option<&Message>) -> Bu
 /// `line` must either be null or point to `line_len` readable octets, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_start_line_parse(line: *const u8, line_len: usize, out: Option<&mut MaybeUninit<*mut Message>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_start_line_parse(
+    line: *const u8,
+    line_len: usize,
+    out: Option<&mut MaybeUninit<*mut Message>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `line` is null or points to `line_len`
         // readable octets, which outlive this call.
@@ -253,7 +246,12 @@ pub unsafe extern "C" fn soyokaze_h1_start_line_error_status(line: *const u8, li
 /// `text` must either be null or point to `text_len` readable octets, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_version_parse(text: *const u8, text_len: usize, out: Option<&mut MaybeUninit<Version>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_version_parse(
+    text: *const u8,
+    text_len: usize,
+    out: Option<&mut MaybeUninit<Version>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `text` is null or points to `text_len`
         // readable octets, which outlive this call.
@@ -322,11 +320,9 @@ pub extern "C" fn soyokaze_h1_field_encode_all(headers: Option<&Headers>, header
 /// How many octets a field section costs against the headers ceiling.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_h1_field_size(headers: Option<&Headers>) -> u64 {
-    crate::ffi::Guard::run(move || {
-        match headers {
-            Some(headers) => Field::size(headers),
-            None => 0,
-        }
+    crate::ffi::Guard::run(move || match headers {
+        Some(headers) => Field::size(headers),
+        None => 0,
     })
 }
 
@@ -338,7 +334,13 @@ pub extern "C" fn soyokaze_h1_field_size(headers: Option<&Headers>) -> u64 {
 /// `line` must either be null or point to `line_len` readable octets, and
 /// `name` and `value` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_field_parse(line: *const u8, line_len: usize, name: *mut Buffer, value: *mut Buffer, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_field_parse(
+    line: *const u8,
+    line_len: usize,
+    name: *mut Buffer,
+    value: *mut Buffer,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `line` is null or points to `line_len`
         // readable octets, which outlive this call.
@@ -377,7 +379,13 @@ pub unsafe extern "C" fn soyokaze_h1_field_parse(line: *const u8, line_len: usiz
 /// `block` must either be null or point to `block_len` readable octets, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_field_parse_block(block: *const u8, block_len: usize, max_count: usize, out: Option<&mut MaybeUninit<*mut Headers>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_field_parse_block(
+    block: *const u8,
+    block_len: usize,
+    max_count: usize,
+    out: Option<&mut MaybeUninit<*mut Headers>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `block` is null or points to `block_len`
         // readable octets, which outlive this call.
@@ -415,7 +423,13 @@ pub unsafe extern "C" fn soyokaze_h1_field_parse_block(block: *const u8, block_l
 /// writable. The three stay raw pointers because they share a type, and C
 /// may pass the same one twice, which two `&mut` references may not be.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_field_block_end(data: *const u8, data_len: usize, searched: *mut usize, fields_end: *mut usize, section_end: *mut usize) -> bool {
+pub unsafe extern "C" fn soyokaze_h1_field_block_end(
+    data: *const u8,
+    data_len: usize,
+    searched: *mut usize,
+    fields_end: *mut usize,
+    section_end: *mut usize,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -480,7 +494,13 @@ pub unsafe extern "C" fn soyokaze_h1_chunk_encode(data: *const u8, data_len: usi
 /// `data` must either be null or point to `data_len` readable octets, and
 /// `size` and `read` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_chunk_parse_size(data: *const u8, data_len: usize, size: *mut usize, read: *mut usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_chunk_parse_size(
+    data: *const u8,
+    data_len: usize,
+    size: *mut usize,
+    read: *mut usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -518,7 +538,14 @@ pub unsafe extern "C" fn soyokaze_h1_chunk_parse_size(data: *const u8, data_len:
 /// As [`soyokaze_h1_chunk_parse_size`], and `start` and `end` must either be
 /// null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_chunk_decode(data: *const u8, data_len: usize, start: *mut usize, end: *mut usize, read: *mut usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_chunk_decode(
+    data: *const u8,
+    data_len: usize,
+    start: *mut usize,
+    end: *mut usize,
+    read: *mut usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -579,7 +606,13 @@ pub enum BodyKind {
 /// body however it is labelled, and a successful response to `CONNECT` is
 /// followed by tunnelled octets rather than a body. Pass `-1` for a request.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_h1_body_length(message: Option<&Message>, method: i32, kind: Option<&mut MaybeUninit<BodyKind>>, length: Option<&mut MaybeUninit<u64>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_h1_body_length(
+    message: Option<&Message>,
+    method: i32,
+    kind: Option<&mut MaybeUninit<BodyKind>>,
+    length: Option<&mut MaybeUninit<u64>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(message) = message else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -616,7 +649,12 @@ pub extern "C" fn soyokaze_h1_body_length(message: Option<&Message>, method: i32
 /// `value` must either be null or point to `value_len` readable octets, and
 /// `out` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_h1_content_length(value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<u64>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_h1_content_length(
+    value: *const u8,
+    value_len: usize,
+    out: Option<&mut MaybeUninit<u64>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `value` is null or points to `value_len`
         // readable octets, which outlive this call.

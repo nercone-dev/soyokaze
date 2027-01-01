@@ -61,13 +61,7 @@ impl Group {
     /// Nothing is written yet: a group that turns out to have no case selected
     /// says nothing at all, rather than heading a table it never fills.
     pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            cases: Vec::new(),
-            budget: Budget::from_env(),
-            report: Report::from_env(),
-            filter: Filter::from_env(),
-        }
+        Self { name: name.into(), cases: Vec::new(), budget: Budget::from_env(), report: Report::from_env(), filter: Filter::from_env() }
     }
 
     /// Whether this group was named, which is what says whether a fixture

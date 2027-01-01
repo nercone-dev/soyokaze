@@ -7,14 +7,11 @@ const VECTORS: &[(&str, &[u8])] = &[
     ("custom-value", &[0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xb8, 0xe8, 0xb4, 0xbf]),
     ("302", &[0x64, 0x02]),
     ("private", &[0xae, 0xc3, 0x77, 0x1a, 0x4b]),
-    ("Mon, 21 Oct 2013 20:13:21 GMT", &[
-        0xd0, 0x7a, 0xbe, 0x94, 0x10, 0x54, 0xd4, 0x44, 0xa8, 0x20, 0x05, 0x95, 0x04, 0x0b, 0x81,
-        0x66, 0xe0, 0x82, 0xa6, 0x2d, 0x1b, 0xff,
-    ]),
-    ("https://www.example.com", &[
-        0x9d, 0x29, 0xad, 0x17, 0x18, 0x63, 0xc7, 0x8f, 0x0b, 0x97, 0xc8, 0xe9, 0xae, 0x82, 0xae,
-        0x43, 0xd3,
-    ]),
+    (
+        "Mon, 21 Oct 2013 20:13:21 GMT",
+        &[0xd0, 0x7a, 0xbe, 0x94, 0x10, 0x54, 0xd4, 0x44, 0xa8, 0x20, 0x05, 0x95, 0x04, 0x0b, 0x81, 0x66, 0xe0, 0x82, 0xa6, 0x2d, 0x1b, 0xff],
+    ),
+    ("https://www.example.com", &[0x9d, 0x29, 0xad, 0x17, 0x18, 0x63, 0xc7, 0x8f, 0x0b, 0x97, 0xc8, 0xe9, 0xae, 0x82, 0xae, 0x43, 0xd3]),
 ];
 
 #[test]
@@ -136,11 +133,7 @@ fn the_codebook_spells_out_every_code_word() {
     for (value, symbol) in Huffman::table().iter().copied().enumerate() {
         let bits = symbol.code << (30 - symbol.length) | ((1u32 << (30 - symbol.length)) - 1);
 
-        assert_eq!(
-            huffman::CODEBOOK.symbol(bits),
-            Some((value as u16, symbol.length as u32)),
-            "symbol {value} does not read back out of its own code word"
-        );
+        assert_eq!(huffman::CODEBOOK.symbol(bits), Some((value as u16, symbol.length as u32)), "symbol {value} does not read back out of its own code word");
     }
 }
 
@@ -188,9 +181,11 @@ fn decoding_follows_the_padding_rules_over_every_short_input() {
                 while at + (length as usize) < bits.len() && found.is_none() && length < 30 {
                     code = code << 1 | bits[at + length as usize] as u32;
                     length += 1;
-                    found = lengths.iter().position(|held| *held == length).map(|_| ()).and_then(|_| {
-                        Huffman::table().iter().position(|symbol| symbol.length == length && symbol.code == code)
-                    });
+                    found = lengths
+                        .iter()
+                        .position(|held| *held == length)
+                        .map(|_| ())
+                        .and_then(|_| Huffman::table().iter().position(|symbol| symbol.length == length && symbol.code == code));
                 }
 
                 match found {

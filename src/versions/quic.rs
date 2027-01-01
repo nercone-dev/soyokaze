@@ -26,11 +26,11 @@ use std::sync::Arc;
 
 use boring::ssl::SslContextBuilder;
 
+use crate::helpers::sync;
+use crate::tls::{ECHKeys, Identity, Security, TLSConfig, TicketKeys};
 use crate::types::{ALPN, Limits, Role, TransportKind, Version};
 use crate::versions::common::Error;
-use crate::tls::{ECHKeys, Identity, Security, TLSConfig, TicketKeys};
 use boring::x509::store::X509Store;
-use crate::helpers::sync;
 
 pub mod endpoint;
 pub mod initial;
@@ -225,7 +225,9 @@ impl StreamRead {
             Ok((len, fin)) => Ok(Self::Data { len, fin }),
             Err(quiche::Error::Done) => Ok(Self::Done),
             Err(quiche::Error::StreamReset(code)) => Ok(Self::Reset(code)),
-            Err(quiche::Error::InvalidStreamState(_)) if !(QUICStreamID::is_uni(stream_id) && QUICStreamID::client_initiated(stream_id) != server) => Ok(Self::Done),
+            Err(quiche::Error::InvalidStreamState(_)) if !(QUICStreamID::is_uni(stream_id) && QUICStreamID::client_initiated(stream_id) != server) => {
+                Ok(Self::Done)
+            }
             Err(err) => Err(Error::quic(err)),
         }
     }

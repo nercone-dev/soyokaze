@@ -87,7 +87,11 @@ fn values<'a>(fields: &'a [(String, String)], name: &str) -> Vec<&'a str> {
 
 /// Runs soyocurl with `arguments` while `serve` answers it.
 fn against<T>(arguments: &[&str], serve: impl FnOnce() -> T) -> T {
-    let mut client = Command::new(env!("CARGO_BIN_EXE_soyocurl")).args(["-q", "-sS", "--noproxy", "*", "--max-time", "30"]).args(arguments).spawn().expect("soyocurl did not start");
+    let mut client = Command::new(env!("CARGO_BIN_EXE_soyocurl"))
+        .args(["-q", "-sS", "--noproxy", "*", "--max-time", "30"])
+        .args(arguments)
+        .spawn()
+        .expect("soyocurl did not start");
     let served = serve();
     // The server hangs up without an answer, so the exit status says nothing.
     client.wait().expect("soyocurl did not end");
@@ -100,7 +104,8 @@ fn against<T>(arguments: &[&str], serve: impl FnOnce() -> T) -> T {
 fn an_https_request_over_http2_says_https() {
     let listener = Listener::new();
     let url = format!("https://localhost:{}/path", listener.port());
-    let fields = against(&["-k", "--http2", "--resolve", &format!("localhost:{}:127.0.0.1", listener.port()), &url], || Listener::request(listener.accept_tls()));
+    let fields =
+        against(&["-k", "--http2", "--resolve", &format!("localhost:{}:127.0.0.1", listener.port()), &url], || Listener::request(listener.accept_tls()));
 
     assert_eq!(values(&fields, ":scheme"), ["https"]);
     assert_eq!(values(&fields, ":authority"), [format!("localhost:{}", listener.port())]);
@@ -270,7 +275,12 @@ fn http3_is_held_to_the_pinned_key_and_the_revocation_list() {
             next_update: rcgen::date_time_ymd(4000, 1, 1),
             crl_number: rcgen::SerialNumber::from(1u64),
             issuing_distribution_point: None,
-            revoked_certs: vec![rcgen::RevokedCertParams { serial_number: rcgen::SerialNumber::from(revoked), revocation_time: now, reason_code: None, invalidity_date: None }],
+            revoked_certs: vec![rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from(revoked),
+                revocation_time: now,
+                reason_code: None,
+                invalidity_date: None,
+            }],
             key_identifier_method: rcgen::KeyIdMethod::Sha256,
         }
         .signed_by(&authority)
@@ -347,7 +357,21 @@ fn a_redirect_to_an_hsts_host_is_made_over_tls() {
     });
     let cache = directory("hsts").join("cache");
     std::fs::write(&cache, "hsts.test \"20991231 00:00:00\"\n").expect("not written");
-    let (_, output) = curl(&["--noproxy", "*", "-m", "2", "-L", "--hsts", &cache.display().to_string(), "--resolve", &format!("hsts.test:{}:127.0.0.1", site.port), &site.url("/go")], "");
+    let (_, output) = curl(
+        &[
+            "--noproxy",
+            "*",
+            "-m",
+            "2",
+            "-L",
+            "--hsts",
+            &cache.display().to_string(),
+            "--resolve",
+            &format!("hsts.test:{}:127.0.0.1", site.port),
+            &site.url("/go"),
+        ],
+        "",
+    );
     assert_eq!(output, "");
     assert!(site.seen().iter().all(|request| request.target() != "/plain"), "asked for in the clear");
 }
@@ -510,7 +534,9 @@ fn files_are_read_in_part_and_written() {
     let source = directory.join("source");
     std::fs::write(&source, "0123456789").expect("not written");
     let url = format!("file://{}", source.display());
-    for (arguments, output) in [(&[][..], "0123456789"), (&["-r", "2-4"], "234"), (&["-r", "7-"], "789"), (&["-r", "-3"], "789"), (&["-C", "8"], "89"), (&["-I"], "")] {
+    for (arguments, output) in
+        [(&[][..], "0123456789"), (&["-r", "2-4"], "234"), (&["-r", "7-"], "789"), (&["-r", "-3"], "789"), (&["-C", "8"], "89"), (&["-I"], "")]
+    {
         let mut arguments = arguments.to_vec();
         arguments.push(&url);
         assert_eq!(curl(&arguments, ""), (0, output.to_owned()), "{arguments:?}");

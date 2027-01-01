@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::errors::Error;
 use crate::codecs::date::{Civil, HTTPDate};
 use crate::codecs::punycode::Punycode;
+use crate::errors::Error;
 use crate::helpers::sync::Lock;
 use crate::types::{Limits, URL};
 
@@ -306,16 +306,22 @@ impl SetCookie {
         let mut year = None;
 
         for token in text.as_bytes().split(|byte| delimiter(*byte)).filter(|token| !token.is_empty()) {
-            if clock.is_none() && let Some(found) = time(token) {
+            if clock.is_none()
+                && let Some(found) = time(token)
+            {
                 clock = Some(found);
-            } else if day.is_none() && let Some((found, _)) = digits(token, 1, 2) {
+            } else if day.is_none()
+                && let Some((found, _)) = digits(token, 1, 2)
+            {
                 day = Some(found);
             } else if month.is_none()
                 && token.len() >= 3
                 && let Some(index) = HTTPDate::MONTHS.iter().position(|name| token[..3].eq_ignore_ascii_case(name.as_bytes()))
             {
                 month = Some(index as u8 + 1);
-            } else if year.is_none() && let Some((found, _)) = digits(token, 2, 4) {
+            } else if year.is_none()
+                && let Some((found, _)) = digits(token, 2, 4)
+            {
                 year = Some(found);
             }
         }
@@ -790,7 +796,12 @@ impl BundledSuffixes {
     /// The public suffix of `domain`, as [`PublicSuffixList::public_suffix`]
     /// finds it, over the built-in rules.
     pub fn public_suffix(domain: &str) -> &str {
-        PublicSuffixList::suffix_with(domain, |suffix| Self::contains(Self::RULES, suffix), |suffix| Self::contains(Self::WILDCARDS, suffix), |suffix| Self::contains(Self::EXCEPTIONS, suffix))
+        PublicSuffixList::suffix_with(
+            domain,
+            |suffix| Self::contains(Self::RULES, suffix),
+            |suffix| Self::contains(Self::WILDCARDS, suffix),
+            |suffix| Self::contains(Self::EXCEPTIONS, suffix),
+        )
     }
 
     /// What a [`CookieJar`] starts with: the built-in list with the `psl`
@@ -1253,7 +1264,8 @@ impl CookieJar {
             // RFC 6265bis §5.7 step 23: the cookie replaced is the one with
             // the same name, domain, host-only flag and path; a host-only
             // cookie and a domain cookie of the same domain are two cookies.
-            let old = entries.iter().position(|stored| stored.name == cookie.name && stored.domain == domain && stored.host_only == host_only && stored.path == path);
+            let old =
+                entries.iter().position(|stored| stored.name == cookie.name && stored.domain == domain && stored.host_only == host_only && stored.path == path);
 
             if expired || !Self::holds(&self.limits) {
                 if let Some(old) = old {
@@ -1262,15 +1274,7 @@ impl CookieJar {
                 continue;
             }
 
-            let stored = StoredCookie {
-                name: cookie.name,
-                value: cookie.value,
-                domain,
-                host_only,
-                path,
-                secure: cookie.secure,
-                expires,
-            };
+            let stored = StoredCookie { name: cookie.name, value: cookie.value, domain, host_only, path, secure: cookie.secure, expires };
 
             // Replacing takes up no more room than the old cookie did.
             if let Some(old) = old {
@@ -1327,4 +1331,3 @@ impl CookieJar {
         Lock::on(&self.entries).retain(|cookie| !cookie.expires.is_some_and(|expiry| expiry <= now));
     }
 }
-

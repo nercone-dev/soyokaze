@@ -164,10 +164,7 @@ fn only_one_trailing_line_feed_is_removed_from_the_data() {
 
 #[test]
 fn the_last_event_id_persists_across_events() {
-    assert_eq!(
-        parse(b"id: 7\ndata: a\n\ndata: b\n\nid: 8\ndata: c\n\n"),
-        [event("message", "a", "7"), event("message", "b", "7"), event("message", "c", "8")],
-    );
+    assert_eq!(parse(b"id: 7\ndata: a\n\ndata: b\n\nid: 8\ndata: c\n\n"), [event("message", "a", "7"), event("message", "b", "7"), event("message", "c", "8")],);
 }
 
 #[test]
@@ -208,7 +205,14 @@ fn a_retry_of_ascii_digits_sets_the_reconnection_time() {
 
 #[test]
 fn a_retry_that_is_not_only_ascii_digits_is_ignored() {
-    for body in [&b"retry: 1000\nretry: 1.5\n"[..], b"retry: 1000\nretry: -1\n", b"retry: 1000\nretry: 20 \n", b"retry: 1000\nretry: +3\n", b"retry: 1000\nretry: \xD9\xA3\n", b"retry: 1000\nretry:\n"] {
+    for body in [
+        &b"retry: 1000\nretry: 1.5\n"[..],
+        b"retry: 1000\nretry: -1\n",
+        b"retry: 1000\nretry: 20 \n",
+        b"retry: 1000\nretry: +3\n",
+        b"retry: 1000\nretry: \xD9\xA3\n",
+        b"retry: 1000\nretry:\n",
+    ] {
         assert_eq!(stream_of(body).retry(), Some(1000), "{:?}", String::from_utf8_lossy(body));
     }
     assert_eq!(stream_of(b"retry: x\n").retry(), None);

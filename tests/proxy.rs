@@ -33,7 +33,13 @@ async fn expect_nothing(mut peer: DuplexStream) {
 
 /// Runs an HTTP CONNECT to `host:port` against a peer that checks the
 /// request and writes `reply`, returning the result and the client side.
-async fn connect_http(host: &str, port: u16, credentials: Option<ProxyCredentials>, request: &'static [u8], reply: &'static [u8]) -> (Result<(), Error>, DuplexStream) {
+async fn connect_http(
+    host: &str,
+    port: u16,
+    credentials: Option<ProxyCredentials>,
+    request: &'static [u8],
+    reply: &'static [u8],
+) -> (Result<(), Error>, DuplexStream) {
     let (mut client, mut peer) = duplex(64 * 1024);
     let script = tokio::spawn(async move {
         expect(&mut peer, request).await;
@@ -402,7 +408,14 @@ fn the_lowercase_name_wins_when_both_are_set() {
 
 #[test]
 fn the_uppercase_name_is_read_when_the_lowercase_one_is_unset_or_empty() {
-    let environment = ProxyEnvironment::from_lookup(lookup(&[("HTTPS_PROXY", "http://upper.example"), ("all_proxy", ""), ("ALL_PROXY", "socks5h://upper-all.example"), ("no_proxy", "  "), ("NO_PROXY", "upper.internal")])).unwrap();
+    let environment = ProxyEnvironment::from_lookup(lookup(&[
+        ("HTTPS_PROXY", "http://upper.example"),
+        ("all_proxy", ""),
+        ("ALL_PROXY", "socks5h://upper-all.example"),
+        ("no_proxy", "  "),
+        ("NO_PROXY", "upper.internal"),
+    ]))
+    .unwrap();
 
     assert_eq!(environment.https.unwrap().host, "upper.example");
     assert_eq!(environment.all.unwrap().scheme, ProxyScheme::SOCKS5H);
@@ -473,7 +486,14 @@ fn the_process_environment_can_be_read() {
 #[tokio::test]
 async fn connect_sends_the_authority_form_and_a_matching_host() {
     // RFC 9112 §3.2.3 and its example; RFC 9110 §7.2 for Host.
-    let (result, _) = connect_http("server.example.com", 80, None, b"CONNECT server.example.com:80 HTTP/1.1\r\nHost: server.example.com:80\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\n").await;
+    let (result, _) = connect_http(
+        "server.example.com",
+        80,
+        None,
+        b"CONNECT server.example.com:80 HTTP/1.1\r\nHost: server.example.com:80\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\n\r\n",
+    )
+    .await;
 
     result.unwrap();
 }
@@ -503,13 +523,21 @@ async fn an_ipv6_target_is_bracketed_in_the_authority() {
     let (result, _) = connect_http("[2001:db8::1]", 443, None, request, b"HTTP/1.1 200 OK\r\n\r\n").await;
     result.unwrap();
 
-    let (result, _) = connect_http("192.0.2.1", 8443, None, b"CONNECT 192.0.2.1:8443 HTTP/1.1\r\nHost: 192.0.2.1:8443\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\n").await;
+    let (result, _) =
+        connect_http("192.0.2.1", 8443, None, b"CONNECT 192.0.2.1:8443 HTTP/1.1\r\nHost: 192.0.2.1:8443\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\n").await;
     result.unwrap();
 }
 
 #[tokio::test]
 async fn the_octets_after_the_head_belong_to_the_tunnel() {
-    let (result, mut client) = connect_http("example.com", 443, None, b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", b"HTTP/1.1 200 OK\r\nVia: 1.1 proxy\r\n\r\n\x16\x03\x01tunnel").await;
+    let (result, mut client) = connect_http(
+        "example.com",
+        443,
+        None,
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nVia: 1.1 proxy\r\n\r\n\x16\x03\x01tunnel",
+    )
+    .await;
     result.unwrap();
 
     let mut tunnel = Vec::new();
@@ -522,7 +550,8 @@ async fn a_2xx_reply_ignores_content_length_and_transfer_encoding() {
     // RFC 9110 §9.3.6: a client MUST ignore Content-Length or
     // Transfer-Encoding in a 2xx reply to CONNECT.
     let request = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
-    let (result, mut client) = connect_http("example.com", 443, None, request, b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nTransfer-Encoding: chunked\r\n\r\nHELLO").await;
+    let (result, mut client) =
+        connect_http("example.com", 443, None, request, b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nTransfer-Encoding: chunked\r\n\r\nHELLO").await;
     result.unwrap();
 
     let mut tunnel = Vec::new();
@@ -537,7 +566,8 @@ async fn any_2xx_status_opens_the_tunnel() {
         assert_eq!(read_reply(ProxyTunnel::default(), reply).await.unwrap() / 100, 2);
     }
 
-    let (result, _) = connect_http("example.com", 443, None, b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", b"HTTP/1.0 204 No Content\r\n\r\n").await;
+    let (result, _) =
+        connect_http("example.com", 443, None, b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", b"HTTP/1.0 204 No Content\r\n\r\n").await;
     result.unwrap();
 }
 
@@ -552,7 +582,12 @@ async fn a_407_is_an_error_that_names_the_status() {
 
 #[tokio::test]
 async fn a_non_2xx_status_is_an_error() {
-    for (reply, status) in [(&b"HTTP/1.1 403 Forbidden\r\n\r\n"[..], "403"), (b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\n\r\nbad", "502"), (b"HTTP/1.1 101 Switching Protocols\r\n\r\n", "101"), (b"HTTP/1.1 301 Moved\r\n\r\n", "301")] {
+    for (reply, status) in [
+        (&b"HTTP/1.1 403 Forbidden\r\n\r\n"[..], "403"),
+        (b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\n\r\nbad", "502"),
+        (b"HTTP/1.1 101 Switching Protocols\r\n\r\n", "101"),
+        (b"HTTP/1.1 301 Moved\r\n\r\n", "301"),
+    ] {
         let (result, _) = connect_http("example.com", 443, None, b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", reply).await;
 
         assert!(matches!(&result, Err(Error::Protocol(reason)) if reason.contains(status)), "{result:?}");
@@ -602,7 +637,13 @@ async fn obs_text_in_the_reason_phrase_is_accepted() {
 
 #[tokio::test]
 async fn a_bare_lf_or_cr_is_refused() {
-    for reply in [&b"HTTP/1.1 200 OK\n\n"[..], b"HTTP/1.1 200 OK\r\nVia: x\n\r\n", b"HTTP/1.1 200 OK\r\n\n", b"HTTP/1.1 200 OK\rX\r\n\r\n", b"HTTP/1.1 200 OK\r\nVia: a\rb\r\n\r\n"] {
+    for reply in [
+        &b"HTTP/1.1 200 OK\n\n"[..],
+        b"HTTP/1.1 200 OK\r\nVia: x\n\r\n",
+        b"HTTP/1.1 200 OK\r\n\n",
+        b"HTTP/1.1 200 OK\rX\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nVia: a\rb\r\n\r\n",
+    ] {
         let result = read_reply(ProxyTunnel::default(), reply).await;
         assert!(matches!(result, Err(Error::Protocol(_))), "{:?}: {result:?}", String::from_utf8_lossy(reply));
     }
@@ -613,7 +654,12 @@ async fn a_malformed_field_line_is_refused() {
     // RFC 9112 §5: field-line = field-name ":" OWS field-value OWS, the name
     // a token (RFC 9110 §5.1), the value without control octets but HTAB
     // (RFC 9110 §5.5).
-    for reply in [&b"HTTP/1.1 200 OK\r\nno colon\r\n\r\n"[..], b"HTTP/1.1 200 OK\r\n: empty name\r\n\r\n", b"HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n", b"HTTP/1.1 200 OK\r\nVia: a\x00b\r\n\r\n"] {
+    for reply in [
+        &b"HTTP/1.1 200 OK\r\nno colon\r\n\r\n"[..],
+        b"HTTP/1.1 200 OK\r\n: empty name\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nVia: a\x00b\r\n\r\n",
+    ] {
         let result = read_reply(ProxyTunnel::default(), reply).await;
         assert!(matches!(result, Err(Error::Protocol(_))), "{:?}: {result:?}", String::from_utf8_lossy(reply));
     }
@@ -913,7 +959,8 @@ async fn open_runs_the_handshake_the_scheme_calls_for() {
     let (mut client, mut peer) = duplex(1024);
     let proxy = Proxy::parse("https://Aladdin:open%20sesame@proxy.example").unwrap();
     let task = tokio::spawn(async move {
-        expect(&mut peer, format!("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: {ALADDIN_BASIC}\r\n\r\n").as_bytes()).await;
+        expect(&mut peer, format!("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: {ALADDIN_BASIC}\r\n\r\n").as_bytes())
+            .await;
         peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
     });
     ProxyTunnel::default().open(&mut client, &proxy, "example.com", 443).await.unwrap();

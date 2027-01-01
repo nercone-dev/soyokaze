@@ -131,7 +131,6 @@ fn capsule_protocol_is_a_boolean() {
     assert_eq!(headers.get("capsule-protocol"), Some("?1"));
 }
 
-
 /// RFC 9297 §3.2: the Capsule Protocol MUST NOT be used with messages that
 /// carry Content-Length, Content-Type or Transfer-Encoding, nor with a
 /// response of 204, 205 or 206; a receiver treats one as malformed.
@@ -352,7 +351,6 @@ fn a_connect_udp_request_is_shaped_as_rfc_9298_says() {
     }
 }
 
-
 /// RFC 9298 §3.3 and §3.5: a response is successful only if it meets the
 /// requirements of starting the Capsule Protocol (RFC 9297 §3.2); otherwise
 /// the client treats the attempt as failed.
@@ -414,7 +412,23 @@ fn an_internet_policy_holds_back_the_internal_ranges() {
     for address in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
         assert!(policy.permits(address.parse().expect("an address")), "{address}");
     }
-    for address in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "::", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1"] {
+    for address in [
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+    ] {
         assert!(!policy.permits(address.parse().expect("an address")), "{address}");
         assert!(UDPProxyPolicy::internal(address.parse().expect("an address")), "{address}");
     }
@@ -437,7 +451,6 @@ fn an_internal_network_needs_both_allow_and_allow_internal() {
     assert!(!policy.permits("10.0.0.1".parse().expect("an address")), "only what allow names");
 }
 
-
 /// The IANA IPv4 and IPv6 Special-Purpose Address Registries' blocks that are
 /// not globally reachable, and an IPv4 address carried in IPv6 judged as
 /// the IPv4 address it is.
@@ -445,19 +458,37 @@ fn an_internal_network_needs_both_allow_and_allow_internal() {
 fn the_special_purpose_blocks_are_internal() {
     let internal = [
         // IPv4.
-        "192.88.99.1", "192.0.0.9", "198.18.0.1", "203.0.113.1", "240.0.0.1",
+        "192.88.99.1",
+        "192.0.0.9",
+        "198.18.0.1",
+        "203.0.113.1",
+        "240.0.0.1",
         // ::/96, IPv4-compatible, with an internal address inside.
-        "::127.0.0.1", "::10.0.0.1",
+        "::127.0.0.1",
+        "::10.0.0.1",
         // ::ffff:0:0:0/96, IPv4-translated.
-        "::ffff:0:127.0.0.1", "::ffff:0:192.168.0.1",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:192.168.0.1",
         // 2002::/16, 6to4, around an internal address.
-        "2002:7f00:1::1", "2002:c0a8:101::1",
+        "2002:7f00:1::1",
+        "2002:c0a8:101::1",
         // 100::/64 discard-only, 100:0:0:1::/64 dummy.
-        "100::1", "100:0:0:1::1",
+        "100::1",
+        "100:0:0:1::1",
         // 2001::/23: Teredo, benchmarking, ORCHID, ORCHIDv2.
-        "2001::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2001:2::1", "2001:10::1", "2001:20::1",
+        "2001::1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:20::1",
         // Documentation, NAT64 local use, SRv6, site-local.
-        "2001:db8::1", "3fff::1", "3fff:fff::1", "64:ff9b:1::1", "5f00::1", "fec0::1", "feff::1",
+        "2001:db8::1",
+        "3fff::1",
+        "3fff:fff::1",
+        "64:ff9b:1::1",
+        "5f00::1",
+        "fec0::1",
+        "feff::1",
     ];
     for address in internal {
         assert!(UDPProxyPolicy::internal(address.parse().expect("an address")), "{address}");
@@ -483,7 +514,10 @@ fn a_proxy_status_names_the_proxy_and_the_error() {
     let list = soyokaze::codecs::structured::List::parse(value.as_bytes()).expect("Proxy-Status is a Structured Fields List");
     let [soyokaze::codecs::structured::Member::Item(item)] = &list.0[..] else { panic!("{value}") };
     assert!(matches!(&item.bare, soyokaze::codecs::structured::BareItem::String(name) if name == "proxy.test:4443"), "{value}");
-    assert!(matches!(item.parameters.get("error"), Some(soyokaze::codecs::structured::BareItem::Token(error)) if error == "destination_ip_prohibited"), "{value}");
+    assert!(
+        matches!(item.parameters.get("error"), Some(soyokaze::codecs::structured::BareItem::Token(error)) if error == "destination_ip_prohibited"),
+        "{value}"
+    );
 }
 
 /// RFC 9298 §3.1: a socket error that leaves the socket usable is passed
@@ -668,7 +702,6 @@ async fn the_end_of_the_tunnel_is_told_apart_from_a_cut() {
     assert!(matches!(within(session.receive()).await, Err(Error::Protocol(_))));
 }
 
-
 /// RFC 9298 §5: no UDP payload is longer than 65,527 octets; an endpoint
 /// MUST NOT send a longer one under Context ID 0.
 #[tokio::test]
@@ -823,7 +856,10 @@ struct Proxy {
 
 impl Proxy {
     fn loopback() -> Self {
-        Self { policy: UDPProxyPolicy { allow: vec![IPNetwork::parse("127.0.0.0/8").expect("a network")], deny: Vec::new(), allow_internal: true }, accept: true }
+        Self {
+            policy: UDPProxyPolicy { allow: vec![IPNetwork::parse("127.0.0.0/8").expect("a network")], deny: Vec::new(), allow_internal: true },
+            accept: true,
+        }
     }
 }
 
@@ -845,7 +881,11 @@ async fn serve(version: Version, proxy: Proxy) -> (soyokaze::ServerHandle, Clien
     match version {
         Version::V3_0 => {
             let certificate = certificate();
-            let server = Server::new(ServerConfig { versions: vec![Version::V3_0], identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)), ..ServerConfig::default() });
+            let server = Server::new(ServerConfig {
+                versions: vec![Version::V3_0],
+                identity: Some(Identity::new(vec![certificate.der.clone()], certificate.key)),
+                ..ServerConfig::default()
+            });
             let handle = server.serve(proxy, &[Port::QUIC(0)]).await.expect("the QUIC port did not bind");
             let port = handle.address().expect("no address").port();
             let client = Client::new(ClientConfig { versions: vec![Version::V3_0], roots: Some(vec![certificate.der]), ..ClientConfig::default() });
@@ -1016,7 +1056,11 @@ async fn a_refusal_says_why_in_proxy_status() {
     let (handle, _client, base) = serve(Version::V1_1, Proxy { policy: UDPProxyPolicy::default(), accept: true }).await;
     let authority = base.trim_start_matches("http://").to_owned();
 
-    let ask = |extra: &str| format!("GET /.well-known/masque/udp/127.0.0.1/9/ HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n{extra}\r\n");
+    let ask = |extra: &str| {
+        format!(
+            "GET /.well-known/masque/udp/127.0.0.1/9/ HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n{extra}\r\n"
+        )
+    };
 
     let mut stream = tokio::net::TcpStream::connect(&authority).await.expect("no connection");
     stream.write_all(ask("").as_bytes()).await.expect("the request was not sent");

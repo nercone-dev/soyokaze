@@ -72,9 +72,7 @@ fn formats(certificate: &Certificate) {
 
     // A chain is however long the issuer made it, so reading one must cost
     // what it is long and no more.
-    group.growth("certificates, over the chain length", &[1, 2, 4, 8, 16], |length| chain(certificate, length), |pem| {
-        Format::certificates(black_box(pem))
-    });
+    group.growth("certificates, over the chain length", &[1, 2, 4, 8, 16], |length| chain(certificate, length), |pem| Format::certificates(black_box(pem)));
 }
 
 fn identities(certificate: &Certificate) {
@@ -121,9 +119,12 @@ fn contexts(certificate: &Certificate) {
         group.time(&format!("client (one version, {version})"), || black_box(&config).client(&roots, std::slice::from_ref(version), None));
     }
 
-    group.growth("client, over the roots it trusts", &[1, 2, 4, 8, 16], |count| vec![certificate.der.clone(); count], |roots| {
-        black_box(&config).client(roots, versions, None).is_ok()
-    });
+    group.growth(
+        "client, over the roots it trusts",
+        &[1, 2, 4, 8, 16],
+        |count| vec![certificate.der.clone(); count],
+        |roots| black_box(&config).client(roots, versions, None).is_ok(),
+    );
 }
 
 fn ech(certificate: &Certificate) {

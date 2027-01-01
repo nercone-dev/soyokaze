@@ -29,17 +29,17 @@ mod support;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use soyokaze::cookies::{Cookie, SetCookie};
+use soyokaze::codecs::base64::Base64;
 use soyokaze::codecs::compression::Compression;
 use soyokaze::codecs::hpack::{Decoder as HpackDecoder, Encoder as HpackEncoder};
+use soyokaze::codecs::huffman::Huffman;
 use soyokaze::codecs::qpack::{Decoder as QpackDecoder, Encoder as QpackEncoder};
+use soyokaze::cookies::{Cookie, SetCookie};
 use soyokaze::finalizer::RequestFinalizer;
 use soyokaze::helpers::text::Text;
-use soyokaze::codecs::base64::Base64;
-use soyokaze::codecs::huffman::Huffman;
 use soyokaze::types::{Body, ConnectionID, HeaderCase, Headers, Limits, Message, Method, Role, StreamID, URL, Version};
-use soyokaze::versions::connection::Connection;
 use soyokaze::versions::common;
+use soyokaze::versions::connection::Connection;
 use soyokaze::versions::h1::{self, H1Connection};
 use soyokaze::versions::h2::H2Connection;
 use soyokaze::versions::h3::{Frame as H3Frame, H3Session, Settings};
@@ -118,9 +118,7 @@ fn vocabulary() {
     group.footprint("Text::from_str (inline, 12 B)", ROUNDS, |_| Text::from_str("content-type"));
     group.footprint("Text::from_str (heap, 96 B)", ROUNDS, |_| Text::from_str(&"content-type".repeat(8)));
 
-    group.footprint("Cookie::parse (4 pairs)", ROUNDS, |_| {
-        Cookie::parse("session=8f14e45fceea167a5a36dedd4bea2543; consent=1; locale=en-GB; theme=dark")
-    });
+    group.footprint("Cookie::parse (4 pairs)", ROUNDS, |_| Cookie::parse("session=8f14e45fceea167a5a36dedd4bea2543; consent=1; locale=en-GB; theme=dark"));
     group.footprint("SetCookie::parse (every attribute)", ROUNDS, |_| {
         SetCookie::parse("session=8f14e45fceea167a5a36dedd4bea2543; Path=/; Max-Age=31536000; Secure; HttpOnly; SameSite=Lax")
     });

@@ -17,10 +17,7 @@ pub fn block(data: &[u8]) {
     let mut decoder = Decoder::new();
     let _ = decoder.decode(0, data);
 
-    assert!(
-        decoder.dynamic_table().size() <= decoder.dynamic_table().capacity(),
-        "the dynamic table grew past its capacity",
-    );
+    assert!(decoder.dynamic_table().size() <= decoder.dynamic_table().capacity(), "the dynamic table grew past its capacity",);
 }
 
 pub fn encoder_instruction(data: &[u8]) {
@@ -121,10 +118,6 @@ pub fn session(sections: &[Vec<HeaderField>]) {
             panic!("the encoder rejected the acknowledgement of its own section: {err}");
         }
 
-        assert_eq!(
-            encoder.dynamic_table().inserted_count(),
-            decoder.dynamic_table().inserted_count(),
-            "the two dynamic tables drifted apart",
-        );
+        assert_eq!(encoder.dynamic_table().inserted_count(), decoder.dynamic_table().inserted_count(), "the two dynamic tables drifted apart",);
     }
 }

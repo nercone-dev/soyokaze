@@ -351,16 +351,23 @@ async fn a_date_condition_with_more_than_one_member_is_ignored() {
 
     let alone = FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-modified-since", later), path.clone()).await;
     assert_eq!(alone.status_code, 304, "the fixture: one line alone is a condition");
-    let twice = FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-modified-since", later).with_header("if-modified-since", later), path.clone()).await;
+    let twice =
+        FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-modified-since", later).with_header("if-modified-since", later), path.clone())
+            .await;
     assert_eq!(twice.status_code, 200, "If-Modified-Since on two lines must be ignored");
 
     let alone = FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-unmodified-since", earlier), path.clone()).await;
     assert_eq!(alone.status_code, 412, "the fixture: one line alone is a condition");
-    let twice = FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-unmodified-since", earlier).with_header("if-unmodified-since", earlier), path.clone()).await;
+    let twice = FileResponse::serve(
+        &Request::new(Method::GET, "/d.txt").with_header("if-unmodified-since", earlier).with_header("if-unmodified-since", earlier),
+        path.clone(),
+    )
+    .await;
     assert_eq!(twice.status_code, 200, "If-Unmodified-Since on two lines must be ignored");
 
     // §13.1.4: "including when the field value appears to be a list of dates".
-    let listed = FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-unmodified-since", format!("{earlier}, {earlier}")), path.clone()).await;
+    let listed =
+        FileResponse::serve(&Request::new(Method::GET, "/d.txt").with_header("if-unmodified-since", format!("{earlier}, {earlier}")), path.clone()).await;
     assert_eq!(listed.status_code, 200, "a list of dates on one line must be ignored");
 
     let _ = std::fs::remove_file(&path);
@@ -377,10 +384,15 @@ async fn an_if_range_of_more_than_one_member_sends_the_whole_file() {
     let whole = FileResponse::serve(&Request::new(Method::GET, "/i.txt"), path.clone()).await;
     let tag = whole.headers.get("etag").expect("an ETag is sent").to_owned();
 
-    let alone = FileResponse::serve(&Request::new(Method::GET, "/i.txt").with_header("range", "bytes=0-1").with_header("if-range", tag.clone()), path.clone()).await;
+    let alone =
+        FileResponse::serve(&Request::new(Method::GET, "/i.txt").with_header("range", "bytes=0-1").with_header("if-range", tag.clone()), path.clone()).await;
     assert_eq!(alone.status_code, 206, "the fixture: a matching If-Range lets the range through");
 
-    let twice = FileResponse::serve(&Request::new(Method::GET, "/i.txt").with_header("range", "bytes=0-1").with_header("if-range", tag.clone()).with_header("if-range", tag), path.clone()).await;
+    let twice = FileResponse::serve(
+        &Request::new(Method::GET, "/i.txt").with_header("range", "bytes=0-1").with_header("if-range", tag.clone()).with_header("if-range", tag),
+        path.clone(),
+    )
+    .await;
     assert_eq!(twice.status_code, 200);
     assert_eq!(twice.headers.get("content-range"), None);
 

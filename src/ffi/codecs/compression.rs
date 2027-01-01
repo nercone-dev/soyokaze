@@ -11,10 +11,10 @@
 
 use std::mem::MaybeUninit;
 
+use crate::codecs::compression::EncoderSettings as RustEncoderSettings;
+use crate::codecs::compression::{Coding, Compression};
 use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::{Buffer, Slice};
-use crate::codecs::compression::{Coding, Compression};
-use crate::codecs::compression::EncoderSettings as RustEncoderSettings;
 use crate::types::Headers;
 
 impl Compression {
@@ -37,11 +37,9 @@ impl Compression {
 /// lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_compression_name(compression: i32) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match Compression::from_code(compression) {
-            Some(compression) => Slice::text(compression.as_str()),
-            None => Slice::text(""),
-        }
+    crate::ffi::Guard::run(move || match Compression::from_code(compression) {
+        Some(compression) => Slice::text(compression.as_str()),
+        None => Slice::text(""),
     })
 }
 
@@ -68,19 +66,15 @@ pub unsafe extern "C" fn soyokaze_compression_parse(token: *const u8, token_len:
 /// [`soyokaze_compression_coding`] indexes.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_compression_count() -> usize {
-    crate::ffi::Guard::run(move || {
-        Compression::CODINGS.len()
-    })
+    crate::ffi::Guard::run(move || Compression::CODINGS.len())
 }
 
 /// The coding at `index` in preference order, or `-1` past the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_compression_coding(index: usize) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match Compression::CODINGS.get(index) {
-            Some(compression) => *compression as i32,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match Compression::CODINGS.get(index) {
+        Some(compression) => *compression as i32,
+        None => -1,
     })
 }
 
@@ -89,9 +83,7 @@ pub extern "C" fn soyokaze_compression_coding(index: usize) -> i32 {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_compression_accepted_field() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(Compression::ACCEPTED)
-    })
+    crate::ffi::Guard::run(move || Slice::text(Compression::ACCEPTED))
 }
 
 /// The best coding a field section's `Accept-Encoding` permits, or `-1`.
@@ -129,11 +121,9 @@ pub extern "C" fn soyokaze_compression_applied(headers: Option<&Headers>) -> i32
 /// Answers true for a coding this library does not implement.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_compression_encoded(headers: Option<&Headers>) -> bool {
-    crate::ffi::Guard::run(move || {
-        match headers {
-            Some(headers) => Compression::encoded(headers.get_all("content-encoding")),
-            None => false,
-        }
+    crate::ffi::Guard::run(move || match headers {
+        Some(headers) => Compression::encoded(headers.get_all("content-encoding")),
+        None => false,
     })
 }
 
@@ -241,18 +231,14 @@ impl EncoderSettings {
 /// The settings a coding is encoded with when nothing says otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_encoder_settings_default() -> EncoderSettings {
-    crate::ffi::Guard::run(move || {
-        EncoderSettings::build(&RustEncoderSettings::default())
-    })
+    crate::ffi::Guard::run(move || EncoderSettings::build(&RustEncoderSettings::default()))
 }
 
 /// The settings for small memory:
 /// [`EncoderSettings::compact`](crate::codecs::compression::EncoderSettings::compact).
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_encoder_settings_compact() -> EncoderSettings {
-    crate::ffi::Guard::run(move || {
-        EncoderSettings::build(&RustEncoderSettings::compact())
-    })
+    crate::ffi::Guard::run(move || EncoderSettings::build(&RustEncoderSettings::compact()))
 }
 
 /// Encodes octets in `compression` through `out`.
@@ -267,7 +253,13 @@ pub extern "C" fn soyokaze_encoder_settings_compact() -> EncoderSettings {
 /// `data` must either be null or point to `data_len` readable octets, and
 /// `out` and `error` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_compression_encode(compression: i32, data: *const u8, data_len: usize, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_compression_encode(
+    compression: i32,
+    data: *const u8,
+    data_len: usize,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -295,7 +287,14 @@ pub unsafe extern "C" fn soyokaze_compression_encode(compression: i32, data: *co
 ///
 /// As [`soyokaze_compression_encode`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_compression_encode_with(compression: i32, data: *const u8, data_len: usize, settings: Option<&EncoderSettings>, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_compression_encode_with(
+    compression: i32,
+    data: *const u8,
+    data_len: usize,
+    settings: Option<&EncoderSettings>,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.
@@ -327,7 +326,14 @@ pub unsafe extern "C" fn soyokaze_compression_encode_with(compression: i32, data
 ///
 /// As [`soyokaze_compression_encode`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_compression_decode(compression: i32, data: *const u8, data_len: usize, max: u64, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_compression_decode(
+    compression: i32,
+    data: *const u8,
+    data_len: usize,
+    max: u64,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.

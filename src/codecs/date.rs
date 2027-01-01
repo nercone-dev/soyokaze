@@ -69,7 +69,10 @@ impl Civil {
 
     /// Whether this names a date and time that exists.
     pub fn is_valid(&self) -> bool {
-        Self::days_in_month(self.year, self.month).is_some_and(|length| (1..=length).contains(&self.day)) && self.hour < 24 && self.minute < 60 && self.second < 60
+        Self::days_in_month(self.year, self.month).is_some_and(|length| (1..=length).contains(&self.day))
+            && self.hour < 24
+            && self.minute < 60
+            && self.second < 60
     }
 
     /// Midnight of the day `days` days after 1970-01-01, which is day 0.
@@ -89,14 +92,7 @@ impl Civil {
         let day = doy - (153 * mp + 2) / 5 + 1;
         let month = if mp < 10 { mp + 3 } else { mp - 9 };
 
-        Self {
-            year: era * 400 + yoe + i64::from(month <= 2),
-            month: month as u8,
-            day: day as u8,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        }
+        Self { year: era * 400 + yoe + i64::from(month <= 2), month: month as u8, day: day as u8, hour: 0, minute: 0, second: 0 }
     }
 
     /// The days from 1970-01-01 to this date, ignoring the time of day.
@@ -129,12 +125,7 @@ impl Civil {
         let days = seconds.div_euclid(Self::SECONDS_PER_DAY);
         let time = seconds.rem_euclid(Self::SECONDS_PER_DAY);
 
-        Self {
-            hour: (time / 3_600) as u8,
-            minute: (time % 3_600 / 60) as u8,
-            second: (time % 60) as u8,
-            ..Self::from_days(days)
-        }
+        Self { hour: (time / 3_600) as u8, minute: (time % 3_600 / 60) as u8, second: (time % 60) as u8, ..Self::from_days(days) }
     }
 
     /// The seconds from the Unix epoch to this date and time, negative before
@@ -306,7 +297,8 @@ impl HTTPDate {
     /// Exactly `count` ASCII digits, as a number. `count` is at most 4, so
     /// the number fits.
     pub fn digits(text: &str, count: usize) -> Option<u32> {
-        (count <= 4 && text.len() == count && text.bytes().all(|octet| octet.is_ascii_digit())).then(|| text.bytes().fold(0, |sum, octet| sum * 10 + u32::from(octet - b'0')))
+        (count <= 4 && text.len() == count && text.bytes().all(|octet| octet.is_ascii_digit()))
+            .then(|| text.bytes().fold(0, |sum, octet| sum * 10 + u32::from(octet - b'0')))
     }
 
     /// Writes the last `out.len()` decimal digits of `value` into `out`,

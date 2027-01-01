@@ -9,18 +9,16 @@
 use std::mem::MaybeUninit;
 use std::time::Instant;
 
-use crate::ffi::types::Limits;
-use crate::ffi::errors::{ErrorHandle, Status};
-use crate::ffi::{Buffer, Slice};
 use crate::cookies::{Cookie, CookieJar, PublicSuffixList, SameSite, SetCookie};
+use crate::ffi::errors::{ErrorHandle, Status};
+use crate::ffi::types::Limits;
+use crate::ffi::{Buffer, Slice};
 use crate::types::URL;
 
 /// Builds an empty `Cookie` field: no pairs yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookie_new() -> *mut Cookie {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Cookie::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Cookie::new())))
 }
 
 /// Reads a `Cookie` field value.
@@ -61,25 +59,19 @@ pub unsafe extern "C" fn soyokaze_cookie_free(cookie: *mut Cookie) {
 /// How many pairs the field holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookie_count(cookie: Option<&Cookie>) -> usize {
-    crate::ffi::Guard::run(move || {
-        cookie.map_or(0, |cookie| cookie.pairs.len())
-    })
+    crate::ffi::Guard::run(move || cookie.map_or(0, |cookie| cookie.pairs.len()))
 }
 
 /// The name of the pair at `index`, borrowed from `cookie`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookie_name(cookie: Option<&Cookie>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(cookie.and_then(|cookie| cookie.pairs.get(index)).map(|(name, _)| name.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(cookie.and_then(|cookie| cookie.pairs.get(index)).map(|(name, _)| name.as_str())))
 }
 
 /// The value of the pair at `index`, borrowed from `cookie`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookie_value(cookie: Option<&Cookie>, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(cookie.and_then(|cookie| cookie.pairs.get(index)).map(|(_, value)| value.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(cookie.and_then(|cookie| cookie.pairs.get(index)).map(|(_, value)| value.as_str())))
 }
 
 /// The value stored under this exact name, borrowed from `cookie`.
@@ -131,11 +123,9 @@ pub unsafe extern "C" fn soyokaze_cookie_append(cookie: Option<&mut Cookie>, nam
 /// Writes the pairs back out as a `Cookie` field value, owned by the caller.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookie_build(cookie: Option<&Cookie>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match cookie {
-            Some(cookie) => Buffer::new(cookie.build().into_bytes()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match cookie {
+        Some(cookie) => Buffer::new(cookie.build().into_bytes()),
+        None => Buffer::EMPTY,
     })
 }
 
@@ -166,7 +156,12 @@ pub unsafe extern "C" fn soyokaze_setcookie_new(name: *const u8, name_len: usize
 ///
 /// `value` must either be null or point to `value_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_setcookie_parse(value: *const u8, value_len: usize, out: Option<&mut MaybeUninit<*mut SetCookie>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_setcookie_parse(
+    value: *const u8,
+    value_len: usize,
+    out: Option<&mut MaybeUninit<*mut SetCookie>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -200,25 +195,19 @@ pub unsafe extern "C" fn soyokaze_setcookie_free(cookie: *mut SetCookie) {
 /// The cookie name, borrowed from `cookie`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_setcookie_name(cookie: Option<&SetCookie>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(cookie.map(|cookie| cookie.name.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(cookie.map(|cookie| cookie.name.as_str())))
 }
 
 /// The cookie value, borrowed from `cookie`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_setcookie_value(cookie: Option<&SetCookie>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(cookie.map(|cookie| cookie.value.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(cookie.map(|cookie| cookie.value.as_str())))
 }
 
 /// The `Expires` attribute, verbatim, or absent when there is none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_setcookie_expires(cookie: Option<&SetCookie>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(cookie.and_then(|cookie| cookie.expires.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(cookie.and_then(|cookie| cookie.expires.as_deref())))
 }
 
 /// Reads the `Max-Age` attribute through `out`, returning whether it is set.
@@ -248,45 +237,35 @@ pub extern "C" fn soyokaze_setcookie_max_age(cookie: Option<&SetCookie>, out: Op
 /// The `Domain` attribute, or absent when the cookie is host-only.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_setcookie_domain(cookie: Option<&SetCookie>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(cookie.and_then(|cookie| cookie.domain.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(cookie.and_then(|cookie| cookie.domain.as_deref())))
 }
 
 /// The `Path` attribute, or absent when the default path applies.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_setcookie_path(cookie: Option<&SetCookie>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(cookie.and_then(|cookie| cookie.path.as_deref()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(cookie.and_then(|cookie| cookie.path.as_deref())))
 }
 
 /// Whether the `Secure` attribute is set.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_setcookie_secure(cookie: Option<&SetCookie>) -> bool {
-    crate::ffi::Guard::run(move || {
-        cookie.is_some_and(|cookie| cookie.secure)
-    })
+    crate::ffi::Guard::run(move || cookie.is_some_and(|cookie| cookie.secure))
 }
 
 /// Whether the `HttpOnly` attribute is set.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_setcookie_httponly(cookie: Option<&SetCookie>) -> bool {
-    crate::ffi::Guard::run(move || {
-        cookie.is_some_and(|cookie| cookie.http_only)
-    })
+    crate::ffi::Guard::run(move || cookie.is_some_and(|cookie| cookie.http_only))
 }
 
 /// The `SameSite` attribute: `0` Strict, `1` Lax, `2` None, `-1` unset.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_setcookie_samesite(cookie: Option<&SetCookie>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match cookie.and_then(|cookie| cookie.same_site) {
-            Some(SameSite::Strict) => 0,
-            Some(SameSite::Lax) => 1,
-            Some(SameSite::None) => 2,
-            None => -1,
-        }
+    crate::ffi::Guard::run(move || match cookie.and_then(|cookie| cookie.same_site) {
+        Some(SameSite::Strict) => 0,
+        Some(SameSite::Lax) => 1,
+        Some(SameSite::None) => 2,
+        None => -1,
     })
 }
 
@@ -462,7 +441,11 @@ pub extern "C" fn soyokaze_setcookie_set_samesite(cookie: Option<&mut SetCookie>
 /// `cookie` must be a handle that has not been freed, and `out` must be
 /// writable.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_setcookie_build(cookie: Option<&SetCookie>, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_setcookie_build(
+    cookie: Option<&SetCookie>,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(cookie), Some(out)) = (cookie, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -482,9 +465,7 @@ pub extern "C" fn soyokaze_setcookie_build(cookie: Option<&SetCookie>, out: Opti
 /// `limits` must either be null or point to a readable [`Limits`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookiejar_new(limits: Option<&Limits>) -> *mut CookieJar {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(CookieJar::new().with_limits(Limits::parse_or_default(limits))))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(CookieJar::new().with_limits(Limits::parse_or_default(limits)))))
 }
 
 /// Releases a [`CookieJar`].
@@ -618,36 +599,28 @@ pub extern "C" fn soyokaze_cookiejar_prune(jar: Option<&CookieJar>) {
 /// How many cookies one jar may hold unless told otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookie_default_max_cookies() -> u32 {
-    crate::ffi::Guard::run(move || {
-        crate::cookies::CookieLimits::default().max_cookies
-    })
+    crate::ffi::Guard::run(move || crate::cookies::CookieLimits::default().max_cookies)
 }
 
 /// How many cookies one jar may hold per registrable domain unless told
 /// otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookie_default_max_cookies_per_domain() -> u16 {
-    crate::ffi::Guard::run(move || {
-        crate::cookies::CookieLimits::default().max_cookies_per_domain
-    })
+    crate::ffi::Guard::run(move || crate::cookies::CookieLimits::default().max_cookies_per_domain)
 }
 
 /// Whether an octet separates cookie pairs rather than belonging to one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookie_is_separator(octet: u8) -> bool {
-    crate::ffi::Guard::run(move || {
-        Cookie::is_separator(octet)
-    })
+    crate::ffi::Guard::run(move || Cookie::is_separator(octet))
 }
 
 /// How a `SameSite` attribute is written out, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_samesite_name(same_site: i32) -> Slice {
-    crate::ffi::Guard::run(move || {
-        match SameSite::from_code(same_site) {
-            Some(same_site) => Slice::text(same_site.as_str()),
-            None => Slice::ABSENT,
-        }
+    crate::ffi::Guard::run(move || match SameSite::from_code(same_site) {
+        Some(same_site) => Slice::text(same_site.as_str()),
+        None => Slice::ABSENT,
     })
 }
 
@@ -751,28 +724,22 @@ pub unsafe extern "C" fn soyokaze_cookie_default_path(target: *const u8, target_
 /// How many cookies the jar is holding.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookiejar_count(jar: Option<&CookieJar>) -> usize {
-    crate::ffi::Guard::run(move || {
-        match jar {
-            Some(jar) => crate::helpers::sync::Lock::on(&jar.entries).len(),
-            None => 0,
-        }
+    crate::ffi::Guard::run(move || match jar {
+        Some(jar) => crate::helpers::sync::Lock::on(&jar.entries).len(),
+        None => 0,
     })
 }
 
 /// How many cookies the jar may hold.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookiejar_max_cookies(jar: Option<&CookieJar>) -> u32 {
-    crate::ffi::Guard::run(move || {
-        jar.map_or(0, |jar| jar.limits.max_cookies)
-    })
+    crate::ffi::Guard::run(move || jar.map_or(0, |jar| jar.limits.max_cookies))
 }
 
 /// How many cookies the jar may hold for one domain.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_cookiejar_max_cookies_per_domain(jar: Option<&CookieJar>) -> u16 {
-    crate::ffi::Guard::run(move || {
-        jar.map_or(0, |jar| jar.limits.max_cookies_per_domain)
-    })
+    crate::ffi::Guard::run(move || jar.map_or(0, |jar| jar.limits.max_cookies_per_domain))
 }
 
 /// A stored cookie, as the jar holds it.
@@ -810,7 +777,12 @@ pub struct StoredCookie {
 /// A null `storage` writes nothing through `out`, since the entry would point
 /// into text nobody keeps; the call then only tests for the cookie.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_cookiejar_entry(jar: Option<&CookieJar>, index: usize, out: Option<&mut MaybeUninit<StoredCookie>>, storage: Option<&mut MaybeUninit<Buffer>>) -> bool {
+pub extern "C" fn soyokaze_cookiejar_entry(
+    jar: Option<&CookieJar>,
+    index: usize,
+    out: Option<&mut MaybeUninit<StoredCookie>>,
+    storage: Option<&mut MaybeUninit<Buffer>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         let Some(jar) = jar else {
             return false;
@@ -871,35 +843,27 @@ pub extern "C" fn soyokaze_cookiejar_entry(jar: Option<&CookieJar>, index: usize
 /// when the library was built without one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_bundled_suffixes_source() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(crate::cookies::BundledSuffixes::SOURCE)
-    })
+    crate::ffi::Guard::run(move || Slice::text(crate::cookies::BundledSuffixes::SOURCE))
 }
 
 /// The date of the built-in copy, borrowed from the library; empty when the
 /// library was built without one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_bundled_suffixes_date() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(crate::cookies::BundledSuffixes::DATE)
-    })
+    crate::ffi::Guard::run(move || Slice::text(crate::cookies::BundledSuffixes::DATE))
 }
 
 /// The SHA-256 of the built-in copy in lowercase hex, borrowed from the
 /// library; empty when the library was built without one.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_bundled_suffixes_sha256() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(crate::cookies::BundledSuffixes::SHA256)
-    })
+    crate::ffi::Guard::run(move || Slice::text(crate::cookies::BundledSuffixes::SHA256))
 }
 
 /// Whether the library was built with the list.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_bundled_suffixes_available() -> bool {
-    crate::ffi::Guard::run(move || {
-        crate::cookies::BundledSuffixes::AVAILABLE
-    })
+    crate::ffi::Guard::run(move || crate::cookies::BundledSuffixes::AVAILABLE)
 }
 
 /// The public suffix of `domain` by the built-in list

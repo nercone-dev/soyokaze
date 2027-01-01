@@ -324,12 +324,20 @@ impl UpstreamGroup {
         };
 
         if let Some(health) = &section.health
-            && (!health.path.starts_with('/') || !(0.0 < health.interval.0 && health.interval.0 <= 86_400.0) || !(0.0 < health.timeout.0 && health.timeout.0 <= 3600.0))
+            && (!health.path.starts_with('/')
+                || !(0.0 < health.interval.0 && health.interval.0 <= 86_400.0)
+                || !(0.0 < health.timeout.0 && health.timeout.0 <= 3600.0))
         {
-            return Err("health.path must begin with /, health.interval be above zero and at most a day, and health.timeout above zero and at most an hour".into());
+            return Err(
+                "health.path must begin with /, health.interval be above zero and at most a day, and health.timeout above zero and at most an hour".into()
+            );
         }
 
-        let pool = Pool::new(PoolLimits { per_origin: section.pool.idle_per_server, total: section.pool.idle_per_server.saturating_mul(peers.len()).max(1), idle_timeout: section.pool.idle_timeout.0 });
+        let pool = Pool::new(PoolLimits {
+            per_origin: section.pool.idle_per_server,
+            total: section.pool.idle_per_server.saturating_mul(peers.len()).max(1),
+            idle_timeout: section.pool.idle_timeout.0,
+        });
         let mut seed = [0; 8];
         let _ = soyokaze::helpers::random::Random::fill(&mut seed);
         let count = peers.len();
@@ -406,7 +414,9 @@ impl UpstreamGroup {
         }
         let up: Vec<usize> = candidates.iter().copied().filter(|&index| self.peers[index].available(now)).collect();
         if up.is_empty() {
-            return candidates.into_iter().min_by_key(|&index| (!self.peers[index].healthy.load(Ordering::Relaxed), self.peers[index].down_until.load(Ordering::Relaxed)));
+            return candidates
+                .into_iter()
+                .min_by_key(|&index| (!self.peers[index].healthy.load(Ordering::Relaxed), self.peers[index].down_until.load(Ordering::Relaxed)));
         }
 
         match self.balance {

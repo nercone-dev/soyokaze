@@ -107,7 +107,10 @@ impl DoH {
         };
         for &kind in kinds {
             let query = DoH::query(host, kind)?;
-            let request = soyokaze::Request::new(soyokaze::Method::POST, url).with_header("content-type", "application/dns-message").with_header("accept", "application/dns-message").with_body(query);
+            let request = soyokaze::Request::new(soyokaze::Method::POST, url)
+                .with_header("content-type", "application/dns-message")
+                .with_header("accept", "application/dns-message")
+                .with_body(query);
             let mut response = client.send(request).await.map_err(|error| Failure::new(Failure::COULDNT_RESOLVE_HOST, error.to_string()))?;
             if response.status_code != 200 {
                 continue;

@@ -23,12 +23,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use soyokaze::codecs::fields::HeaderField;
 use soyokaze::codecs::qpack::Encoder;
+use soyokaze::finalizer::RequestFinalizer;
 use soyokaze::types::{Body, ConnectionID, HeaderCase, Limits, Message, Method, Role, StreamID, Version};
-use soyokaze::versions::connection::Connection;
 use soyokaze::versions::common::{self, Buffer};
+use soyokaze::versions::connection::Connection;
 use soyokaze::versions::h1::{self, H1Connection};
 use soyokaze::versions::h2::{Frame as H2Frame, FrameHeader, FrameType, H2Connection};
-use soyokaze::finalizer::RequestFinalizer;
 use soyokaze::versions::h3::{Frame as H3Frame, H3Connection, H3Session, Settings};
 use soyokaze::versions::quic::Varint;
 
@@ -78,9 +78,12 @@ fn http1_wire() {
         out
     });
 
-    group.growth("StartLine::parse, over the target length", Fixtures::LENGTHS, |octets| format!("GET /{} HTTP/1.1", "a".repeat(octets)), |line| {
-        h1::StartLine::parse(black_box(line))
-    });
+    group.growth(
+        "StartLine::parse, over the target length",
+        Fixtures::LENGTHS,
+        |octets| format!("GET /{} HTTP/1.1", "a".repeat(octets)),
+        |line| h1::StartLine::parse(black_box(line)),
+    );
 
     let mut group = Group::new("http/1 field lines");
     let size = h1::Field::size(&headers) as usize;
@@ -113,14 +116,22 @@ fn http1_wire() {
     // A peer chooses how many fields it sends, so neither direction may grow
     // worse than with the octets it was handed.
     let mut group = Group::new("http/1 field lines growth");
-    group.growth("Field::parse_block, over the field count", Fixtures::COUNTS, |count| Wire::headers(&Section::crowded(count)), |block| {
-        h1::Field::parse_block(black_box(block), usize::MAX)
-    });
-    group.growth("Field::block_end, over the field count", Fixtures::COUNTS, |count| {
-        let mut block = Wire::headers(&Section::crowded(count));
-        block.extend_from_slice(b"\r\n");
-        block
-    }, |block| h1::Field::block_end(black_box(block), &mut 0));
+    group.growth(
+        "Field::parse_block, over the field count",
+        Fixtures::COUNTS,
+        |count| Wire::headers(&Section::crowded(count)),
+        |block| h1::Field::parse_block(black_box(block), usize::MAX),
+    );
+    group.growth(
+        "Field::block_end, over the field count",
+        Fixtures::COUNTS,
+        |count| {
+            let mut block = Wire::headers(&Section::crowded(count));
+            block.extend_from_slice(b"\r\n");
+            block
+        },
+        |block| h1::Field::block_end(black_box(block), &mut 0),
+    );
     group.growth("Field::write_all, over the field count", Fixtures::COUNTS, Section::crowded, |headers| {
         let mut out = BytesMut::with_capacity(1024);
         let _ = h1::Field::write_all(black_box(&*headers), HeaderCase::Title, &mut out);
@@ -209,12 +220,17 @@ fn shared_pieces() {
     group.time("Fields::status (200)", || common::Fields::status(black_box(200)));
     group.time("Fields::status (a code with no cached text)", || common::Fields::status(black_box(299)));
 
-    group.growth("Fields::of, over the field count", Fixtures::COUNTS, |count| {
-        let mut request = Message::request(Method::GET, "/index.html", Version::V2_0);
-        request.headers = Section::crowded(count);
-        request.security.secure = true;
-        request
-    }, |request| common::Fields::of(black_box(&*request)));
+    group.growth(
+        "Fields::of, over the field count",
+        Fixtures::COUNTS,
+        |count| {
+            let mut request = Message::request(Method::GET, "/index.html", Version::V2_0);
+            request.headers = Section::crowded(count);
+            request.security.secure = true;
+            request
+        },
+        |request| common::Fields::of(black_box(&*request)),
+    );
 
     let mut group = Group::new("versions::common::Buffer");
     let octets = Payload::of(64 * 1024);
@@ -256,7 +272,9 @@ fn http2_frames() {
 
         let encoded = data.encode();
         let header = FrameHeader { length: *octets as u32, kind: FrameType::Data, flags: 0, stream_id: StreamID(1) };
-        group.throughput(&format!("decode DATA ({name})"), *octets, || H2Frame::decode(header, Bytes::copy_from_slice(black_box(&encoded[FrameHeader::SIZE..]))));
+        group.throughput(&format!("decode DATA ({name})"), *octets, || {
+            H2Frame::decode(header, Bytes::copy_from_slice(black_box(&encoded[FrameHeader::SIZE..])))
+        });
 
         // Timed rather than measured as a throughput: this path hands the
         // payload on as a shared slice without copying it, so a rate per octet
@@ -315,12 +333,15 @@ fn http2_frames() {
         H2Frame::take(&mut buffer, 1 << 24)
     });
 
-    group.growth("Frame::parse, over the DATA size", Fixtures::LENGTHS, |octets| {
-        H2Frame::Data { stream_id: StreamID(1), end_stream: false, data: Payload::of(octets) }.encode()
-    }, |encoded| {
-        let mut buffer = BytesMut::from(&encoded[..]);
-        H2Frame::parse(&mut buffer, 1 << 24)
-    });
+    group.growth(
+        "Frame::parse, over the DATA size",
+        Fixtures::LENGTHS,
+        |octets| H2Frame::Data { stream_id: StreamID(1), end_stream: false, data: Payload::of(octets) }.encode(),
+        |encoded| {
+            let mut buffer = BytesMut::from(&encoded[..]);
+            H2Frame::parse(&mut buffer, 1 << 24)
+        },
+    );
 }
 
 fn http3_frames() {
@@ -654,10 +675,15 @@ fn connection_age() {
         group.time(&format!("overbuffered ({} held)", Figure::many(*held, "stream")), || black_box(server.overbuffered()));
     }
 
-    group.growth("block_deadline, over the streams held", Fixtures::STREAMS, |held| {
-        let server = holding(held);
-        H3Connection::pair(server)
-    }, |(_connection, worker)| black_box(&*worker).block_deadline());
+    group.growth(
+        "block_deadline, over the streams held",
+        Fixtures::STREAMS,
+        |held| {
+            let server = holding(held);
+            H3Connection::pair(server)
+        },
+        |(_connection, worker)| black_box(&*worker).block_deadline(),
+    );
 
     group.growth("overbuffered, over the streams held", Fixtures::STREAMS, holding, |server| black_box(server.overbuffered()));
 }

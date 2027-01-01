@@ -74,7 +74,17 @@ impl AWSSigner {
     /// value)` pairs. `headers` are the fields already on the request,
     /// which are signed too.
     #[allow(clippy::too_many_arguments)]
-    pub fn sign(&self, method: &str, host: &str, target: &str, headers: &[(String, String)], payload: &[u8], access: &str, secret: &str, now: std::time::SystemTime) -> Vec<(String, String)> {
+    pub fn sign(
+        &self,
+        method: &str,
+        host: &str,
+        target: &str,
+        headers: &[(String, String)],
+        payload: &[u8],
+        access: &str,
+        secret: &str,
+        now: std::time::SystemTime,
+    ) -> Vec<(String, String)> {
         let seconds = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
         let (year, month, day) = crate::writeout::WriteOut::civil(seconds.div_euclid(86_400));
         let in_day = seconds.rem_euclid(86_400);
@@ -86,7 +96,8 @@ impl AWSSigner {
         if self.provider2 == "amz" && self.service == "s3" {
             added.push(("x-amz-content-sha256".to_string(), payload_hash.clone()));
         }
-        let mut signed: Vec<(String, String)> = headers.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string())).filter(|(name, _)| name != "authorization").collect();
+        let mut signed: Vec<(String, String)> =
+            headers.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string())).filter(|(name, _)| name != "authorization").collect();
         if !signed.iter().any(|(name, _)| name == "host") {
             signed.push(("host".to_string(), host.to_string()));
         }
@@ -104,7 +115,10 @@ impl AWSSigner {
         key = AWSSigner::hmac(&key, self.service.as_bytes());
         key = AWSSigner::hmac(&key, format!("{}4_request", self.provider1).as_bytes());
         let signature = AWSSigner::hex(&AWSSigner::hmac(&key, to_sign.as_bytes()));
-        added.push(("authorization".to_string(), format!("{} Credential={}/{}, SignedHeaders={}, Signature={}", algorithm, access, scope, names.join(";"), signature)));
+        added.push((
+            "authorization".to_string(),
+            format!("{} Credential={}/{}, SignedHeaders={}, Signature={}", algorithm, access, scope, names.join(";"), signature),
+        ));
         added
     }
 }

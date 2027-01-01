@@ -98,25 +98,19 @@ impl DecodeError {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_huffman_error_message(error: i32) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(DecodeError::from_code(error).map(|error| error.message()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(DecodeError::from_code(error).map(|error| error.message())))
 }
 
 /// The end-of-string symbol, which never appears in a well-formed encoding.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_huffman_eos() -> u16 {
-    crate::ffi::Guard::run(move || {
-        crate::codecs::huffman::EOS
-    })
+    crate::ffi::Guard::run(move || crate::codecs::huffman::EOS)
 }
 
 /// How many symbols the code table holds: 256 octets and the end-of-string.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_huffman_table_len() -> usize {
-    crate::ffi::Guard::run(move || {
-        crate::codecs::huffman::TABLE.len()
-    })
+    crate::ffi::Guard::run(move || crate::codecs::huffman::TABLE.len())
 }
 
 /// The code word for `index`, which runs up to and including
@@ -125,11 +119,9 @@ pub extern "C" fn soyokaze_huffman_table_len() -> usize {
 /// An index past the end reads as a zero-length code word.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_huffman_symbol(index: usize) -> Symbol {
-    crate::ffi::Guard::run(move || {
-        match crate::codecs::huffman::Huffman::table().get(index) {
-            Some(symbol) => Symbol::build(symbol),
-            None => Symbol { code: 0, length: 0 },
-        }
+    crate::ffi::Guard::run(move || match crate::codecs::huffman::Huffman::table().get(index) {
+        Some(symbol) => Symbol::build(symbol),
+        None => Symbol { code: 0, length: 0 },
     })
 }
 
@@ -179,7 +171,12 @@ pub unsafe extern "C" fn soyokaze_huffman_encode(data: *const u8, data_len: usiz
 /// `data` must either be null or point to `data_len` readable octets, and
 /// `out` and `error` must either be null or be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_huffman_decode(data: *const u8, data_len: usize, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<DecodeError>>) -> bool {
+pub unsafe extern "C" fn soyokaze_huffman_decode(
+    data: *const u8,
+    data_len: usize,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<DecodeError>>,
+) -> bool {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets, which outlive this call.

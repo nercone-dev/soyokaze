@@ -9,7 +9,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use soyokaze::{ForwardingFields, Identity, Limits, NamedIdentity, Port, ProxyProtocol, ServerConfig, ServerLimits, TLSConfig, TLSVersion, TrustedProxies, Version};
+use soyokaze::{
+    ForwardingFields, Identity, Limits, NamedIdentity, Port, ProxyProtocol, ServerConfig, ServerLimits, TLSConfig, TLSVersion, TrustedProxies, Version,
+};
 
 use crate::config::{ConnectionsSection, ForwardedFields, GlobalSection, ListenerProtocol, ListenerSection};
 
@@ -127,10 +129,16 @@ impl ListenerPlan {
             }
         };
 
-        let alt_svc = section.http3.then(|| ports.first().and_then(|port| match port {
-            Port::TCP(number) => Some(format!("h3=\":{number}\"; ma=86400")),
-            _ => None,
-        })).flatten().filter(|_| section.alt_svc);
+        let alt_svc = section
+            .http3
+            .then(|| {
+                ports.first().and_then(|port| match port {
+                    Port::TCP(number) => Some(format!("h3=\":{number}\"; ma=86400")),
+                    _ => None,
+                })
+            })
+            .flatten()
+            .filter(|_| section.alt_svc);
 
         let config = ServerConfig {
             versions,

@@ -27,9 +27,12 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use super::{AddressTokens, InitialHeader, InitialKeys, LongHeader, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICError, QUICHandshake, QUICServerTLS, QUICTransport, StatelessResets, UDPBatching, UDPRun};
-use crate::versions::common::Error;
+use super::{
+    AddressTokens, InitialHeader, InitialKeys, LongHeader, QUICApplication, QUICClientTLS, QUICConfig, QUICConnection, QUICError, QUICHandshake, QUICServerTLS,
+    QUICTransport, StatelessResets, UDPBatching, UDPRun,
+};
 use crate::helpers::sync::{AbortOnDrop, Lock};
+use crate::versions::common::Error;
 
 /// One datagram, as it arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +128,6 @@ impl QUICRoutes {
         }
         true
     }
-
 
     /// Routes `id` to `sender`, unless `id` is already routed somewhere.
     ///
@@ -338,7 +340,8 @@ impl QUICListener {
         let batching = Arc::new(UDPBatching::enable(&socket));
 
         let quiche = config.quiche(tls.context()?)?;
-        let lifetime = crate::helpers::sync::Timeout::duration(config.handshake_timeout).map_or(AddressTokens::LIFETIME, |timeout| timeout.min(AddressTokens::LIFETIME));
+        let lifetime =
+            crate::helpers::sync::Timeout::duration(config.handshake_timeout).map_or(AddressTokens::LIFETIME, |timeout| timeout.min(AddressTokens::LIFETIME));
         let tokens = AddressTokens::new(lifetime)?;
         let resets = match &config.stateless_resets {
             Some(resets) => Arc::clone(resets),
@@ -603,7 +606,8 @@ impl QUICListener {
         }
 
         let first = QUICDatagram { data, from, to: self.to };
-        let mut driver = QUICDriver::server(conn, Arc::clone(&self.socket), inbound, route, header.dcid.to_vec(), first, now, self.settings.handshake_deadline(now));
+        let mut driver =
+            QUICDriver::server(conn, Arc::clone(&self.socket), inbound, route, header.dcid.to_vec(), first, now, self.settings.handshake_deadline(now));
         driver.resets = Some(Arc::clone(&self.resets));
         driver.ack_hold = self.settings.ack_hold();
         driver.batching = Arc::clone(&self.batching);
@@ -888,7 +892,16 @@ impl QUICDriver {
     /// `pending` is the connection ID the client sent its Initial to, routed
     /// until the handshake completes; `first` is that Initial.
     #[allow(clippy::too_many_arguments)]
-    pub fn server(conn: QUICConnection, socket: Arc<UdpSocket>, inbound: mpsc::Receiver<QUICDatagram>, route: QUICRoute, pending: Vec<u8>, first: QUICDatagram, started: Instant, deadline: Option<Instant>) -> Self {
+    pub fn server(
+        conn: QUICConnection,
+        socket: Arc<UdpSocket>,
+        inbound: mpsc::Receiver<QUICDatagram>,
+        route: QUICRoute,
+        pending: Vec<u8>,
+        first: QUICDatagram,
+        started: Instant,
+        deadline: Option<Instant>,
+    ) -> Self {
         let local = first.to;
         let peer = first.from;
 
@@ -926,7 +939,13 @@ impl QUICDriver {
     /// # Errors
     ///
     /// Returns [`Error::IO`] when the socket's addresses cannot be read.
-    pub fn client(conn: QUICConnection, socket: Arc<UdpSocket>, started: Instant, deadline: Option<Instant>, established: oneshot::Sender<Result<(), Error>>) -> Result<Self, Error> {
+    pub fn client(
+        conn: QUICConnection,
+        socket: Arc<UdpSocket>,
+        started: Instant,
+        deadline: Option<Instant>,
+        established: oneshot::Sender<Result<(), Error>>,
+    ) -> Result<Self, Error> {
         let local = socket.local_addr()?;
         let peer = socket.peer_addr()?;
 
@@ -996,14 +1015,19 @@ impl QUICDriver {
             // whenever the server sends one; the first is kept. One is
             // enough to resume with, and RFC 8446 §C.4 has a client use each
             // ticket once, so a newer one would only replace it.
-            if self.sessions.is_some() && let Some(session) = self.conn.session() {
+            if self.sessions.is_some()
+                && let Some(session) = self.conn.session()
+            {
                 let session = crate::tls::SessionTicket(session.to_vec());
                 if let Some(store) = self.sessions.take() {
                     store(session);
                 }
             }
 
-            if !acting && let Some(app) = application.as_mut() && (self.conn.is_established() || self.conn.is_in_early_data()) {
+            if !acting
+                && let Some(app) = application.as_mut()
+                && (self.conn.is_established() || self.conn.is_in_early_data())
+            {
                 acting = true;
 
                 let handshake = QUICHandshake { started: self.started, elapsed: self.started.elapsed() };
@@ -1021,7 +1045,10 @@ impl QUICDriver {
 
             let mut awaiting = false;
 
-            if acting && let Some(app) = application.as_mut() && app.should_act() {
+            if acting
+                && let Some(app) = application.as_mut()
+                && app.should_act()
+            {
                 let mut outcome = Ok(());
                 if !self.early.is_empty() {
                     app.early_data_arrived(&self.early);
@@ -1057,7 +1084,10 @@ impl QUICDriver {
             // gone out, not once the closing period is over: that is three
             // probe timeouts, seconds before a round trip is measured, which
             // no caller should wait for to learn of a refusal.
-            if !acting && self.closing() && let Some(established) = self.established.take() {
+            if !acting
+                && self.closing()
+                && let Some(established) = self.established.take()
+            {
                 let _ = established.send(Err(self.failure()));
             }
 
@@ -1495,7 +1525,13 @@ impl QUICDialer {
     /// [`Error::Timeout`] when the handshake runs past
     /// [`QUICConfig::handshake_timeout`], and [`Error::TLS`] when the TLS
     /// context cannot be built or the handshake fails.
-    pub async fn connect(server_name: Option<&str>, udp: UdpSocket, config: &QUICConfig, tls: &QUICClientTLS, application: impl QUICApplication) -> Result<(), Error> {
+    pub async fn connect(
+        server_name: Option<&str>,
+        udp: UdpSocket,
+        config: &QUICConfig,
+        tls: &QUICClientTLS,
+        application: impl QUICApplication,
+    ) -> Result<(), Error> {
         let mut quiche = config.quiche(tls.context()?)?;
 
         let local = udp.local_addr()?;

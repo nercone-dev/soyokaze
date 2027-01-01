@@ -17,17 +17,13 @@ pub use crate::helpers::sha1::SHA1;
 /// How many octets one compression block holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_sha1_block_size() -> usize {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::sha1::BLOCK_SIZE
-    })
+    crate::ffi::Guard::run(move || crate::helpers::sha1::BLOCK_SIZE)
 }
 
 /// How many octets a digest is.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_sha1_digest_size() -> usize {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::sha1::DIGEST_SIZE
-    })
+    crate::ffi::Guard::run(move || crate::helpers::sha1::DIGEST_SIZE)
 }
 
 /// The five words the state starts at. Always five words.
@@ -35,9 +31,7 @@ pub extern "C" fn soyokaze_sha1_digest_size() -> usize {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_sha1_initial_state() -> *const u32 {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::sha1::INITIAL_STATE.as_ptr()
-    })
+    crate::ffi::Guard::run(move || crate::helpers::sha1::INITIAL_STATE.as_ptr())
 }
 
 /// The four round constants. Always four words.
@@ -45,9 +39,7 @@ pub extern "C" fn soyokaze_sha1_initial_state() -> *const u32 {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_sha1_constants() -> *const u32 {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::sha1::CONSTANTS.as_ptr()
-    })
+    crate::ffi::Guard::run(move || crate::helpers::sha1::CONSTANTS.as_ptr())
 }
 
 /// The SHA-1 digest of `data`, owned by the caller. Always 20 octets.
@@ -70,9 +62,7 @@ pub unsafe extern "C" fn soyokaze_sha1(data: *const u8, data_len: usize) -> Buff
 /// Builds a [`SHA1`] with nothing fed in yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_sha1_new() -> *mut SHA1 {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(SHA1::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(SHA1::new())))
 }
 
 /// Releases a [`SHA1`].

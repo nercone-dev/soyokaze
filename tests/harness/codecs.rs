@@ -67,7 +67,10 @@ pub fn decompression(data: &[u8]) {
 
         assert!(produced.len() as u64 <= MAX_DECODED, "{coding} decoded past its ceiling in pieces");
 
-        if !failed && decoder.finish().is_ok() && let Ok(decoded) = whole {
+        if !failed
+            && decoder.finish().is_ok()
+            && let Ok(decoded) = whole
+        {
             assert_eq!(&decoded[..], &produced[..], "{coding} decoded differently in pieces than whole");
         }
     }

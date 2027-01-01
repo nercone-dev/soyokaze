@@ -13,17 +13,13 @@ pub use crate::helpers::text::Text;
 /// How many octets fit inside a [`Text`] before it allocates.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_text_inline() -> usize {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::text::INLINE
-    })
+    crate::ffi::Guard::run(move || crate::helpers::text::INLINE)
 }
 
 /// Builds an empty [`Text`].
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_text_new() -> *mut Text {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(Text::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(Text::new())))
 }
 
 /// Builds a [`Text`] from octets, or null when they are not UTF-8.
@@ -96,46 +92,36 @@ pub unsafe extern "C" fn soyokaze_text_free(text: *mut Text) {
 /// The octets, borrowed from `text` and valid until it is freed or modified.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_text_bytes(text: Option<&Text>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(text.map(|text| text.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(text.map(|text| text.as_str())))
 }
 
 /// How many octets there are.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_text_len(text: Option<&Text>) -> usize {
-    crate::ffi::Guard::run(move || {
-        text.map_or(0, |text| text.len())
-    })
+    crate::ffi::Guard::run(move || text.map_or(0, |text| text.len()))
 }
 
 /// Whether there are no octets at all.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_text_is_empty(text: Option<&Text>) -> bool {
-    crate::ffi::Guard::run(move || {
-        text.is_none_or(|text| text.is_empty())
-    })
+    crate::ffi::Guard::run(move || text.is_none_or(|text| text.is_empty()))
 }
 
 /// Whether the octets sit inside the handle rather than behind a pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_text_is_inline(text: Option<&Text>) -> bool {
-    crate::ffi::Guard::run(move || {
-        text.is_some_and(|text| text.is_inline())
-    })
+    crate::ffi::Guard::run(move || text.is_some_and(|text| text.is_inline()))
 }
 
 /// Lowercases the ASCII octets in place, returning whether there was a handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_text_make_ascii_lowercase(text: Option<&mut Text>) -> bool {
-    crate::ffi::Guard::run(move || {
-        match text {
-            Some(text) => {
-                text.make_ascii_lowercase();
-                true
-            }
-            None => false,
+    crate::ffi::Guard::run(move || match text {
+        Some(text) => {
+            text.make_ascii_lowercase();
+            true
         }
+        None => false,
     })
 }
 
@@ -164,12 +150,10 @@ pub unsafe extern "C" fn soyokaze_text_into_bytes(text: *mut Text) -> Buffer {
 /// Two null handles compare equal, and a null one differs from any other.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_text_equals(text: Option<&Text>, other: Option<&Text>) -> bool {
-    crate::ffi::Guard::run(move || {
-        match (text, other) {
-            (Some(text), Some(other)) => text == other,
-            (None, None) => true,
-            _ => false,
-        }
+    crate::ffi::Guard::run(move || match (text, other) {
+        (Some(text), Some(other)) => text == other,
+        (None, None) => true,
+        _ => false,
     })
 }
 
@@ -178,11 +162,9 @@ pub extern "C" fn soyokaze_text_equals(text: Option<&Text>, other: Option<&Text>
 /// A null handle sorts before any other.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_text_compare(text: Option<&Text>, other: Option<&Text>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        match text.cmp(&other) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        }
+    crate::ffi::Guard::run(move || match text.cmp(&other) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
     })
 }

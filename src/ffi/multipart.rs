@@ -54,7 +54,12 @@ impl MultipartLimits {
 pub extern "C" fn soyokaze_multipart_limits_default() -> MultipartLimits {
     crate::ffi::Guard::run(move || {
         let defaults = crate::multipart::MultipartLimits::default();
-        MultipartLimits { max_parts: defaults.max_parts, max_header_size: defaults.max_header_size, max_part_size: defaults.max_part_size, max_size: defaults.max_size }
+        MultipartLimits {
+            max_parts: defaults.max_parts,
+            max_header_size: defaults.max_header_size,
+            max_part_size: defaults.max_part_size,
+            max_size: defaults.max_size,
+        }
     })
 }
 
@@ -67,7 +72,13 @@ pub extern "C" fn soyokaze_multipart_limits_default() -> MultipartLimits {
 /// `runtime` and `message` must be handles that have not been freed,
 /// `limits` must be null or readable, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_message_form(runtime: Option<&Runtime>, message: Option<&mut Message>, limits: Option<&MultipartLimits>, out: Option<&mut MaybeUninit<*mut Form>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_message_form(
+    runtime: Option<&Runtime>,
+    message: Option<&mut Message>,
+    limits: Option<&MultipartLimits>,
+    out: Option<&mut MaybeUninit<*mut Form>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(runtime), Some(message), Some(out)) = (runtime, message, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -105,7 +116,13 @@ pub unsafe extern "C" fn soyokaze_message_form(runtime: Option<&Runtime>, messag
 /// `data` must point to `data_len` readable octets, `limits` must be null
 /// or readable, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_form_urlencoded(data: *const u8, data_len: usize, limits: Option<&MultipartLimits>, out: Option<&mut MaybeUninit<*mut Form>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_form_urlencoded(
+    data: *const u8,
+    data_len: usize,
+    limits: Option<&MultipartLimits>,
+    out: Option<&mut MaybeUninit<*mut Form>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -128,7 +145,15 @@ pub unsafe extern "C" fn soyokaze_form_urlencoded(data: *const u8, data_len: usi
 /// `boundary` and `data` must point to their stated number of readable
 /// octets, `limits` must be null or readable, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_form_multipart(boundary: *const u8, boundary_len: usize, data: *const u8, data_len: usize, limits: Option<&MultipartLimits>, out: Option<&mut MaybeUninit<*mut Form>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_form_multipart(
+    boundary: *const u8,
+    boundary_len: usize,
+    data: *const u8,
+    data_len: usize,
+    limits: Option<&MultipartLimits>,
+    out: Option<&mut MaybeUninit<*mut Form>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -161,9 +186,7 @@ pub unsafe extern "C" fn soyokaze_form_free(form: *mut Form) {
 /// How many fields the form holds, in the order they came.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_form_count(form: Option<&Form>) -> usize {
-    crate::ffi::Guard::run(move || {
-        form.map_or(0, |form| form.fields.len())
-    })
+    crate::ffi::Guard::run(move || form.map_or(0, |form| form.fields.len()))
 }
 
 /// One property of field `index`, lent by the handle: `0` for its name, `1`
@@ -208,7 +231,13 @@ pub struct MultipartEventOut {
 /// `boundary` must point to `boundary_len` readable octets, `limits` must
 /// be null or readable, and `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_multipart_parser_new(boundary: *const u8, boundary_len: usize, limits: Option<&MultipartLimits>, out: Option<&mut MaybeUninit<*mut MultipartParser>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_multipart_parser_new(
+    boundary: *const u8,
+    boundary_len: usize,
+    limits: Option<&MultipartLimits>,
+    out: Option<&mut MaybeUninit<*mut MultipartParser>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -237,7 +266,9 @@ pub unsafe extern "C" fn soyokaze_multipart_boundary(content_type: *const u8, co
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises each is null or points to its stated
         // number of readable octets.
-        let (Some(content_type), Some(subtype)) = (unsafe { Slice::borrow_text(content_type, content_type_len) }, unsafe { Slice::borrow_text(subtype, subtype_len) }) else {
+        let (Some(content_type), Some(subtype)) =
+            (unsafe { Slice::borrow_text(content_type, content_type_len) }, unsafe { Slice::borrow_text(subtype, subtype_len) })
+        else {
             return Buffer::EMPTY;
         };
 
@@ -266,7 +297,12 @@ pub unsafe extern "C" fn soyokaze_multipart_parser_free(parser: *mut MultipartPa
 ///
 /// `data` must point to `data_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_multipart_parser_push(parser: Option<&mut MultipartParser>, data: *const u8, data_len: usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_multipart_parser_push(
+    parser: Option<&mut MultipartParser>,
+    data: *const u8,
+    data_len: usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         // SAFETY: the caller promises `data` is null or points to `data_len`
         // readable octets.
@@ -296,7 +332,11 @@ pub extern "C" fn soyokaze_multipart_parser_finish(parser: Option<&mut Multipart
 ///
 /// `out` must be writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_multipart_parser_next_event(parser: Option<&mut MultipartParser>, out: Option<&mut MaybeUninit<MultipartEventOut>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_multipart_parser_next_event(
+    parser: Option<&mut MultipartParser>,
+    out: Option<&mut MaybeUninit<MultipartEventOut>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(parser), Some(out)) = (parser, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);

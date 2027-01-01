@@ -11,11 +11,11 @@ use std::str::FromStr;
 use bytes::Bytes;
 
 use crate::body::Gathered;
-use crate::errors::Error;
 use crate::codecs::compression::{Compression, EncoderSettings};
 use crate::codecs::fields::HeaderField;
-use crate::helpers::scan::Scan;
+use crate::errors::Error;
 use crate::helpers::octets::Octets;
+use crate::helpers::scan::Scan;
 use crate::helpers::text::Text;
 use crate::tls::Security;
 use crate::versions::common::Authority;
@@ -355,9 +355,7 @@ impl URL {
         };
 
         let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-            let (host, after) = rest
-                .split_once(']')
-                .ok_or_else(|| Error::Invalid("IPv6 authority is missing its closing bracket".into()))?;
+            let (host, after) = rest.split_once(']').ok_or_else(|| Error::Invalid("IPv6 authority is missing its closing bracket".into()))?;
 
             let port = match after.strip_prefix(':') {
                 Some(digits) => Self::parse_port(digits)?,
@@ -454,7 +452,8 @@ impl URL {
         // any `/`, `?` or `#` for the colon to end a scheme at all.
         let scheme = reference.find(':').filter(|at| {
             let name = &reference[..*at];
-            name.bytes().next().is_some_and(|first| first.is_ascii_alphabetic()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+            name.bytes().next().is_some_and(|first| first.is_ascii_alphabetic())
+                && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
         });
 
         let mut resolved = match (scheme, reference.strip_prefix("//")) {
@@ -685,11 +684,7 @@ impl ALPN {
     /// was offered, or selected something outside `versions`.
     pub fn negotiated(alpn: Option<&[u8]>, versions: &[Version]) -> Result<Version, Error> {
         let Some(alpn) = alpn else {
-            return versions
-                .iter()
-                .copied()
-                .find(|version| version.major() == 1)
-                .ok_or_else(|| Error::Version("the peer selected no protocol".into()));
+            return versions.iter().copied().find(|version| version.major() == 1).ok_or_else(|| Error::Version("the peer selected no protocol".into()));
         };
 
         Version::from_alpn(alpn)
@@ -1208,7 +1203,12 @@ enum Source {
     Reader(std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>),
     /// The pieces, the reason the producer gave if it aborted, what the
     /// producer may still send, and the trailer section it set.
-    Channel(tokio::sync::mpsc::Receiver<Bytes>, std::sync::Arc<ChannelAbort>, std::sync::Arc<std::sync::Mutex<SendBudget>>, std::sync::Arc<std::sync::OnceLock<Headers>>),
+    Channel(
+        tokio::sync::mpsc::Receiver<Bytes>,
+        std::sync::Arc<ChannelAbort>,
+        std::sync::Arc<std::sync::Mutex<SendBudget>>,
+        std::sync::Arc<std::sync::OnceLock<Headers>>,
+    ),
     /// A body arriving from a peer.
     Incoming(crate::body::IncomingBody),
     /// One of the above, being read into memory: the reader doing it, with
@@ -1236,7 +1236,15 @@ impl BodyStream {
     /// A stream reading `reader` to its end, which is `length` octets long if
     /// that is known.
     pub fn new(reader: impl tokio::io::AsyncRead + Send + 'static, length: Option<u64>) -> Self {
-        Self { source: std::sync::Mutex::new(Source::Reader(Box::pin(reader))), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None, gathered: Gathered::Empty }
+        Self {
+            source: std::sync::Mutex::new(Source::Reader(Box::pin(reader))),
+            length,
+            coding: None,
+            encoder: EncoderSettings::default(),
+            steady: false,
+            tally: None,
+            gathered: Gathered::Empty,
+        }
     }
 
     /// A stream fed through a channel, and the [`BodySender`] that feeds it.
@@ -1258,7 +1266,15 @@ impl BodyStream {
         let budget = std::sync::Arc::new(std::sync::Mutex::new(SendBudget::new(length)));
         let trailers = std::sync::Arc::new(std::sync::OnceLock::new());
         let source = Source::Channel(receiver, std::sync::Arc::clone(&aborted), std::sync::Arc::clone(&budget), std::sync::Arc::clone(&trailers));
-        let stream = Self { source: std::sync::Mutex::new(source), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None, gathered: Gathered::Empty };
+        let stream = Self {
+            source: std::sync::Mutex::new(source),
+            length,
+            coding: None,
+            encoder: EncoderSettings::default(),
+            steady: false,
+            tally: None,
+            gathered: Gathered::Empty,
+        };
         (BodySender { sender, aborted: std::sync::Arc::downgrade(&aborted), budget, trailers }, stream)
     }
 
@@ -1269,7 +1285,15 @@ impl BodyStream {
     /// while the body is still arriving.
     pub fn incoming(body: crate::body::IncomingBody) -> Self {
         let length = body.length();
-        Self { source: std::sync::Mutex::new(Source::Incoming(body)), length, coding: None, encoder: EncoderSettings::default(), steady: false, tally: None, gathered: Gathered::Empty }
+        Self {
+            source: std::sync::Mutex::new(Source::Incoming(body)),
+            length,
+            coding: None,
+            encoder: EncoderSettings::default(),
+            steady: false,
+            tally: None,
+            gathered: Gathered::Empty,
+        }
     }
 
     /// Holds a body arriving from a peer to a deadline; see
@@ -1568,7 +1592,8 @@ impl BodyStream {
             let stream = std::mem::replace(self, Self::new(tokio::io::empty(), None));
             let (length, coding, encoder, tally) = (stream.length, stream.coding, stream.encoder, stream.tally.clone());
             let reader = Box::new(BodyReader::new(stream, BodyReader::CHUNK_SIZE)?);
-            *self = Self { source: std::sync::Mutex::new(Source::Reading(reader)), length, coding, encoder, steady: false, tally, gathered: Gathered::default() };
+            *self =
+                Self { source: std::sync::Mutex::new(Source::Reading(reader)), length, coding, encoder, steady: false, tally, gathered: Gathered::default() };
         }
 
         let Source::Reading(reader) = self.source.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) else {
@@ -2029,11 +2054,13 @@ impl BodyReader {
             let owed = flush && self.unflushed && self.encoder.is_some();
             let read = match self.steady || (wait && !owed) {
                 true => Some(self.read().await),
-                false => std::future::poll_fn(|context| match self.poll_read(context) {
-                    std::task::Poll::Ready(read) => std::task::Poll::Ready(Some(read)),
-                    std::task::Poll::Pending => std::task::Poll::Ready(None),
-                })
-                .await,
+                false => {
+                    std::future::poll_fn(|context| match self.poll_read(context) {
+                        std::task::Poll::Ready(read) => std::task::Poll::Ready(Some(read)),
+                        std::task::Poll::Pending => std::task::Poll::Ready(None),
+                    })
+                    .await
+                }
             };
 
             let Some(read) = read else {
@@ -2202,10 +2229,9 @@ impl BodyReader {
                 Poll::Ready(Ok(Some(data)))
             }
             (None, None) => Poll::Ready(Ok(None)),
-            (None, Some(remaining)) => Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!("the stream ended {remaining} octets short of its length"),
-            ))),
+            (None, Some(remaining)) => {
+                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("the stream ended {remaining} octets short of its length"))))
+            }
         }
     }
 
@@ -2222,7 +2248,11 @@ impl BodyReader {
 
 impl fmt::Debug for BodyReader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BodyReader").field("remaining", &self.remaining).field("encoder", &self.encoder).field("chunk_size", &self.chunk_size).finish_non_exhaustive()
+        f.debug_struct("BodyReader")
+            .field("remaining", &self.remaining)
+            .field("encoder", &self.encoder)
+            .field("chunk_size", &self.chunk_size)
+            .finish_non_exhaustive()
     }
 }
 
@@ -3032,9 +3062,8 @@ impl Message {
         // RFC 9110 §12.5.5: a response chosen by Accept-Encoding has to say
         // so, or a shared cache hands the coded body to clients that never
         // asked for it. An existing `Vary` is extended, not trusted to cover it.
-        let covered = headers.get_all("vary").any(|value| {
-            value.split(',').map(str::trim).any(|token| token == "*" || token.eq_ignore_ascii_case("accept-encoding"))
-        });
+        let covered =
+            headers.get_all("vary").any(|value| value.split(',').map(str::trim).any(|token| token == "*" || token.eq_ignore_ascii_case("accept-encoding")));
 
         if varying && !covered {
             headers.append_lowercase("vary", "Accept-Encoding");
@@ -3466,13 +3495,23 @@ impl Interim {
         // status says the one, and whatever sends it frames its own and
         // speaks for its own connection.
         let mut response = response;
-        let named: Vec<String> = response.headers.get_all("connection").flat_map(|value| value.split(',')).map(|name| name.trim().to_ascii_lowercase()).filter(|name| !name.is_empty()).collect();
+        let named: Vec<String> = response
+            .headers
+            .get_all("connection")
+            .flat_map(|value| value.split(','))
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
         let dropped: Vec<Text> = response
             .headers
             .fields()
             .iter()
             .map(|field| field.name.clone())
-            .filter(|name| crate::versions::common::Fields::pseudo(name) || crate::versions::common::Fields::connection_specific(name) || named.iter().any(|named| named == name.as_str()))
+            .filter(|name| {
+                crate::versions::common::Fields::pseudo(name)
+                    || crate::versions::common::Fields::connection_specific(name)
+                    || named.iter().any(|named| named == name.as_str())
+            })
             .collect();
         for name in dropped {
             while response.headers.remove(&name) {}
@@ -4238,7 +4277,7 @@ impl<E: fmt::Display> From<Result<Response, E>> for Response {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
     /// In bytes, the total size of the HTTP message allowed for reception.
-    pub max_message_size:      u64,
+    pub max_message_size: u64,
     /// In bytes, the size of the HTTP message body allowed for reception.
     pub max_message_body_size: u64,
     /// In bytes, the size a received body may reach once its content coding is undone.
@@ -4251,11 +4290,11 @@ pub struct Limits {
     pub max_decompressed_body_size: u64,
 
     /// In bytes, the request/status line ceiling.
-    pub max_start_line_size:    u32,
+    pub max_start_line_size: u32,
     /// In bytes, the whole header (or trailer) block.
-    pub max_headers_size:      u64,
+    pub max_headers_size: u64,
     /// The number of header fields allowed in one block.
-    pub max_header_count:      u16,
+    pub max_header_count: u16,
     /// In bytes, the chunk-size line ceiling for chunked transfer encoding.
     pub max_chunk_header_size: u32,
 
@@ -4358,41 +4397,41 @@ pub struct Limits {
 
     // HTTP/2 and HTTP/3
     /// The number of streams a peer may have open at once, per connection.
-    pub max_concurrent_streams:     u32,
+    pub max_concurrent_streams: u32,
     /// In bytes, the unread message data one connection may hold across all of its streams.
     pub max_connection_buffer_size: u64,
     /// The number of streams that may end early, per connection: reset by the peer before a response was sent, or reset by this end over something the peer sent on them (mitigates rapid reset and MadeYouReset floods).
-    pub max_premature_resets:       u32,
+    pub max_premature_resets: u32,
 
     /// In bytes, the largest field compression encoder table this end will keep, whatever the peer allows.
     ///
     /// The HPACK table for HTTP/2 and the QPACK one for HTTP/3; both are this
     /// end's own ceiling, held to whether or not the peer permits more.
-    pub max_encoder_table_size:     u64,
+    pub max_encoder_table_size: u64,
 
     // HTTP/2
     /// The number of frames a peer may send without advancing a stream, per connection (mitigates PING and SETTINGS floods). Over HTTP/3, the number of interim responses.
-    pub max_idle_frames:            u32,
+    pub max_idle_frames: u32,
     /// In bytes, how much payload buys back one frame of the [`Limits::max_idle_frames`] budget, over HTTP/2 and HTTP/3 alike.
     ///
     /// A frame of control traffic costs this end about as much as this many
     /// octets of body, so a peer has to move that much data for each frame it
     /// is let off.
-    pub h2_progress_octets:         u64,
+    pub h2_progress_octets: u64,
     /// In seconds, how long closing after a connection error keeps reading and discarding what the peer still sends (0 does not linger).
     ///
     /// A socket closed with unread input is reset, and the reset can overtake
     /// the GOAWAY that explains it.
-    pub h2_linger_timeout:          f64,
+    pub h2_linger_timeout: f64,
     /// In bytes, the buffered output size at which a body write flushes rather than growing.
-    pub output_high_water:          u64,
+    pub output_high_water: u64,
     /// One frame in this many goes to the stream that has waited longest for its turn, whatever its priority (0 leaves the order to priority alone).
     ///
     /// A server sends the most urgent responses first (RFC 9218 §10), so a
     /// steady supply of urgent ones could hold a less urgent one back for
     /// good; §10 asks that no stream be starved. Each such turn costs the
     /// urgent streams one frame in this many.
-    pub h2_fair_share:              u32,
+    pub h2_fair_share: u32,
     /// In bytes, the flow control window each HTTP/2 stream gives the peer, advertised as `SETTINGS_INITIAL_WINDOW_SIZE` (RFC 9113 §6.5.2).
     ///
     /// How much of one body may be in flight before its reader has taken
@@ -4405,7 +4444,7 @@ pub struct Limits {
     /// One below 65,535 takes effect once the peer acknowledges it: until
     /// then the peer may send by RFC 9113 §6.9.2's 65,535, which this end
     /// accepts (§6.9.3).
-    pub h2_initial_window_size:     u32,
+    pub h2_initial_window_size: u32,
     /// In bytes, the largest HTTP/2 frame this end sends, below whatever the peer's `SETTINGS_MAX_FRAME_SIZE` allows (0 is read as one octet).
     ///
     /// A peer may allow frames of up to 16 MiB, but one frame is written
@@ -4414,7 +4453,7 @@ pub struct Limits {
     /// in the output buffer. The default, 16,384, is the size every peer
     /// accepts (RFC 9113 §4.2); nginx sends DATA in pieces of half that
     /// (`http2_chunk_size`). A larger frame saves only its nine-octet header.
-    pub h2_max_send_frame_size:     u32,
+    pub h2_max_send_frame_size: u32,
 
     // HTTP/2 and HTTP/3
     /// The number of requests one connection may serve over its lifetime before it is wound down with GOAWAY (0 serves forever).
@@ -4434,7 +4473,7 @@ pub struct Limits {
 
     // HTTP/3
     /// In seconds, how long to wait for a blocking QPACK reference to resolve before failing the connection.
-    pub qpack_block_timeout:        f64,
+    pub qpack_block_timeout: f64,
     /// In seconds, how long QPACK decoder feedback waits to be batched before it goes out with the next acknowledgement (0 sends it at once).
     ///
     /// Section Acknowledgments, Insert Count Increments and Stream
@@ -4444,13 +4483,13 @@ pub struct Limits {
     /// costs the peer a packet in reply. Held this long and then sent on a pass
     /// that acknowledges stream data anyway, the feedback of many requests
     /// shares one packet.
-    pub qpack_feedback_delay:       f64,
+    pub qpack_feedback_delay: f64,
     /// In seconds, the longest QPACK decoder feedback is held when no stream data arrives to carry it (never less than [`Limits::qpack_feedback_delay`]).
     ///
     /// Past this, the feedback is sent on its own packet, so a connection
     /// that has gone quiet still lets the peer's encoder learn what was
     /// received and evict.
-    pub qpack_feedback_timeout:     f64,
+    pub qpack_feedback_timeout: f64,
     /// In seconds, how long a QUIC connection that has just handed a request to its handler may hold back its acknowledgement for the response, so both leave in one packet (0 sends at once).
     ///
     /// See [`QUICConfig::ack_hold`]: without it every HTTP/3 request costs an
@@ -4459,30 +4498,30 @@ pub struct Limits {
     /// never on its response.
     ///
     /// [`QUICConfig::ack_hold`]: crate::versions::quic::QUICConfig::ack_hold
-    pub quic_ack_hold:              f64,
+    pub quic_ack_hold: f64,
     /// Whether this end sends values of no meaning where a protocol reserves them, so a peer that gives them one is found out rather than relied upon; on by default.
     ///
     /// For HTTP/3 this is a reserved setting in SETTINGS, of a random
     /// identifier `0x1f * N + 0x21` and a random value, which RFC 9114
     /// §7.2.4.1 says an endpoint SHOULD send. Off only to talk to a peer
     /// that fails on one, which is that peer's bug.
-    pub grease:                     bool,
+    pub grease: bool,
     /// The number of unidirectional streams a peer may open at once, per connection.
-    pub max_peer_uni_streams:       u32,
+    pub max_peer_uni_streams: u32,
     /// The number of unacknowledged QPACK field sections the encoder may track before it stops referencing the dynamic table.
-    pub max_outstanding_sections:   u32,
+    pub max_outstanding_sections: u32,
     /// The number of streams that may wait QPACK-blocked at once, advertised as `SETTINGS_QPACK_BLOCKED_STREAMS`.
-    pub max_blocked_streams:        u32,
+    pub max_blocked_streams: u32,
     /// The number of reads or writes a tunnel will hold before it applies back pressure.
-    pub tunnel_backlog:             u32,
+    pub tunnel_backlog: u32,
     /// The number of commands or events queued between a connection handle and the worker driving it.
-    pub command_backlog:            u32,
+    pub command_backlog: u32,
 
     // WebSocket
     /// In seconds, how long a close waits for the peer to echo it back before the transport is shut down.
     pub websocket_linger_timeout: f64,
     /// The number of continuation frames allowed in one message.
-    pub websocket_max_fragments:  u32,
+    pub websocket_max_fragments: u32,
     /// Whether WebSocket connections offer (a client) and accept (a server) permessage-deflate (RFC 7692); off by default.
     ///
     /// Off because compression is not free to turn on everywhere: each
@@ -4506,42 +4545,42 @@ pub struct Limits {
     /// A larger one received is dropped, as RFC 9297 §5 permits for any
     /// datagram; one this end is asked to send is refused, except one a UDP
     /// proxy relays from its target, which is dropped.
-    pub max_datagram_size:        u64,
+    pub max_datagram_size: u64,
     /// The number of received HTTP Datagrams one stream may hold unread before newer ones are dropped.
     ///
     /// Datagrams are unreliable by design (RFC 9297 §5), so dropping is the
     /// back pressure they get, rather than flow control.
-    pub max_queued_datagrams:     u32,
+    pub max_queued_datagrams: u32,
     /// In bytes, the longest capsule accepted on a stream that uses the Capsule Protocol (RFC 9297 §3.2), its type and length included.
     ///
     /// A capsule is read whole before it is acted on, so this bounds what one
     /// stream holds; a longer one is skipped as it arrives, without being
     /// buffered (RFC 9297 §3.5).
-    pub max_capsule_size:         u64,
+    pub max_capsule_size: u64,
 
     // Client state
     /// The number of cookies one jar may hold across all origins.
-    pub max_cookies:            u32,
+    pub max_cookies: u32,
     /// The number of cookies one jar may hold for a single registrable
     /// domain; see [`CookieLimits::max_cookies_per_domain`].
     ///
     /// [`CookieLimits::max_cookies_per_domain`]: crate::cookies::CookieLimits::max_cookies_per_domain
     pub max_cookies_per_domain: u16,
     /// The number of hosts one HSTS store may remember.
-    pub max_hsts_entries:       u32,
+    pub max_hsts_entries: u32,
 
     // Content coding
     /// The zstd level a body this end codes is encoded at; see [`EncoderSettings::zstd_level`].
-    pub zstd_level:     i32,
+    pub zstd_level: i32,
     /// The brotli quality a body this end codes is encoded at; see [`EncoderSettings::brotli_quality`].
     pub brotli_quality: u32,
     /// The base-2 logarithm of the brotli window a body this end codes is encoded with; see [`EncoderSettings::brotli_window`].
     ///
     /// Most of what a brotli encoder holds is its window, and a body being
     /// coded as it is sent holds one for as long as it is sent.
-    pub brotli_window:  u32,
+    pub brotli_window: u32,
     /// The gzip and deflate level a body this end codes is encoded at, and the level permessage-deflate compresses WebSocket messages at; see [`EncoderSettings::deflate_level`].
-    pub deflate_level:  u32,
+    pub deflate_level: u32,
     /// Whether a client connection negotiates content codings on its own; on by default.
     ///
     /// On, a [`Role::UserAgent`] connection adds `Accept-Encoding` naming
@@ -4620,7 +4659,12 @@ impl Limits {
     /// [`Limits::brotli_quality`], [`Limits::brotli_window`] and
     /// [`Limits::deflate_level`] together.
     pub fn encoder(&self) -> EncoderSettings {
-        EncoderSettings { zstd_level: self.zstd_level, brotli_quality: self.brotli_quality, brotli_window: self.brotli_window, deflate_level: self.deflate_level }
+        EncoderSettings {
+            zstd_level: self.zstd_level,
+            brotli_quality: self.brotli_quality,
+            brotli_window: self.brotli_window,
+            deflate_level: self.deflate_level,
+        }
     }
 }
 

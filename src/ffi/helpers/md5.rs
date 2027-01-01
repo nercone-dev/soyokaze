@@ -16,17 +16,13 @@ pub use crate::helpers::md5::MD5;
 /// How many octets one compression block holds.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_md5_block_size() -> usize {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::md5::BLOCK_SIZE
-    })
+    crate::ffi::Guard::run(move || crate::helpers::md5::BLOCK_SIZE)
 }
 
 /// How many octets a digest is.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_md5_digest_size() -> usize {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::md5::DIGEST_SIZE
-    })
+    crate::ffi::Guard::run(move || crate::helpers::md5::DIGEST_SIZE)
 }
 
 /// The four words the state starts at. Always four words.
@@ -34,9 +30,7 @@ pub extern "C" fn soyokaze_md5_digest_size() -> usize {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_md5_initial_state() -> *const u32 {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::md5::INITIAL_STATE.as_ptr()
-    })
+    crate::ffi::Guard::run(move || crate::helpers::md5::INITIAL_STATE.as_ptr())
 }
 
 /// The 64 round constants. Always 64 words.
@@ -44,9 +38,7 @@ pub extern "C" fn soyokaze_md5_initial_state() -> *const u32 {
 /// Borrowed from the library and valid for its lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_md5_constants() -> *const u32 {
-    crate::ffi::Guard::run(move || {
-        crate::helpers::md5::CONSTANTS.as_ptr()
-    })
+    crate::ffi::Guard::run(move || crate::helpers::md5::CONSTANTS.as_ptr())
 }
 
 /// The MD5 digest of `data`, owned by the caller. Always 16 octets.
@@ -69,9 +61,7 @@ pub unsafe extern "C" fn soyokaze_md5(data: *const u8, data_len: usize) -> Buffe
 /// Builds a [`MD5`] with nothing fed in yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_md5_new() -> *mut MD5 {
-    crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(MD5::new()))
-    })
+    crate::ffi::Guard::run(move || Box::into_raw(Box::new(MD5::new())))
 }
 
 /// Releases a [`MD5`].

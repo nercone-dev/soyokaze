@@ -41,7 +41,11 @@ impl Runner {
             return 2;
         }
         let threaded = invocation.global.parallel;
-        let runtime = if threaded { tokio::runtime::Builder::new_multi_thread().enable_all().build() } else { tokio::runtime::Builder::new_current_thread().enable_all().build() };
+        let runtime = if threaded {
+            tokio::runtime::Builder::new_multi_thread().enable_all().build()
+        } else {
+            tokio::runtime::Builder::new_current_thread().enable_all().build()
+        };
         let runtime = match runtime {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -105,7 +109,11 @@ impl Runner {
                     return failure_code;
                 }
             };
-            let (result, next) = if global.parallel { Runner::parallel(&session, &operation, &global, specs).await } else { Runner::serial(&session, &operation, &global, specs).await };
+            let (result, next) = if global.parallel {
+                Runner::parallel(&session, &operation, &global, specs).await
+            } else {
+                Runner::serial(&session, &operation, &global, specs).await
+            };
             number = next;
             session.save(&operation);
             if result != 0 {
@@ -178,7 +186,13 @@ impl Runner {
             let host = (global.parallel_host > 0)
                 .then(|| crate::address::Address::parse(&spec.url, operation.proto_default.as_deref(), true).ok())
                 .flatten()
-                .map(|address| Arc::clone(hosts.entry(format!("{}://{}:{}", address.scheme, address.host, address.port())).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(global.parallel_host)))));
+                .map(|address| {
+                    Arc::clone(
+                        hosts
+                            .entry(format!("{}://{}:{}", address.scheme, address.host, address.port()))
+                            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(global.parallel_host))),
+                    )
+                });
             let transfer = Transfer::new(Arc::clone(session), Arc::clone(operation), Arc::clone(global), spec);
             tasks.spawn(async move {
                 let _turn = match host {
@@ -274,18 +288,32 @@ impl TransferPlan {
             let glob = if operation.globoff || target.noglob {
                 None
             } else {
-                let glob = URLGlob::parse(url).map_err(|error| (crate::failure::Failure::URL_MALFORMAT, format!("bad range in URL position {}:\n{}\n{}^", error.position + 1, url, " ".repeat(error.position))))?;
+                let glob = URLGlob::parse(url).map_err(|error| {
+                    (
+                        crate::failure::Failure::URL_MALFORMAT,
+                        format!("bad range in URL position {}:\n{}\n{}^", error.position + 1, url, " ".repeat(error.position)),
+                    )
+                })?;
                 if glob.globbed() { Some(glob) } else { None }
             };
             let uploads: Vec<Option<String>> = match &target.upload {
                 Some(upload) if !operation.globoff => match URLGlob::parse(upload) {
-                    Ok(glob) if glob.globbed() && glob.count() <= TransferPlan::MAX_UPLOAD_GLOB => glob.combinations().map(|indices| Some(glob.url(&indices))).collect(),
+                    Ok(glob) if glob.globbed() && glob.count() <= TransferPlan::MAX_UPLOAD_GLOB => {
+                        glob.combinations().map(|indices| Some(glob.url(&indices))).collect()
+                    }
                     _ => vec![Some(upload.clone())],
                 },
                 Some(upload) => vec![Some(upload.clone())],
                 None => vec![None],
             };
-            plans.push(TargetPlan { url: url.clone(), glob, output: target.output.clone(), remote_name: target.remote_name || (operation.remote_name_all && !target.output_set), null: target.out_null, uploads });
+            plans.push(TargetPlan {
+                url: url.clone(),
+                glob,
+                output: target.output.clone(),
+                remote_name: target.remote_name || (operation.remote_name_all && !target.output_set),
+                null: target.out_null,
+                uploads,
+            });
         }
         Ok(TransferPlan { plans, target: 0, upload: 0, combination: 0, number: first })
     }
@@ -337,7 +365,12 @@ impl Iterator for TransferPlan {
                 (Some(template), None) => Some(template.clone()),
                 (None, _) => None,
             };
-            let spec = TransferSpec { url, output: OutputSpec { file, remote_name: plan.remote_name, null: plan.null }, upload: plan.uploads[self.upload].clone(), number: self.number };
+            let spec = TransferSpec {
+                url,
+                output: OutputSpec { file, remote_name: plan.remote_name, null: plan.null },
+                upload: plan.uploads[self.upload].clone(),
+                number: self.number,
+            };
             self.number += 1;
             return Some(Ok(spec));
         }

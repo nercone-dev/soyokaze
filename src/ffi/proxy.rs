@@ -65,27 +65,21 @@ pub unsafe extern "C" fn soyokaze_proxy_scheme_from_name(name: *const u8, name_l
 /// number that names none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_scheme_name(scheme: i32) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(ProxyScheme::from_code(scheme).map(ProxyScheme::name))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(ProxyScheme::from_code(scheme).map(ProxyScheme::name)))
 }
 
 /// The port a proxy URL of this scheme defaults to; zero for a number that
 /// names no scheme.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_scheme_default_port(scheme: i32) -> u16 {
-    crate::ffi::Guard::run(move || {
-        ProxyScheme::from_code(scheme).map_or(0, ProxyScheme::default_port)
-    })
+    crate::ffi::Guard::run(move || ProxyScheme::from_code(scheme).map_or(0, ProxyScheme::default_port))
 }
 
 /// Whether the proxy resolves the target's name; false for a number that
 /// names no scheme.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_scheme_resolves_remotely(scheme: i32) -> bool {
-    crate::ffi::Guard::run(move || {
-        ProxyScheme::from_code(scheme).is_some_and(ProxyScheme::resolves_remotely)
-    })
+    crate::ffi::Guard::run(move || ProxyScheme::from_code(scheme).is_some_and(ProxyScheme::resolves_remotely))
 }
 
 /// Builds [`ProxyCredentials`] of `username` and `password`, taken as they
@@ -98,12 +92,18 @@ pub extern "C" fn soyokaze_proxy_scheme_resolves_remotely(scheme: i32) -> bool {
 /// `username` and `password` must either be null or point to their stated
 /// number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_proxy_credentials_new(username: *const u8, username_len: usize, password: *const u8, password_len: usize) -> *mut ProxyCredentials {
+pub unsafe extern "C" fn soyokaze_proxy_credentials_new(
+    username: *const u8,
+    username_len: usize,
+    password: *const u8,
+    password_len: usize,
+) -> *mut ProxyCredentials {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `username` is null or points to
         // `username_len` readable octets; `password` is null or points to
         // `password_len` readable octets; all of which outlive this call.
-        let (Some(username), Some(password)) = (unsafe { Slice::borrow_text(username, username_len) }, unsafe { Slice::borrow_text(password, password_len) }) else {
+        let (Some(username), Some(password)) = (unsafe { Slice::borrow_text(username, username_len) }, unsafe { Slice::borrow_text(password, password_len) })
+        else {
             return std::ptr::null_mut();
         };
 
@@ -119,7 +119,12 @@ pub unsafe extern "C" fn soyokaze_proxy_credentials_new(username: *const u8, use
 /// `userinfo` must either be null or point to `userinfo_len` readable
 /// octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_proxy_credentials_from_userinfo(userinfo: *const u8, userinfo_len: usize, out: Option<&mut MaybeUninit<*mut ProxyCredentials>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_proxy_credentials_from_userinfo(
+    userinfo: *const u8,
+    userinfo_len: usize,
+    out: Option<&mut MaybeUninit<*mut ProxyCredentials>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -153,23 +158,23 @@ pub unsafe extern "C" fn soyokaze_proxy_credentials_free(credentials: *mut Proxy
 /// The user name, borrowed from `credentials`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_credentials_username(credentials: Option<&ProxyCredentials>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(credentials.map(|credentials| credentials.username.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(credentials.map(|credentials| credentials.username.as_str())))
 }
 
 /// The password, borrowed from `credentials`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_credentials_password(credentials: Option<&ProxyCredentials>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(credentials.map(|credentials| credentials.password.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(credentials.map(|credentials| credentials.password.as_str())))
 }
 
 /// The `Proxy-Authorization` value for the Basic scheme, owned by the
 /// caller ([`ProxyCredentials::basic`]).
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_proxy_credentials_basic(credentials: Option<&ProxyCredentials>, out: Option<&mut MaybeUninit<Buffer>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_proxy_credentials_basic(
+    credentials: Option<&ProxyCredentials>,
+    out: Option<&mut MaybeUninit<Buffer>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(credentials), Some(out)) = (credentials, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -186,7 +191,12 @@ pub extern "C" fn soyokaze_proxy_credentials_basic(credentials: Option<&ProxyCre
 ///
 /// `url` must either be null or point to `url_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_proxy_parse(url: *const u8, url_len: usize, out: Option<&mut MaybeUninit<*mut Proxy>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_proxy_parse(
+    url: *const u8,
+    url_len: usize,
+    out: Option<&mut MaybeUninit<*mut Proxy>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -243,37 +253,29 @@ pub unsafe extern "C" fn soyokaze_proxy_free(proxy: *mut Proxy) {
 /// How to talk to the proxy, or `-1` for a null `proxy`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_scheme(proxy: Option<&Proxy>) -> i32 {
-    crate::ffi::Guard::run(move || {
-        proxy.map_or(-1, |proxy| proxy.scheme.code())
-    })
+    crate::ffi::Guard::run(move || proxy.map_or(-1, |proxy| proxy.scheme.code()))
 }
 
 /// The proxy's host, an IPv6 address without brackets, borrowed from
 /// `proxy`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_host(proxy: Option<&Proxy>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(proxy.map(|proxy| proxy.host.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(proxy.map(|proxy| proxy.host.as_str())))
 }
 
 /// The proxy's port.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_port(proxy: Option<&Proxy>) -> u16 {
-    crate::ffi::Guard::run(move || {
-        proxy.map_or(0, |proxy| proxy.port)
-    })
+    crate::ffi::Guard::run(move || proxy.map_or(0, |proxy| proxy.port))
 }
 
 /// What to log in with, borrowed from `proxy` and valid until it is freed,
 /// or null when it has nothing.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_credentials(proxy: Option<&Proxy>) -> *const ProxyCredentials {
-    crate::ffi::Guard::run(move || {
-        match proxy.and_then(|proxy| proxy.credentials.as_ref()) {
-            Some(credentials) => credentials,
-            None => std::ptr::null(),
-        }
+    crate::ffi::Guard::run(move || match proxy.and_then(|proxy| proxy.credentials.as_ref()) {
+        Some(credentials) => credentials,
+        None => std::ptr::null(),
     })
 }
 
@@ -282,20 +284,16 @@ pub extern "C" fn soyokaze_proxy_credentials(proxy: Option<&Proxy>) -> *const Pr
 /// there is none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_authorization(proxy: Option<&Proxy>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match proxy.and_then(Proxy::authorization) {
-            Some(value) => Buffer::new(value.into_bytes()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match proxy.and_then(Proxy::authorization) {
+        Some(value) => Buffer::new(value.into_bytes()),
+        None => Buffer::EMPTY,
     })
 }
 
 /// The longest target host name accepted, in octets.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_target_max_name() -> usize {
-    crate::ffi::Guard::run(move || {
-        ProxyTarget::MAX_NAME
-    })
+    crate::ffi::Guard::run(move || ProxyTarget::MAX_NAME)
 }
 
 /// Reads a target host ([`ProxyTarget::parse`]), handing back a
@@ -305,7 +303,12 @@ pub extern "C" fn soyokaze_proxy_target_max_name() -> usize {
 ///
 /// `host` must either be null or point to `host_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_proxy_target_parse(host: *const u8, host_len: usize, out: Option<&mut MaybeUninit<*mut ProxyTarget>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_proxy_target_parse(
+    host: *const u8,
+    host_len: usize,
+    out: Option<&mut MaybeUninit<*mut ProxyTarget>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -339,22 +342,18 @@ pub unsafe extern "C" fn soyokaze_proxy_target_free(target: *mut ProxyTarget) {
 /// Whether the target is an IP address rather than a host name.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_target_is_ip(target: Option<&ProxyTarget>) -> bool {
-    crate::ffi::Guard::run(move || {
-        matches!(target, Some(ProxyTarget::IP(_)))
-    })
+    crate::ffi::Guard::run(move || matches!(target, Some(ProxyTarget::IP(_))))
 }
 
 /// The target's host, owned by the caller: the name, or the address in its
 /// usual text form, an IPv6 one without brackets.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_target_host(target: Option<&ProxyTarget>) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match target {
-            Some(ProxyTarget::IP(IpAddr::V4(address))) => Buffer::new(address.to_string().into_bytes()),
-            Some(ProxyTarget::IP(IpAddr::V6(address))) => Buffer::new(address.to_string().into_bytes()),
-            Some(ProxyTarget::Name(name)) => Buffer::new(name.clone().into_bytes()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match target {
+        Some(ProxyTarget::IP(IpAddr::V4(address))) => Buffer::new(address.to_string().into_bytes()),
+        Some(ProxyTarget::IP(IpAddr::V6(address))) => Buffer::new(address.to_string().into_bytes()),
+        Some(ProxyTarget::Name(name)) => Buffer::new(name.clone().into_bytes()),
+        None => Buffer::EMPTY,
     })
 }
 
@@ -362,11 +361,9 @@ pub extern "C" fn soyokaze_proxy_target_host(target: Option<&ProxyTarget>) -> Bu
 /// ([`ProxyTarget::authority`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_target_authority(target: Option<&ProxyTarget>, port: u16) -> Buffer {
-    crate::ffi::Guard::run(move || {
-        match target {
-            Some(target) => Buffer::new(target.authority(port).into_bytes()),
-            None => Buffer::EMPTY,
-        }
+    crate::ffi::Guard::run(move || match target {
+        Some(target) => Buffer::new(target.authority(port).into_bytes()),
+        None => Buffer::EMPTY,
     })
 }
 
@@ -412,9 +409,7 @@ pub unsafe extern "C" fn soyokaze_proxy_target_parse_port(port: *const u8, port_
 /// The most entries a [`NoProxy`] list keeps.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_no_proxy_max_entries() -> usize {
-    crate::ffi::Guard::run(move || {
-        NoProxy::MAX_ENTRIES
-    })
+    crate::ffi::Guard::run(move || NoProxy::MAX_ENTRIES)
 }
 
 /// Reads a comma-separated `no_proxy` list ([`NoProxy::parse`]): entries
@@ -454,9 +449,7 @@ pub unsafe extern "C" fn soyokaze_no_proxy_free(list: *mut NoProxy) {
 /// How many entries the list kept.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_no_proxy_count(list: Option<&NoProxy>) -> usize {
-    crate::ffi::Guard::run(move || {
-        list.map_or(0, |list| list.entries().len())
-    })
+    crate::ffi::Guard::run(move || list.map_or(0, |list| list.entries().len()))
 }
 
 /// Whether `host` on `port` bypasses the proxy ([`NoProxy::matches`]).
@@ -498,16 +491,17 @@ impl ProxyEnvironment {
 /// a setting other than `0` http, `1` https, `2` all and `3` no_proxy.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_environment_variable(setting: i32, index: usize) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(ProxyEnvironment::variables(setting).and_then(|names| names.get(index).copied()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(ProxyEnvironment::variables(setting).and_then(|names| names.get(index).copied())))
 }
 
 /// Reads the process environment ([`ProxyEnvironment::read`]), handing back
 /// a [`ProxyEnvironment`] the caller frees with
 /// [`soyokaze_proxy_environment_free`].
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_proxy_environment_read(out: Option<&mut MaybeUninit<*mut ProxyEnvironment>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_proxy_environment_read(
+    out: Option<&mut MaybeUninit<*mut ProxyEnvironment>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(out) = out else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -540,7 +534,12 @@ pub type Lookup = unsafe extern "C" fn(context: *mut c_void, name: *const u8, na
 /// `lookup` must either be null or a function that keeps the contract of
 /// [`Lookup`] for `context`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_proxy_environment_from_lookup(lookup: Option<Lookup>, context: *mut c_void, out: Option<&mut MaybeUninit<*mut ProxyEnvironment>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_proxy_environment_from_lookup(
+    lookup: Option<Lookup>,
+    context: *mut c_void,
+    out: Option<&mut MaybeUninit<*mut ProxyEnvironment>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(lookup), Some(out)) = (lookup, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -567,9 +566,19 @@ pub unsafe extern "C" fn soyokaze_proxy_environment_from_lookup(lookup: Option<L
 /// Builds a [`ProxyEnvironment`] from its parts, each copied; a null proxy
 /// means none, and a null `no_proxy` an empty list.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_proxy_environment_new(http: Option<&Proxy>, https: Option<&Proxy>, all: Option<&Proxy>, no_proxy: Option<&NoProxy>) -> *mut ProxyEnvironment {
+pub extern "C" fn soyokaze_proxy_environment_new(
+    http: Option<&Proxy>,
+    https: Option<&Proxy>,
+    all: Option<&Proxy>,
+    no_proxy: Option<&NoProxy>,
+) -> *mut ProxyEnvironment {
     crate::ffi::Guard::run(move || {
-        Box::into_raw(Box::new(ProxyEnvironment { http: http.cloned(), https: https.cloned(), all: all.cloned(), no_proxy: no_proxy.cloned().unwrap_or_default() }))
+        Box::into_raw(Box::new(ProxyEnvironment {
+            http: http.cloned(),
+            https: https.cloned(),
+            all: all.cloned(),
+            no_proxy: no_proxy.cloned().unwrap_or_default(),
+        }))
     })
 }
 
@@ -592,35 +601,27 @@ pub unsafe extern "C" fn soyokaze_proxy_environment_free(environment: *mut Proxy
 /// null.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_environment_http(environment: Option<&ProxyEnvironment>) -> *const Proxy {
-    crate::ffi::Guard::run(move || {
-        environment.and_then(|environment| environment.http.as_ref()).map_or(std::ptr::null(), |proxy| proxy)
-    })
+    crate::ffi::Guard::run(move || environment.and_then(|environment| environment.http.as_ref()).map_or(std::ptr::null(), |proxy| proxy))
 }
 
 /// The proxy for `https` and `wss` targets, borrowed from `environment`, or
 /// null.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_environment_https(environment: Option<&ProxyEnvironment>) -> *const Proxy {
-    crate::ffi::Guard::run(move || {
-        environment.and_then(|environment| environment.https.as_ref()).map_or(std::ptr::null(), |proxy| proxy)
-    })
+    crate::ffi::Guard::run(move || environment.and_then(|environment| environment.https.as_ref()).map_or(std::ptr::null(), |proxy| proxy))
 }
 
 /// The proxy for targets the other two leave out, borrowed from
 /// `environment`, or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_environment_all(environment: Option<&ProxyEnvironment>) -> *const Proxy {
-    crate::ffi::Guard::run(move || {
-        environment.and_then(|environment| environment.all.as_ref()).map_or(std::ptr::null(), |proxy| proxy)
-    })
+    crate::ffi::Guard::run(move || environment.and_then(|environment| environment.all.as_ref()).map_or(std::ptr::null(), |proxy| proxy))
 }
 
 /// The hosts that go direct, borrowed from `environment`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_proxy_environment_no_proxy(environment: Option<&ProxyEnvironment>) -> *const NoProxy {
-    crate::ffi::Guard::run(move || {
-        environment.map_or(std::ptr::null(), |environment| &environment.no_proxy)
-    })
+    crate::ffi::Guard::run(move || environment.map_or(std::ptr::null(), |environment| &environment.no_proxy))
 }
 
 /// The proxy for a request to `scheme://host:port`, borrowed from
@@ -632,12 +633,21 @@ pub extern "C" fn soyokaze_proxy_environment_no_proxy(environment: Option<&Proxy
 /// and `scheme` and `host` must either be null or point to their stated
 /// number of readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_proxy_environment_select(environment: Option<&ProxyEnvironment>, scheme: *const u8, scheme_len: usize, host: *const u8, host_len: usize, port: u16) -> *const Proxy {
+pub unsafe extern "C" fn soyokaze_proxy_environment_select(
+    environment: Option<&ProxyEnvironment>,
+    scheme: *const u8,
+    scheme_len: usize,
+    host: *const u8,
+    host_len: usize,
+    port: u16,
+) -> *const Proxy {
     crate::ffi::Guard::run(move || {
         // SAFETY: the caller promises `scheme` is null or points to
         // `scheme_len` readable octets; `host` is null or points to
         // `host_len` readable octets; all of which outlive this call.
-        let (Some(environment), Some(scheme), Some(host)) = (environment, unsafe { Slice::borrow_text(scheme, scheme_len) }, unsafe { Slice::borrow_text(host, host_len) }) else {
+        let (Some(environment), Some(scheme), Some(host)) =
+            (environment, unsafe { Slice::borrow_text(scheme, scheme_len) }, unsafe { Slice::borrow_text(host, host_len) })
+        else {
             return std::ptr::null();
         };
 

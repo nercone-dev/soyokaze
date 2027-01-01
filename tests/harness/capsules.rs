@@ -1,9 +1,9 @@
 //! Capsules (RFC 9297 §3) and the Structured Fields a Priority is written
 //! in (RFC 9651, RFC 9218), from arbitrary octets.
 
+use soyokaze::Priority;
 use soyokaze::capsule::{Capsule, CapsuleReader};
 use soyokaze::codecs::structured::{Dictionary, Item, List};
-use soyokaze::Priority;
 
 pub fn check(data: &[u8]) {
     capsules(data);

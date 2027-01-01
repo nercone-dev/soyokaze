@@ -59,7 +59,10 @@ impl NameComparison {
         let entries = std::fs::read_dir(root).into_iter().flatten().flatten().map(|entry| entry.path());
         let found = entries.chain(std::iter::once(root.to_owned())).find_map(|path| {
             let name = path.file_name()?.to_str()?;
-            let swapped: String = name.chars().map(|character| if character.is_ascii_lowercase() { character.to_ascii_uppercase() } else { character.to_ascii_lowercase() }).collect();
+            let swapped: String = name
+                .chars()
+                .map(|character| if character.is_ascii_lowercase() { character.to_ascii_uppercase() } else { character.to_ascii_lowercase() })
+                .collect();
             let link = std::fs::symlink_metadata(&path).ok()?.is_symlink();
             (swapped != name && !link).then(|| (path.with_file_name(swapped), path))
         });
@@ -349,7 +352,8 @@ impl StaticFiles {
         let mut chosen = None;
         if !self.precompressed.is_empty() {
             let accept = AcceptEncoding::of(&request.headers);
-            let mut wanted: Vec<(Compression, f32)> = self.precompressed.iter().map(|coding| (*coding, accept.quality(coding.as_str()))).filter(|(_, quality)| *quality > 0.0).collect();
+            let mut wanted: Vec<(Compression, f32)> =
+                self.precompressed.iter().map(|coding| (*coding, accept.quality(coding.as_str()))).filter(|(_, quality)| *quality > 0.0).collect();
             // Stable, so the configured order settles ties.
             wanted.sort_by(|(_, a), (_, b)| b.total_cmp(a));
             if !wanted.is_empty() {
@@ -416,7 +420,8 @@ impl StaticFiles {
         names.sort();
 
         let title = Html::escape(path);
-        let mut page = format!("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of {title}</title></head><body>\n<h1>Index of {title}</h1>\n<ul>\n");
+        let mut page =
+            format!("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of {title}</title></head><body>\n<h1>Index of {title}</h1>\n<ul>\n");
         if path != "/" {
             page.push_str("<li><a href=\"../\">../</a></li>\n");
         }

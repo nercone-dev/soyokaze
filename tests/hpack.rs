@@ -119,15 +119,7 @@ fn decodes_the_specification_request_sequence() {
     let mut decoder = Decoder::new();
 
     let first = decoder.decode(&[0x82, 0x86, 0x84, 0x41, 0x0f, b'w', b'w', b'w', b'.', b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b'c', b'o', b'm']);
-    assert_eq!(
-        first,
-        Ok(vec![
-            field(":method", "GET"),
-            field(":scheme", "http"),
-            field(":path", "/"),
-            field(":authority", "www.example.com"),
-        ]),
-    );
+    assert_eq!(first, Ok(vec![field(":method", "GET"), field(":scheme", "http"), field(":path", "/"), field(":authority", "www.example.com"),]),);
     assert_eq!(decoder.dynamic_table().size(), 57);
 
     let second = decoder.decode(&[0x82, 0x86, 0x84, 0xbe, 0x58, 0x08, b'n', b'o', b'-', b'c', b'a', b'c', b'h', b'e']);

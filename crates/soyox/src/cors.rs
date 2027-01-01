@@ -94,7 +94,12 @@ impl CORS {
         if !self.methods.iter().any(|allowed| allowed == method) {
             return response;
         }
-        let requested: Vec<String> = headers.get_all("access-control-request-headers").flat_map(|value| value.split(',')).map(|name| name.trim().to_ascii_lowercase()).filter(|name| !name.is_empty()).collect();
+        let requested: Vec<String> = headers
+            .get_all("access-control-request-headers")
+            .flat_map(|value| value.split(','))
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
         if !requested.iter().all(|name| self.headers.contains(name)) {
             return response;
         }

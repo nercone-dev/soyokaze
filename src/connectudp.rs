@@ -20,13 +20,13 @@ use bytes::{Bytes, BytesMut};
 
 use crate::capsule::CapsuleProtocol;
 use crate::codecs::percent::Percent;
+use crate::codecs::structured::{BareItem, Item};
 use crate::codecs::varint::Varint;
 use crate::datagram::HTTPDatagrams;
 use crate::errors::Error;
 use crate::forwarded::IPNetwork;
-use crate::tunnel::Tunnel;
-use crate::codecs::structured::{BareItem, Item};
 use crate::helpers::sync::{Lock, Timeout};
+use crate::tunnel::Tunnel;
 use crate::types::{Headers, Limits, Message, StreamID, Version};
 use crate::versions::connection::{AnyConnection, Connection};
 
@@ -67,7 +67,11 @@ impl UDPTarget {
         !host.is_empty()
             && host.len() <= 253
             && host.split('.').all(|label| {
-                !label.is_empty() && label.len() <= 63 && label.bytes().all(|octet| octet.is_ascii_alphanumeric() || octet == b'-') && !label.starts_with('-') && !label.ends_with('-')
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label.bytes().all(|octet| octet.is_ascii_alphanumeric() || octet == b'-')
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
             })
     }
 }
@@ -390,7 +394,8 @@ impl UDPTemplate {
     /// Whether `scheme` is an RFC 3986 §3.1 scheme: a letter, then
     /// letters, digits, `+`, `-` and `.`.
     fn scheme(scheme: &str) -> bool {
-        scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && scheme.bytes().all(|octet| octet.is_ascii_alphanumeric() || matches!(octet, b'+' | b'-' | b'.'))
+        scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && scheme.bytes().all(|octet| octet.is_ascii_alphanumeric() || matches!(octet, b'+' | b'-' | b'.'))
     }
 
     /// RFC 3986 §2.3's unreserved characters, which RFC 6570 leaves as they
@@ -730,11 +735,7 @@ impl UDPProxyPolicy {
     /// the public Internet.
     pub fn internet() -> Self {
         let any = |address: IpAddr| IPNetwork { address, prefix: 0 };
-        Self {
-            allow: vec![any(IpAddr::from([0, 0, 0, 0])), any(IpAddr::from([0u16; 8]))],
-            deny: Vec::new(),
-            allow_internal: false,
-        }
+        Self { allow: vec![any(IpAddr::from([0, 0, 0, 0])), any(IpAddr::from([0u16; 8]))], deny: Vec::new(), allow_internal: false }
     }
 
     /// Whether `address` is in a range a proxy would reach only from the
@@ -764,7 +765,13 @@ impl UDPProxyPolicy {
         match address.to_canonical() {
             IpAddr::V4(v4) => {
                 let [a, b, c, _] = v4.octets();
-                v4.is_unspecified() || v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() || v4.is_documentation()
+                v4.is_unspecified()
+                    || v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
                     || a == 0
                     || (a == 100 && (64..128).contains(&b))
                     || (a == 192 && b == 0 && c == 0)
@@ -993,7 +1000,15 @@ impl UDPForwarder {
         let (v4_option, v6_option) = (Some((libc::IP_DONTFRAG, 1)), Some((libc::IPV6_DONTFRAG, 1)));
         #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
         let (v4_option, v6_option) = (None::<(i32, i32)>, Some((libc::IPV6_DONTFRAG, 1)));
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
         let (v4_option, v6_option) = (None::<(i32, i32)>, None::<(i32, i32)>);
 
         use std::os::fd::AsRawFd;
@@ -1002,7 +1017,8 @@ impl UDPForwarder {
             // SAFETY: `value` lives for the call, and its size is the
             // length passed; the descriptor is the socket's own, open
             // for as long as `socket` is borrowed.
-            let done = unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&value as *const i32).cast(), std::mem::size_of::<i32>() as libc::socklen_t) };
+            let done =
+                unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&value as *const i32).cast(), std::mem::size_of::<i32>() as libc::socklen_t) };
             if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
         };
 
@@ -1096,7 +1112,12 @@ impl UDPForwarder {
         }
         matches!(
             error.kind(),
-            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::WouldBlock | ErrorKind::Interrupted
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::WouldBlock
+                | ErrorKind::Interrupted
         )
     }
 

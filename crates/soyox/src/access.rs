@@ -28,7 +28,9 @@ impl IPAccess {
     ///
     /// Returns a message for an entry that is not an address or CIDR network.
     pub fn from_section(section: &AccessSection) -> Result<Self, String> {
-        let parse = |entries: &[String]| entries.iter().map(|entry| IPNetwork::parse(entry).map_err(|error| format!("{entry:?}: {error}"))).collect::<Result<Vec<_>, _>>();
+        let parse = |entries: &[String]| {
+            entries.iter().map(|entry| IPNetwork::parse(entry).map_err(|error| format!("{entry:?}: {error}"))).collect::<Result<Vec<_>, _>>()
+        };
         Ok(Self { allow: parse(&section.allow)?, deny: parse(&section.deny)? })
     }
 

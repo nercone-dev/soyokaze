@@ -106,7 +106,8 @@ pub struct Route {
 impl Route {
     /// Whether `headers` meet the route's field conditions.
     pub fn headers_match(&self, headers: &Headers) -> bool {
-        self.header_present.iter().all(|name| headers.contains(name)) && self.header_equals.iter().all(|(name, value)| headers.get_all(name).any(|have| have == value))
+        self.header_present.iter().all(|name| headers.contains(name))
+            && self.header_equals.iter().all(|(name, value)| headers.get_all(name).any(|have| have == value))
     }
 }
 
@@ -267,7 +268,8 @@ impl Generation {
             let place = root.table("server", index, section.span().start);
             let server = section.get_ref();
             let site = Arc::new(Self::site(server, &upstreams, &place)?);
-            let patterns = server.names.iter().map(|name| HostPattern::parse(name)).collect::<Result<Vec<_>, _>>().map_err(|message| place.key("names").error(message))?;
+            let patterns =
+                server.names.iter().map(|name| HostPattern::parse(name)).collect::<Result<Vec<_>, _>>().map_err(|message| place.key("names").error(message))?;
             if patterns.is_empty() && !server.default {
                 return Err(place.error("a server needs names, or default = true"));
             }
@@ -327,7 +329,12 @@ impl Generation {
         Ok(Self {
             // RFC 9110 §7.6.3: the pseudonym is a token; the product name
             // is used when it is one, and `soyox` otherwise.
-            via_name: server_header.as_deref().and_then(|name| name.split('/').next()).filter(|name| crate::headers::HeaderRules::is_token(name)).unwrap_or("soyox").to_owned(),
+            via_name: server_header
+                .as_deref()
+                .and_then(|name| name.split('/').next())
+                .filter(|name| crate::headers::HeaderRules::is_token(name))
+                .unwrap_or("soyox")
+                .to_owned(),
             listeners,
             upstreams: ordered,
             access_log,
@@ -361,7 +368,12 @@ impl Generation {
     /// # Errors
     ///
     /// Returns the first key that is not usable.
-    pub fn route(section: &RouteSection, inherited: &RouteOptions, upstreams: &HashMap<String, Arc<UpstreamGroup>>, place: &Place<'_>) -> Result<Route, ConfigError> {
+    pub fn route(
+        section: &RouteSection,
+        inherited: &RouteOptions,
+        upstreams: &HashMap<String, Arc<UpstreamGroup>>,
+        place: &Place<'_>,
+    ) -> Result<Route, ConfigError> {
         let pattern = match (&section.exact, &section.prefix, &section.glob) {
             (Some(path), None, None) if path.starts_with('/') => PathPattern::Exact(path.clone()),
             (None, Some(path), None) if path.starts_with('/') => PathPattern::Prefix(path.clone()),
@@ -395,7 +407,8 @@ impl Generation {
             }
         }
 
-        let actions = [section.files.is_some(), section.proxy.is_some(), section.redirect.is_some(), section.respond.is_some()].iter().filter(|set| **set).count();
+        let actions =
+            [section.files.is_some(), section.proxy.is_some(), section.redirect.is_some(), section.respond.is_some()].iter().filter(|set| **set).count();
         if actions != 1 {
             return Err(place.error("a route needs exactly one of static, proxy, redirect and respond"));
         }
@@ -403,7 +416,8 @@ impl Generation {
         let action = if let Some(files) = &section.files {
             Action::Files(StaticFiles::from_section(files).map_err(|message| place.key("static").error(message))?)
         } else if let Some(proxy) = &section.proxy {
-            let group = upstreams.get(&proxy.upstream).ok_or_else(|| place.key("proxy.upstream").error(format!("there is no upstream named {:?}", proxy.upstream)))?;
+            let group =
+                upstreams.get(&proxy.upstream).ok_or_else(|| place.key("proxy.upstream").error(format!("there is no upstream named {:?}", proxy.upstream)))?;
             Action::Proxy(ProxyRoute::from_section(proxy, Arc::clone(group)).map_err(|message| place.key("proxy").error(message))?)
         } else if let Some(redirect) = &section.redirect {
             if !matches!(redirect.status, 301 | 302 | 303 | 307 | 308) {
@@ -440,6 +454,10 @@ impl Generation {
     pub fn same_listeners(&self, other: &ConfigFile) -> bool {
         let ours: Vec<_> = self.file.listeners.iter().map(|section| section.get_ref().binding()).collect();
         let theirs: Vec<_> = other.listeners.iter().map(|section| section.get_ref().binding()).collect();
-        ours == theirs && self.file.global.limits == other.global.limits && self.file.global.connections == other.global.connections && self.file.global.workers == other.global.workers && self.file.metrics == other.metrics
+        ours == theirs
+            && self.file.global.limits == other.global.limits
+            && self.file.global.connections == other.global.connections
+            && self.file.global.workers == other.global.workers
+            && self.file.metrics == other.metrics
     }
 }

@@ -18,7 +18,8 @@ impl HopByHop {
     /// addressed to the proxy itself (RFC 9110 §11.7) and so are consumed
     /// here rather than passed on to an origin. `Trailer` is end to end
     /// (RFC 9110 §6.6.2) and goes on with the trailer section it announces.
-    pub const FIELDS: [&'static str; 8] = ["connection", "proxy-connection", "keep-alive", "te", "transfer-encoding", "upgrade", "proxy-authorization", "proxy-authenticate"];
+    pub const FIELDS: [&'static str; 8] =
+        ["connection", "proxy-connection", "keep-alive", "te", "transfer-encoding", "upgrade", "proxy-authorization", "proxy-authenticate"];
 
     /// Whether `TE` says the sender takes a trailer section (RFC 9110
     /// §10.1.4): a `trailers` member, whatever its case or parameters.
@@ -27,7 +28,10 @@ impl HopByHop {
     /// that forwards trailer sections may say the same to the next hop on
     /// its client's behalf, which a gRPC server requires.
     pub fn accepts_trailers(headers: &Headers) -> bool {
-        headers.get_all("te").flat_map(|value| value.split(',')).any(|member| member.split(';').next().is_some_and(|name| name.trim().eq_ignore_ascii_case("trailers")))
+        headers
+            .get_all("te")
+            .flat_map(|value| value.split(','))
+            .any(|member| member.split(';').next().is_some_and(|name| name.trim().eq_ignore_ascii_case("trailers")))
     }
 
     /// Removes the fields `Connection` names (RFC 9110 §7.6.1: "the
@@ -187,7 +191,13 @@ impl Forwarding {
         let legacy = matches!(mode, ForwardedMode::XForwarded | ForwardedMode::Both);
         let standard = matches!(mode, ForwardedMode::Forwarded | ForwardedMode::Both);
 
-        let lookalikes: Vec<Text> = headers.fields().iter().map(|field| &field.name).filter(|name| name.contains('_') && Self::NAMES.contains(&name.replace('_', "-").as_str())).cloned().collect();
+        let lookalikes: Vec<Text> = headers
+            .fields()
+            .iter()
+            .map(|field| &field.name)
+            .filter(|name| name.contains('_') && Self::NAMES.contains(&name.replace('_', "-").as_str()))
+            .cloned()
+            .collect();
         for name in &lookalikes {
             headers.remove(name);
         }

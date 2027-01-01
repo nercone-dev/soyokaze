@@ -419,7 +419,11 @@ impl Pool {
 
     /// The origin whose oldest idle connection has waited longest.
     fn oldest(origins: &HashMap<String, VecDeque<Idle>>) -> Option<String> {
-        origins.iter().filter_map(|(origin, shelf)| shelf.front().map(|idle| (idle.since, origin))).min_by_key(|(since, _)| *since).map(|(_, origin)| origin.clone())
+        origins
+            .iter()
+            .filter_map(|(origin, shelf)| shelf.front().map(|idle| (idle.since, origin)))
+            .min_by_key(|(since, _)| *since)
+            .map(|(_, origin)| origin.clone())
     }
 
     /// Starts a task that closes connections as they time out, until the

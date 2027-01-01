@@ -57,7 +57,11 @@ pub struct Runtime {
 
 impl std::fmt::Debug for Runtime {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("Runtime").field("listeners", &self.listeners.iter().map(|serving| &serving.name).collect::<Vec<_>>()).field("path", &self.path).finish_non_exhaustive()
+        formatter
+            .debug_struct("Runtime")
+            .field("listeners", &self.listeners.iter().map(|serving| &serving.name).collect::<Vec<_>>())
+            .field("path", &self.path)
+            .finish_non_exhaustive()
     }
 }
 
@@ -180,7 +184,10 @@ impl Runtime {
         let current = self.state.current();
         let generation = Generation::parse(file, text, &self.state.metrics)?;
         if !current.same_listeners(&generation.file) {
-            return Err(ConfigError::file(file, "the listeners, [global.limits], [global.connections], workers or [metrics] changed, which only a restart applies; the running configuration is kept"));
+            return Err(ConfigError::file(
+                file,
+                "the listeners, [global.limits], [global.connections], workers or [metrics] changed, which only a restart applies; the running configuration is kept",
+            ));
         }
         // Every listener's new certificates were already built once while
         // loading (in a scratch store), so replacing them is not expected

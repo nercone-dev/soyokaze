@@ -103,7 +103,9 @@ impl ProxyCredentials {
     /// Returns [`Error::Invalid`] when a part does not decode to UTF-8.
     pub fn from_userinfo(userinfo: &str) -> Result<Self, Error> {
         let (username, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
-        let decode = |part: &str| String::from_utf8(Percent::decode(part.as_bytes())).map_err(|_| Error::Invalid("the proxy credentials are not UTF-8 once percent-decoded".into()));
+        let decode = |part: &str| {
+            String::from_utf8(Percent::decode(part.as_bytes())).map_err(|_| Error::Invalid("the proxy credentials are not UTF-8 once percent-decoded".into()))
+        };
 
         Ok(Self { username: decode(username)?, password: decode(password)? })
     }
@@ -183,7 +185,9 @@ impl Proxy {
     pub fn parse(url: &str) -> Result<Self, Error> {
         let url = url.trim_ascii();
         let (scheme, rest) = match url.split_once("://") {
-            Some((name, rest)) => (ProxyScheme::from_name(name).ok_or_else(|| Error::Invalid("the proxy URL's scheme is not http, https, socks5 or socks5h".into()))?, rest),
+            Some((name, rest)) => {
+                (ProxyScheme::from_name(name).ok_or_else(|| Error::Invalid("the proxy URL's scheme is not http, https, socks5 or socks5h".into()))?, rest)
+            }
             None => (ProxyScheme::HTTP, url),
         };
 
@@ -231,7 +235,14 @@ impl Proxy {
 
                 match after {
                     "" => (host, None),
-                    after => (host, Some(after.strip_prefix(':').ok_or_else(|| Error::Invalid("the proxy's IPv6 address is followed by something other than a port".into()))?)),
+                    after => (
+                        host,
+                        Some(
+                            after
+                                .strip_prefix(':')
+                                .ok_or_else(|| Error::Invalid("the proxy's IPv6 address is followed by something other than a port".into()))?,
+                        ),
+                    ),
                 }
             }
             None => match hostport.split_once(':') {
@@ -245,7 +256,9 @@ impl Proxy {
         }
 
         if !hostport.starts_with('[') && !ProxyTarget::is_name(host) {
-            return Err(Error::Invalid("the proxy's host is not a host name or address (an IPv6 address goes in brackets, an international name as its A-label)".into()));
+            return Err(Error::Invalid(
+                "the proxy's host is not a host name or address (an IPv6 address goes in brackets, an international name as its A-label)".into(),
+            ));
         }
 
         let port = match port {
@@ -282,7 +295,10 @@ impl ProxyTarget {
     /// (which is what keeps a host from smuggling a line into a `CONNECT`).
     pub fn parse(host: &str) -> Result<Self, Error> {
         if let Some(inner) = host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-            return inner.parse::<std::net::Ipv6Addr>().map(|address| Self::IP(address.into())).map_err(|_| Error::Invalid("the bracketed target host is not an IPv6 address".into()));
+            return inner
+                .parse::<std::net::Ipv6Addr>()
+                .map(|address| Self::IP(address.into()))
+                .map_err(|_| Error::Invalid("the bracketed target host is not an IPv6 address".into()));
         }
 
         if let Ok(address) = host.parse::<IpAddr>() {
@@ -425,7 +441,9 @@ impl NoProxyEntry {
         match (self, target) {
             (Self::All, _) => true,
             (Self::Name { name, port: only }, ProxyTarget::Name(host)) => only.is_none_or(|only| only == port) && Self::covers(name, host),
-            (Self::Network { address, prefix, port: only }, ProxyTarget::IP(host)) => only.is_none_or(|only| only == port) && Self::inside(*address, *prefix, *host),
+            (Self::Network { address, prefix, port: only }, ProxyTarget::IP(host)) => {
+                only.is_none_or(|only| only == port) && Self::inside(*address, *prefix, *host)
+            }
             _ => false,
         }
     }
@@ -556,7 +574,8 @@ impl ProxyEnvironment {
     /// does not hold a URL [`Proxy::parse`] reads. A malformed `no_proxy`
     /// entry is skipped rather than refused, as curl skips it.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Error> {
-        let value = |names: &[&'static str]| names.iter().find_map(|name| lookup(name).filter(|value| !value.trim_ascii().is_empty()).map(|value| (*name, value)));
+        let value =
+            |names: &[&'static str]| names.iter().find_map(|name| lookup(name).filter(|value| !value.trim_ascii().is_empty()).map(|value| (*name, value)));
         let proxy = |names: &[&'static str]| match value(names) {
             None => Ok(None),
             Some((name, url)) => Proxy::parse(&url).map(Some).map_err(|error| match error {
@@ -658,12 +677,20 @@ impl ProxyTunnel {
     /// hint for 407; a caller that needs the status as a number (to retry
     /// with credentials after a 407, say) calls the two halves itself.
     /// Otherwise as the two halves.
-    pub async fn http<T: AsyncRead + AsyncWrite + Unpin>(&self, io: &mut T, host: &str, port: u16, credentials: Option<&ProxyCredentials>) -> Result<(), Error> {
+    pub async fn http<T: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: &mut T,
+        host: &str,
+        port: u16,
+        credentials: Option<&ProxyCredentials>,
+    ) -> Result<(), Error> {
         Self::write_http_request(io, host, port, credentials).await?;
 
         match self.read_http_reply(io).await? {
             200..=299 => Ok(()),
-            407 if credentials.is_some() => Err(Error::Protocol("the proxy refused the tunnel: 407 Proxy Authentication Required (the proxy did not accept the credentials)".into())),
+            407 if credentials.is_some() => {
+                Err(Error::Protocol("the proxy refused the tunnel: 407 Proxy Authentication Required (the proxy did not accept the credentials)".into()))
+            }
             407 => Err(Error::Protocol("the proxy refused the tunnel: 407 Proxy Authentication Required (the proxy wants credentials)".into())),
             status => Err(Error::Protocol(format!("the proxy refused the tunnel: {status}"))),
         }
@@ -790,7 +817,9 @@ impl ProxyTunnel {
     /// a client ignore the phrase, and the three-digit code still reads one
     /// way only.
     fn parse_status_line(line: &[u8]) -> Result<u16, Error> {
-        let malformed = || Error::Protocol(format!("the proxy's status line {:?} is not HTTP/1.x SP 3DIGIT SP reason", String::from_utf8_lossy(&line[..line.len().min(64)])));
+        let malformed = || {
+            Error::Protocol(format!("the proxy's status line {:?} is not HTTP/1.x SP 3DIGIT SP reason", String::from_utf8_lossy(&line[..line.len().min(64)])))
+        };
         let Some([minor, b' ', hundreds, tens, units, reason @ ..]) = line.strip_prefix(b"HTTP/1.") else {
             return Err(malformed());
         };
@@ -859,7 +888,13 @@ impl ProxyTunnel {
     /// refuses the credentials, or refuses the connection (the message
     /// carries the reply code and its RFC 1928 §6 meaning), or sends a
     /// malformed reply; [`Error::Closed`] when it closes mid-handshake.
-    pub async fn socks5<T: AsyncRead + AsyncWrite + Unpin>(&self, io: &mut T, host: &str, port: u16, credentials: Option<&ProxyCredentials>) -> Result<(), Error> {
+    pub async fn socks5<T: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: &mut T,
+        host: &str,
+        port: u16,
+        credentials: Option<&ProxyCredentials>,
+    ) -> Result<(), Error> {
         match self.socks5_connect(io, host, port, credentials).await? {
             0x00 => Ok(()),
             code => Err(Self::refused(code)),
@@ -880,7 +915,13 @@ impl ProxyTunnel {
     /// # Errors
     ///
     /// As [`ProxyTunnel::socks5`], less the refusal.
-    pub async fn socks5_connect<T: AsyncRead + AsyncWrite + Unpin>(&self, io: &mut T, host: &str, port: u16, credentials: Option<&ProxyCredentials>) -> Result<u8, Error> {
+    pub async fn socks5_connect<T: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: &mut T,
+        host: &str,
+        port: u16,
+        credentials: Option<&ProxyCredentials>,
+    ) -> Result<u8, Error> {
         if port == 0 {
             return Err(Error::Invalid("the target port is 0".into()));
         }
@@ -944,7 +985,9 @@ impl ProxyTunnel {
                     return Err(Error::Protocol("the SOCKS5 proxy refused the username and password".into()));
                 }
             }
-            (Self::SOCKS5_NO_ACCEPTABLE_METHODS, _) => return Err(Error::Protocol("the SOCKS5 proxy accepts none of the authentication methods offered".into())),
+            (Self::SOCKS5_NO_ACCEPTABLE_METHODS, _) => {
+                return Err(Error::Protocol("the SOCKS5 proxy accepts none of the authentication methods offered".into()));
+            }
             (method, _) => return Err(Error::Protocol(format!("the SOCKS5 proxy chose method {method:#04x}, which was not offered"))),
         }
 

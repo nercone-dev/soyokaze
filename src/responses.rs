@@ -797,7 +797,11 @@ impl ByteRangesBody {
 }
 
 impl tokio::io::AsyncRead for ByteRangesBody {
-    fn poll_read(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, buffer: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         use std::task::Poll;
         use tokio::io::AsyncSeek;
 
@@ -843,7 +847,10 @@ impl tokio::io::AsyncRead for ByteRangesBody {
 
                     let read = window.filled().len();
                     if read == 0 {
-                        return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the file is shorter than it was when its ranges were chosen")));
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "the file is shorter than it was when its ranges were chosen",
+                        )));
                     }
 
                     buffer.advance(read);

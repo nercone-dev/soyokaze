@@ -79,7 +79,9 @@ fn credentials_do_not_show_the_password_when_debugged() {
 #[test]
 fn the_rfc_9110_example_reads_as_two_challenges() {
     // RFC 9110 §11.6.1.
-    let challenges = Challenge::parse_all("Basic realm=\"simple\", Newauth realm=\"apps\",\n                 type=1, title=\"Login to \\\"apps\\\"\"".replace('\n', "").as_str());
+    let challenges = Challenge::parse_all(
+        "Basic realm=\"simple\", Newauth realm=\"apps\",\n                 type=1, title=\"Login to \\\"apps\\\"\"".replace('\n', "").as_str(),
+    );
     assert_eq!(challenges.len(), 2);
     assert_eq!(challenges[0].scheme, "basic");
     assert_eq!(challenges[0].param("realm"), Some("simple"));
@@ -255,7 +257,9 @@ fn the_nonce_count_is_eight_lowercase_hex_digits() {
 
 #[test]
 fn sha256_is_preferred_over_md5_and_md5_over_basic() {
-    let challenges = Challenge::parse_all("Basic realm=\"x\", Digest realm=\"r\", nonce=\"n\", qop=\"auth\", Digest realm=\"r\", nonce=\"n\", qop=\"auth\", algorithm=SHA-256-sess");
+    let challenges = Challenge::parse_all(
+        "Basic realm=\"x\", Digest realm=\"r\", nonce=\"n\", qop=\"auth\", Digest realm=\"r\", nonce=\"n\", qop=\"auth\", algorithm=SHA-256-sess",
+    );
     assert_eq!(Challenge::preferred(&challenges).unwrap().param("algorithm"), Some("SHA-256-sess"));
 
     let challenges = Challenge::parse_all("Basic realm=\"x\", Digest realm=\"r\", nonce=\"n\", algorithm=md5-sess, qop=auth");
@@ -389,7 +393,9 @@ fn a_challenge_without_qop_is_answered_the_rfc_2069_way() {
     // is KD(H(A1), nonce ":" H(A2)) and no nc, cnonce or qop is sent. The
     // inputs are RFC 2069 §2.4's; the expected response is that formula over
     // them, computed outside this crate.
-    let challenge = &Challenge::parse_all("Digest realm=\"testrealm@host.com\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"")[0];
+    let challenge =
+        &Challenge::parse_all("Digest realm=\"testrealm@host.com\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"")
+            [0];
     let digest = Digest::from_challenge(challenge).unwrap();
     let value = digest.authorization(&Credentials::new("Mufasa", "CircleOfLife"), "GET", "/dir/index.html", 1, "ignored").unwrap();
     let sent = directives(&value);

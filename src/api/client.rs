@@ -36,19 +36,20 @@ use crate::altsvc::{AltService, AltSvc, AltSvcCache, AltSvcLimits};
 use crate::api::common::VERSIONS;
 use crate::api::pool::{Pool, PoolLimits};
 use crate::auth::{Challenge, Credentials, Digest};
-use crate::proxy::{NoProxy, Proxy, ProxyEnvironment, ProxyScheme, ProxyTunnel};
-use crate::tls::{SessionCache, SessionTicket};
-use crate::websocket::{WebSocketConnection, WebSocketOptions};
 use crate::cookies::CookieJar;
-use crate::hsts::HSTSStore;
+use crate::helpers::sync;
+use crate::helpers::sync::Lock;
 use crate::helpers::text::Text;
+use crate::hsts::HSTSStore;
+use crate::proxy::{NoProxy, Proxy, ProxyEnvironment, ProxyScheme, ProxyTunnel};
+#[cfg(feature = "tls")]
+use crate::tls::{Security, TLSStream};
+use crate::tls::{SessionCache, SessionTicket};
 #[cfg(feature = "tls")]
 use crate::types::ALPN;
 use crate::types::{Body, ConnectionID, Headers, Limits, Message, Method, Port, Request, Response, Role, TransportKind, URL, Version};
-#[cfg(feature = "tls")]
-use crate::tls::{Security, TLSStream};
-use crate::versions::connection::{AnyConnection, Connection, Transport};
 use crate::versions::common::Error;
+use crate::versions::connection::{AnyConnection, Connection, Transport};
 use crate::versions::h1::H1Connection;
 use crate::versions::h2::H2Connection;
 #[cfg(feature = "http3")]
@@ -57,8 +58,7 @@ use crate::versions::h3::{H3Connection, H3Session};
 use crate::versions::negotiation::ALPNCheckedApplication;
 #[cfg(feature = "http3")]
 use crate::versions::quic;
-use crate::helpers::sync;
-use crate::helpers::sync::Lock;
+use crate::websocket::{WebSocketConnection, WebSocketOptions};
 
 /// How a [`Client`] is configured.
 ///
@@ -396,7 +396,11 @@ pub trait Resolver: Send + Sync {
     ///
     /// Whatever stopped the lookup; an empty list is answered by the client
     /// with [`Error::IO`].
-    fn resolve<'a>(&'a self, host: &'a str, port: u16) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, Error>> + Send + 'a>>;
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, Error>> + Send + 'a>>;
 }
 
 /// The platform's resolver, through Tokio's `lookup_host`.
@@ -404,7 +408,11 @@ pub trait Resolver: Send + Sync {
 pub struct SystemResolver;
 
 impl Resolver for SystemResolver {
-    fn resolve<'a>(&'a self, host: &'a str, port: u16) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, Error>> + Send + 'a>> {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, Error>> + Send + 'a>> {
         Box::pin(async move { Ok(tokio::net::lookup_host((host, port)).await?.collect()) })
     }
 }
@@ -531,7 +539,14 @@ impl RetryPolicy {
 
 impl Default for RetryPolicy {
     fn default() -> Self {
-        Self { max_retries: 0, idempotent_only: true, statuses: Self::STATUSES.to_vec(), backoff: Self::BACKOFF, max_backoff: Self::MAX_BACKOFF, max_retry_after: Self::MAX_RETRY_AFTER }
+        Self {
+            max_retries: 0,
+            idempotent_only: true,
+            statuses: Self::STATUSES.to_vec(),
+            backoff: Self::BACKOFF,
+            max_backoff: Self::MAX_BACKOFF,
+            max_retry_after: Self::MAX_RETRY_AFTER,
+        }
     }
 }
 
@@ -677,7 +692,9 @@ impl Client {
 
         let pool = Pool::new(config.pool);
 
-        let racing = cfg!(feature = "http3") && config.versions.contains(&Version::V3_0) && config.versions.iter().any(|version| version.transport() == TransportKind::Stream);
+        let racing = cfg!(feature = "http3")
+            && config.versions.contains(&Version::V3_0)
+            && config.versions.iter().any(|version| version.transport() == TransportKind::Stream);
         let alternatives = (config.alt_svc && racing).then(|| Arc::new(AltSvcCache::new().with_limits(config.alt_svc_limits)));
 
         let by_origin = |key: &String| URL::parse(key).ok().map(|url| url.http_origin());
@@ -1374,8 +1391,7 @@ impl Client {
         // every future that sends a request (some 20 KB), and a caller that
         // awaits several sends in one function would otherwise hold a copy
         // of it per call site in an unoptimised build's stack frames.
-        Box::pin(sync::Timeout::within(timeout, connection.request(request, allowed)))
-        .await?
+        Box::pin(sync::Timeout::within(timeout, connection.request(request, allowed))).await?
     }
 }
 
@@ -1733,7 +1749,8 @@ impl Client {
         };
 
         let preferred = first.is_ipv6();
-        let (mut ours, mut others): (std::collections::VecDeque<_>, std::collections::VecDeque<_>) = addresses.iter().copied().partition(|address| address.is_ipv6() == preferred);
+        let (mut ours, mut others): (std::collections::VecDeque<_>, std::collections::VecDeque<_>) =
+            addresses.iter().copied().partition(|address| address.is_ipv6() == preferred);
 
         let mut ordered = Vec::with_capacity(addresses.len());
         while !ours.is_empty() || !others.is_empty() {
@@ -1824,7 +1841,15 @@ impl Client {
     ///
     /// As [`Client::connect_quic`].
     #[cfg(feature = "http3")]
-    pub async fn dial_quic(&self, host: &str, address: std::net::SocketAddr, version: Version, versions: &[Version], id: ConnectionID, authority: &str) -> Result<AnyConnection, Error> {
+    pub async fn dial_quic(
+        &self,
+        host: &str,
+        address: std::net::SocketAddr,
+        version: Version,
+        versions: &[Version],
+        id: ConnectionID,
+        authority: &str,
+    ) -> Result<AnyConnection, Error> {
         let bind = match address {
             std::net::SocketAddr::V4(_) => std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
             std::net::SocketAddr::V6(_) => std::net::SocketAddr::from(([0u16; 8], 0)),
@@ -1903,12 +1928,12 @@ impl Client {
             return Ok(first);
         }
 
-        self.config
-            .versions
-            .iter()
-            .copied()
-            .find(|version| version.major() == 1)
-            .ok_or_else(|| Error::Version("several versions are configured and none of them is HTTP/1.x, which is the only one a peer that cannot negotiate may be assumed to speak".into()))
+        self.config.versions.iter().copied().find(|version| version.major() == 1).ok_or_else(|| {
+            Error::Version(
+                "several versions are configured and none of them is HTTP/1.x, which is the only one a peer that cannot negotiate may be assumed to speak"
+                    .into(),
+            )
+        })
     }
 
     /// Wraps a transport in the connection type for a version.
@@ -1923,7 +1948,10 @@ impl Client {
 
         match version {
             Version::V1_0 | Version::V1_1 => {
-                let connection = H1Connection::new(transport, role, id, self.config.limits.message).with_version(version).with_request_finalizer(finalizer).with_expect_timeout(self.config.expect_timeout);
+                let connection = H1Connection::new(transport, role, id, self.config.limits.message)
+                    .with_version(version)
+                    .with_request_finalizer(finalizer)
+                    .with_expect_timeout(self.config.expect_timeout);
                 Ok(AnyConnection::H1(connection))
             }
             Version::V2_0 => {
@@ -2158,7 +2186,9 @@ impl Client {
         let mut states = Lock::on(&self.authentication);
         let unchanged = match (states.get(&origin), &state) {
             (Some(Authentication::Basic(held)), Authentication::Basic(value)) => held == value,
-            (Some(Authentication::Digest { digest: held, .. }), Authentication::Digest { digest, .. }) => !digest.stale && held.nonce == digest.nonce && held.realm == digest.realm,
+            (Some(Authentication::Digest { digest: held, .. }), Authentication::Digest { digest, .. }) => {
+                !digest.stale && held.nonce == digest.nonce && held.realm == digest.realm
+            }
             _ => false,
         };
         if unchanged && !prompted {
@@ -2173,7 +2203,9 @@ impl Client {
     /// Whether `response` is a `421 (Misdirected Request)` from an
     /// alternative service of `url`'s origin rather than from the origin.
     pub fn misdirected(&self, url: &URL, response: &Message) -> bool {
-        response.status_code == Some(421) && self.alternatives.is_some() && response.connection_id.as_ref().is_some_and(|id| *id != self.id(&url.host, &Port::TCP(url.port)))
+        response.status_code == Some(421)
+            && self.alternatives.is_some()
+            && response.connection_id.as_ref().is_some_and(|id| *id != self.id(&url.host, &Port::TCP(url.port)))
     }
 
     /// Learns the `Alt-Svc` of a response from `url` (RFC 7838 §3), when

@@ -12,26 +12,26 @@
 //! The user's reference is `docs/soyox.md`; the reasons behind the design
 //! are in `.docs/soyox.md`.
 
-pub mod units;
-pub mod config;
-pub mod errors;
-pub mod template;
-pub mod path;
-pub mod matching;
-pub mod vhost;
-pub mod headers;
-pub mod compression;
-pub mod files;
 pub mod access;
-pub mod ratelimit;
 pub mod auth;
+pub mod compression;
+pub mod config;
 pub mod cors;
+pub mod errors;
+pub mod files;
+pub mod generation;
+pub mod headers;
+pub mod listener;
 pub mod log;
-pub mod upstream;
-pub mod proxy;
+pub mod matching;
 pub mod metrics;
 pub mod options;
-pub mod listener;
-pub mod generation;
+pub mod path;
+pub mod proxy;
+pub mod ratelimit;
 pub mod router;
 pub mod runtime;
+pub mod template;
+pub mod units;
+pub mod upstream;
+pub mod vhost;

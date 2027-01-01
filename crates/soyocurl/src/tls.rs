@@ -117,11 +117,15 @@ impl TLSSetup {
     pub fn roots(options: &TLSOptions) -> Result<Option<Vec<Vec<u8>>>, Failure> {
         let mut roots: Vec<Vec<u8>> = Vec::new();
         if let Some(path) = &options.cacert {
-            roots.push(std::fs::read(path).map_err(|error| Failure::new(Failure::SSL_CACERT_BADFILE, format!("error setting certificate file: {} ({})", path, error)))?);
+            roots.push(
+                std::fs::read(path)
+                    .map_err(|error| Failure::new(Failure::SSL_CACERT_BADFILE, format!("error setting certificate file: {} ({})", path, error)))?,
+            );
         }
         if let Some(directory) = &options.capath {
             for part in directory.split(':') {
-                let entries = std::fs::read_dir(part).map_err(|error| Failure::new(Failure::SSL_CACERT_BADFILE, format!("error setting certificate path: {} ({})", part, error)))?;
+                let entries = std::fs::read_dir(part)
+                    .map_err(|error| Failure::new(Failure::SSL_CACERT_BADFILE, format!("error setting certificate path: {} ({})", part, error)))?;
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_file()
@@ -229,7 +233,11 @@ impl TLSSetup {
         let options = TLSSetup::origin(operation);
         let versions: Vec<Version> = client.config.versions.iter().copied().filter(|version| *version != Version::V3_0).collect();
         let versions = if versions.is_empty() { vec![Version::V1_1] } else { versions };
-        let mut builder = client.config.tls.client_builder(client.config.roots.as_deref().unwrap_or(&[]), &versions, client.config.identity.as_ref()).map_err(|error| Failure::from_error(&error, crate::failure::Stage::Connect))?;
+        let mut builder = client
+            .config
+            .tls
+            .client_builder(client.config.roots.as_deref().unwrap_or(&[]), &versions, client.config.identity.as_ref())
+            .map_err(|error| Failure::from_error(&error, crate::failure::Stage::Connect))?;
         TLSSetup::customize(&mut builder, &options, pin_mismatch)?;
         if operation.ech.as_deref() == Some("grease") {
             crate::report::Report::note("ECH GREASE is sent by BoringSSL only when the server publishes no ECH configuration");
@@ -257,7 +265,9 @@ impl TLSSetup {
         let mut proxy_tls = client.config.tls.clone();
         proxy_tls.ciphers = proxy.ciphers.clone().or(TLSConfig::default().ciphers);
         proxy_tls.minimum_version = TLSVersion::V1_2;
-        let mut proxy_builder = proxy_tls.client_builder(roots.as_deref().unwrap_or(&[]), &[Version::V1_1], identity.as_ref()).map_err(|error| Failure::from_error(&error, crate::failure::Stage::Proxy))?;
+        let mut proxy_builder = proxy_tls
+            .client_builder(roots.as_deref().unwrap_or(&[]), &[Version::V1_1], identity.as_ref())
+            .map_err(|error| Failure::from_error(&error, crate::failure::Stage::Proxy))?;
         TLSSetup::customize(&mut proxy_builder, &proxy, pin_mismatch)?;
         let _ = client.proxy_connector.set(proxy_builder.build());
         Ok(())
@@ -283,7 +293,11 @@ impl TLSSetup {
     /// # Errors
     ///
     /// A version, CRL or pinned key that cannot be set.
-    pub fn customize(builder: &mut SslConnectorBuilder, options: &TLSOptions, pin_mismatch: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), Failure> {
+    pub fn customize(
+        builder: &mut SslConnectorBuilder,
+        options: &TLSOptions,
+        pin_mismatch: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), Failure> {
         if let Some(maximum) = TLSSetup::version(options.maximum) {
             builder.set_max_proto_version(Some(maximum)).map_err(|error| Failure::new(Failure::SSL_CONNECT_ERROR, error.to_string()))?;
         }
@@ -323,7 +337,9 @@ impl TLSSetup {
     pub fn add_crl(store: &mut X509StoreBuilderRef, path: &str) -> Result<(), Failure> {
         let fail = |error: String| Failure::new(Failure::SSL_CACERT_BADFILE, format!("error loading CRL file {}: {}", path, error));
         let octets = std::fs::read(path).map_err(|error| fail(error.to_string()))?;
-        let crl = boring::x509::crl::X509Crl::from_pem(&octets).or_else(|_| boring::x509::crl::X509Crl::from_der(&octets)).map_err(|error| fail(error.to_string()))?;
+        let crl = boring::x509::crl::X509Crl::from_pem(&octets)
+            .or_else(|_| boring::x509::crl::X509Crl::from_der(&octets))
+            .map_err(|error| fail(error.to_string()))?;
         store.add_crl(crl).map_err(|error| fail(error.to_string()))?;
         store.set_flags(boring::x509::verify::X509VerifyFlags::CRL_CHECK);
         Ok(())

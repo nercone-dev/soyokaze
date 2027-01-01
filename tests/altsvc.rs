@@ -25,10 +25,7 @@ fn is_protocol_error(result: Result<AltSvc, Error>) -> bool {
 #[test]
 fn two_alternatives_are_read_in_the_order_given() {
     // RFC 7838 §3: `h2="alt.example.com:8000", h2=":443"`; the order is a preference.
-    assert_eq!(
-        services("h2=\"alt.example.com:8000\", h2=\":443\""),
-        vec![service("h2", Some("alt.example.com"), 8000), service("h2", None, 443)]
-    );
+    assert_eq!(services("h2=\"alt.example.com:8000\", h2=\":443\""), vec![service("h2", Some("alt.example.com"), 8000), service("h2", None, 443)]);
 }
 
 #[test]
@@ -52,10 +49,7 @@ fn freshness_defaults_to_twenty_four_hours() {
 #[test]
 fn ma_and_persist_are_read_together() {
     let parsed = services("h2=\"alt.example.com:443\"; ma=2592000; persist=1");
-    assert_eq!(
-        parsed,
-        vec![AltService { protocol: "h2".into(), host: Some("alt.example.com".into()), port: 443, max_age: 2592000, persist: true }]
-    );
+    assert_eq!(parsed, vec![AltService { protocol: "h2".into(), host: Some("alt.example.com".into()), port: 443, max_age: 2592000, persist: true }]);
 }
 
 #[test]
@@ -166,27 +160,23 @@ fn a_member_that_is_not_an_alt_value_is_skipped() {
     for bad in [
         "h2",
         "h2=",
-        "h2=:443",                  // alt-authority must be a quoted-string
-        "h2=\"alt.example.com\"",   // no port
-        "h2=\"alt.example.com:\"",  // empty port
-        "h2=\":65536\"",            // port out of range
-        "h2=\":0\"",                // nothing listens on port 0
+        "h2=:443",                 // alt-authority must be a quoted-string
+        "h2=\"alt.example.com\"",  // no port
+        "h2=\"alt.example.com:\"", // empty port
+        "h2=\":65536\"",           // port out of range
+        "h2=\":0\"",               // nothing listens on port 0
         "h2=\":44a\"",
-        "h2=\"a b:1\"",             // not a host
+        "h2=\"a b:1\"", // not a host
         "h2=\":443\"; ma=-1",
         "h2=\":443\"; ma=1.5",
         "h2=\":443\"; ma",
         "h2=\":443\";",
         "h2=\":443\" junk",
         "h2 =\":443\"",
-        "h2=\":4\u{1}43\"",         // control octet
+        "h2=\":4\u{1}43\"", // control octet
         "=\":443\"",
     ] {
-        assert_eq!(
-            services(&format!("{bad}, h3=\":443\"")),
-            vec![service("h3", None, 443)],
-            "{bad:?} should be skipped and the next member still read"
-        );
+        assert_eq!(services(&format!("{bad}, h3=\":443\"")), vec![service("h3", None, 443)], "{bad:?} should be skipped and the next member still read");
     }
 }
 

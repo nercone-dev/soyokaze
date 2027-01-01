@@ -104,30 +104,30 @@
 #[cfg(not(unix))]
 compile_error!("Soyokaze supports Linux and macOS only; Windows is not supported");
 
+pub mod altsvc;
+pub mod auth;
+pub mod blocking;
+pub mod body;
+pub mod capsule;
+pub mod connectudp;
+pub mod cookies;
+pub mod datagram;
+pub mod errors;
 #[cfg(feature = "ffi")]
 pub mod ffi;
-pub mod types;
-pub mod body;
-pub mod errors;
-pub mod cookies;
-pub mod hsts;
-pub mod responses;
 pub mod finalizer;
-pub mod websocket;
-pub mod tls;
-pub mod auth;
-pub mod proxy;
-pub mod altsvc;
-pub mod sse;
 pub mod forwarded;
-pub mod proxyprotocol;
+pub mod hsts;
 pub mod multipart;
 pub mod priority;
+pub mod proxy;
+pub mod proxyprotocol;
+pub mod responses;
+pub mod sse;
+pub mod tls;
 pub mod tunnel;
-pub mod capsule;
-pub mod datagram;
-pub mod connectudp;
-pub mod blocking;
+pub mod types;
+pub mod websocket;
 
 pub mod api {
     //! The entry points a user of the crate reaches for first.
@@ -139,13 +139,13 @@ pub mod api {
     //! across worker threads, and [`observer`] is what it tells of the
     //! connections and exchanges it runs.
 
-    pub mod common;
     pub mod client;
+    pub mod cluster;
+    pub mod common;
+    pub mod gate;
+    pub mod observer;
     pub mod pool;
     pub mod server;
-    pub mod gate;
-    pub mod cluster;
-    pub mod observer;
 }
 
 pub mod versions {
@@ -159,22 +159,22 @@ pub mod versions {
 
     pub mod common;
     pub mod connection;
-    #[cfg(feature = "http3")]
-    pub mod quic;
-    pub mod negotiation;
     pub mod h1;
     pub mod h2;
     #[cfg(feature = "http3")]
     pub mod h3;
+    pub mod negotiation;
+    #[cfg(feature = "http3")]
+    pub mod quic;
 
     pub use connection::{AnyConnection, Connection, Stream, Transport};
-    pub use negotiation::{Incoming, Negotiation};
-    #[cfg(feature = "http3")]
-    pub use quic::{QUICDialer, QUICListener, QUICTransport};
     pub use h1::{H1Connection, H1Limits};
     pub use h2::{H2Connection, H2Limits};
     #[cfg(feature = "http3")]
     pub use h3::{H3Connection, H3Limits};
+    pub use negotiation::{Incoming, Negotiation};
+    #[cfg(feature = "http3")]
+    pub use quic::{QUICDialer, QUICListener, QUICTransport};
 }
 
 pub mod codecs {
@@ -190,17 +190,17 @@ pub mod codecs {
     //! 9651), the syntax `Priority` and `Capsule-Protocol` are written in.
 
     pub mod base64;
-    pub mod percent;
-    pub mod punycode;
-    pub mod huffman;
-    pub mod fields;
-    pub mod table;
-    pub mod hpack;
-    pub mod qpack;
     pub mod compression;
     pub mod date;
-    pub mod varint;
+    pub mod fields;
+    pub mod hpack;
+    pub mod huffman;
+    pub mod percent;
+    pub mod punycode;
+    pub mod qpack;
     pub mod structured;
+    pub mod table;
+    pub mod varint;
 }
 
 pub mod helpers {
@@ -213,40 +213,48 @@ pub mod helpers {
     //! [`md5`] and [`sha256`] are the digests HTTP Digest authentication
     //! needs, and [`random`] is the source of random octets.
 
-    pub mod scan;
-    pub mod octets;
-    pub mod text;
-    pub mod sync;
-    pub mod sha1;
     pub mod md5;
-    pub mod sha256;
+    pub mod octets;
     pub mod random;
+    pub mod scan;
+    pub mod sha1;
+    pub mod sha256;
+    pub mod sync;
+    pub mod text;
 }
 
-pub use errors::Error;
-pub use types::{ALPN, Body, BodyReader, BodySender, BodyStream, ConnectionID, ExtensionMethod, HeaderCase, Headers, Interim, InterimReceiver, Limits, Message, Method, Piece, Port, Request, Response, Role, StreamID, TransportKind, URL, Version};
-pub use cookies::{BundledSuffixes, Cookie, CookieJar, CookieLimits, PublicSuffixList, PublicSuffixes, SameSite, SetCookie, SingleLabel, StoredCookie};
-pub use finalizer::{DateCache, RequestFinalizer, ResponseFinalizer};
-pub use responses::{ByteRange, ByteRanges, ByteRangesBody, EntityTag, FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status, TextResponse};
-pub use api::common::VERSIONS;
 pub use api::client::{Client, ClientConfig, ClientLimits, Redirect, RequestBuilder, RequestOptions, Resolver, RetryPolicy, SystemResolver};
+pub use api::cluster::Cluster;
+pub use api::common::VERSIONS;
+pub use api::gate::{Gate, Permit};
+pub use api::observer::{EventKind, Observation, ObservedConnection, Observer, ServerEvent};
 pub use api::pool::PoolLimits;
 pub use api::server::{AcceptBackoff, Handler, RawSocket, Server, ServerConfig, ServerHandle, ServerLimits, Shutdown};
-pub use api::gate::{Gate, Permit};
-pub use api::cluster::Cluster;
-pub use api::observer::{EventKind, Observation, ObservedConnection, Observer, ServerEvent};
-pub use tls::{ECHConfig, ECHConfigList, ECHKeys, ECHStatus, Format, Identity, IdentityStore, NamedIdentity, Security, TLSCipher, TLSConfig, TLSGroup, TLSVersion};
-#[cfg(feature = "tls")]
-pub use tls::PlatformRoots;
-pub use hsts::{HSTSLimits, HSTSPolicy, HSTSStore};
+pub use capsule::{Capsule, CapsuleProtocol};
 pub use codecs::compression::Compression;
+pub use connectudp::{UDPForwarder, UDPProxyPolicy, UDPProxyRequest, UDPProxySession, UDPTarget, UDPTemplate};
+pub use cookies::{BundledSuffixes, Cookie, CookieJar, CookieLimits, PublicSuffixList, PublicSuffixes, SameSite, SetCookie, SingleLabel, StoredCookie};
+pub use errors::Error;
+pub use finalizer::{DateCache, RequestFinalizer, ResponseFinalizer};
+pub use forwarded::{Forwarded, ForwardedClient, ForwardedElement, ForwardedNode, ForwardingFields, IPNetwork, TrustedProxies};
 pub use helpers::octets::Octets;
 pub use helpers::text::Text;
-pub use versions::connection::{AnyConnection, Connection};
-pub use forwarded::{Forwarded, ForwardedClient, ForwardedElement, ForwardedNode, ForwardingFields, IPNetwork, TrustedProxies};
-pub use proxyprotocol::{ProxyHeader, ProxyProtocol};
-pub use priority::Priority;
-pub use capsule::{Capsule, CapsuleProtocol};
-pub use connectudp::{UDPForwarder, UDPProxyPolicy, UDPProxyRequest, UDPProxySession, UDPTarget, UDPTemplate};
+pub use hsts::{HSTSLimits, HSTSPolicy, HSTSStore};
 pub use multipart::{Form, FormField, MultipartEvent, MultipartLimits, MultipartParser};
+pub use priority::Priority;
+pub use proxyprotocol::{ProxyHeader, ProxyProtocol};
+pub use responses::{
+    ByteRange, ByteRanges, ByteRangesBody, EntityTag, FileResponse, HTMLResponse, JSONResponse, MarkdownResponse, PlainTextResponse, RedirectResponse, Status,
+    TextResponse,
+};
+#[cfg(feature = "tls")]
+pub use tls::PlatformRoots;
+pub use tls::{
+    ECHConfig, ECHConfigList, ECHKeys, ECHStatus, Format, Identity, IdentityStore, NamedIdentity, Security, TLSCipher, TLSConfig, TLSGroup, TLSVersion,
+};
+pub use types::{
+    ALPN, Body, BodyReader, BodySender, BodyStream, ConnectionID, ExtensionMethod, HeaderCase, Headers, Interim, InterimReceiver, Limits, Message, Method,
+    Piece, Port, Request, Response, Role, StreamID, TransportKind, URL, Version,
+};
+pub use versions::connection::{AnyConnection, Connection};
 pub use websocket::{CloseCode, Connect, Frame, FrameHead, Handshake, Opcode, Upgrade, WebSocketConnection, WebSocketLimits, WebSocketMessage};

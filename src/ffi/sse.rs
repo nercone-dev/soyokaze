@@ -8,8 +8,8 @@
 
 use std::mem::MaybeUninit;
 
-use crate::ffi::errors::{ErrorHandle, Status};
 use crate::ffi::Slice;
+use crate::ffi::errors::{ErrorHandle, Status};
 use crate::sse::{Event, EventStream};
 
 /// How much one event stream may hold in memory.
@@ -50,17 +50,13 @@ impl crate::ffi::Fallback for EventLimits {
 /// The default ceilings.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_event_limits_default() -> EventLimits {
-    crate::ffi::Guard::run(move || {
-        EventLimits::build(&crate::sse::EventLimits::default())
-    })
+    crate::ffi::Guard::run(move || EventLimits::build(&crate::sse::EventLimits::default()))
 }
 
 /// The media type of an event stream, borrowed from the library.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_event_stream_media_type() -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::text(EventStream::MEDIA_TYPE)
-    })
+    crate::ffi::Guard::run(move || Slice::text(EventStream::MEDIA_TYPE))
 }
 
 /// Builds an empty [`EventStream`] bounded by `limits`, or by the defaults
@@ -96,7 +92,12 @@ pub unsafe extern "C" fn soyokaze_event_stream_free(stream: *mut EventStream) {
 /// `stream` must either be null or be a handle that has not been freed, and
 /// `data` must either be null or point to `data_len` readable octets.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn soyokaze_event_stream_push(stream: Option<&mut EventStream>, data: *const u8, data_len: usize, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub unsafe extern "C" fn soyokaze_event_stream_push(
+    stream: Option<&mut EventStream>,
+    data: *const u8,
+    data_len: usize,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(stream) = stream else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -127,7 +128,11 @@ pub extern "C" fn soyokaze_event_stream_finish(stream: Option<&mut EventStream>)
 /// `out` is set to null when the lines pushed so far dispatch no further
 /// event: push more, or the stream is over if it has been finished.
 #[unsafe(no_mangle)]
-pub extern "C" fn soyokaze_event_stream_next_event(stream: Option<&mut EventStream>, out: Option<&mut MaybeUninit<*mut Event>>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
+pub extern "C" fn soyokaze_event_stream_next_event(
+    stream: Option<&mut EventStream>,
+    out: Option<&mut MaybeUninit<*mut Event>>,
+    error: Option<&mut MaybeUninit<*mut ErrorHandle>>,
+) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let (Some(stream), Some(out)) = (stream, out) else {
             return ErrorHandle::refuse(error, Status::Invalid);
@@ -141,9 +146,7 @@ pub extern "C" fn soyokaze_event_stream_next_event(stream: Option<&mut EventStre
 /// next changed or freed; empty when there is none.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_event_stream_last_event_id(stream: Option<&EventStream>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(stream.map(EventStream::last_event_id))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(stream.map(EventStream::last_event_id)))
 }
 
 /// Reads the reconnection time, in milliseconds, through `out`, returning
@@ -184,23 +187,17 @@ pub unsafe extern "C" fn soyokaze_event_free(event: *mut Event) {
 /// The event type, borrowed from `event`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_event_type(event: Option<&Event>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(event.map(|event| event.event.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(event.map(|event| event.event.as_str())))
 }
 
 /// The event's data, borrowed from `event`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_event_data(event: Option<&Event>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(event.map(|event| event.data.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(event.map(|event| event.data.as_str())))
 }
 
 /// The last event ID when the event was dispatched, borrowed from `event`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_event_id(event: Option<&Event>) -> Slice {
-    crate::ffi::Guard::run(move || {
-        Slice::maybe(event.map(|event| event.id.as_str()))
-    })
+    crate::ffi::Guard::run(move || Slice::maybe(event.map(|event| event.id.as_str())))
 }
