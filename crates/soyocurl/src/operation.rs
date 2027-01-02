@@ -227,6 +227,9 @@ pub struct Operation {
     pub custom_request: Option<String>,
     /// What the options chose.
     pub request: RequestKind,
+    /// The first two options that chose different methods, settled once all
+    /// have been read ([`Operation::settle`]).
+    pub conflict: Option<(RequestKind, RequestKind)>,
     /// `-G`: the data goes in the query.
     pub use_get: bool,
     /// `-I` sets this with `request`: no body is read.
@@ -538,6 +541,7 @@ impl Default for Operation {
             targets: Vec::new(),
             custom_request: None,
             request: RequestKind::Unspecified,
+            conflict: None,
             use_get: false,
             no_body: false,
             headers: Vec::new(),
@@ -696,18 +700,39 @@ impl Operation {
     /// curl's default `--max-redirs`.
     pub const MAX_REDIRECTS: i64 = 50;
 
-    /// Records the method an option chose, refusing a second, different
-    /// one (curl's `SetHTTPrequest`).
+    /// Records the method an option chose. A second, different one is noted
+    /// for [`Operation::settle`].
+    pub fn choose(&mut self, kind: RequestKind) {
+        if self.request == RequestKind::Unspecified || self.request == kind {
+            self.request = kind;
+        } else if self.conflict.is_none() {
+            self.conflict = Some((kind, self.request));
+        }
+    }
+
+    /// Refuses two different methods (curl's `SetHTTPrequest`), once every
+    /// option has been read: with `-G`, wherever it is given, `-d` chooses
+    /// none, since its data goes into the URL of whatever `-I` asks for.
+    /// `-T` is a method too, and goes with none of them.
     ///
     /// # Errors
     ///
-    /// [`ParameterError::BadUse`] when another method was already chosen.
-    pub fn choose(&mut self, kind: RequestKind) -> Result<(), ParameterError> {
-        if self.request == RequestKind::Unspecified || self.request == kind {
-            self.request = kind;
+    /// [`ParameterError::BadUse`] when two methods were chosen.
+    pub fn settle(&mut self) -> Result<(), ParameterError> {
+        let uploads = self.targets.iter().any(|target| target.url.is_some() && target.upload.is_some());
+        if uploads && !matches!(self.request, RequestKind::Unspecified | RequestKind::Get) {
+            Report::warn(&format!(
+                "You can only select one HTTP request method! You asked for both PUT (-T, --upload-file) and {}.",
+                self.request.description()
+            ));
+            return Err(ParameterError::BadUse);
+        }
+        let Some((later, earlier)) = self.conflict.take() else { return Ok(()) };
+        if self.use_get && matches!((later, earlier), (RequestKind::Head, RequestKind::Post) | (RequestKind::Post, RequestKind::Head)) {
+            self.request = RequestKind::Head;
             return Ok(());
         }
-        Report::warn(&format!("You can only select one HTTP request method! You asked for both {} and {}.", kind.description(), self.request.description()));
+        Report::warn(&format!("You can only select one HTTP request method! You asked for both {} and {}.", later.description(), earlier.description()));
         Err(ParameterError::BadUse)
     }
 
@@ -844,7 +869,10 @@ impl Operation {
     pub fn header_lines(argument: &str, proxy: bool) -> Result<Vec<String>, ParameterError> {
         if let Some(path) = argument.strip_prefix('@') {
             let octets = Operation::read_source(path)?;
-            let text = String::from_utf8_lossy(&octets);
+            let text = String::from_utf8(octets).map_err(|_| {
+                Report::error(&format!("the headers in {} are not UTF-8", path));
+                ParameterError::ReadError
+            })?;
             return Ok(text
                 .split('\n')
                 .map(|line| line.strip_suffix('\r').unwrap_or(line))
@@ -1114,6 +1142,7 @@ impl Invocation {
                     Report::error("missing URL before --next");
                     return Err(ParameterError::BadUse);
                 }
+                self.current().settle()?;
                 self.operations.push(Operation::default());
                 return Ok(());
             }
@@ -1177,7 +1206,7 @@ impl Invocation {
             OptionID::Head => {
                 operation.no_body = on;
                 operation.show_headers = on;
-                operation.choose(if on { RequestKind::Head } else { RequestKind::Get })?;
+                operation.choose(if on { RequestKind::Head } else { RequestKind::Get });
             }
             OptionID::HTTP0_9 => operation.http09 = on,
             OptionID::HTTP1_0 => operation.http = HTTPChoice::V1_0,
@@ -1376,11 +1405,11 @@ impl Invocation {
             OptionID::UploadFile => operation.add_upload(&text),
             OptionID::Data | OptionID::DataAscii | OptionID::DataBinary | OptionID::DataRaw | OptionID::DataURLEncode | OptionID::Json => {
                 operation.add_data(id, &text)?;
-                operation.choose(RequestKind::Post)?;
+                operation.choose(RequestKind::Post);
             }
             OptionID::Form | OptionID::FormString => {
                 operation.form.push(FormArgument { text, literal: id == OptionID::FormString });
-                operation.choose(RequestKind::MultipartPost)?;
+                operation.choose(RequestKind::MultipartPost);
             }
             OptionID::URLQuery => {
                 let encoded = match text.strip_prefix('+') {
@@ -1494,10 +1523,17 @@ impl Invocation {
             OptionID::PinnedPubKey => operation.pinned_public_key = Some(Invocation::content(Some(text))?),
             OptionID::CRLFile => operation.crlfile = Some(Invocation::existing(spec, text)?),
             OptionID::ECH => {
-                if !matches!(text.as_str(), "false" | "grease" | "true" | "hard") && !text.starts_with("ecl:") && !text.starts_with("pn:") {
-                    return Err(ParameterError::BadUse);
+                match text.as_str() {
+                    "false" => operation.ech = None,
+                    // These need the server's ECH configuration from DNS (or,
+                    // for GREASE and the outer name, a switch the library does
+                    // not have). Passed over, they would send the name they
+                    // are meant to hide in the clear.
+                    "grease" | "true" | "hard" => return Err(ParameterError::Unsupported),
+                    _ if text.starts_with("pn:") => return Err(ParameterError::Unsupported),
+                    _ if text.starts_with("ecl:") => operation.ech = Some(text),
+                    _ => return Err(ParameterError::BadUse),
                 }
-                operation.ech = Some(text);
             }
             OptionID::Range => {
                 if operation.resume {
@@ -1540,7 +1576,7 @@ impl Invocation {
             }
             OptionID::TimeCond => operation.time_condition = Invocation::time_condition(&text),
             OptionID::LimitRate => operation.limit_rate = Some(Numbers::size(&text)?),
-            OptionID::MaxFilesize => operation.max_filesize = Some(Numbers::size(&text)?),
+            OptionID::MaxFilesize => operation.max_filesize = Some(Numbers::size(&text)?).filter(|most| *most > 0),
             OptionID::Rate => operation.rate = Some(Operation::rate(&text)?),
             OptionID::Proxy => {
                 operation.proxy = Some(text);
@@ -1734,6 +1770,7 @@ impl ParameterSink for Invocation {
 
     fn finish(&mut self) -> Result<(), ParameterError> {
         let operation = self.current();
+        operation.settle()?;
         if operation.remote_header_name && operation.resume_current {
             return Err(ParameterError::ContinueAtWithRemoteHeaderName);
         }

@@ -3646,3 +3646,177 @@ async fn a_tunnel_begins_where_the_body_of_its_request_ends() {
         assert_eq!(octets, b"tunnelled");
     }
 }
+
+// ------------------------------------------------------------ staged close
+
+/// Reads what is left on `stream` slowly, in small pieces, and says how much
+/// came before the connection ended, and how it ended.
+async fn read_slowly(stream: &mut tokio::net::TcpStream) -> (usize, std::io::Result<()>) {
+    let (mut received, mut piece) = (0, vec![0u8; 16 * 1024]);
+    loop {
+        match stream.read(&mut piece).await {
+            Ok(0) => return (received, Ok(())),
+            Ok(read) => received += read,
+            Err(error) => return (received, Err(error)),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// RFC 9112 §9.6: a server that closes while the client still sends would
+/// draw a reset, which takes what the client has not read yet with it; so it
+/// closes its own side, reads on until the client closes, and only then
+/// closes in full.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_survives_a_request_body_nobody_read() {
+    const LENGTH: usize = 3_000_000;
+    async fn ignoring(_request: soyokaze::Request) -> soyokaze::Response {
+        soyokaze::PlainTextResponse::new("r".repeat(LENGTH))
+    }
+    let handle = soyokaze::Server::default().serve(ignoring, &[soyokaze::Port::TCP(0)]).await.expect("no server");
+    let mut stream = tokio::net::TcpStream::connect(handle.address().expect("no address")).await.expect("no connection");
+
+    let body = vec![b'a'; 300_000];
+    stream.write_all(format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.expect("no head");
+    stream.write_all(&body).await.expect("no body");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let (received, ended) = read_slowly(&mut stream).await;
+    assert!(ended.is_ok() && received > LENGTH, "{received} octets came, and then {ended:?}");
+    handle.close(None).await;
+}
+
+/// The same for a request the server refuses while it is still arriving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_is_not_lost_to_a_reset() {
+    let config = soyokaze::ServerConfig {
+        limits: soyokaze::ServerLimits { message: Limits { max_message_body_size: 1000, ..limits() }, ..Default::default() },
+        ..Default::default()
+    };
+    async fn never(_request: soyokaze::Request) -> soyokaze::Response {
+        soyokaze::Response::new(200)
+    }
+    let handle = soyokaze::Server::new(config).serve(never, &[soyokaze::Port::TCP(0)]).await.expect("no server");
+    let mut stream = tokio::net::TcpStream::connect(handle.address().expect("no address")).await.expect("no connection");
+
+    stream.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4000000\r\n\r\n").await.expect("no head");
+    for _ in 0..40 {
+        stream.write_all(&[b'a'; 100_000]).await.expect("the connection was reset while the body was going out");
+    }
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.expect("the response was lost");
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+}
+
+/// A connection whose client sent nothing more is closed at once: lingering
+/// would only hold its place.
+#[tokio::test]
+async fn closing_with_everything_read_does_not_linger() {
+    let (mut client, server) = tokio::io::duplex(4096);
+    let mut server = H1Connection::new(server, Role::Origin, id(), limits());
+    client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await.expect("write");
+    server.receive().await.expect("receive");
+    server.send(Message::response(200, Version::V1_1)).await.expect("send");
+
+    let started = std::time::Instant::now();
+    server.close().await;
+    assert!(started.elapsed() < std::time::Duration::from_millis(500), "closed after {:?}", started.elapsed());
+}
+
+/// RFC 9112 §9.6: a client closes once it has read the response that says
+/// `close`, so with two requests received it goes on the second response.
+#[tokio::test]
+async fn close_is_announced_on_the_last_response_of_a_pipeline() {
+    let (mut client, server) = tokio::io::duplex(4096);
+    let mut server = H1Connection::new(server, Role::Origin, id(), limits());
+    client.write_all(b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").await.expect("write");
+    server.receive().await.expect("first");
+    server.receive().await.expect("second");
+    server.send(Message::response(200, Version::V1_1)).await.expect("send");
+    server.send(Message::response(201, Version::V1_1)).await.expect("send");
+    drop(server);
+
+    let mut received = String::new();
+    client.read_to_string(&mut received).await.expect("read");
+    let (first, second) = received.split_once("\r\n\r\n").expect("two responses");
+    assert!(!first.to_lowercase().contains("connection: close"), "{first}");
+    assert!(second.to_lowercase().contains("connection: close"), "{second}");
+}
+
+/// RFC 9110 §15.2: "A server MUST NOT send a 1xx response to an HTTP/1.0
+/// client." The connection still carries the final response.
+#[tokio::test]
+async fn an_http_1_0_client_is_sent_no_interim_response() {
+    let (mut client, server) = tokio::io::duplex(4096);
+    let mut server = H1Connection::new(server, Role::Origin, id(), limits());
+    client.write_all(b"GET / HTTP/1.0\r\n\r\n").await.expect("write");
+    server.receive().await.expect("receive");
+    assert!(matches!(server.send(Message::response(103, Version::V1_1)).await, Err(Error::Invalid(_))));
+    server.send(Message::response(200, Version::V1_1)).await.expect("the final response was refused");
+    drop(server);
+
+    let mut received = String::new();
+    client.read_to_string(&mut received).await.expect("read");
+    assert!(received.starts_with("HTTP/1.1 200"), "{received}");
+}
+
+/// RFC 9110 §5.5: a field value has no whitespace around it. Every version
+/// refuses to send one that does.
+#[test]
+fn a_value_with_whitespace_around_it_is_not_sent() {
+    for value in [" a", "a ", "\ta", " "] {
+        assert!(h1::Field::encode("x-a", value, HeaderCase::Lower).is_err(), "{value:?}");
+    }
+    assert!(h1::Field::encode("x-a", "", HeaderCase::Lower).is_ok());
+    assert!(h1::Field::encode("x-a", "a b", HeaderCase::Lower).is_ok());
+}
+
+/// RFC 9110 §9.3.6: "A server MUST reject a CONNECT request that targets an
+/// empty or invalid port number, typically by responding with a 400".
+#[test]
+fn a_connect_with_an_unusable_port_is_refused() {
+    for (target, usable) in [("a:443", true), ("[::1]:1", true), ("a:65535", true), ("a:", false), ("a:0", false), ("a:65536", false), ("a:99999", false)] {
+        let mut message = Message::request(Method::CONNECT, target, Version::V1_1);
+        message.headers.append("host", "a");
+        assert_eq!(h1::Routing::settle(&mut message).is_ok(), usable, "{target}");
+    }
+}
+
+/// An error that follows octets in one read is reported by the next read,
+/// whatever the read size: a reset is not the end of a body.
+#[tokio::test]
+async fn a_transport_error_behind_octets_is_not_taken_for_the_end() {
+    struct Cut(usize);
+    impl tokio::io::AsyncRead for Cut {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.0 += 1;
+            std::task::Poll::Ready(match self.0 {
+                1 => {
+                    let room = buffer.remaining().min(16 * 1024);
+                    buffer.put_slice(&vec![b'x'; room]);
+                    Ok(())
+                }
+                2 => Err(std::io::ErrorKind::ConnectionReset.into()),
+                _ => Ok(()),
+            })
+        }
+    }
+
+    for size in [16 * 1024, 32 * 1024, 256 * 1024] {
+        // A buffer already ramped up to its full read size.
+        let mut buffer = Buffer::with_chunk_size(size);
+        for _ in 0..8 {
+            buffer.fill(&mut &vec![b'x'; 2 * size][..], 0.0).await.expect("fill");
+            buffer.consume(buffer.len());
+        }
+        buffer.reclaim(0);
+
+        let mut cut = Cut(0);
+        assert!(buffer.fill(&mut cut, 0.0).await.expect("the octets came first"));
+        assert!(matches!(buffer.fill(&mut cut, 0.0).await, Err(Error::IO(_))), "read size {size}");
+    }
+}

@@ -11,7 +11,7 @@
 use std::io::Write;
 
 /// What a finished transfer reports to `-w`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TransferInfo {
     /// The URL as given.
     pub url: String,
@@ -93,6 +93,54 @@ pub struct TransferInfo {
     pub transfer_id: u64,
     /// The connection's identifier.
     pub connection_id: u64,
+}
+
+impl Default for TransferInfo {
+    /// What a transfer that has not begun reports.
+    fn default() -> Self {
+        TransferInfo {
+            url: String::new(),
+            url_effective: String::new(),
+            url_number: 0,
+            exit_code: 0,
+            error_message: String::new(),
+            response_code: 0,
+            connect_code: 0,
+            http_version: "0".to_string(),
+            method: String::new(),
+            content_type: None,
+            filename_effective: None,
+            redirect_url: None,
+            referer: None,
+            scheme: String::new(),
+            remote_ip: String::new(),
+            remote_port: 0,
+            local_ip: String::new(),
+            local_port: 0,
+            num_connects: 0,
+            num_redirects: 0,
+            num_retries: 0,
+            headers: Vec::new(),
+            size_download: 0,
+            size_delivered: 0,
+            size_header: 0,
+            size_request: 0,
+            size_upload: 0,
+            time_namelookup: 0.0,
+            time_connect: 0.0,
+            time_appconnect: 0.0,
+            time_pretransfer: 0.0,
+            time_starttransfer: 0.0,
+            time_total: 0.0,
+            time_redirect: 0.0,
+            time_posttransfer: 0.0,
+            proxy_used: false,
+            ssl_verify_result: 0,
+            proxy_ssl_verify_result: 0,
+            transfer_id: 0,
+            connection_id: 0,
+        }
+    }
 }
 
 /// The `-w` writer.

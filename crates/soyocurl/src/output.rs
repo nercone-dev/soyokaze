@@ -10,22 +10,88 @@ use std::time::Instant;
 pub enum Sink {
     /// Standard output.
     Stdout(std::io::Stdout),
-    /// A file, and its name.
-    File(std::fs::File, String),
+    /// A file, made when the first octet is written to it.
+    File(OutputFile),
     /// Nowhere (`--out-null`, or a HEAD).
     Null,
 }
 
-impl Sink {
-    /// Opens the file `path` for writing: created (with its directories when
-    /// `create_dirs`), truncated, or appended to when `append` (resuming),
-    /// with mode `mode`. When `clobber` is off and the file exists, a
-    /// number is put after the name (`.1` to `.100`), as curl does.
+/// A file a body goes to, and how it is to be opened.
+///
+/// It is opened by the first write, not before: opening truncates, and a
+/// response that turns out to have nothing for the file (a 304, a body over
+/// `--max-filesize`) must leave what is there alone, as curl does.
+pub struct OutputFile {
+    /// The file, once it was opened.
+    file: Option<std::fs::File>,
+    /// The name asked for.
+    asked: String,
+    /// Its name; numbered by opening it, when `clobber` is off.
+    name: String,
+    /// How many octets it held when it was opened.
+    length: u64,
+    /// Whether its directories are made.
+    create_dirs: bool,
+    /// Whether it is appended to (resuming) rather than truncated.
+    append: bool,
+    /// Whether an existing file is written over.
+    clobber: bool,
+    /// The mode it is created with.
+    mode: u32,
+}
+
+/// A file that was opened for a body, and what it takes to write it again.
+#[derive(Clone, Debug)]
+pub struct Opened {
+    /// The name asked for.
+    pub asked: String,
+    /// The name it was given.
+    pub name: String,
+    /// How many octets it held: none, unless it was opened to be appended to.
+    pub length: u64,
+}
+
+impl Opened {
+    /// Takes off the file what was written since it was opened, so that
+    /// another attempt does not add to what a failed one left. Nothing is
+    /// done to a device, or to a file that is gone.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::WRITE_ERROR`] when it cannot be.
+    pub fn restore(&self) -> Result<(), Failure> {
+        if !std::fs::metadata(&self.name).is_ok_and(|metadata| metadata.is_file()) {
+            return Ok(());
+        }
+        let truncated = std::fs::OpenOptions::new().write(true).open(&self.name).and_then(|file| file.set_len(self.length));
+        truncated.map_err(|error| Failure::new(Failure::WRITE_ERROR, format!("Failed to truncate {}: {}", self.name, error)))
+    }
+}
+
+impl OutputFile {
+    /// Opens the file, unless it is open: created (with its directories when
+    /// asked for), truncated or appended to. When `clobber` is off and the
+    /// file exists, a number is put after the name (`.1` to `.100`), as curl
+    /// does.
     ///
     /// # Errors
     ///
     /// [`Failure::WRITE_ERROR`] when it cannot be created.
-    pub fn file(path: &str, create_dirs: bool, append: bool, clobber: bool, mode: u32) -> Result<Sink, Failure> {
+    fn open(&mut self) -> Result<&mut std::fs::File, Failure> {
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => {
+                let (file, name) = OutputFile::create(&self.name, self.create_dirs, self.append, self.clobber, self.mode)?;
+                self.name = name;
+                self.length = if self.append { file.metadata().map_or(0, |metadata| metadata.len()) } else { 0 };
+                file
+            }
+        };
+        Ok(self.file.insert(file))
+    }
+
+    /// The file for `path`, opened, and the name it was given.
+    fn create(path: &str, create_dirs: bool, append: bool, clobber: bool, mode: u32) -> Result<(std::fs::File, String), Failure> {
         let fail = |error: std::io::Error, name: &str| Failure::new(Failure::WRITE_ERROR, format!("Failed to open the file {}: {}", name, error));
         if create_dirs
             && let Some(parent) = std::path::Path::new(path).parent()
@@ -45,12 +111,12 @@ impl Sink {
         if !clobber && !append {
             options.truncate(false).create_new(true);
             match options.open(path) {
-                Ok(file) => return Ok(Sink::File(file, path.to_string())),
+                Ok(file) => return Ok((file, path.to_string())),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     for number in 1..=100 {
                         let name = format!("{}.{}", path, number);
                         if let Ok(file) = options.open(&name) {
-                            return Ok(Sink::File(file, name));
+                            return Ok((file, name));
                         }
                     }
                     return Err(fail(error, path));
@@ -58,18 +124,49 @@ impl Sink {
                 Err(error) => return Err(fail(error, path)),
             }
         }
-        options.open(path).map(|file| Sink::File(file, path.to_string())).map_err(|error| fail(error, path))
+        options.open(path).map(|file| (file, path.to_string())).map_err(|error| fail(error, path))
+    }
+}
+
+impl Sink {
+    /// The file `path`, to be opened when something is written to it: its
+    /// directories made when `create_dirs`, appended to when `append`, given
+    /// another name rather than written over unless `clobber`, and created
+    /// with mode `mode`.
+    pub fn file(path: &str, create_dirs: bool, append: bool, clobber: bool, mode: u32) -> Sink {
+        Sink::File(OutputFile { file: None, asked: path.to_string(), name: path.to_string(), length: 0, create_dirs, append, clobber, mode })
     }
 
-    /// The file name, if it is a file.
+    /// The file name, if it is a file, whether or not it was opened.
     pub fn name(&self) -> Option<&str> {
         match self {
-            Sink::File(_, name) => Some(name),
+            Sink::File(output) => Some(&output.name),
             _ => None,
         }
     }
 
-    /// Writes octets.
+    /// The file, if it is one that was opened.
+    pub fn opened(&self) -> Option<Opened> {
+        match self {
+            Sink::File(output) if output.file.is_some() => Some(Opened { asked: output.asked.clone(), name: output.name.clone(), length: output.length }),
+            _ => None,
+        }
+    }
+
+    /// Makes the file though nothing was written to it, for a transfer that
+    /// succeeded with an empty body.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::WRITE_ERROR`] when it cannot be created.
+    pub fn create(&mut self) -> Result<(), Failure> {
+        match self {
+            Sink::File(output) => output.open().map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes octets, opening the file first if it is not yet.
     ///
     /// # Errors
     ///
@@ -77,7 +174,7 @@ impl Sink {
     pub fn write(&mut self, data: &[u8]) -> Result<(), Failure> {
         let result = match self {
             Sink::Stdout(stdout) => stdout.write_all(data),
-            Sink::File(file, _) => file.write_all(data),
+            Sink::File(output) => output.open()?.write_all(data),
             Sink::Null => Ok(()),
         };
         result.map_err(|error| Failure::new(Failure::WRITE_ERROR, format!("Failure writing output to destination, passed {} returned {}", data.len(), error)))
@@ -87,7 +184,7 @@ impl Sink {
     pub fn flush(&mut self) {
         let _ = match self {
             Sink::Stdout(stdout) => stdout.flush(),
-            Sink::File(file, _) => file.flush(),
+            Sink::File(output) => output.file.as_mut().map_or(Ok(()), Write::flush),
             Sink::Null => Ok(()),
         };
     }

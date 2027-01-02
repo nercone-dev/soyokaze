@@ -2277,8 +2277,9 @@ impl NamedIdentity {
 ///
 /// A handshake is served the identity whose name matches the client's
 /// server name exactly, else one whose wildcard matches it, else the
-/// default; with no default, a client asking for no name or another name is
-/// refused with an `unrecognized_name` alert. [`IdentityStore::replace`]
+/// default; with no default, a client asking for another name is refused with
+/// an `unrecognized_name` alert (RFC 6066 §3), and one asking for no name with
+/// `missing_extension` (RFC 8446 §9.2). [`IdentityStore::replace`]
 /// swaps the whole set at once: handshakes that start afterwards see the new
 /// set, and connections already established keep the identity they were
 /// given, since each holds its own reference to it.
@@ -2379,6 +2380,11 @@ impl IdentityStore {
     /// The choice is made in BoringSSL's early callback, after the server
     /// name has been read (from the inner ClientHello, when ECH was
     /// accepted) and before resumption is decided.
+    ///
+    /// That callback can refuse a client, but only with `handshake_failure`.
+    /// A client no identity is for is therefore let past it, and refused with
+    /// the alert that says why by the server name callback, which BoringSSL
+    /// calls next, still before it needs a certificate.
     #[cfg(feature = "tls")]
     pub fn install(self: &std::sync::Arc<Self>, builder: &mut SslContextBuilder) {
         let store = std::sync::Arc::clone(self);
@@ -2391,7 +2397,7 @@ impl IdentityStore {
 
             let name = hello.servername(boring::ssl::NameType::HOST_NAME).map(str::to_owned);
             let Some(credential) = set.select(name.as_deref()) else {
-                return Err(boring::ssl::SelectCertError::ERROR);
+                return Ok(());
             };
 
             // SAFETY: the SSL is the live one the callback was handed, and
@@ -2402,6 +2408,26 @@ impl IdentityStore {
             }
 
             Ok(())
+        });
+
+        let store = std::sync::Arc::clone(self);
+
+        // Looks the name up once more rather than be told the outcome. A
+        // reload in between can only leave the handshake without a
+        // certificate, which fails it.
+        builder.set_servername_callback(move |ssl, alert| {
+            let set = store.current.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let name = ssl.servername(boring::ssl::NameType::HOST_NAME);
+            if set.is_some_and(|set| set.select(name).is_some()) {
+                // The name is not acknowledged, as without this callback.
+                return Err(boring::ssl::SniError::NOACK);
+            }
+
+            *alert = match name {
+                Some(_) => boring::ssl::SslAlert::UNRECOGNIZED_NAME,
+                None => boring::ssl::SslAlert::MISSING_EXTENSION,
+            };
+            Err(boring::ssl::SniError::ALERT_FATAL)
         });
     }
 }

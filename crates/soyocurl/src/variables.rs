@@ -125,7 +125,7 @@ impl Variables {
     /// # Errors
     ///
     /// [`ParameterError::ExpandError`] for an unknown function, for a value
-    /// holding a NUL octet, or for a result longer than
+    /// holding a NUL octet or not in UTF-8, or for a result longer than
     /// [`Variables::MAX_CONTENT`].
     pub fn expand(&self, line: &str) -> Result<Option<String>, ParameterError> {
         let mut out: Vec<u8> = Vec::new();
@@ -176,7 +176,11 @@ impl Variables {
             return Ok(None);
         }
         out.extend_from_slice(rest.as_bytes());
-        Ok(Some(String::from_utf8_lossy(&out).into_owned()))
+        let text = String::from_utf8(out).map_err(|_| {
+            crate::report::Report::error("variable content is not UTF-8; encode it (:b64 or :url)");
+            ParameterError::ExpandError
+        })?;
+        Ok(Some(text))
     }
 
     /// Applies a `:function:function` list to a value.

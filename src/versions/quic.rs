@@ -240,7 +240,8 @@ pub enum StreamWrite {
     Sent(usize),
     /// The stream cannot take anything right now; try again later.
     Blocked,
-    /// The peer stopped the stream with this error code.
+    /// The peer stopped the stream with this error code, which is zero when
+    /// the stream is gone and the code with it.
     Stopped(u64),
 }
 
@@ -260,7 +261,8 @@ pub trait QUICTransport {
     /// # Errors
     ///
     /// Returns [`Error::IO`] when the connection has failed; a stream the
-    /// peer stopped is a [`StreamWrite::Stopped`], not an error.
+    /// peer stopped is a [`StreamWrite::Stopped`], not an error, and so is
+    /// one the transport no longer holds, since both of its sides have ended.
     fn send(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<StreamWrite, Error>;
 
     /// Whether a stream whose last [`QUICTransport::send`] did not take
@@ -433,6 +435,10 @@ impl QUICTransport for QUICConnection {
     fn send(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<StreamWrite, Error> {
         match self.stream_send(stream_id, data, fin) {
             Ok(sent) => Ok(StreamWrite::Sent(sent)),
+            // `quiche` answers the same for a stream out of credit and for one
+            // it has let go of, which will never take anything: waiting for
+            // that one would hold its octets for good.
+            Err(quiche::Error::Done) if matches!(self.stream_capacity(stream_id), Err(quiche::Error::InvalidStreamState(_))) => Ok(StreamWrite::Stopped(0)),
             // A stream this end opens past the peer's MAX_STREAMS waits for
             // the peer to grant more (RFC 9000 §4.6), as a stream out of
             // flow control credit does: neither is a failure of the

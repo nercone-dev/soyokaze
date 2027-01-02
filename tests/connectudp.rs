@@ -307,6 +307,12 @@ fn templates_expand_as_rfc_6570_says() {
         ("https://p.example/udp/{target_host,target_port}", "https://p.example/udp/192.0.2.6,443"),
         ("https://p.example/udp/{flow,target_host,target_port}", "https://p.example/udp/192.0.2.6,443"),
         ("https://p.example/udp?v=1{&target_host,target_port}", "https://p.example/udp?v=1&target_host=192.0.2.6&target_port=443"),
+        ("https://p.example/udp?v=1{&target_host}{&target_port}", "https://p.example/udp?v=1&target_host=192.0.2.6&target_port=443"),
+        ("https://p.example/udp{?target_host}{&target_port}", "https://p.example/udp?target_host=192.0.2.6&target_port=443"),
+        ("https://p.example/udp{?target_host}{&flow}{&target_port}&v=1", "https://p.example/udp?target_host=192.0.2.6&target_port=443&v=1"),
+        ("https://p.example/udp?h={target_host}{&target_port}", "https://p.example/udp?h=192.0.2.6&target_port=443"),
+        ("https://p.example/udp?h={target_host}{&flow}&p={target_port}", "https://p.example/udp?h=192.0.2.6&p=443"),
+        ("https://p.example/udp/{target_host}{?target_port}", "https://p.example/udp/192.0.2.6?target_port=443"),
     ];
 
     for (text, expanded) in cases {

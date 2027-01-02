@@ -810,10 +810,11 @@ pub enum QUICInbound {
 ///
 /// When the application fails, the connection is closed — with whatever the
 /// application closed it with, or `INTERNAL_ERROR` — and the application is
-/// dropped. The driver itself runs on until `quiche` says the connection is
-/// closed, which after a close is once the closing period has passed (RFC
-/// 9000 §10.2), so the peer is answered a CONNECTION_CLOSE for any packet it
-/// sends meanwhile.
+/// dropped. It is dropped as well once the peer has closed the connection, as
+/// soon as it has read what came before. The driver itself runs on until
+/// `quiche` says the connection is closed, which after a close is once the
+/// closing period has passed (RFC 9000 §10.2), so the peer is answered a
+/// CONNECTION_CLOSE for any packet it sends meanwhile.
 pub struct QUICDriver {
     conn: Box<QUICConnection>,
     socket: Arc<UdpSocket>,
@@ -1069,6 +1070,16 @@ impl QUICDriver {
                 }
             }
 
+            // The peer has closed the connection or reset it: nothing more
+            // can be sent or will arrive (RFC 9000 §10.2.2). Once what came
+            // before the close has been read the application goes, and
+            // whoever waits on it learns at once rather than after the three
+            // probe timeouts the draining period lasts. Until then it stays:
+            // it may have left octets unread for a reader that is behind.
+            if (self.conn.is_draining() || self.conn.peer_error().is_some()) && self.conn.readable().next().is_none() {
+                application = None;
+            }
+
             self.refresh_ids();
 
             let hold = self.hold(awaiting);
@@ -1232,9 +1243,9 @@ impl QUICDriver {
     /// A datagram `quiche` refuses is dropped: it says so for a packet it
     /// cannot use, and closes the connection itself when one is fatal.
     ///
-    /// A datagram that holds a 0-RTT packet is handed over a packet at a
-    /// time, so the streams that packet made readable can be told apart
-    /// ([`QUICDriver::take_in`]).
+    /// On a server, a datagram that opens with a long header is handed over a
+    /// packet at a time, so the streams 0-RTT made readable can be told
+    /// apart ([`QUICDriver::take_in`]).
     pub fn receive(&mut self) -> bool {
         let mut received = 0;
         self.unreadable = false;
@@ -1287,32 +1298,33 @@ impl QUICDriver {
     }
 
     /// Hands one datagram to the connection, adding to `early` every stream
-    /// a 0-RTT packet in it made readable.
+    /// 0-RTT made readable.
     ///
-    /// Only a long header can be 0-RTT, so a datagram that opens with a
-    /// short header goes over whole. One that holds a 0-RTT packet is split
-    /// at its packets' Length fields ([`InitialHeader::packets`]) and each
-    /// handed over alone — what `quiche` does with the coalesced packets
-    /// itself — with the readable streams compared around every 0-RTT one.
-    /// A stream that was readable before keeps whatever it was; its first
+    /// Only a server receives 0-RTT, and only in long-header packets, so
+    /// anything else goes over whole. The rest is split at its packets'
+    /// Length fields ([`InitialHeader::packets`]) and each handed over alone,
+    /// what `quiche` does with the coalesced packets itself.
+    ///
+    /// A 0-RTT packet may become readable with another packet than itself:
+    /// one that overtakes the end of the ClientHello is held by `quiche`
+    /// until the keys are there. But a server reads no 1-RTT packet before
+    /// its handshake completes (RFC 9001 §5.7), so whatever a packet taken in
+    /// before then leaves readable came in 0-RTT. After it, only a 0-RTT
+    /// packet can add any, and the readable streams are compared around it: a
+    /// stream that was readable before keeps whatever it was, as its first
     /// octets, which a request needs, came earlier.
     pub fn take_in(conn: &mut QUICConnection, early: &mut Vec<u64>, data: &mut [u8], info: quiche::RecvInfo) {
-        if data.first().is_none_or(|first| first & 0x80 == 0) {
+        if !conn.is_server() || data.first().is_none_or(|first| first & 0x80 == 0) {
             let _ = conn.recv(data, info);
             return;
         }
 
-        let packets = InitialHeader::packets(data);
-        if !packets.iter().any(|(_, zero_rtt)| *zero_rtt) {
-            let _ = conn.recv(data, info);
-            return;
-        }
-
-        for (range, zero_rtt) in packets {
-            let before: Vec<u64> = if zero_rtt { conn.readable().collect() } else { Vec::new() };
+        for (range, zero_rtt) in InitialHeader::packets(data) {
+            let handshaking = !conn.is_established();
+            let before: Vec<u64> = if zero_rtt && !handshaking { conn.readable().collect() } else { Vec::new() };
             let _ = conn.recv(&mut data[range], info);
 
-            if zero_rtt {
+            if zero_rtt || handshaking {
                 for stream in conn.readable() {
                     if !before.contains(&stream) && !early.contains(&stream) {
                         early.push(stream);

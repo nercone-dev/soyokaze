@@ -351,6 +351,24 @@ pub extern "C" fn soyokaze_callback_count_in_flight(count: Option<&CallbackCount
     crate::ffi::Guard::run(move || count.map_or(0, CallbackCount::get))
 }
 
+/// Lets no further callback of the server `count` belongs to start.
+///
+/// What a close does as it returns, for a caller whose callbacks are about to
+/// become unusable while the server still runs: a language binding whose
+/// interpreter is ending, most of all. The server goes on accepting, and
+/// answers what it would have asked a callback about as though the callback
+/// had failed. Callbacks queued or running already are not stopped;
+/// [`soyokaze_callback_count_in_flight`] says when the last has returned, and
+/// a zero read after this is final. There is no undoing it.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_callback_count_seal(count: Option<&CallbackCount>) {
+    crate::ffi::Guard::run(move || {
+        if let Some(count) = count {
+            count.seal();
+        }
+    })
+}
+
 /// Releases a reference to a [`CallbackCount`].
 ///
 /// # Safety
@@ -1110,7 +1128,9 @@ impl ServerConfig {
     ///
     /// `None` when a version number names no version, the address is not an
     /// IP address, the IPv6 prefix is past 128, a client-auth root is null,
-    /// or client certificates are required with no roots to verify them.
+    /// client certificates are required with no roots to verify them, or only
+    /// one of `certificate` and `key` is there with no `identity` to take
+    /// their place.
     ///
     /// # Safety
     ///
@@ -1145,17 +1165,23 @@ impl ServerConfig {
         // a live `Identity` handle.
         if let Some(identity) = unsafe { self.identity.as_ref() } {
             config.identity = Some(identity.clone());
-        } else if let (Some(certificate), Some(key)) = (
-            // SAFETY: the caller of this method promises
-            // `self.certificate.data` is null or points to
-            // `self.certificate.len` readable octets, which outlive this call.
-            unsafe { Slice::borrow(self.certificate.data, self.certificate.len) },
-            // SAFETY: the caller of this method promises `self.key.data` is
-            // null or points to `self.key.len` readable octets, which outlive
-            // this call.
-            unsafe { Slice::borrow(self.key.data, self.key.len) },
-        ) {
-            config.identity = Some(Identity::new(vec![certificate.to_vec()], key.to_vec()));
+        } else {
+            match (
+                // SAFETY: the caller of this method promises
+                // `self.certificate.data` is null or points to
+                // `self.certificate.len` readable octets, which outlive this call.
+                unsafe { Slice::borrow(self.certificate.data, self.certificate.len) },
+                // SAFETY: the caller of this method promises `self.key.data` is
+                // null or points to `self.key.len` readable octets, which outlive
+                // this call.
+                unsafe { Slice::borrow(self.key.data, self.key.len) },
+            ) {
+                (Some(certificate), Some(key)) => config.identity = Some(Identity::new(vec![certificate.to_vec()], key.to_vec())),
+                (None, None) => {}
+                // One without the other was meant to serve TLS and cannot:
+                // taken as neither, the server would answer in plaintext.
+                _ => return None,
+            }
         }
 
         // SAFETY: the caller of this method promises `self.tls` is null or

@@ -1382,3 +1382,87 @@ fn a_coded_response_does_not_keep_the_validator_and_ranges_of_the_uncoded_one() 
         assert_eq!(response.headers.get("accept-ranges"), Some("bytes"));
     }
 }
+
+/// RFC 9110 §12.5.5: `Vary` names what the choice depended on, and an answer
+/// left uncoded because of `Accept-Encoding` depended on it as much as a
+/// coded one. A cache told nothing would serve it to everyone.
+#[test]
+fn a_response_left_uncoded_by_accept_encoding_still_varies_on_it() {
+    let mut message = Message::response(200, Version::V1_1);
+    message.body = Some(Body::Text("text".repeat(100)));
+    message.compression = Some(Compression::Auto);
+    message.compress(None).expect("compress");
+    assert!(!message.headers.contains("content-encoding"));
+    assert_eq!(message.headers.get("vary"), Some("Accept-Encoding"));
+
+    // Nothing was negotiated for a request, or for a response with no body.
+    let mut request = Message::request(Method::POST, "/", Version::V1_1);
+    request.body = Some(Body::Text("text".into()));
+    request.compression = Some(Compression::Auto);
+    request.compress(None).expect("compress");
+    assert!(!request.headers.contains("vary"));
+}
+
+/// RFC 9110 §8.4: a body with a `Content-Encoding` is not the form until the
+/// coding is undone, so it is refused rather than read as one odd field.
+#[tokio::test]
+async fn a_coded_body_is_not_read_as_a_form() {
+    let limits = soyokaze::multipart::MultipartLimits::default();
+    let mut request = Request::new(Method::POST, "/");
+    request.headers.append("content-type", "application/x-www-form-urlencoded");
+    request.headers.append("content-encoding", "gzip");
+    request.body = Some(Body::Data(Compression::Gzip.encode(b"a=1").expect("encode")));
+    assert!(matches!(request.form(&limits).await, Err(Error::Protocol(_))));
+
+    let mut plain = Request::new(Method::POST, "/");
+    plain.headers.append("content-type", "application/x-www-form-urlencoded");
+    plain.headers.append("content-encoding", "identity");
+    plain.body = Some(Body::Text("a=1".into()));
+    assert_eq!(plain.form(&limits).await.expect("form").fields.len(), 1);
+}
+
+/// RFC 2046 §5.1.1: `body-part := MIME-part-headers [CRLF *OCTET]` and
+/// `delimiter := CRLF "--" boundary`, so a part without content may be
+/// followed by its delimiter at once. However the octets are cut up.
+#[test]
+fn a_delimiter_right_after_a_parts_fields_ends_an_empty_part() {
+    use soyokaze::multipart::{FormReader, MultipartLimits};
+
+    let body = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"admin\"\r\n\r\n1\r\n--b\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n\r\n--b--\r\n";
+    for piece in [1, 2, 3, 7, body.len()] {
+        let mut reader = FormReader::new("b", MultipartLimits::default()).expect("reader");
+        for chunk in body.chunks(piece) {
+            reader.push(chunk).expect("push");
+        }
+        let form = reader.finish().expect("finish");
+        let fields: Vec<(&str, &[u8])> = form.fields.iter().map(|field| (field.name.as_str(), &field.value[..])).collect();
+        assert_eq!(fields, [("a", &b""[..]), ("admin", b"1"), ("c", b"")], "in pieces of {piece}");
+    }
+}
+
+/// A parameter with no `=`, and what follows a closing quote, belong to no
+/// other parameter. A name in another charset (RFC 7578 §5.1) is still one.
+#[test]
+fn a_malformed_parameter_does_not_swallow_the_next() {
+    use soyokaze::multipart::{Form, MultipartParser, Parameters};
+
+    assert_eq!(Parameters::find("form-data; foo; name=\"a\"", "name").as_deref(), Some("a"));
+    assert_eq!(Parameters::find("form-data; name=\"a\"b; filename=\"x\"", "filename").as_deref(), Some("x"));
+    assert_eq!(Parameters::find("form-data; foo", "foo"), None);
+    assert_eq!(MultipartParser::boundary("multipart/form-data; foo; boundary=x", "form-data").as_deref(), Some("x"));
+
+    let mut headers = Headers::new();
+    headers.append("content-disposition", &b"form-data; name=\"f\"; filename=\"\x83\x65.txt\""[..]);
+    let field = Form::field(&headers).expect("a file name in Shift_JIS was refused");
+    assert_eq!((field.name.as_str(), field.filename.is_some()), ("f", true));
+}
+
+/// RFC 9110 §7.2: a user agent SHOULD send `Host` as the first field.
+#[test]
+fn a_host_the_client_adds_comes_first() {
+    let mut request = Message::request(Method::GET, "/", Version::V1_1);
+    request.headers.append("accept", "text/html");
+    request.finalize_request(Some("example.test"));
+    assert_eq!(request.headers.iter().next(), Some(("host", "example.test")));
+    assert_eq!(request.headers.get("host"), Some("example.test"));
+}

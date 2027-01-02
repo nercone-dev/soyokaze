@@ -198,8 +198,7 @@ pub struct ClientConfig {
     /// as it is — `Host`, cookies, HSTS and redirects all see the origin,
     /// not the socket — and an `https` origin still runs TLS over the
     /// socket, checking the certificate against the URL's host. Neither a
-    /// proxy nor HTTP/3 is used for it. Unix only; elsewhere a listed
-    /// origin fails with [`Error::IO`].
+    /// proxy nor HTTP/3 is used for it.
     pub unix_sockets: HashMap<String, std::path::PathBuf>,
 
     /// The proxy every request goes through, unless
@@ -269,7 +268,9 @@ pub struct ClientConfig {
     /// A `401` from a listed origin whose `WWW-Authenticate` offers Digest
     /// (RFC 7616: SHA-256 preferred over MD5, `qop=auth`) or Basic
     /// (RFC 7617) is answered once, and what answered it is sent
-    /// unprompted with later requests to that origin. The credentials go to
+    /// unprompted with later requests to that origin. A request whose body
+    /// cannot be sent again ([`Body::Stream`]) gets the `401` back, and the
+    /// requests after it carry the answer. The credentials go to
     /// no other origin, a redirect's included. Basic, which sends the
     /// password as it is, is used only over TLS unless
     /// [`ClientConfig::basic_over_plaintext`] allows it. A request that
@@ -317,12 +318,10 @@ impl ClientConfig {
     ///
     /// The per-step timeouts in [`Limits`] each allow a server to stretch one
     /// step out, so their sum can run to over half an hour; this bounds what a
-    /// caller waits for one answer. Five minutes is the same as
-    /// [`Limits::receive_timeout`] for one whole message. An upload that takes
-    /// longer than that to send, which [`Limits::send_timeout`] (30 minutes)
-    /// would allow, needs this raised.
+    /// caller waits for one answer. An upload that takes longer than five
+    /// minutes to send, which [`Limits::send_timeout`] (30 minutes) would
+    /// allow, needs this raised.
     ///
-    /// [`Limits::receive_timeout`]: crate::types::Limits::receive_timeout
     /// [`Limits::send_timeout`]: crate::types::Limits::send_timeout
     pub const REQUEST_TIMEOUT: f64 = 300.0;
 
@@ -421,7 +420,8 @@ impl Resolver for SystemResolver {
 /// [`ClientConfig::retry`].
 ///
 /// A request is retried when its exchange fails with [`Error::IO`],
-/// [`Error::Closed`] or [`Error::Timeout`], or is answered with one of
+/// [`Error::Closed`] or [`Error::Timeout`], is refused unprocessed
+/// ([`Client::unprocessed`]), or is answered with one of
 /// [`RetryPolicy::statuses`], up to [`RetryPolicy::max_retries`] times — and
 /// only when its body can be sent again (not a [`Body::Stream`]) and, with
 /// [`RetryPolicy::idempotent_only`], its method is idempotent (RFC 9110
@@ -436,8 +436,10 @@ impl Resolver for SystemResolver {
 /// returned as it came. Every wait counts towards the request's total
 /// timeout.
 ///
-/// This is separate from the one retry [`Client::send`] always makes when a
-/// pooled connection turns out to have been closed while it sat idle.
+/// This is separate from what [`Client::send`] always sends again at once: a
+/// request on a pooled connection that turns out to have been closed while it
+/// sat idle, and one the server says it did not process, the first
+/// [`Client::MAX_RESENDS`] times.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetryPolicy {
     /// The most times one request is sent again. Zero, the default, never
@@ -503,8 +505,13 @@ impl RetryPolicy {
     }
 
     /// Whether an error is one a request is retried after.
+    ///
+    /// The error does not say which version it came from, so a code that means
+    /// "not processed" in either is taken: the methods retried here are ones
+    /// that may be sent again in any case.
     pub fn retries_error(error: &Error) -> bool {
         matches!(error, Error::IO(_) | Error::Closed | Error::Timeout(_))
+            || [Version::V2_0, Version::V3_0].into_iter().any(|version| Client::unprocessed(version, error))
     }
 
     /// How long to wait before retry number `retry` of a request sent with
@@ -750,7 +757,9 @@ impl Client {
     /// connection, but only when that is safe: its method is idempotent
     /// (RFC 9110 §9.2.2), which RFC 9112 §9.3.1 makes the condition for
     /// retrying automatically, and its body can be sent again (not a
-    /// [`Body::Stream`]).
+    /// [`Body::Stream`]). A request an HTTP/2 or HTTP/3 server says it did not
+    /// process, as one closing a connection or short of streams does, is sent
+    /// again the same way whatever its method (RFC 9113 §8.7, RFC 9114 §5.2).
     ///
     /// Redirects are followed up to [`ClientConfig::max_redirects`] times —
     /// none by default — as [`Client::redirect`] describes; past that, or for
@@ -884,7 +893,10 @@ impl Client {
     /// Opens a WebSocket connection.
     ///
     /// The handshake follows whichever version was negotiated: an HTTP/1.1
-    /// upgrade, or extended CONNECT over HTTP/2 and HTTP/3.
+    /// upgrade, or extended CONNECT over HTTP/2 and HTTP/3. A server that
+    /// speaks one of those without allowing extended CONNECT is dialled again
+    /// over HTTP/1.1, when the client offers it; see
+    /// [`Client::open_switchable`].
     ///
     /// # Errors
     ///
@@ -932,7 +944,7 @@ impl Client {
             options.headers.append("cookie", cookie);
         }
 
-        let connection = self.open(&url).await?;
+        let connection = self.open_switchable(&url).await?;
         // The handshake is a GET over HTTP/1.1 (RFC 6455 §4.1) and an
         // extended CONNECT above it (RFC 8441 §5, RFC 9220 §3), and Digest
         // hashes the method that is sent.
@@ -987,7 +999,7 @@ impl Client {
         let mut url = URL::parse(&template.expand(&target))?;
         self.apply_hsts(&mut url, Instant::now());
 
-        let connection = self.open(&url).await?;
+        let connection = self.open_switchable(&url).await?;
         let mut request = ConnectUDP::request(&template, &url.authority(), &target, connection.version())?;
         self.authorize(&url, request.method.unwrap_or(Method::CONNECT), &mut request.headers)?;
 
@@ -1113,6 +1125,62 @@ impl Client {
 
             let transport = self.dial_tcp(&url.host, url.port).await?;
             self.connect_stream_tls(&url.host, Box::new(transport), id, &authority).await
+        })
+        .await?
+    }
+
+    /// [`Client::open`], for a connection another protocol is to take over (a
+    /// WebSocket, or a UDP proxying tunnel).
+    ///
+    /// HTTP/2 and HTTP/3 carry one only once the server's SETTINGS allow
+    /// extended `CONNECT` (RFC 8441 §3, RFC 9220 §3), which many servers that
+    /// speak them do not, while they still take the `Upgrade` of HTTP/1.1. TLS
+    /// settles the version before the SETTINGS arrive, so this waits for them
+    /// ([`AnyConnection::extended_connect`], held to
+    /// [`ClientConfig::request_timeout`]), and when the answer is no, dials the
+    /// origin once more offering HTTP/1.1 alone and no alternative service.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::open`] and [`AnyConnection::extended_connect`]:
+    /// [`Error::Protocol`] when extended `CONNECT` is not allowed and
+    /// [`ClientConfig::versions`] leaves HTTP/1.1 out.
+    pub async fn open_switchable(&self, url: &URL) -> Result<AnyConnection, Error> {
+        let connection = self.open(url).await?;
+        match connection.version() {
+            Version::V1_0 | Version::V1_1 => return Ok(connection),
+            Version::V2_0 | Version::V3_0 => {}
+        }
+
+        let allowed = connection.extended_connect(self.config.limits.message.read_timeout);
+        match sync::Timeout::within(self.config.request_timeout, allowed).await? {
+            Ok(()) => Ok(connection),
+            // Without TLS the version was pinned, not negotiated, so there is
+            // nothing else to offer.
+            Err(Error::Protocol(_)) if url.is_secure() && self.config.versions.contains(&Version::V1_1) => {
+                Pool::discard(vec![connection]);
+                self.open_upgradable(url).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Opens an HTTP/1.1 connection over TLS for a secure `url`, by the way
+    /// [`Client::open`] would take to its origin: its Unix socket, its proxy,
+    /// or TCP.
+    async fn open_upgradable(&self, url: &URL) -> Result<AnyConnection, Error> {
+        let id = self.id(&url.host, &Port::TCP(url.port));
+        let authority = url.authority();
+
+        sync::Timeout::within(self.config.limits.connection_timeout, async move {
+            let transport: Box<dyn Transport> = if let Some(path) = self.sockets.get(&url.http_origin()) {
+                Box::new(UnixStream::connect(path).await?)
+            } else if let Some(proxy) = self.proxy_for(url)? {
+                self.dial_proxy(proxy, &url.host, url.port).await?
+            } else {
+                Box::new(self.dial_tcp(&url.host, url.port).await?)
+            };
+            self.connect_stream_tls_offering(&url.host, transport, id, &authority, &[Version::V1_1]).await
         })
         .await?
     }
@@ -1598,7 +1666,24 @@ impl Client {
     /// or when nothing usable is negotiated, and [`Error::TLS`] when the
     /// handshake fails.
     pub async fn connect_stream_tls(&self, host: &str, transport: Box<dyn Transport>, id: ConnectionID, authority: &str) -> Result<AnyConnection, Error> {
-        let versions: Vec<Version> = self.config.versions.iter().copied().filter(|version| version.transport() == TransportKind::Stream).collect();
+        self.connect_stream_tls_offering(host, transport, id, authority, &self.config.versions).await
+    }
+
+    /// [`Client::connect_stream_tls`], offering `versions` by ALPN in place of
+    /// [`ClientConfig::versions`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::connect_stream_tls`].
+    pub async fn connect_stream_tls_offering(
+        &self,
+        host: &str,
+        transport: Box<dyn Transport>,
+        id: ConnectionID,
+        authority: &str,
+        versions: &[Version],
+    ) -> Result<AnyConnection, Error> {
+        let versions: Vec<Version> = versions.iter().copied().filter(|version| version.transport() == TransportKind::Stream).collect();
         if versions.is_empty() {
             return Err(Error::Version("no configured version runs over a stream transport".into()));
         }
@@ -1616,6 +1701,8 @@ impl Client {
             }
             let connector = self.connector()?;
             let mut config = connector.configure().map_err(|err| Error::TLS(err.to_string()))?;
+            // The connector offers every configured version; this dial may not.
+            config.set_alpn_protos(&ALPN::wire(&versions)).map_err(Error::tls)?;
 
             if let Some(list) = self.ech(host) {
                 config.set_ech_config_list(list).map_err(|err| Error::TLS(err.to_string()))?;
@@ -2058,11 +2145,13 @@ impl Client {
                 continue;
             }
 
+            // The challenge is taken in even when this request cannot be sent
+            // again, so that the next one to the origin carries the answer.
             if !answered
                 && response.status_code == Some(401)
                 && !headers.contains("authorization")
-                && let Some(replay) = kept.as_ref().and_then(Message::try_clone)
                 && self.answers(&url, &response, prompted)?
+                && let Some(replay) = kept.as_ref().and_then(Message::try_clone)
             {
                 drop(response);
                 answered = true;
@@ -2234,15 +2323,22 @@ impl Client {
 
         let value = response.headers.get_all("alt-svc").collect::<Vec<_>>().join(", ");
         if let Ok(field) = AltSvc::parse(&value) {
-            cache.learn(&url.origin(), &field, now);
+            // RFC 7838 §3.1: freshness counts from when the response was
+            // generated, which a cache it came through says in `Age`.
+            let age = response.headers.get("age").map(str::trim).filter(|age| !age.is_empty() && age.bytes().all(|digit| digit.is_ascii_digit()));
+            let age = age.map_or(0, |age| age.parse().unwrap_or(u64::MAX));
+            cache.learn(&url.origin(), &field.aged(age), now);
         }
     }
 
     /// One exchange of [`Client::send`]: the request to `url` on a pooled or
-    /// fresh connection, retried once when that is safe, with the cookie and
-    /// HSTS state read before and learnt after. Each attempt is held to
-    /// `timeout` seconds up to the response's head, as
-    /// [`Client::request_within`] holds it.
+    /// fresh connection, with the cookie and HSTS state read before and learnt
+    /// after. It is sent again, on a connection dialled for it and at most
+    /// [`Client::MAX_RESENDS`] times, when the server says it did not process
+    /// it ([`Client::unprocessed`]), and when a pooled connection turns out to
+    /// have gone ([`Client::stale`]) and its method is idempotent; either only
+    /// if its body can be sent again. Each attempt is held to `timeout` seconds
+    /// up to the response's head, as [`Client::request_within`] holds it.
     ///
     /// # Errors
     ///
@@ -2269,36 +2365,43 @@ impl Client {
             tokio::fs::metadata(path.as_str()).await?;
         }
 
-        let pooled = self.pool.take(&origin);
-        let reused = pooled.is_some();
-        let mut connection = match pooled {
-            Some(connection) => connection,
-            None => self.open(url).await?,
-        };
+        let idempotent = request.method.is_some_and(|method| method.is_idempotent());
+        let mut pooled = self.pool.take(&origin);
+        let mut resends = 0;
 
-        let retry = reused && request.method.is_some_and(|method| method.is_idempotent());
-        let replay = retry.then(|| request.try_clone()).flatten();
+        let (connection, response) = loop {
+            // Only the first attempt may go over a pooled connection: one sent
+            // again goes over a connection of its own, never the one that
+            // refused it, which the pool may still be lending.
+            let (mut connection, reused) = match pooled.take() {
+                Some(connection) => (connection, true),
+                None => (self.open(url).await?, false),
+            };
 
-        request.version = connection.version();
-        let mut response = self.request_within(&mut connection, request, timeout).await;
+            let version = connection.version();
+            let may_stale = reused && idempotent;
+            let may_refuse = Self::unprocessed_code(version).is_some();
+            let replay = (resends < Self::MAX_RESENDS && (may_stale || may_refuse)).then(|| request.try_clone()).flatten();
 
-        if let (Err(error), Some(mut replay)) = (&response, replay)
-            && Self::stale(error)
-        {
-            self.abandon(&origin, connection).await;
-            connection = self.open(url).await?;
-            replay.version = connection.version();
-            response = self.request_within(&mut connection, replay, timeout).await;
-        }
+            request.version = version;
+            let error = match self.request_within(&mut connection, request, timeout).await {
+                Ok(response) => break (connection, response),
+                Err(error) => error,
+            };
 
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                match error {
-                    Error::Timeout(_) => self.pool.retire(&origin, connection),
-                    _ => self.abandon(&origin, connection).await,
+            match replay {
+                Some(replay) if Self::unprocessed(version, &error) || (may_stale && Self::stale(&error)) => {
+                    self.abandon(&origin, connection).await;
+                    request = replay;
+                    resends += 1;
                 }
-                return Err(error);
+                _ => {
+                    match error {
+                        Error::Timeout(_) => self.pool.retire(&origin, connection),
+                        _ => self.abandon(&origin, connection).await,
+                    }
+                    return Err(error);
+                }
             }
         };
 
@@ -2331,6 +2434,38 @@ impl Client {
         matches!(error, Error::Closed | Error::IO(_))
     }
 
+    /// The most times [`Client::exchange`] sends one request again. Two: one
+    /// for the connection the pool lent, and one for a server that stops taking
+    /// requests just as the next is dialled, as one being restarted does. A
+    /// server that refuses more than that is overloaded, and is left to
+    /// [`ClientConfig::retry`], which waits between attempts.
+    pub const MAX_RESENDS: u32 = 2;
+
+    /// Whether a request that failed with `error` over a connection of
+    /// `version` is known not to have been processed, so that sending it again
+    /// cannot act twice, whatever its method: over HTTP/2 a stream reset with
+    /// `REFUSED_STREAM`, or left out by GOAWAY, which the connection reports
+    /// with the same code (RFC 9113 §8.7: such requests "have not failed;
+    /// clients MAY automatically retry them, even those with non-idempotent
+    /// methods"); over HTTP/3 likewise with `H3_REQUEST_REJECTED` (RFC 9114
+    /// §4.1.1, §5.2). HTTP/1.x has no way to say so.
+    pub fn unprocessed(version: Version, error: &Error) -> bool {
+        matches!(error, Error::Stream { code, .. } if Some(*code) == Self::unprocessed_code(version))
+    }
+
+    /// The error code by which `version` says a request was not processed, if
+    /// it has one; see [`Client::unprocessed`].
+    pub fn unprocessed_code(version: Version) -> Option<u64> {
+        match version {
+            Version::V1_0 | Version::V1_1 => None,
+            Version::V2_0 => Some(u64::from(crate::versions::h2::Code::REFUSED_STREAM)),
+            #[cfg(feature = "http3")]
+            Version::V3_0 => Some(crate::versions::h3::Code::REQUEST_REJECTED),
+            #[cfg(not(feature = "http3"))]
+            Version::V3_0 => None,
+        }
+    }
+
     /// Lets go of a connection an exchange failed on.
     ///
     /// An HTTP/1.x connection is closed: what it reads next may belong to
@@ -2349,38 +2484,9 @@ impl Client {
     /// Hands a connection back after an exchange: to the pool when it can
     /// carry another request, and closed otherwise.
     ///
-    /// An HTTP/1.x response whose body is still arriving holds the
-    /// connection until the body has been read or let go of, so the
-    /// connection goes back from a task of its own once it has ([`AnyConnection::settle`]).
+    /// As [`Pool::release`], which this is for the client's own pool.
     pub async fn release(&self, origin: &str, connection: AnyConnection, response: &Message) {
-        let mut connection = connection;
-
-        if !matches!(connection, AnyConnection::H1(_)) {
-            self.pool.put(origin, connection);
-            return;
-        }
-
-        if !self.pool.enabled() || !connection.reusable() {
-            connection.close().await;
-            return;
-        }
-
-        let arriving = matches!(connection, AnyConnection::H1(_)) && matches!(response.body, Some(Body::Stream(_)));
-        if !arriving {
-            self.pool.put(origin, connection);
-            return;
-        }
-
-        let pool = Arc::downgrade(&self.pool);
-        let origin = origin.to_owned();
-
-        tokio::spawn(async move {
-            connection.settle().await;
-            match pool.upgrade() {
-                Some(pool) => pool.put(&origin, connection),
-                None => connection.close().await,
-            }
-        });
+        self.pool.release(origin, connection, response).await;
     }
 
     /// The URL and request a redirect leads to, or `None` when `response`

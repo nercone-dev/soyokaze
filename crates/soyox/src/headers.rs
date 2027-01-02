@@ -176,6 +176,41 @@ impl ForwardingFacts {
 pub struct Forwarding;
 
 impl Forwarding {
+    /// Whether `name` (lower case) is one of the de facto forwarding fields:
+    /// `X-Forwarded-*` of whatever ending, since frameworks read `-Port`,
+    /// `-Prefix`, `-Ssl` and more besides those soyox writes, and
+    /// `X-Real-IP`.
+    pub fn is_legacy(name: &str) -> bool {
+        name.starts_with("x-forwarded-") || name == "x-real-ip"
+    }
+
+    /// Drops the forwarding fields of a request that nobody vouched for, so
+    /// that an upstream reads none a client made up: every one unless the
+    /// peer is a trusted proxy that writes that kind and `mode` keeps it, and
+    /// a spelling with `_` for `-` always, which upstreams that turn field
+    /// names into variables (CGI, WSGI) cannot tell from the real one.
+    ///
+    /// For a request as it came, before the route's own `request_headers`:
+    /// what the operator sets is not the client's.
+    pub fn screen(mode: ForwardedMode, facts: &ForwardingFacts, headers: &mut Headers) {
+        let legacy = matches!(mode, ForwardedMode::XForwarded | ForwardedMode::Both) && facts.vouches(ForwardingFields::XForwarded);
+        let standard = matches!(mode, ForwardedMode::Forwarded | ForwardedMode::Both) && facts.vouches(ForwardingFields::Forwarded);
+        let dropped: Vec<Text> = headers
+            .fields()
+            .iter()
+            .map(|field| &field.name)
+            .filter(|name| match name.as_str() {
+                "forwarded" => !standard,
+                name if name.contains('_') => Self::is_legacy(&name.replace('_', "-")),
+                name => Self::is_legacy(name) && !legacy,
+            })
+            .cloned()
+            .collect();
+        for name in &dropped {
+            headers.remove(name);
+        }
+    }
+
     /// Writes the fields `mode` asks for.
     ///
     /// Fields that no trusted proxy wrote are dropped first, so a client
@@ -184,23 +219,13 @@ impl Forwarding {
     /// convention have each hop do. A kind the mode asks for but the trusted
     /// proxies do not write is made from what theirs said of the client.
     /// Forwarding fields of a kind the mode does not write are always
-    /// dropped, so an upstream never reads a field that nobody vouched for;
-    /// and so is a spelling with `_` for `-`, which upstreams that turn field
-    /// names into variables (CGI, WSGI) cannot tell from the real one.
+    /// dropped, so an upstream never reads a field that nobody vouched for.
+    /// The rest of what a client may have made up is
+    /// [`Forwarding::screen`]'s to drop.
     pub fn apply(mode: ForwardedMode, facts: &ForwardingFacts, headers: &mut Headers) {
         let legacy = matches!(mode, ForwardedMode::XForwarded | ForwardedMode::Both);
         let standard = matches!(mode, ForwardedMode::Forwarded | ForwardedMode::Both);
 
-        let lookalikes: Vec<Text> = headers
-            .fields()
-            .iter()
-            .map(|field| &field.name)
-            .filter(|name| name.contains('_') && Self::NAMES.contains(&name.replace('_', "-").as_str()))
-            .cloned()
-            .collect();
-        for name in &lookalikes {
-            headers.remove(name);
-        }
         if !(legacy && facts.vouches(ForwardingFields::XForwarded)) {
             for name in ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"] {
                 while headers.remove(name) {}
@@ -239,9 +264,6 @@ impl Forwarding {
             headers.set("forwarded", joined);
         }
     }
-
-    /// The forwarding fields, of both kinds.
-    pub const NAMES: [&'static str; 4] = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "forwarded"];
 
     /// `address` as a `Forwarded` node (RFC 7239 §6): an IPv6 address is
     /// written bracketed and quoted.

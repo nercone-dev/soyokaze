@@ -458,7 +458,8 @@ impl Server {
     /// request at a time per thread, so it may block as it likes. It is
     /// given the request with its body already read in whole, within
     /// [`crate::Limits::max_message_body_size`]; a body that fails to
-    /// arrive is answered `400` without calling it. A handler that panics
+    /// arrive is answered without calling it: `413` past that ceiling, `408`
+    /// when it takes too long, `400` otherwise. A handler that panics
     /// is answered `500`.
     ///
     /// # Errors
@@ -501,7 +502,9 @@ where
                 request.body = Some(body);
                 match request.bytes().await {
                     Ok(bytes) => Some(Body::Data(bytes)),
-                    Err(_) => return crate::Response::new(400),
+                    // As the async server answers a body it could not take in.
+                    Err(Error::Timeout(_)) => return crate::Response::new(408),
+                    Err(error) => return crate::Response::new(crate::versions::h1::Refused::status(&error, 413).unwrap_or(400)),
                 }
             }
             None => None,

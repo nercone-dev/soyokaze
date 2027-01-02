@@ -161,7 +161,8 @@ The access log is one JSON object per line:
 ```
 
 - `client` is the client's address through trusted proxies, `null` when it
-  is not known.
+  is not known. An IPv4 client of a `[::]` listener is shown by its IPv4
+  address, here and in the fields sent upstream.
 - `bytes` counts the body octets soyox handed to the connection, before any
   compression.
 - `duration` runs from the request's arrival to the end of its response body.
@@ -324,7 +325,7 @@ options.
 
 | Key | Meaning |
 |---|---|
-| `exact` | The path, exactly |
+| `exact` | The path, exactly, written as in [Which route answers](#which-route-answers): decoded and normalized |
 | `prefix` | Paths beginning with this (`/api/`; note `/static` also covers `/staticfoo`) |
 | `glob` | Paths fitting this: `*` any run of characters but `/`, `**` any run, `?` one character but `/` |
 | `methods` | The methods it takes; every method when absent. `HEAD` is added wherever `GET` is listed |
@@ -338,6 +339,18 @@ percent-escapes decoded, `.` and `..` resolved, and runs of `/` merged. A
 path with an invalid escape, a NUL, octets that are not UTF-8, or a `..`
 above the root is answered `400`. So `/%61dmin` and `//admin` are `/admin`
 to routing, as they would be to most origin servers.
+
+A route is written the same way: decoded and normalized. These are errors when
+the file is loaded, rather than routes whose `auth` protects nothing:
+
+- `//` and dot segments, which no normalized path has;
+- a percent-encoded character (`/adm%69n`), which would match only a name that
+  holds those very characters. Write the character itself (`/admin`).
+
+`%25` is the one escape a route may hold, and stands for a `%`. A name that
+itself holds what looks like an escape is written with it: `/a%2520b` is the
+name `a%20b`, which a client asks for as `/a%2520b` too. A `%` that begins no
+escape may also be written as it is (`/100%`).
 
 Routes are tried in this order, whatever order they are written in:
 
@@ -364,7 +377,7 @@ Exactly one of these per route.
 | `strip_prefix` | `false` | Take the route's prefix off the path before looking it up (so `/assets/` + `a.css` is `root/a.css`) |
 | `index` | `["index.html"]` | Files served for a directory |
 | `listing` | `false` | List a directory that has no index (names are HTML-escaped) |
-| `try_files` | `[]` | Paths tried in order when the request's own is not a file; templates (`"$path"`, `"$path.html"`, `"/index.html"`); the last may be `"=404"` (or another status) |
+| `try_files` | `[]` | Paths tried in order **in place of** the request's own, which is tried only where `"$path"` is listed; templates (`"$path"`, `"$path.html"`, `"/index.html"`); the last may be `"=404"` (or another status). An entry that is a directory counts only when written with a trailing `/`, or when it is the path the client asked for, which is then redirected to its slashed form |
 | `precompressed` | `[]` | Codings whose sibling file (`.br`, `.zst`, `.gz`) is served when the client accepts it, e.g. `["br", "zstd", "gzip"]`; the client's quality decides, then this order. The response carries `Vary: Accept-Encoding` |
 | `dotfiles` | `false` | Serve names beginning with `.` |
 | `follow_symlinks_outside` | `false` | Follow links that lead outside `root` |
@@ -415,13 +428,16 @@ What a proxied request looks like upstream:
   `Proxy-Authenticate`. A client whose `TE` lists `trailers` has
   `TE: trailers` sent upstream on its behalf (RFC 9110 §10.1.4), which gRPC
   servers require.
-- Forwarding fields from a client that is not a trusted proxy are dropped,
-  and soyox writes its own; a trusted proxy's are kept and soyox appends its
-  hop. Of a trusted proxy's, only the kind `forwarded_fields` names is
+- Forwarding fields from a client that is not a trusted proxy are dropped
+  (`Forwarded`, every `X-Forwarded-*`, and `X-Real-IP`), and soyox writes its
+  own; a trusted proxy's are kept and soyox appends its hop. What
+  `request_headers` sets is the operator's and goes on, but for the fields
+  soyox writes itself. Of a trusted proxy's, only the kind `forwarded_fields` names is
   kept; when `forwarded` asks for the other, it is written from what the
   proxies said of the client. Fields of the kind not configured are always
   dropped, and so are spellings with `_` (`X_Forwarded_For`), which CGI and
-  WSGI servers take for the real ones.
+  WSGI servers take for the real ones. `X-Real-IP` and the other
+  `X-Forwarded-*` go with the `"x-forwarded"` kind.
 - `Authorization` is removed on routes that authenticate with `auth`, from
   WebSocket upgrades too: those credentials were for soyox.
 - Fields the client's `Connection` names are removed before
@@ -429,12 +445,10 @@ What a proxied request looks like upstream:
   them taken off again.
 - `Max-Forwards` is decremented; an `OPTIONS` with `Max-Forwards: 0` is
   answered by soyox (RFC 9110 §7.6.2).
-- Bodies are streamed both ways and never held whole. Over HTTP/1.1 the
-  request body is sent whole before the response is read, so an upstream
-  that answers while still reading a large upload (an echo) can stall until
-  the response timeout. An upstream that answers early and closes without
-  reading the rest (a `413`, say) gives the client a `502`: its answer is
-  not read once sending fails.
+- Bodies are streamed both ways and never held whole. An upstream may answer
+  while it still reads the upload (an echo), or answer early and close without
+  reading the rest (a `413`, say): the client gets that answer as soon as it
+  comes, over HTTP/1.1 upstreams as over the others.
 - A client that goes away before its response does not stop the exchange:
   soyox does not watch for it while the upstream works, so the request runs,
   and counts against the upstream server and `max_connections`, until the
@@ -471,7 +485,7 @@ a forward proxy. `TRACE` is answered `405` on every route.
 | Key | Meaning |
 |---|---|
 | `status` | 301, 302, 303, 307 or 308 |
-| `to` | A template: `"https://$host$request_uri"` |
+| `to` | A template: `"https://$host$request_uri"`. A control character in it is an error when the file is loaded |
 
 **`respond`**:
 

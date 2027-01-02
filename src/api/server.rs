@@ -2740,8 +2740,9 @@ impl Exchange {
                 // Kept so the socket can still be closed once the handler
                 // has let go of it: RFC 6455 §7.1.1 ends a connection with
                 // the closing handshake, not by the transport just
-                // vanishing. The reader went with the handler, so the peer's
-                // answering close is not waited for.
+                // vanishing. What the peer still sends, its answering close
+                // included, is then read and dropped until it closes too, so
+                // that no reset overtakes what the handler sent last.
                 let writer = socket.writer().clone();
                 // The message came from a request, and the handshake takes
                 // only its body, so it is one still; were it not, the socket
@@ -2753,6 +2754,7 @@ impl Exchange {
                 };
                 let _ = writer.send_close(code, "").await;
                 writer.shutdown().await;
+                writer.drain().await;
                 Self::Stop(None)
             }
             Answer::Refused(kept) => Self::Continue(kept),

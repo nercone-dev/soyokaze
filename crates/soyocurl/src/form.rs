@@ -224,8 +224,11 @@ impl FormPart {
                     part.content_type = Some(FormPart::guess_type(&content).to_string());
                 }
                 // Standard input is read now: the body may be sent again, for
-                // a redirect or a challenge.
-                part.source = if content == "-" { PartSource::Data(crate::operation::Operation::read_source("-")?) } else { PartSource::File(content) };
+                // a redirect or a challenge. So is whatever else can be read
+                // only once and has no length to announce, such as a FIFO or
+                // the shell's <(command).
+                let once = content == "-" || std::fs::metadata(&content).is_ok_and(|metadata| !metadata.is_file());
+                part.source = if once { PartSource::Data(crate::operation::Operation::read_source(&content)?) } else { PartSource::File(content) };
             }
             b'<' => part.source = PartSource::Data(crate::operation::Operation::read_source(&content)?),
             _ => part.source = PartSource::Data(content.into_bytes()),

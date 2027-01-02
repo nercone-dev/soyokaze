@@ -146,7 +146,7 @@ class Form:
         <soyokaze.errors.LimitError>` past ``limits``.
         """
         encoded = ffi.Library.encoded(boundary)
-        data = bytes(body)
+        data = ffi.Library.octets(body)
         struct = MultipartLimits.argument(limits)
         out, error = ctypes.c_void_p(), Error.out()
         Error.raise_for(library.soyokaze_form_multipart(encoded, len(encoded), data, len(data), ctypes.byref(struct), ctypes.byref(out), ctypes.byref(error)), error)
@@ -219,8 +219,9 @@ class MultipartParser(Serialized):
 
     def push(self, data: bytes) -> None:
         """Adds the next octets of the body."""
+        octets = ffi.Library.octets(data)
         error = Error.out()
-        Error.raise_for(library.soyokaze_multipart_parser_push(self.handle, bytes(data), len(data), ctypes.byref(error)), error)
+        Error.raise_for(library.soyokaze_multipart_parser_push(self.handle, octets, len(octets), ctypes.byref(error)), error)
 
     def finish(self) -> None:
         """Says the body has ended; a body cut short raises

@@ -297,6 +297,21 @@ pub unsafe extern "C" fn soyokaze_altsvc_free(field: *mut AltSvc) {
     })
 }
 
+/// Takes `age` seconds off the freshness of every alternative, down to none:
+/// what is left of a field that was generated that long ago
+/// ([`AltSvc::aged`]). False when `field` is null.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_altsvc_aged(field: Option<&mut AltSvc>, age: u64) -> bool {
+    crate::ffi::Guard::run(move || {
+        let Some(field) = field else {
+            return false;
+        };
+
+        *field = std::mem::replace(field, AltSvc::Clear).aged(age);
+        true
+    })
+}
+
 /// Whether the field is `clear`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_altsvc_is_clear(field: Option<&AltSvc>) -> bool {

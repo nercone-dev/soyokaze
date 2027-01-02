@@ -3,7 +3,8 @@
 import pytest
 
 import soyokaze
-from soyokaze import Cookie, CookieJar, Message, Response, SameSite, SetCookie, URL
+from soyokaze import Cookie, CookieJar, Headers, Message, Method, Request, Response, SameSite, SetCookie, URL
+from soyokaze.altsvc import AltSvc
 
 def test_a_cookie_field_parses_into_its_pairs():
     cookie = Cookie.parse('a=1; b="quoted"; malformed; =unnamed; a=repeated')
@@ -248,3 +249,22 @@ def test_a_client_store_outlives_nothing_it_points_into():
 
     store.learn("example.test", "max-age=31536000", secure=True)
     assert store.is_known_host("example.test")
+
+def test_a_cookie_that_is_not_utf_8_does_not_hide_the_others():
+    octets = b"a=1; b=\xff; c=3"
+    assert Cookie.parse_bytes(octets).pairs() == [("a", "1"), ("c", "3")]
+
+    request = Request(Method.GET, "/", headers=[("cookie", b"a=1; b=\xff"), ("cookie", "c=3")])
+    assert request.cookies().pairs() == [("a", "1"), ("c", "3")]
+
+def test_a_prepended_field_comes_first():
+    headers = Headers([("accept", "*/*")])
+    headers.prepend("Host", "example.test")
+    assert headers.fields == [("host", b"example.test"), ("accept", b"*/*")]
+
+def test_an_alternative_loses_the_freshness_its_age_used_up():
+    # RFC 7838 §3.1: the Age of the response counts against max-age.
+    field = AltSvc.parse('h2=":443"; ma=100; persist=1, h3="alt.test:8443"; ma=10')
+    aged = field.aged(30)
+    assert [(service.protocol, service.host, service.port, service.max_age, service.persist) for service in aged.services] == [("h2", None, 443, 70, True), ("h3", "alt.test", 8443, 0, False)]
+    assert AltSvc.clear().aged(30).is_clear

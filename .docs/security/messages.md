@@ -162,6 +162,11 @@ string a caller sees is the address that gets dialled.
 
 - `Cookie::parse`/`SetCookie::build` enforce token and value rules, and
   `SetCookie::build` refuses a name, value or attribute containing a forbidden octet.
+- Only spaces and tabs are trimmed from a name or value (RFC 6265bis §5.6). Trimming
+  Unicode whitespace, as `str::trim` does, let a cookie named U+2000 and then
+  `__Host-session`, which a browser lets any origin of the site set, be read as the
+  protected one. A pair that is not UTF-8 is skipped alone, and duplicates are found
+  with a set, so the field costs time in proportion to its length.
 - `SetCookie::admissible(secure_origin)` applies the `Secure` attribute and the
   prefixes (RFC 6265bis §4.1.3): a non-secure origin may not set a `Secure` cookie, a
   `__Secure-` cookie must be `Secure` and come from a secure origin, and a `__Host-`
@@ -179,9 +184,10 @@ string a caller sees is the address that gets dialled.
   (`shadows_secure`, RFC 6265bis §5.7 step 16): otherwise anyone on the path of one
   plaintext request could fix or destroy a session that only ever travels over TLS.
 - `Domain` attributes are matched with `domain_matches`, refused when
-  `too_broad`, and scoped through the jar's `PublicSuffixes`. **The default
-  (`SingleLabel`) only refuses single-label domains.** A deployment that sets cookies
-  across registrable domains must supply a `PublicSuffixList`, or a cookie may be
+  `too_broad`, and scoped through the jar's `PublicSuffixes`. The default
+  is the Public Suffix List built in (`BundledSuffixes`, feature `psl`). **Without
+  that feature it is `SingleLabel`, which only refuses single-label domains**: a
+  deployment built that way must supply a `PublicSuffixList`, or a cookie may be
   scoped to a suffix like `co.uk`.
 - Jar size is bounded (`max_cookies`, `max_cookies_per_domain`). The per-domain
   ceiling counts by **registrable domain** (`PublicSuffixes::registrable_domain`),
@@ -200,7 +206,9 @@ string a caller sees is the address that gets dialled.
 `HSTSStore::learn` **ignores** a `Strict-Transport-Security` field unless the response
 arrived over a secure transport, since otherwise the field could have been injected.
 A `max-age` of zero or less withdraws the host; a field that does not parse is
-ignored; and an IP-address host is never stored, since HSTS applies to host names
+ignored, and so is one outside RFC 6797 §6.1's grammar (a `;` inside a quoted string
+ends no directive, `includeSubDomains` takes no value, no directive repeats); and an
+IP-address host is never stored, since HSTS applies to host names
 only. The host is normalized first (`HSTSStore::normalize`: brackets and a trailing
 root dot stripped, lowercased). Entries are bounded by `max_hsts_entries`.
 

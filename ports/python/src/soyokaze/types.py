@@ -16,7 +16,6 @@ library holds and Python does not, such as the opened file a
 
 import ctypes
 import enum
-import os
 import pathlib
 
 import asyncio
@@ -554,6 +553,14 @@ class Headers:
             return None
         return cast(List[str], values)
 
+    def prepend(self, name: str, value: Union[str, bytes]) -> None:
+        """:meth:`append`, putting the field before every other.
+
+        For a field whose place matters: RFC 9110 §7.2 has a user agent send
+        ``Host`` first.
+        """
+        self.fields.insert(0, (self.lowercase(self.checked(name, "name")), self.octets(value)))
+
     def append(self, name: str, value: Union[str, bytes]) -> None:
         """Adds a field, keeping any field that already carries this name.
 
@@ -643,11 +650,14 @@ class Headers:
                 native.release()
         """
         handle = Handle(library.soyokaze_headers_new(), library.soyokaze_headers_free, "headers")
-        for name, value in self.fields:
-            encoded_name = ffi.Library.encoded(name)
-            if not library.soyokaze_headers_append(handle.peek(), encoded_name, len(encoded_name), value, len(value)):
-                handle.release()
-                raise InvalidError(f"the field {name!r} was refused")
+        try:
+            for name, value in self.fields:
+                encoded_name = ffi.Library.encoded(name)
+                if not library.soyokaze_headers_append(handle.peek(), encoded_name, len(encoded_name), value, len(value)):
+                    raise InvalidError(f"the field {name!r} was refused")
+        except BaseException:
+            handle.release()
+            raise
         return handle
 
     @classmethod
@@ -1177,11 +1187,7 @@ class Message:
             message.connection_id = request.connection_id
         message.secure = request.security.secure
         if request.interim is not None:
-            key = InterimHooks.register(request.interim)
-            # Forgotten with the request: a call that comes after finds no
-            # hook and does nothing, so the native side never outlives it.
-            weakref.finalize(request, InterimHooks.forget, key)
-            library.soyokaze_message_set_interim_callback(message.handle, InterimHooks.TRAMPOLINE, key)
+            library.soyokaze_message_set_interim_callback(message.handle, InterimHooks.TRAMPOLINE, InterimHooks.register(request))
         return message
 
     @classmethod
@@ -1250,7 +1256,7 @@ class Message:
             encoded = body.encode()
             accepted = library.soyokaze_message_set_body_text(self.handle, encoded, len(encoded))
         else:
-            encoded = bytes(body)
+            encoded = ffi.Library.octets(body)
             accepted = library.soyokaze_message_set_body_data(self.handle, encoded, len(encoded))
 
         if not accepted:
@@ -1406,6 +1412,7 @@ class Limits:
     h2_max_send_frame_size: int
     grease: bool
     content_codings: bool
+    h1_linger_timeout: float
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         self.load(library.soyokaze_limits_default())
@@ -1663,6 +1670,9 @@ class BodyStream:
             raise InvalidError("a stream holds at least one piece")
         if length is not None and length < 0:
             raise InvalidError("a length is never negative")
+        # Iterating these gives their elements, not pieces.
+        if isinstance(source, (str, bytes, bytearray, memoryview)):
+            raise TypeError(f"a source yields pieces of bytes, which {type(source).__name__} does not; a body already in hand is given as it is")
         self.source: BodySource = source
         self.length: Optional[int] = length
         self.capacity: int = capacity
@@ -1721,9 +1731,9 @@ class BodyStream:
                 piece = read(self.PIECE)
                 if not piece:
                     return
-                yield bytes(piece)
+                yield ffi.Library.octets(piece)
         for piece in self.source:  # type: ignore[union-attr]
-            yield bytes(piece)
+            yield ffi.Library.octets(piece)
 
     async def feed(self, sender: BodySender) -> None:
         """Feeds an asynchronous source through ``sender``.
@@ -1732,7 +1742,7 @@ class BodyStream:
         """
         try:
             async for piece in self.source:  # type: ignore[union-attr]
-                await sender.send(bytes(piece))
+                await sender.send(ffi.Library.octets(piece))
             self.trail(sender)
         except ClosedError:
             # Nothing reads the stream any more: stop producing.
@@ -1765,7 +1775,7 @@ class BodyStream:
         """Reads the whole source into memory, using the stream up."""
         self.claim()
         if hasattr(self.source, "__aiter__"):
-            return b"".join([bytes(piece) async for piece in self.source])  # type: ignore[union-attr]
+            return b"".join([ffi.Library.octets(piece) async for piece in self.source])
         return await Threads.offload(lambda: b"".join(self.pieces()))
 
 class NativeBody:
@@ -1955,45 +1965,34 @@ class Payload:
         return json.loads(await self.text())
 
 class InterimHooks:
-    """The functions :attr:`Request.interim` names, by the number the library is given in their place.
+    """The requests whose :attr:`Request.interim` is to be called, by the number the library is given in their place.
 
     A native request may be read on a library thread after the Python call
     that sent it has returned, so the library holds a number rather than a
     Python object; one static trampoline looks the number up. A number whose
     request is gone finds nothing, and the response is dropped.
+
+    The requests are held weakly, and their functions only by them: a
+    function may well refer to its own request, which would otherwise be kept
+    for ever. There is no lock, since a request can be collected in the
+    middle of any of this, on the same thread, and its entry goes then.
     """
 
-    lock: ClassVar[threading.Lock] = threading.Lock()
-    hooks: ClassVar[Dict[int, Callable[["Response"], None]]] = {}
+    requests: ClassVar["weakref.WeakValueDictionary[int, Request]"] = weakref.WeakValueDictionary()
     numbers: ClassVar[Iterator[int]] = itertools.count(1)
 
     @classmethod
-    def register(cls, hook: Callable[["Response"], None]) -> int:
-        """Keeps ``hook`` and returns the number it is known by."""
-        with cls.lock:
-            key = next(cls.numbers)
-            cls.hooks[key] = hook
+    def register(cls, request: "Request") -> int:
+        """Lists ``request`` for as long as it lives, and returns the number it is known by."""
+        key = next(cls.numbers)
+        cls.requests[key] = request
         return key
 
     @classmethod
-    def forget(cls, key: int) -> None:
-        """Lets go of the hook known by ``key``."""
-        with cls.lock:
-            hook = cls.hooks.pop(key, None)
-        # Outside the lock: a hook may hold the last reference to another
-        # request with a hook of its own, whose end comes back here.
-        del hook
-
-    @classmethod
-    def renew(cls) -> None:
-        """Gives a forked child a lock no thread of its parent holds."""
-        cls.lock = threading.Lock()
-
-    @classmethod
     def call(cls, context: Optional[int], pointer: Optional[int]) -> None:
-        """The ``soyokaze_interim_callback_t``: copies the borrowed response out and calls the hook."""
-        with cls.lock:
-            hook = cls.hooks.get(context or 0)
+        """The ``soyokaze_interim_callback_t``: copies the borrowed response out and calls the request's function."""
+        request = cls.requests.get(context or 0)
+        hook = None if request is None else request.interim
         if hook is None or not pointer:
             return
         try:
@@ -2009,8 +2008,6 @@ class InterimHooks:
     # never freed, so no native request can call into a freed one; it
     # reaches `call` through the class, which is defined by then.
     TRAMPOLINE: ClassVar[Any] = ffi.INTERIM_CALLBACK(lambda context, pointer: InterimHooks.call(context, pointer))
-
-os.register_at_fork(after_in_child=InterimHooks.renew)
 
 class Request(Payload):
     """An HTTP request, as a handler receives it and a client sends it.
@@ -2147,11 +2144,12 @@ class Request(Payload):
         """The cookies the request carries, as a :class:`Cookie <cookies.Cookie>`.
 
         Every ``Cookie`` field is read, in order, since HTTP/2 and HTTP/3
-        allow the field to be split.
+        allow the field to be split. A cookie that is not UTF-8 is left out,
+        and the others are kept.
         """
         from .cookies import Cookie
 
-        return Cookie.parse("; ".join(self.headers.get_all("cookie")))
+        return Cookie.parse_bytes(b"; ".join(self.headers.get_all_bytes("cookie")))
 
     def is_websocket(self) -> bool:
         """Whether the request asks to be turned into a WebSocket.

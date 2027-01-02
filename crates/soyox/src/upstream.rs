@@ -482,22 +482,31 @@ impl UpstreamGroup {
         self.peers[index].failures.store(0, Ordering::Relaxed);
     }
 
-    /// A connection to server `index`: an idle one pooled under `key` when
-    /// there is one, or a new one. No key asks for a new one speaking
-    /// HTTP/1.1 whatever the group prefers, for an upgrade.
+    /// A connection to server `index`, and whether it was used before: an
+    /// idle one pooled under `key` when there is one, or a new one.
+    ///
+    /// # Errors
+    ///
+    /// As [`UpstreamGroup::dial`].
+    pub async fn connection(&self, index: usize, timeouts: Timeouts, key: &str) -> Result<(AnyConnection, bool), Error> {
+        match self.pool.take(key) {
+            Some(connection) => Ok((connection, true)),
+            None => self.dial(index, timeouts, false).await.map(|connection| (connection, false)),
+        }
+    }
+
+    /// A new connection to server `index`, whatever is pooled; speaking
+    /// HTTP/1.1 whatever the group prefers when `http1`, for an upgrade.
     ///
     /// # Errors
     ///
     /// As [`UpstreamGroup::open`]; [`Error::Timeout`] past the connect
     /// timeout.
-    pub async fn connection(&self, index: usize, timeouts: Timeouts, key: Option<&str>) -> Result<(AnyConnection, bool), Error> {
-        if let Some(connection) = key.and_then(|key| self.pool.take(key)) {
-            return Ok((connection, true));
-        }
+    pub async fn dial(&self, index: usize, timeouts: Timeouts, http1: bool) -> Result<AnyConnection, Error> {
         let peer = &self.peers[index];
-        let opening = self.open(&peer.address, timeouts, key.is_none());
+        let opening = self.open(&peer.address, timeouts, http1);
         match soyokaze::helpers::sync::Timeout::within(timeouts.connect, opening).await {
-            Ok(result) => result.map(|connection| (connection, false)),
+            Ok(result) => result,
             Err(_) => Err(Error::Timeout(format!("connecting to {} took longer than {} s", peer.label, timeouts.connect))),
         }
     }
@@ -587,28 +596,7 @@ impl UpstreamGroup {
     /// arriving goes back from a task of its own once the body has been
     /// read or let go of.
     pub async fn release(&self, key: &str, connection: AnyConnection, response: &Message) {
-        let mut connection = connection;
-        if !matches!(connection, AnyConnection::H1(_)) {
-            self.pool.put(key, connection);
-            return;
-        }
-        if !self.pool.enabled() || !connection.reusable() {
-            connection.close().await;
-            return;
-        }
-        if !matches!(response.body, Some(soyokaze::Body::Stream(_))) {
-            self.pool.put(key, connection);
-            return;
-        }
-        let pool = Arc::downgrade(&self.pool);
-        let key = key.to_owned();
-        tokio::spawn(async move {
-            connection.settle().await;
-            match pool.upgrade() {
-                Some(pool) if connection.reusable() => pool.put(&key, connection),
-                _ => connection.close().await,
-            }
-        });
+        self.pool.release(key, connection, response).await;
     }
 
     /// Lets go of a connection an exchange failed on: an HTTP/1.1 one is

@@ -88,6 +88,156 @@ pub struct Buffer {
     chunk: usize,
     chunk_size: usize,
     eof: bool,
+    /// What the transport failed with after octets that were handed out, kept
+    /// for the next read: a transport reports an error once, and reads as
+    /// ended afterwards.
+    failed: Option<std::io::Error>,
+    /// What the peer may be waiting for before it goes on; see [`Patience`].
+    patience: Option<std::sync::Arc<Patience>>,
+}
+
+/// Why a read may take longer than its deadline: the peer is not late while
+/// this end still owes it something.
+///
+/// A server may send the head of its response, and then wait for the rest of
+/// the request before it goes on. So while a request body is being sent, a
+/// read that runs out of time starts again, and once the body has gone out
+/// the whole timeout is allowed from then. When the body breaks off at its
+/// source, each end would wait for the other: a read then ends with the reason as
+/// soon as nothing has come for [`Linger::QUIET`].
+#[derive(Debug, Default)]
+pub struct Patience {
+    debt: std::sync::Mutex<Debt>,
+    /// Signalled when it turns out that what is owed will not be sent.
+    defaulted: tokio::sync::Notify,
+}
+
+/// Where what this end owes its peer stands.
+#[derive(Debug, Default)]
+enum Debt {
+    /// Still being sent.
+    #[default]
+    Owed,
+    /// Sent by then, or no longer wanted.
+    Settled(std::time::Instant),
+    /// Never to be sent, for this reason.
+    Defaulted(String),
+}
+
+impl Patience {
+    /// Something owed from now on.
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::default()
+    }
+
+    /// Nothing is owed any more.
+    pub fn end(&self) {
+        let mut debt = crate::helpers::sync::Lock::on(&self.debt);
+        if matches!(*debt, Debt::Owed) {
+            *debt = Debt::Settled(std::time::Instant::now());
+        }
+    }
+
+    /// What is owed will not be sent, because of `error`.
+    pub fn fail(&self, error: &Error) {
+        let mut debt = crate::helpers::sync::Lock::on(&self.debt);
+        if matches!(*debt, Debt::Owed) {
+            *debt = Debt::Defaulted(error.to_string());
+            drop(debt);
+            self.defaulted.notify_waiters();
+        }
+    }
+
+    /// How much longer, in seconds, a read that has waited `timeout` seconds
+    /// may wait, or `None` when its time is up.
+    pub fn extend(&self, timeout: f64) -> Option<f64> {
+        let left = match *crate::helpers::sync::Lock::on(&self.debt) {
+            Debt::Settled(ended) => timeout - ended.elapsed().as_secs_f64(),
+            Debt::Owed => timeout,
+            Debt::Defaulted(_) => 0.0,
+        };
+        Timeout::armed(left).then_some(left)
+    }
+
+    /// Why what was owed will never be sent, once that is so.
+    pub fn failure(&self) -> Option<Error> {
+        match &*crate::helpers::sync::Lock::on(&self.debt) {
+            Debt::Defaulted(reason) => Some(std::io::Error::other(format!("the request body could not be sent: {reason}")).into()),
+            _ => None,
+        }
+    }
+
+    /// Runs `read` under `timeout`, for as long as this allows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Timeout`] once the time is up, and
+    /// [`Patience::failure`] when nothing came after that.
+    pub async fn wait<T>(&self, timeout: f64, read: impl Future<Output = T>) -> Result<T, Error> {
+        let mut read = std::pin::pin!(read);
+        let mut left = timeout;
+
+        loop {
+            // Made before the look at what is owed, so that no change after
+            // it is missed.
+            let mut defaulted = std::pin::pin!(self.defaulted.notified());
+            defaulted.as_mut().enable();
+
+            if let Some(failure) = self.failure() {
+                return Timeout::within(Linger::QUIET, read).await.map_err(|_| failure);
+            }
+
+            tokio::select! {
+                biased;
+                done = Timeout::within(left, read.as_mut()) => match done {
+                    Ok(done) => return Ok(done),
+                    Err(_) if self.failure().is_some() => {}
+                    Err(_) => left = self.extend(timeout).ok_or(crate::helpers::sync::Elapsed { seconds: timeout })?,
+                },
+                () = defaulted => {}
+            }
+        }
+    }
+}
+
+/// The staged close of a transport that is done being written to (RFC 9112
+/// §9.6).
+///
+/// A TCP socket closed while input is unread, or that receives more after it
+/// was closed, answers with a reset, and a peer that receives the reset may
+/// discard what it had not read yet: the end of a response, or the GOAWAY or
+/// close frame that explains the close. So an endpoint that wrote its last
+/// octet closes its writing side, reads on until the peer has closed too, and
+/// only then lets go of the transport.
+pub struct Linger;
+
+impl Linger {
+    /// How much one read discards.
+    pub const READ_SIZE: usize = 4 * 1024;
+    /// In seconds, how long the peer may send nothing before it is taken to
+    /// have stopped sending: a reset answers only what arrives, so a peer that
+    /// is silent loses nothing by the transport going. A second is several
+    /// round trips of any usable path.
+    pub const QUIET: f64 = 1.0;
+
+    /// Reads and discards what `reader` still gives until it ends, fails or
+    /// gives nothing for [`Linger::QUIET`], for at most `timeout` seconds.
+    ///
+    /// A `timeout` that [`Timeout::armed`] rejects means no lingering at all,
+    /// rather than the "wait forever" it means to other timeouts.
+    pub async fn drain<R: AsyncRead + Unpin>(reader: &mut R, timeout: f64) {
+        if !Timeout::armed(timeout) {
+            return;
+        }
+
+        let mut scratch = [0u8; Self::READ_SIZE];
+        let _ = Timeout::within(timeout, async {
+            while let Ok(Ok(read)) = Timeout::within(Self::QUIET, reader.read(&mut scratch)).await
+                && read > 0
+            {}
+        })
+        .await;
+    }
 }
 
 impl Buffer {
@@ -147,7 +297,7 @@ impl Buffer {
 
     /// An empty buffer whose reads are given room ramping up to `chunk_size`.
     pub fn with_chunk_size(chunk_size: usize) -> Self {
-        let mut buffer = Self { data: BytesMut::new(), chunk: 0, chunk_size: 0, eof: false };
+        let mut buffer = Self { data: BytesMut::new(), chunk: 0, chunk_size: 0, eof: false, failed: None, patience: None };
         buffer.set_chunk_size(chunk_size);
         buffer
     }
@@ -243,7 +393,13 @@ impl Buffer {
             return Ok(false);
         }
 
-        let read = match Timeout::within(timeout, std::future::poll_fn(|context| self.poll_read(transport, context))).await? {
+        let patience = self.patience.clone();
+        let reading = std::future::poll_fn(|context| self.poll_read(transport, context));
+        let read = match patience {
+            Some(patience) => patience.wait(timeout, reading).await?,
+            None => Timeout::within(timeout, reading).await?,
+        };
+        let read = match read {
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Err(Error::Closed),
             read => read?,
         };
@@ -257,6 +413,17 @@ impl Buffer {
         }
 
         Ok(true)
+    }
+
+    /// Has reads wait as long as `patience` says past their timeout.
+    pub fn set_patience(&mut self, patience: Option<std::sync::Arc<Patience>>) {
+        self.patience = patience;
+    }
+
+    /// Why what the peer may have waited for was never sent, when that is so;
+    /// see [`Patience::failure`].
+    pub fn failure(&self) -> Option<Error> {
+        self.patience.as_ref().and_then(|patience| patience.failure())
     }
 
     /// Reads once into the buffer, without holding memory while the read
@@ -284,6 +451,10 @@ impl Buffer {
     where
         T: AsyncRead + Unpin,
     {
+        if let Some(error) = self.failed.take() {
+            return std::task::Poll::Ready(Err(error));
+        }
+
         if self.data.capacity() == 0 {
             let mut room = [std::mem::MaybeUninit::<u8>::uninit(); Self::IDLE_READ_SIZE];
             let room = &mut room[..self.chunk.min(Self::IDLE_READ_SIZE)];
@@ -304,8 +475,10 @@ impl Buffer {
             // there yet is left for the next read.
             if filled && count < self.chunk {
                 let mut room = (&mut self.data).limit(self.chunk - count);
-                if let std::task::Poll::Ready(Ok(more)) = std::pin::pin!(transport.read_buf(&mut room)).poll(context) {
-                    count += more;
+                match std::pin::pin!(transport.read_buf(&mut room)).poll(context) {
+                    std::task::Poll::Ready(Ok(more)) => count += more,
+                    std::task::Poll::Ready(Err(error)) => self.failed = Some(error),
+                    std::task::Poll::Pending => {}
                 }
             }
             return std::task::Poll::Ready(Ok(count));
@@ -834,6 +1007,7 @@ impl Fields {
 
         let mut message = Message::new(version);
         let mut regular = false;
+        let mut crumbs = 0u32;
 
         // Gathered as the section is walked, so that building the [`Headers`]
         // costs nothing more: every field is looked at here anyway, and being
@@ -864,6 +1038,7 @@ impl Fields {
                 }
 
                 present |= Headers::well_known(&field.name);
+                crumbs += u32::from(field.name == "cookie");
                 regular = true;
                 continue;
             }
@@ -966,6 +1141,7 @@ impl Fields {
             return Err(Error::Protocol("message has neither :method nor :status".into()));
         }
 
+        let fields = if crumbs > 1 { Self::join_cookies(fields) } else { fields };
         let mut headers = Headers::adopt(fields, present);
 
         if let Some(method) = message.method {
@@ -979,6 +1155,9 @@ impl Fields {
                 message.target = authority.clone();
                 if message.target.is_none() || seen & (PSEUDO_SCHEME | PSEUDO_PATH) != 0 {
                     return Err(Error::Protocol("CONNECT carries an authority and nothing else".into()));
+                }
+                if !message.target.as_deref().is_some_and(Authority::is_tunnel_target) {
+                    return Err(Error::Protocol("CONNECT names no usable port".into()));
                 }
             } else {
                 let path = path.unwrap_or_default();
@@ -1000,6 +1179,43 @@ impl Fields {
 
         message.headers = headers;
         Ok(message)
+    }
+
+    /// Joins every `cookie` field into the first, with `"; "` between them.
+    ///
+    /// HTTP/2 and HTTP/3 let a sender split the field so that each cookie
+    /// compresses on its own. RFC 9113 §8.2.3 and RFC 9114 §4.2.1 have the
+    /// pieces joined with exactly that delimiter before the section is handed
+    /// to anything else, HTTP/1.1 or an application, since `Cookie` is no
+    /// list and a second field line of it is not read. Never indexed once any
+    /// of the pieces was.
+    pub fn join_cookies(fields: Vec<HeaderField>) -> Vec<HeaderField> {
+        let cookies = || fields.iter().filter(|field| field.name == "cookie");
+        let joined = cookies().map(|field| field.value.as_bytes()).collect::<Vec<_>>().join(&b"; "[..]);
+        let never_indexed = cookies().any(|field| field.never_indexed);
+        let mut joined = Some(HeaderField::new("cookie", joined).with_never_indexed(never_indexed));
+
+        fields.into_iter().filter_map(|field| if field.name == "cookie" { joined.take() } else { Some(field) }).collect()
+    }
+
+    /// Checks the `Content-Length` a message declares against the `length`
+    /// its body, held in memory, turned out to have.
+    ///
+    /// A message that says otherwise is malformed (RFC 9113 §8.1.1, RFC 9114
+    /// §4.1.2), so it is refused before any of it is sent, as
+    /// [`OutboundFraming::plan`] does for HTTP/1.1.
+    ///
+    /// [`OutboundFraming::plan`]: crate::versions::h1::OutboundFraming::plan
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] when the two differ, or the field is not a
+    /// length.
+    pub fn check_length(headers: &Headers, length: u64) -> Result<(), Error> {
+        match Self::content_length(headers)? {
+            Some(declared) if declared != length => Err(Error::Protocol(format!("Content-Length says {declared} octets but the body is {length}"))),
+            _ => Ok(()),
+        }
     }
 
     /// Holds a request's `Host` field to its `:authority` pseudo-header.
@@ -1082,6 +1298,28 @@ impl Fields {
 /// how a body is framed, which octets a field may carry on the wire — stays
 /// with the version.
 impl Message {
+    /// Checks the `Content-Length` the message declares against a body held
+    /// in memory, or the lack of one; a body read as it is sent is held to it
+    /// as it goes ([`Message::measure_stream`]).
+    ///
+    /// `framed` is whether the body goes out at all. A response to `HEAD` and
+    /// a 304 may declare the length of what they leave out (RFC 9110 §8.6),
+    /// as long as they carry nothing else.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fields::check_length`].
+    pub fn check_length(&self, framed: bool) -> Result<(), Error> {
+        let length = self.body.as_ref().map_or(Some(0), |body| body.len().filter(|_| !body.is_streamed()));
+
+        match length {
+            Some(length) if (framed || length > 0) && !self.is_informational() && self.status_code != Some(304) => {
+                Fields::check_length(&self.headers, length as u64)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Stamps a received message with the connection it arrived on: its
     /// identifier, the peer's address, and what the connection's TLS settled.
     pub fn stamp(&mut self, connection_id: ConnectionID, client: Option<std::net::SocketAddr>, security: Security) {
@@ -1204,6 +1442,15 @@ impl Authority {
         }
 
         Some((host, port))
+    }
+
+    /// Whether `text` is an authority a `CONNECT` may name: one with a port
+    /// from 1 to 65535.
+    ///
+    /// RFC 9110 §9.3.6, whatever the version: "A server MUST reject a CONNECT
+    /// request that targets an empty or invalid port number".
+    pub fn is_tunnel_target(text: &str) -> bool {
+        Self::split(text).and_then(|(_, port)| port?.parse::<u16>().ok()).is_some_and(|port| port != 0)
     }
 
     /// Whether `text` is a non-empty `reg-name`: unreserved characters,

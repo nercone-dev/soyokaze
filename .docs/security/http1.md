@@ -16,7 +16,9 @@ The code is `versions::h1`; the tests are `tests/h1.rs`.
 | Obsolete line folding (obs-fold) | Refused | `Field` parsing |
 | Field name that is not a token | Refused | `Field` |
 | Field value with a control octet (other than tab) | Refused | `Field`, `HeaderField::is_value` |
-| Leading or trailing whitespace in a value | Refused (a stricter or laxer reader would strip it) | `HeaderField::is_value` |
+| Leading or trailing whitespace in a value | Taken off on receipt, as RFC 9110 §5.5 asks; refused when writing, in every version | `H1Input::header_block`, `Field::write` |
+| A `CONNECT` whose target has no port, or one outside 1 to 65535 | Refused (`400`, RFC 9110 §9.3.6) | `Routing::settle` |
+| A 1xx to an HTTP/1.0 client | Refused when writing (`Error::Invalid`, RFC 9110 §15.2): it would be read as the answer | `H1Connection::send_message` |
 | `Transfer-Encoding` **and** `Content-Length` both present | Refused | `BodyLength::of` |
 | `Content-Length` values that disagree, an empty member, a non-number, a sign or whitespace, or a value over 64 bits | Refused. A repeated field or a list whose members are **all the same number** is accepted as that number (RFC 9110 §8.6), in every version alike, so that a message one version accepts is not refused by another after passing through a proxy | `Fields::content_length` |
 | `Transfer-Encoding` in an HTTP/1.0 message | Refused | `BodyLength::of` |
@@ -92,7 +94,9 @@ A server that read a request saying `close` reads no further request on the
 connection, not even one pipelined before the answer went out (RFC 9112 §9.6 MUST NOT
 process). A final message sent on a closing connection says `close`, added beside
 any options the handler's own `Connection` lists; a 1xx is given no option, since the
-final response is what decides, and a 101's `Connection` names the upgrade.
+final response is what decides, and a 101's `Connection` names the upgrade. With
+requests received and not yet answered behind it, a response is not the final one:
+`close` waits for the last, or the client would close with answers still to come.
 
 Any other final answer to a `CONNECT` **closes** the connection (RFC 9931 §8: "proxy
 servers MUST close the underlying connection when rejecting a CONNECT request without

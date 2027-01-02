@@ -875,6 +875,103 @@ mod websocket_options {
     }
 }
 
+// ------------------------------------------------------------ 3b. switching protocols without extended CONNECT
+
+#[cfg(feature = "tls")]
+mod without_extended_connect {
+    //! RFC 8441 §3: a client may not send `:protocol` until the server's
+    //! SETTINGS_ENABLE_CONNECT_PROTOCOL is 1. Many servers that negotiate
+    //! HTTP/2 never send it, and take a WebSocket by the HTTP/1.1 `Upgrade`
+    //! (RFC 6455 §4) on the same port.
+
+    use super::mutual_tls::{Issued, issue};
+    use super::*;
+    use soyokaze::tls::TLSStream;
+    use soyokaze::versions::h2::Frame;
+    use soyokaze::websocket::Upgrade;
+    use soyokaze::{Identity, TLSConfig};
+
+    /// Negotiates HTTP/2 or HTTP/1.1, and allows no extended CONNECT over the
+    /// first; over the second it accepts whatever `Upgrade` it is asked for.
+    /// Says which protocol each connection settled on.
+    async fn server(issued: &Issued) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let identity = Identity::new(vec![issued.der.clone()], issued.key.clone());
+        let acceptor = Arc::new(TLSConfig::default().server(&identity, &[Version::V2_0, Version::V1_1], None, None, None).expect("no acceptor"));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("no listener");
+        let port = listener.local_addr().expect("no address").port();
+        let settled = Arc::new(Mutex::new(Vec::new()));
+        let log = settled.clone();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (acceptor, log) = (acceptor.clone(), log.clone());
+                tokio::spawn(async move {
+                    let mut stream = TLSStream::accept(&acceptor, stream).await.expect("no handshake");
+                    let protocol = String::from_utf8_lossy(stream.ssl().selected_alpn_protocol().unwrap_or_default()).into_owned();
+                    log.lock().expect("poisoned").push(protocol.clone());
+
+                    let mut buffer = Vec::new();
+                    if protocol == "h2" {
+                        let mut settings = bytes::BytesMut::new();
+                        Frame::Settings { ack: false, params: Vec::new() }.encode_into(&mut settings);
+                        stream.write_all(&settings).await.expect("no SETTINGS");
+                    } else {
+                        let head = read_head(&mut stream, &mut buffer).await.expect("no request");
+                        let accept = head.header("sec-websocket-key").map(|key| format!("sec-websocket-accept: {}\r\n", Upgrade::accept_key(key)));
+                        let upgrade = head.header("upgrade").expect("no Upgrade");
+                        let answer =
+                            format!("HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: {upgrade}\r\n{}\r\n", accept.unwrap_or_default());
+                        stream.write_all(answer.as_bytes()).await.expect("no answer");
+                    }
+                    let _ = stream.flush().await;
+                    while stream.read_buf(&mut buffer).await.is_ok_and(|read| read > 0) {}
+                });
+            }
+        });
+        (port, settled)
+    }
+
+    fn client(issued: &Issued, versions: Vec<Version>) -> Client {
+        let (resolver, _) = Pinned::new(&["localhost"]);
+        Client::new(ClientConfig { versions, roots: Some(vec![issued.der.clone()]), resolver, ..ClientConfig::default() })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_websocket_falls_back_to_the_http_1_1_upgrade() {
+        let issued = issue("localhost");
+        let (port, settled) = server(&issued).await;
+        let client = client(&issued, ClientConfig::default().versions);
+
+        within(client.websocket(&format!("wss://localhost:{port}/"))).await.expect("the WebSocket did not open");
+        assert_eq!(*settled.lock().expect("poisoned"), ["h2", "http/1.1"]);
+    }
+
+    /// RFC 9298 §3.2 opens the same tunnel by an HTTP/1.1 `Upgrade`, and §3.4
+    /// by extended CONNECT.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_udp_proxy_falls_back_to_the_http_1_1_upgrade() {
+        let issued = issue("localhost");
+        let (port, settled) = server(&issued).await;
+        let client = client(&issued, ClientConfig::default().versions);
+
+        let template = format!("https://localhost:{port}/.well-known/masque/udp/{{target_host}}/{{target_port}}/");
+        within(client.udp_proxy(&template, "192.0.2.1", 53)).await.expect("the tunnel did not open");
+        assert_eq!(*settled.lock().expect("poisoned"), ["h2", "http/1.1"]);
+    }
+
+    /// A client that leaves HTTP/1.1 out is not made to speak it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_offers_no_http_1_1_fails_instead() {
+        let issued = issue("localhost");
+        let (port, settled) = server(&issued).await;
+        let client = client(&issued, vec![Version::V2_0]);
+
+        let refused = within(client.websocket(&format!("wss://localhost:{port}/"))).await.map(|_| ());
+        assert!(matches!(refused, Err(Error::Protocol(_))), "{refused:?}");
+        assert_eq!(*settled.lock().expect("poisoned"), ["h2"]);
+    }
+}
+
 // ------------------------------------------------------------ 4. TLS sessions
 
 mod session_cache {
@@ -1534,6 +1631,27 @@ mod authentication {
 
         assert_eq!(fetch(&client, Request::new(Method::GET, origin.url("/"))).await.0, 401);
         assert_eq!(origin.seen().len(), 2, "wrong credentials must not loop");
+    }
+
+    /// RFC 9110 §11.6.1: a client that receives a challenge may answer it, and
+    /// §11.4 has the credentials apply to the whole protection space, not only
+    /// to the request challenged. A streamed body cannot be sent again, so the
+    /// first request gets its 401 back, but the next one carries the answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_challenge_to_a_streamed_request_is_answered_by_the_next_one() {
+        let origin = Origin::start(challenging("Basic realm=\"x\"")).await;
+        let client =
+            plain(ClientConfig { credentials: credentials(&origin.url("/"), "Aladdin", "open sesame"), basic_over_plaintext: true, ..ClientConfig::default() });
+        let upload = || {
+            let stream = soyokaze::types::BodyStream::new(std::io::Cursor::new(b"abc".to_vec()), Some(3));
+            Request::new(Method::POST, origin.url("/")).with_body(Body::Stream(stream))
+        };
+
+        assert_eq!(fetch(&client, upload()).await.0, 401, "the body cannot be sent again");
+        assert_eq!(fetch(&client, upload()).await, (200, "in".to_owned()));
+        let seen = origin.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].header("authorization"), Some(ALADDIN));
     }
 
     /// RFC 6455 §4.1: the opening handshake is an HTTP request, and
@@ -2317,6 +2435,87 @@ mod multiplexing {
         // RFC 9113 §5.1.1: client streams are odd and increase.
         assert_eq!(requests.iter().filter(|(connection, _)| *connection == 1).map(|(_, stream)| *stream).collect::<Vec<_>>(), vec![1, 3]);
     }
+
+    /// A cleartext HTTP/2 server whose first `refusing` connections turn
+    /// every request away with `refuse`, and which answers on the others.
+    async fn refusing(refusing: usize, refuse: fn(u64) -> Frame) -> RawH2 {
+        RawH2::start(
+            Vec::new(),
+            Arc::new(move |connection, stream_id, encoder| match connection < refusing {
+                true => vec![refuse(stream_id)],
+                false => answer(encoder, stream_id, "ok"),
+            }),
+        )
+        .await
+    }
+
+    fn refused_stream(stream_id: u64) -> Frame {
+        Frame::RstStream { stream_id: StreamID(stream_id), error_code: Code::REFUSED_STREAM }
+    }
+
+    /// RFC 9113 §8.7: "Any request that was sent on the reset stream can be
+    /// safely retried" and requests above GOAWAY's last stream "are ...
+    /// guaranteed to be safe to retry", "even those with non-idempotent
+    /// methods". The refusal here comes on a connection dialled for the
+    /// request, so nothing about the pool explains it away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_the_server_did_not_process_is_sent_again_whatever_its_method() {
+        let goaway = |_| Frame::GoAway { last_stream_id: StreamID(0), error_code: Code::NO_ERROR, debug_data: Vec::new() };
+        for refuse in [refused_stream as fn(u64) -> Frame, goaway] {
+            for method in [Method::GET, Method::POST] {
+                let server = refusing(1, refuse).await;
+                let request = Request::new(method, format!("http://127.0.0.1:{}/", server.port)).with_body("once");
+
+                assert_eq!(fetch(&h2_client(), request).await, (200, "ok".to_owned()), "{method:?}");
+                let requests = server.requests.lock().expect("poisoned").clone();
+                assert_eq!(requests, vec![(0, 1), (1, 1)], "sent again once, and not on the connection that refused it");
+            }
+        }
+    }
+
+    /// RFC 9113 §8.7 allows the retry without asking for it: a server that
+    /// goes on refusing must not be asked without end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_goes_on_refusing_is_given_up_on() {
+        let server = refusing(usize::MAX, refused_stream).await;
+        let request = Request::new(Method::GET, format!("http://127.0.0.1:{}/", server.port));
+
+        let refused = within(h2_client().send(request)).await;
+        assert!(matches!(refused, Err(Error::Stream { code, .. }) if code == u64::from(Code::REFUSED_STREAM)), "{refused:?}");
+        assert_eq!(server.requests.lock().expect("poisoned").len(), 1 + Client::MAX_RESENDS as usize);
+    }
+
+    /// Any other code leaves open whether the request was processed (RFC 9113
+    /// §8.7, RFC 9110 §9.2.2), so a POST is not sent twice on it; nor is a body
+    /// that is gone once it was read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_that_may_have_been_processed_or_cannot_be_repeated_is_not_sent_again() {
+        let server = refusing(1, |stream_id| Frame::RstStream { stream_id: StreamID(stream_id), error_code: Code::INTERNAL_ERROR }).await;
+        let request = Request::new(Method::POST, format!("http://127.0.0.1:{}/", server.port)).with_body("once");
+        assert!(within(h2_client().send(request)).await.is_err());
+        assert_eq!(server.requests.lock().expect("poisoned").len(), 1);
+
+        let server = refusing(1, refused_stream).await;
+        let stream = soyokaze::types::BodyStream::new(std::io::Cursor::new(b"once".to_vec()), None);
+        let request = Request::new(Method::POST, format!("http://127.0.0.1:{}/", server.port)).with_body(Body::Stream(stream));
+        assert!(within(h2_client().send(request)).await.is_err());
+        assert_eq!(server.requests.lock().expect("poisoned").len(), 1);
+    }
+
+    /// The code is each version's own: RFC 9114 §8.1 numbers
+    /// `H3_REQUEST_REJECTED` 0x010b, and HTTP/2's `REFUSED_STREAM` (0x7, RFC
+    /// 9113 §7) is an unknown code over HTTP/3, as 0x010b is over HTTP/2.
+    #[cfg(feature = "http3")]
+    #[test]
+    fn each_version_has_its_own_code_for_an_unprocessed_request() {
+        let error = |code| Error::stream(StreamID(1), code, "");
+        for (version, code) in [(Version::V2_0, 0x7), (Version::V3_0, 0x010b)] {
+            assert!(Client::unprocessed(version, &error(code)));
+            assert!(!Client::unprocessed(version, &error(0x7 + 0x010b - code)), "{version}");
+            assert!(!Client::unprocessed(version, &Error::Closed));
+        }
+        assert!(!Client::unprocessed(Version::V1_1, &error(0x7)));
+    }
 }
 
 // ------------------------------------------------------------ 12. Unix sockets
@@ -2565,7 +2764,7 @@ mod server_sent_events {
             let mut events = EventStream::new(EventLimits::default());
             let mut read = Vec::new();
             while let Some(event) = within(events.next_from(&mut response)).await.expect("the stream failed") {
-                read.push((event.event, event.data, event.id));
+                read.push((event.event, event.data, event.id.to_string()));
             }
 
             let expected = vec![
@@ -3338,5 +3537,542 @@ mod tls_closure {
                 assert_eq!(fetch(&client, Request::new(Method::GET, url.clone())).await, (200, "whole".to_owned()));
             }
         }
+    }
+}
+
+/// RFC 9112 §9.6: a client closes "after reading the final response
+/// message". Many servers take a client that closes its side sooner to be
+/// gone, and cut off the body they were sending.
+#[tokio::test]
+async fn the_connection_stays_open_until_the_last_body_has_arrived() {
+    for (fields, chunked, per_origin) in
+        [("transfer-encoding: chunked\r\nconnection: close\r\n", true, 6), ("", false, 6), ("transfer-encoding: chunked\r\n", true, 0)]
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("no listener");
+        let address = listener.local_addr().expect("no address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("no connection");
+            let mut buffer = Vec::new();
+            read_head(&mut stream, &mut buffer).await.expect("no request");
+            let (first, last): (&[u8], &[u8]) = if chunked { (b"1\r\na\r\n", b"1\r\nb\r\n0\r\n\r\n") } else { (b"a", b"b") };
+            stream.write_all(format!("HTTP/1.1 200 OK\r\n{fields}\r\n").as_bytes()).await.expect("no head");
+            stream.write_all(first).await.expect("no body");
+            // Nothing may come from the client, its end least of all.
+            let mut octet = [0u8; 1];
+            let early = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut octet)).await;
+            stream.write_all(last).await.expect("no end");
+            drop(stream);
+            early.is_err()
+        });
+
+        let pool = PoolLimits { per_origin, ..PoolLimits::default() };
+        let client = plain(ClientConfig { pool, ..ClientConfig::default() });
+        let (status, body) = fetch(&client, Request::new(Method::GET, format!("http://{address}/"))).await;
+        assert_eq!((status, body.as_str()), (200, "ab"));
+        assert!(within(server).await.expect("the server failed"), "the client closed its side early: {fields:?}, pool {per_origin}");
+    }
+}
+
+/// RFC 9112 §9.5: a client watches for a response while it sends a request
+/// body, and what becomes of the rest of the body once one is there.
+mod answered_while_sending {
+    use super::*;
+    use soyokaze::Connection;
+    use soyokaze::types::BodyStream;
+
+    async fn listening() -> (tokio::net::TcpListener, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("no listener");
+        let url = format!("http://{}/", listener.local_addr().expect("no address"));
+        (listener, url)
+    }
+
+    async fn opened(listener: &tokio::net::TcpListener) -> (TcpStream, Vec<u8>) {
+        let (mut stream, _) = listener.accept().await.expect("no connection");
+        let mut buffer = Vec::new();
+        read_head(&mut stream, &mut buffer).await.expect("no request");
+        (stream, buffer)
+    }
+
+    fn posting(url: &str, body: Body) -> Request {
+        Request::new(Method::POST, url).with_body(body)
+    }
+
+    /// Reads one chunk of a chunked body (RFC 9112 §7.1); `None` for the last.
+    async fn chunk(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n") {
+            line.extend(read_body(stream, buffer, 1).await?);
+        }
+        let size = usize::from_str_radix(std::str::from_utf8(&line).ok()?.trim(), 16).ok()?;
+        let data = read_body(stream, buffer, size + 2).await?;
+        (size > 0).then(|| data[..size].to_vec())
+    }
+
+    /// "If the client sees a response that indicates the server does not wish
+    /// to receive the message body and is closing the connection, the client
+    /// SHOULD immediately cease transmitting the body".
+    #[tokio::test]
+    async fn a_refusal_stops_a_body_that_would_never_end() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, mut buffer) = opened(&listener).await;
+            assert!(chunk(&mut stream, &mut buffer).await.is_some());
+            stream.write_all(b"HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 3\r\n\r\nbig").await.expect("no answer");
+            // What is under way may come, and then the client's end.
+            let mut rest = Vec::new();
+            within(stream.read_to_end(&mut rest)).await.expect("the client did not close");
+        });
+
+        let (sender, body) = BodyStream::channel(1, None);
+        sender.send("first").await.expect("the body took nothing");
+        let client = plain(ClientConfig::default());
+        let (status, text) = fetch(&client, posting(&url, Body::Stream(body))).await;
+        assert_eq!((status, text.as_str()), (413, "big"));
+        within(async { while sender.send("more").await.is_ok() {} }).await;
+        within(server).await.expect("the server failed");
+    }
+
+    /// A server that answers and closes without reading the rest resets the
+    /// connection, and the write that meets the reset fails. What the server
+    /// said is the outcome all the same, for a body held in memory too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_is_heard_though_the_send_fails() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            for _ in 0..10 {
+                let (mut stream, _) = opened(&listener).await;
+                stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno").await.expect("no answer");
+                stream.shutdown().await.expect("no end");
+                // Long enough for the client to have read the answer; then the
+                // unread body draws a reset.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+
+        let client = plain(ClientConfig::default());
+        for run in 0..10 {
+            let (status, text) = fetch(&client, posting(&url, Body::Data(vec![7; 16 << 20].into()))).await;
+            assert_eq!((status, text.as_str()), (403, "no"), "run {run}");
+        }
+        within(server).await.expect("the server failed");
+    }
+
+    /// A server may answer as it reads, and each end may wait for the other
+    /// in turn.
+    #[tokio::test]
+    async fn a_body_goes_on_while_the_response_to_it_is_read() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, mut buffer) = opened(&listener).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await.expect("no head");
+            while let Some(data) = chunk(&mut stream, &mut buffer).await {
+                let echoed = [format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n"].concat();
+                stream.write_all(&echoed).await.expect("no echo");
+            }
+            stream.write_all(b"0\r\n\r\n").await.expect("no end");
+
+            // The exchange over, the connection carries the next.
+            assert!(read_head(&mut stream, &mut buffer).await.is_some(), "the connection was not used again");
+            stream.write_all(&ok("again")).await.expect("no answer");
+        });
+
+        let (sender, body) = BodyStream::channel(1, None);
+        let client = plain(ClientConfig::default());
+        let mut response = within(client.send(posting(&url, Body::Stream(body)))).await.expect("no response");
+        for turn in ["one", "two", "three"] {
+            sender.send(turn).await.expect("the body took nothing");
+            let echoed = within(response.chunk()).await.expect("the response failed").expect("the response ended");
+            assert_eq!(&echoed[..], turn.as_bytes());
+        }
+        drop(sender);
+        assert!(within(response.chunk()).await.expect("the response failed").is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fetch(&client, Request::new(Method::GET, url)).await, (200, "again".to_owned()));
+        within(server).await.expect("the server failed");
+    }
+
+    /// A response that is whole before the body has gone out does not free the
+    /// connection: a request sent on it would land in the middle of the body.
+    #[tokio::test]
+    async fn no_other_request_goes_out_in_the_middle_of_a_body() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut first, mut buffer) = opened(&listener).await;
+            first.write_all(&ok("early")).await.expect("no answer");
+            let (mut second, _) = opened(&listener).await;
+            second.write_all(&ok("other")).await.expect("no answer");
+            let mut body = Vec::new();
+            while let Some(data) = chunk(&mut first, &mut buffer).await {
+                body.extend(data);
+            }
+            body
+        });
+
+        let (sender, body) = BodyStream::channel(1, None);
+        let client = plain(ClientConfig::default());
+        assert_eq!(fetch(&client, posting(&url, Body::Stream(body))).await, (200, "early".to_owned()));
+        sender.send("the whole ").await.expect("the body took nothing");
+        assert_eq!(fetch(&client, Request::new(Method::GET, url)).await, (200, "other".to_owned()));
+        sender.send("body").await.expect("the body took nothing");
+        drop(sender);
+        assert_eq!(within(server).await.expect("the server failed"), b"the whole body");
+    }
+
+    /// A body nobody reads any more is let go of once the server has closed,
+    /// even while its source has nothing to give.
+    #[tokio::test]
+    async fn a_body_is_let_go_of_once_the_server_closes() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = opened(&listener).await;
+            stream.write_all(&ok("done")).await.expect("no answer");
+            stream.shutdown().await.expect("no end");
+            let mut rest = Vec::new();
+            let _ = within(stream.read_to_end(&mut rest)).await;
+        });
+
+        let (sender, body) = BodyStream::channel(1, None);
+        let client = plain(ClientConfig::default());
+        assert_eq!(fetch(&client, posting(&url, Body::Stream(body))).await, (200, "done".to_owned()));
+        within(async {
+            while sender.send("more").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await
+            }
+        })
+        .await;
+        within(server).await.expect("the server failed");
+    }
+
+    /// RFC 9110 §15.2: an interim response is of use when it comes, which may
+    /// be long before the body has gone out.
+    #[tokio::test]
+    async fn an_interim_response_is_delivered_while_the_body_is_sent() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, mut buffer) = opened(&listener).await;
+            stream.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n").await.expect("no hint");
+            while chunk(&mut stream, &mut buffer).await.is_some() {}
+            stream.write_all(&ok("done")).await.expect("no answer");
+        });
+
+        let (sender, body) = BodyStream::channel(1, None);
+        let (hinted, mut hint) = tokio::sync::mpsc::unbounded_channel();
+        let mut request = posting(&url, Body::Stream(body));
+        request.interim = Some(soyokaze::types::Interim::hook(move |response: Response| {
+            let _ = hinted.send(response.status_code);
+        }));
+        let client = plain(ClientConfig::default());
+        let (mut response, ()) = tokio::join!(async { within(client.send(request)).await.expect("no response") }, async {
+            assert_eq!(within(hint.recv()).await, Some(103), "the hint waited for the body");
+            drop(sender);
+        });
+        assert_eq!(response.informational.len(), 1);
+        assert_eq!(within(response.text()).await.expect("no body"), "done");
+        within(server).await.expect("the server failed");
+    }
+
+    /// The response is not owed until the request has gone out, so the
+    /// deadlines on receiving it do not run while a slow body does.
+    #[tokio::test]
+    async fn a_slow_upload_does_not_spend_the_time_of_the_response() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, mut buffer) = opened(&listener).await;
+            while chunk(&mut stream, &mut buffer).await.is_some() {}
+            stream.write_all(&ok("done")).await.expect("no answer");
+        });
+
+        let message = soyokaze::Limits { read_timeout: 0.2, receive_timeout: 0.2, ..soyokaze::Limits::default() };
+        let limits = soyokaze::ClientLimits { message, ..soyokaze::ClientLimits::default() };
+        let client = plain(ClientConfig { limits, ..ClientConfig::default() });
+        let (sender, body) = BodyStream::channel(1, None);
+        let (answer, ()) = tokio::join!(fetch(&client, posting(&url, Body::Stream(body))), async {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                sender.send("slow").await.expect("the body was let go of");
+            }
+            drop(sender);
+        });
+        assert_eq!(answer, (200, "done".to_owned()));
+        within(server).await.expect("the server failed");
+    }
+
+    /// A body whose source fails is never taken for a whole one, and the
+    /// failure is the request's.
+    #[tokio::test]
+    async fn a_body_that_fails_fails_the_request() {
+        let (listener, url) = listening().await;
+        let (arrived, arrival) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, mut buffer) = opened(&listener).await;
+            assert_eq!(chunk(&mut stream, &mut buffer).await.as_deref(), Some(&b"part"[..]));
+            arrived.send(()).expect("the test is gone");
+            let mut rest = Vec::new();
+            let _ = within(stream.read_to_end(&mut rest)).await;
+            [buffer, rest].concat()
+        });
+
+        let (sender, body) = BodyStream::channel(1, None);
+        let client = plain(ClientConfig::default());
+        let (failed, ()) = tokio::join!(within(client.send(posting(&url, Body::Stream(body)))), async {
+            sender.send("part").await.expect("the body took nothing");
+            within(arrival).await.expect("the part did not arrive");
+            sender.abort("the source broke");
+        });
+        assert!(failed.is_err());
+        assert!(!within(server).await.expect("the server failed").ends_with(b"0\r\n\r\n"), "RFC 9112 §8: the cut body was ended as if whole");
+    }
+
+    fn hasty() -> ClientConfig {
+        let message = soyokaze::Limits { read_timeout: 0.2, receive_timeout: 0.2, ..soyokaze::Limits::default() };
+        ClientConfig { limits: soyokaze::ClientLimits { message, ..soyokaze::ClientLimits::default() }, ..ClientConfig::default() }
+    }
+
+    /// A server may send its head, read the whole upload, and only then go
+    /// on: it is not late while it waits for this end. Once the upload is
+    /// over, it has as long as any server, and no longer.
+    #[tokio::test]
+    async fn a_response_begun_early_waits_for_the_upload() {
+        for (fields, answer, whole) in [
+            ("Transfer-Encoding: chunked", &b"4\r\ndone\r\n0\r\n\r\n"[..], true),
+            ("Content-Length: 4", b"done", true),
+            ("Transfer-Encoding: chunked", b"", false),
+            ("Content-Length: 4", b"", false),
+        ] {
+            let (listener, url) = listening().await;
+            let server = tokio::spawn(async move {
+                let (mut stream, mut buffer) = opened(&listener).await;
+                stream.write_all(format!("HTTP/1.1 200 OK\r\n{fields}\r\n\r\n").as_bytes()).await.expect("no head");
+                let mut chunks = 0;
+                while chunk(&mut stream, &mut buffer).await.is_some() {
+                    chunks += 1;
+                }
+                assert_eq!(chunks, 3, "the upload was cut");
+                stream.write_all(answer).await.expect("no body");
+                let _ = stream.read(&mut [0; 1]).await;
+            });
+
+            let (sender, body) = BodyStream::channel(1, None);
+            let client = plain(hasty());
+            let asking = async {
+                let mut response = within(client.send(posting(&url, Body::Stream(body)))).await.expect("no response");
+                within(response.text()).await
+            };
+            let (text, ()) = tokio::join!(asking, async {
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    sender.send("slow").await.expect("the body was let go of");
+                }
+                drop(sender);
+            });
+            match whole {
+                true => assert_eq!(text.expect(fields), "done"),
+                false => assert!(matches!(text, Err(Error::Timeout(_))), "{fields}: {text:?}"),
+            }
+            drop(client);
+            within(server).await.expect("the server failed");
+        }
+    }
+
+    async fn connected(url: &str) -> soyokaze::AnyConnection {
+        let client = plain(ClientConfig::default());
+        within(client.open(&URL::parse(url).expect("a URL"))).await.expect("no connection")
+    }
+
+    fn streaming(url: &str) -> (soyokaze::types::BodySender, soyokaze::Message) {
+        let (sender, body) = BodyStream::channel(1, None);
+        let mut request = soyokaze::Message::request(Method::POST, "/", Version::V1_1);
+        request.headers.append("host", url.trim_start_matches("http://").trim_end_matches('/'));
+        request.body = Some(Body::Stream(body));
+        (sender, request)
+    }
+
+    /// Waiting for the rest of a body to go out may be given up and taken up
+    /// again, and closing stops the body whichever was last.
+    #[tokio::test]
+    async fn a_settle_given_up_loses_nothing() {
+        for close in [false, true] {
+            let (listener, url) = listening().await;
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = opened(&listener).await;
+                stream.write_all(&ok("early")).await.expect("no answer");
+                let mut rest = Vec::new();
+                within(stream.read_to_end(&mut rest)).await.expect("no end");
+                rest
+            });
+
+            let mut connection = connected(&url).await;
+            let (sender, request) = streaming(&url);
+            within(connection.request(request, 8)).await.expect("no response");
+            for _ in 0..2 {
+                assert!(tokio::time::timeout(Duration::from_millis(50), connection.settle()).await.is_err(), "the body is still open");
+                assert!(connection.uploading() && !connection.reusable());
+            }
+
+            if close {
+                within(connection.close()).await;
+                within(async { while sender.send("more").await.is_ok() {} }).await;
+            } else {
+                sender.send("rest").await.expect("the body was let go of");
+                drop(sender);
+                within(connection.settle()).await.expect("the body did not go out");
+                assert!(connection.reusable());
+                within(connection.close()).await;
+            }
+            let rest = within(server).await.expect("the server failed");
+            assert_eq!(rest.ends_with(b"rest\r\n0\r\n\r\n"), !close);
+        }
+    }
+
+    /// A request dropped part way leaves a connection that can still be closed
+    /// as RFC 9112 §9.6 and §9.8 ask, its writing side first.
+    #[tokio::test]
+    async fn a_connection_closes_properly_after_a_request_dropped_part_way() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = opened(&listener).await;
+            within(stream.read_to_end(&mut Vec::new())).await.expect("no end");
+        });
+        let mut connection = connected(&url).await;
+        let (sender, request) = streaming(&url);
+        sender.send("part").await.expect("the body took nothing");
+        assert!(tokio::time::timeout(Duration::from_millis(100), connection.request(request, 8)).await.is_err());
+        assert!(!connection.reusable());
+        within(connection.close()).await;
+        within(server).await.expect("the writing side stayed open");
+        drop(connection);
+    }
+
+    /// The response does not show that the request did not go out whole, so
+    /// waiting for the rest of it says so.
+    #[tokio::test]
+    async fn an_upload_that_fails_after_the_response_is_reported() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = opened(&listener).await;
+            stream.write_all(&ok("early")).await.expect("no answer");
+        });
+        let mut connection = connected(&url).await;
+        let (sender, request) = streaming(&url);
+        let response = within(connection.request(request, 8)).await.expect("no response");
+        assert_eq!(response.status_code, Some(200));
+        within(server).await.expect("the server failed");
+        assert!(within(connection.settle()).await.is_err());
+        assert!(!connection.reusable());
+        drop(sender);
+    }
+
+    /// RFC 9112 §6: what a tunnel carries may not begin inside the body the
+    /// request declared.
+    #[tokio::test]
+    async fn a_connection_with_half_a_body_on_it_is_not_handed_over() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = opened(&listener).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.expect("no answer");
+            let _ = within(stream.read_to_end(&mut Vec::new())).await;
+        });
+        let mut connection = connected(&url).await;
+        let (_sender, mut request) = streaming(&url);
+        request.method = Some(Method::CONNECT);
+        request.target = Some("a.test:443".into());
+        request.headers.set("host", "a.test:443");
+        let mut response = within(connection.request(request, 8)).await.expect("no response");
+        let _ = within(connection.settle()).await;
+        assert!(matches!(connection.into_transport(&mut response), Err(Error::Protocol(_))));
+        within(server).await.expect("the server failed");
+    }
+
+    /// RFC 9112 §8: a request that cannot be finished is cut short by closing
+    /// the connection, so that the server does not wait for the rest; and the
+    /// response to it, which the server may never go on with, does not keep
+    /// its reader waiting, whatever the timeouts are.
+    #[tokio::test]
+    async fn a_body_that_fails_after_the_head_of_the_response_ends_both() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = opened(&listener).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await.expect("no head");
+            let mut body = Vec::new();
+            within(stream.read_to_end(&mut body)).await.expect("no end");
+            assert!(!body.ends_with(b"0\r\n\r\n"), "the cut body was ended as if whole");
+            // Never answered any further, nor closed.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let mut config = hasty();
+        config.limits.message.read_timeout = 0.0;
+        config.limits.message.receive_timeout = 0.0;
+        let client = plain(config);
+        let (sender, body) = BodyStream::channel(1, None);
+        sender.send("part").await.expect("the body took nothing");
+        let mut response = within(client.send(posting(&url, Body::Stream(body)))).await.expect("no response");
+        sender.abort("the disk is gone");
+        let failed = tokio::time::timeout(Duration::from_secs(5), response.text()).await.expect("the response kept waiting");
+        let error = failed.expect_err("half an exchange was taken for a whole one").to_string();
+        assert!(error.contains("the disk is gone"), "{error}");
+        server.abort();
+    }
+
+    /// RFC 9112 §9.5 has a client not discard an answer because its request
+    /// broke off: what the server had sent by then is still handed over.
+    #[tokio::test]
+    async fn a_response_already_on_its_way_survives_a_body_that_fails() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = opened(&listener).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nall\r\n").await.expect("no head");
+            within(stream.read_to_end(&mut Vec::new())).await.expect("no end");
+            stream.write_all(b"3\r\n of\r\n3\r\n it\r\n0\r\n\r\n").await.expect("no rest");
+        });
+        let client = plain(ClientConfig::default());
+        let (sender, body) = BodyStream::channel(1, None);
+        let mut response = within(client.send(posting(&url, Body::Stream(body)))).await.expect("no response");
+        sender.abort("the disk is gone");
+        assert_eq!(within(response.text()).await.expect("the response was discarded"), "all of it");
+        within(server).await.expect("the server failed");
+    }
+
+    /// The same reason is given when the server closes on seeing the request
+    /// cut short, as most do: "connection closed" would blame the server.
+    #[tokio::test]
+    async fn a_body_that_fails_is_the_reason_though_the_server_closes() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = opened(&listener).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await.expect("no head");
+            within(stream.read_to_end(&mut Vec::new())).await.expect("no end");
+        });
+        let client = plain(ClientConfig::default());
+        let (sender, body) = BodyStream::channel(1, None);
+        let mut response = within(client.send(posting(&url, Body::Stream(body)))).await.expect("no response");
+        sender.abort("the disk is gone");
+        let error = within(response.text()).await.expect_err("half an exchange was taken for a whole one").to_string();
+        assert!(error.contains("the disk is gone"), "{error}");
+        within(server).await.expect("the server failed");
+    }
+
+    /// A server that answers without reading the body owes nothing to it: its
+    /// answer, pauses and all, outlasts the upload that it left to time out.
+    #[tokio::test]
+    async fn a_slow_answer_outlasts_an_upload_nobody_reads() {
+        let (listener, url) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = opened(&listener).await;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await.expect("no head");
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                stream.write_all(b"5\r\nevent\r\n").await.expect("the client went away");
+            }
+            stream.write_all(b"0\r\n\r\n").await.expect("the client went away");
+            // Held open: closing with the upload unread would reset it.
+            stream
+        });
+        let mut config = ClientConfig::default();
+        config.limits.message.write_timeout = 0.3;
+        let client = plain(config);
+        let mut response = within(client.send(posting(&url, Body::Data(vec![7; 32 << 20].into())))).await.expect("no response");
+        assert_eq!(within(response.text()).await.expect("the answer was cut"), "eventevent");
+        within(server).await.expect("the server failed");
     }
 }

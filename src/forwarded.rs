@@ -108,8 +108,11 @@ impl Forwarded {
             let (parameter, after) = Self::value(rest)?;
             rest = after;
 
+            // RFC 7239 §4: pairs are separated by `;` and elements by `,`;
+            // whitespace alone separates nothing.
+            rest = crate::helpers::scan::Scan::trim_whitespace(rest);
             match rest.first() {
-                None | Some(b',' | b';' | b' ' | b'\t') => {}
+                None | Some(b',' | b';') => {}
                 Some(_) => return Err(Error::Protocol("a Forwarded value runs into the next parameter".into())),
             }
 
@@ -366,8 +369,11 @@ impl IPNetwork {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Invalid`] for anything else, and for a prefix longer
-    /// than the address.
+    /// Returns [`Error::Invalid`] for anything else, for a prefix longer
+    /// than the address, and for an IPv4-mapped address with a prefix below
+    /// 96: `::ffff:10.0.0.0/8` is every IPv4 address and more, where whoever
+    /// wrote it meant `10.0.0.0/8`, and as a trusted network would trust
+    /// everyone.
     pub fn parse(value: &str) -> Result<Self, Error> {
         let invalid = || Error::Invalid(format!("`{value}` is not an address or a network"));
         let (address, prefix) = match value.trim().split_once('/') {
@@ -383,7 +389,8 @@ impl IPNetwork {
             None => width,
         };
 
-        if prefix > width {
+        let mapped = matches!(address, IpAddr::V6(address) if address.to_ipv4_mapped().is_some());
+        if prefix > width || (mapped && prefix < 96) {
             return Err(invalid());
         }
 
@@ -396,15 +403,29 @@ impl IPNetwork {
     /// bound to `::` reports IPv4 peers, is compared as the IPv4 address it
     /// carries.
     pub fn contains(&self, address: IpAddr) -> bool {
-        let address = address.to_canonical();
-        match (self.address.to_canonical(), address) {
+        // A network written in the mapped form (`::ffff:10.0.0.0/104`) counts
+        // the 96 bits of the mapping in its prefix. One that ends inside them
+        // is compared in full, the address mapped as the network is.
+        let (network, prefix, mapped) = match self.address {
+            IpAddr::V6(network) => match network.to_ipv4_mapped() {
+                Some(carried) if self.prefix >= 96 => (IpAddr::V4(carried), self.prefix - 96, false),
+                carried => (self.address, self.prefix, carried.is_some()),
+            },
+            IpAddr::V4(_) => (self.address, self.prefix, false),
+        };
+        let address = match address.to_canonical() {
+            IpAddr::V4(address) if mapped => IpAddr::V6(address.to_ipv6_mapped()),
+            address => address,
+        };
+
+        match (network, address) {
             (IpAddr::V4(network), IpAddr::V4(address)) => {
-                let prefix = u32::from(self.prefix.min(32));
+                let prefix = u32::from(prefix.min(32));
                 let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
                 u32::from(network) & mask == u32::from(address) & mask
             }
             (IpAddr::V6(network), IpAddr::V6(address)) => {
-                let prefix = u32::from(self.prefix.min(128));
+                let prefix = u32::from(prefix.min(128));
                 let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
                 u128::from(network) & mask == u128::from(address) & mask
             }

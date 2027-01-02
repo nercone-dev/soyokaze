@@ -933,19 +933,28 @@ impl H3Session {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Closed`] once the peer's GOAWAY has arrived: a client
-    /// MUST NOT send new requests on the connection then (RFC 9114 §5.2),
-    /// and nothing is allocated. [`Error::Invalid`] on a server, which never
+    /// Returns [`H3Session::unsent`] once the peer's GOAWAY has arrived: a
+    /// client MUST NOT send new requests on the connection then (RFC 9114
+    /// §5.2), and nothing is allocated. [`Error::Invalid`] on a server, which never
     /// opens a request stream (§6.1).
     pub fn open_request(&mut self) -> Result<StreamID, Error> {
         if self.role.is_server() {
             return Err(Error::Invalid("a server only sends on a stream the peer opened".into()));
         }
         if self.goaway.is_some() {
-            return Err(Error::Closed);
+            return Err(Self::unsent());
         }
 
         Ok(self.open())
+    }
+
+    /// The error a request gets that the connection never sent, because the
+    /// peer or the connection had gone by then. `H3_REQUEST_REJECTED`, as for
+    /// one the peer's GOAWAY left out: it was not processed and may safely be
+    /// sent again, whatever its method (RFC 9114 §4.1.1). No stream was opened
+    /// for it, so the identifier it carries, zero, is none of its own.
+    pub fn unsent() -> Error {
+        Error::stream(StreamID(0), Code::REQUEST_REJECTED, "the connection went away before the request was sent")
     }
 
     /// Takes back the stream [`H3Session::open`] allocated last, which
@@ -1190,6 +1199,7 @@ impl H3Session {
         let streaming = framed && matches!(message.body, Some(Body::Stream(_)));
 
         message.measure_stream()?;
+        message.check_length(framed)?;
 
         let message = &*message;
         let body = match message.body.as_ref().filter(|_| framed && !streaming) {
@@ -2795,19 +2805,20 @@ impl H3Connection {
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] on a server, which never opens one (RFC 9114
-    /// §6.1), and [`Error::Closed`] once the peer's GOAWAY has arrived, after
-    /// which no new request may be sent (§5.2), or when the worker is gone.
+    /// §6.1), and [`H3Session::unsent`] once the peer's GOAWAY has arrived,
+    /// after which no new request may be sent (§5.2), or when the worker is
+    /// gone.
     pub async fn open(&self) -> Result<StreamID, Error> {
         if self.role.is_server() {
             return Err(Error::Invalid("a server only sends on a stream the peer opened".into()));
         }
         if self.going_away.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(Error::Closed);
+            return Err(H3Session::unsent());
         }
 
         let (reply, opened) = tokio::sync::oneshot::channel();
-        self.commands.send(H3Command::Open(reply)).await.map_err(|_| Error::Closed)?;
-        opened.await.map_err(|_| Error::Closed)?
+        self.commands.send(H3Command::Open(reply)).await.map_err(|_| H3Session::unsent())?;
+        opened.await.map_err(|_| H3Session::unsent())?
     }
 
     /// Changes where a stream stands in line (RFC 9218).
@@ -3077,15 +3088,21 @@ impl Stream for H3Stream {
         self.id
     }
 
+    /// Dropped before the worker has been told, this leaves the stream as it
+    /// was, to be reset with `code` once it is dropped in turn.
     async fn reset(&mut self, code: u64) {
-        self.eof = true;
-        self.finished = true;
         if let Some(abandon) = &mut self.abandon {
-            abandon.disarm();
+            abandon.replace((self.id, code));
         }
 
         if let Some(commands) = &self.commands {
             let _ = commands.send(H3Command::Reset(self.id, code)).await;
+        }
+
+        self.eof = true;
+        self.finished = true;
+        if let Some(abandon) = &mut self.abandon {
+            abandon.disarm();
         }
     }
 }
@@ -3466,6 +3483,26 @@ pub struct H3Worker {
     /// may be sent only while it is (RFC 9297 §2.1); see
     /// [`H3Worker::send_side_open`].
     writable: std::collections::HashSet<u64, std::hash::BuildHasherDefault<common::StreamHasher>>,
+}
+
+impl Drop for H3Worker {
+    /// Lets go of every command that came too late to be acted on, so that
+    /// whoever waits on one sees its answer dropped.
+    ///
+    /// Dropping the receiver alone would not do: a command whose sender had
+    /// its permit before the receiver went is left in the channel, which lasts
+    /// as long as any handle does, and the handle waiting on that very command
+    /// is one of them, so it would wait for ever. `recv` on a closed channel
+    /// returns `None` only once no permit is outstanding, which takes a task
+    /// of its own to wait for.
+    fn drop(&mut self) {
+        let mut commands = std::mem::replace(&mut self.commands, tokio::sync::mpsc::channel(1).1);
+        commands.close();
+
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { while commands.recv().await.is_some() {} });
+        }
+    }
 }
 
 impl H3Worker {
@@ -4084,7 +4121,8 @@ impl H3Worker {
     /// [`H3Session::spend_reset`] says, and a stream this end holds nothing
     /// of, which QUIC lets go of, and gives the peer another for, only once
     /// this end has learnt of the stop. One that came after this end had
-    /// sent everything changes nothing.
+    /// sent everything changes nothing, and one for a request that has yet to
+    /// be read is acted on when it is ([`H3Worker::refuse_stopped`]).
     ///
     /// # Errors
     ///
@@ -4573,12 +4611,14 @@ impl H3Worker {
 
         // A client's GOAWAY would only speak of pushes, which are never
         // enabled, so only a server sends one.
-        if self.session.role.is_server() && self.session.goaway_sent.is_none() && self.established {
-            // Only what a handle took may have been processed; a request
-            // handed over and never taken was not, and is refused, so the
-            // peer retries it rather than waiting.
-            let id = self.taken.load();
-
+        //
+        // Only what a handle took may have been processed; a request handed
+        // over and never taken was not, and is refused, so the peer retries
+        // it rather than waiting. A GOAWAY sent at the request ceiling
+        // ([`H3Worker::goaway`]) named those as well, and a later one may
+        // name fewer, never more (§5.2).
+        let id = self.taken.load();
+        if self.session.role.is_server() && self.session.goaway_sent.is_none_or(|sent| id < sent) && self.established {
             let mut frame = BytesMut::new();
             Frame::GoAway { id }.encode_into(&mut frame);
             self.write(transport, self.local_control, &frame, false)?;
@@ -4990,6 +5030,33 @@ impl H3Worker {
         Ok(())
     }
 
+    /// Refuses a request stream whose peer asked this end to stop sending
+    /// before anything of it was read, returning whether it did.
+    ///
+    /// A client cancels a request it has sent whole this way (RFC 9114
+    /// §4.1.1), and the two can arrive together or the stop first. Nothing
+    /// was processed, so nothing is: the request is not read, and counts as
+    /// one that ended early ([`H3Session::spend_reset`]). It has to be asked
+    /// before the stream is read, since QUIC may let go of it once it has
+    /// been.
+    ///
+    /// # Errors
+    ///
+    /// As [`H3Session::spend_reset`].
+    pub fn refuse_stopped(&mut self, transport: &mut impl QUICTransport, stream_id: u64) -> Result<bool, Error> {
+        let unread = self.session.role.is_server() && QUICStreamID::is_bidi(stream_id) && !self.session.streams.contains_key(&StreamID(stream_id));
+        if !unread || transport.stopped(stream_id).is_none() {
+            return Ok(false);
+        }
+
+        // QUIC has reset the sending side itself in answer to the stop (RFC
+        // 9000 §3.5), and what a RESET_STREAM says MUST NOT change (§13.3).
+        self.abandon_stream(stream_id);
+        let _ = transport.shutdown_read(stream_id, Code::REQUEST_REJECTED);
+        self.session.spend_reset()?;
+        Ok(true)
+    }
+
     /// Closes the connection once it is ending and has drained.
     ///
     /// A connection is ending once the peer's GOAWAY has arrived, once a
@@ -5004,6 +5071,13 @@ impl H3Worker {
     /// Streams somebody still uses ([`H3Worker::in_use`]) are waited for as
     /// long as they are used. Past that only the peer is waited for, and no
     /// longer than [`H3Limits::write_timeout`] with nothing moving.
+    ///
+    /// Once every handle has gone nobody can finish what this end had yet to
+    /// send, so a stream still open for sending is reset rather than waited
+    /// for: a request taken and never answered may have been processed, and is
+    /// cancelled (RFC 9114 §4.1.1). One whose body somebody still reads is
+    /// left until they are done. The requests nobody took were refused when
+    /// the last handle went, as by an [`H3Command::Close`].
     pub fn wind_down(&mut self, transport: &mut impl QUICTransport) {
         // Asked to close, told to by the peer, or left with no handle: in
         // each case nothing more will be sent, so the connection goes once
@@ -5011,6 +5085,19 @@ impl H3Worker {
         let ending = self.closing || self.session.goaway.is_some() || (self.orphaned && self.raw_closed);
         if self.drained || !ending {
             return;
+        }
+
+        if self.forsaken() {
+            let unfinished: Vec<u64> = self
+                .session
+                .streams
+                .iter()
+                .filter(|(_, state)| !state.sending.done() && state.receiving.feed().is_none_or(BodyFeed::abandoned))
+                .map(|(stream_id, _)| stream_id.0)
+                .collect();
+            for stream_id in unfinished {
+                self.reset(transport, stream_id, Code::REQUEST_CANCELLED);
+            }
         }
 
         if self.in_use() {
@@ -5035,6 +5122,12 @@ impl H3Worker {
         self.drained = true;
         let _ = transport.close(Code::NO_ERROR, b"");
         self.report(Error::Closed);
+    }
+
+    /// Whether every handle and tunnel has gone and all they asked for has
+    /// been carried out, so nobody can send anything more.
+    pub fn forsaken(&self) -> bool {
+        self.orphaned && self.raw_closed && self.arrived.is_none() && self.pending.is_empty() && self.pending_raw.is_none()
     }
 
     /// When a closing connection stops waiting for its peer; see
@@ -5531,6 +5624,15 @@ impl H3Worker {
             return Err(self.abort(qconn, error));
         }
 
+        // The last handle has gone, which asks for a close as surely as
+        // calling for one: a server takes no more requests, and says so.
+        if !self.closing
+            && self.forsaken()
+            && let Err(error) = self.close(qconn)
+        {
+            return Err(self.abort(qconn, error));
+        }
+
         // A bidirectional stream only ever carries frames, so a tunnel's
         // octets go out as DATA; a unidirectional stream opened through
         // [`H3Connection::open_uni`] is written as it is. None goes ahead of a
@@ -5747,6 +5849,12 @@ impl H3Worker {
     /// handle by [`H3Worker::abort`].
     pub fn drain_reads(&mut self, transport: &mut impl QUICTransport, readable: &[u64], read: &mut [u8]) -> Result<(), QUICError> {
         for stream_id in readable.iter().copied() {
+            match self.refuse_stopped(transport, stream_id) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(error) => return Err(self.abort(transport, error)),
+            }
+
             loop {
                 let choked = self.tunnels.get(&stream_id).is_some_and(TunnelSink::full);
                 if choked || self.session.backed_up(StreamID(stream_id)) {

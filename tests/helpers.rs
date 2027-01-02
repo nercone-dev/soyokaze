@@ -1125,3 +1125,28 @@ fn text_takes_utf_8_octets_without_copying_and_hands_back_the_rest() {
     let refused = Text::from_octets(Octets::from(&b"caf\xe9"[..])).expect_err("ISO-8859-1 octets are not text");
     assert_eq!(refused.as_bytes(), b"caf\xe9", "the octets were not handed back as they were");
 }
+
+/// RFC 6797 §6.1: a directive appears at most once, recognised or not, a
+/// value is a token or a quoted-string, `includeSubDomains` has none, and a
+/// field that is anything else is ignored whole.
+#[test]
+fn an_hsts_field_outside_the_grammar_is_ignored_whole() {
+    for field in [
+        "max-age=1; foo; foo",
+        "max-age=1; foo=1; FOO=2",
+        "max-age=1; includeSubDomains=foo",
+        "max-age=1; includeSubDomains=\"\"",
+        "max-age=1; a b",
+        "max-age=1; x=\"open",
+        "max-age=\"1",
+        "max-age",
+        "max-age=; includeSubDomains",
+        "max-age=1, max-age=2",
+    ] {
+        assert_eq!(HSTSPolicy::parse(field), None, "{field}");
+    }
+
+    // What is inside a quoted-string is its content, `;` included.
+    let policy = HSTSPolicy::parse("max-age=1; x=\"a; includeSubDomains; b\";;").expect("the field was refused");
+    assert_eq!((policy.max_age, policy.include_subdomains), (1, false));
+}

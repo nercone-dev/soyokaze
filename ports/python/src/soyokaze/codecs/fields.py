@@ -110,12 +110,16 @@ class Fields:
         """
         handle = ctypes.c_void_p(library.soyokaze_fields_new())
 
-        for index, field in enumerate(fields):
-            name, value = ffi.Library.encoded(field.name), ffi.Library.encoded(field.value)
-            if not library.soyokaze_fields_append(handle, name, len(name), value, len(value)):
-                library.soyokaze_fields_free(handle)
-                raise ProtocolError("a field name is not UTF-8")
-            library.soyokaze_fields_set_never_indexed(handle, index, bool(field.never_indexed))
+        try:
+            for index, field in enumerate(fields):
+                name, value = ffi.Library.encoded(field.name), ffi.Library.encoded(field.value)
+                if not library.soyokaze_fields_append(handle, name, len(name), value, len(value)):
+                    raise ProtocolError("a field name is not UTF-8")
+                library.soyokaze_fields_set_never_indexed(handle, index, bool(field.never_indexed))
+        except BaseException:
+            # Whatever a field's own text, or the iterable, raises.
+            library.soyokaze_fields_free(handle)
+            raise
 
         return handle
 

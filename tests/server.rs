@@ -1832,3 +1832,59 @@ async fn adopting_no_socket_is_refused() {
 
     assert!(matches!(result, Err(soyokaze::Error::Invalid(_))), "a server that listens nowhere can never be reached");
 }
+
+/// RFC 6455 §7.1.1: the side that closes receives until the peer has closed
+/// too, "discarding any trailing bytes", so that no reset takes the last
+/// messages with it. A handler that leaves frames unread still gets its last
+/// message through.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_websocket_message_survives_frames_nobody_read() {
+    const LENGTH: usize = 4 << 20;
+    struct Parting;
+    impl Handler for Parting {
+        async fn on_request(&self, _request: Request) -> Response {
+            Response::new(404)
+        }
+
+        async fn accept_websocket(&self, _request: &Request) -> bool {
+            true
+        }
+
+        async fn on_websocket(&self, websocket: soyokaze::websocket::WebSocketConnection, _request: Request) {
+            let mut websocket = websocket;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let _ = websocket.write(vec![7u8; LENGTH]).await;
+        }
+    }
+
+    let server = Server::new(ServerConfig { versions: vec![soyokaze::Version::V1_1], ..ServerConfig::default() });
+    let handle = server.serve(Parting, &[Port::TCP(0)]).await.expect("the server did not start");
+
+    let address = handle.address().expect("no address");
+    let runs = (0..6).map(|_| {
+        tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(address).await.expect("no connection");
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                .await
+                .expect("the handshake did not go out");
+            // Masked binary frames of 125 octets, RFC 6455 §5.2.
+            let frame = [&[0x82, 0x80 | 125, 0, 0, 0, 0][..], &[1; 125]].concat();
+            stream.write_all(&frame.repeat(50)).await.expect("the frames did not go out");
+
+            let (mut received, mut piece) = (0, vec![0u8; 64 * 1024]);
+            loop {
+                match stream.read(&mut piece).await.expect("the connection was reset") {
+                    0 => return received,
+                    read => received += read,
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+    });
+    for run in runs.collect::<Vec<_>>() {
+        let received = tokio::time::timeout(std::time::Duration::from_secs(20), run).await.expect("stalled").expect("failed");
+        assert!(received > LENGTH, "{received} octets of a {LENGTH} octet message came");
+    }
+    handle.close(None).await;
+}

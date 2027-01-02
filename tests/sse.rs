@@ -468,3 +468,19 @@ fn blank_lines_do_not_cost_a_copy_of_the_last_event_id_each() {
         assert_eq!(stream.next_event().expect("the stream was refused"), Some(event("message", data, id)));
     }
 }
+
+/// Events under one ID share it. Copied into each, a long ID set once would
+/// let a peer spend thousands of octets here for each few it sends.
+#[test]
+fn events_under_one_id_share_it() {
+    let id = "x".repeat(60_000);
+    let mut stream = EventStream::new(EventLimits::default());
+    stream.push(format!("id: {id}\ndata\n\ndata\n\nid: {id}y\ndata\n\n").as_bytes()).unwrap();
+
+    let [first, second, third] = std::array::from_fn(|_| stream.next_event().unwrap().expect("an event"));
+    assert_eq!((first.id.as_str(), second.id.as_str()), (id.as_str(), id.as_str()));
+    assert!(std::ptr::eq(first.id.as_str(), second.id.as_str()), "the ID was copied");
+    assert!(std::ptr::eq(second.id.as_str(), first.id.clone().as_str()));
+    assert_eq!(third.id.len(), id.len() + 1, "an event keeps the ID it was dispatched under");
+    assert_eq!(stream.last_event_id(), third.id.as_str());
+}

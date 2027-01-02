@@ -74,12 +74,61 @@ sends any request again when not one octet of a response had come
 short, after which a `POST` may have been acted on, so one fails here instead. With each connection goes the proxy it leads to
 (`Route`), since requests to a proxy have a form of their own.
 
+**When the output file is opened.** By the first write (`OutputFile`), since
+opening truncates. Opened with the response's head, as it once was, `-z FILE
+-o FILE` emptied the very file a 304 had just called good, and
+`--max-filesize` emptied one it then wrote nothing to. A success with no
+content makes the file empty at the end, except after a 304. With `-C`, only a
+206 whose `Content-Range` begins where the file ends is written after it; a
+404's page once was too.
+
+**What a `--retry` response comes to.** `attempt` returns it with the failure
+`--fail` makes of it (`Retryable`), and `run` takes that failure when no retry
+is left. Returned as a plain success, `--fail --retry` exited 0 on a 503.
+
+**Writing a file again.** `Opened` keeps the name a file was given and its
+length when it was opened. Before a `--retry`, `restore` takes off what the
+failed attempt wrote, or `-C 4` put the same octets after the file twice. With
+`-C -` on a file that was there, what came is kept and the next request goes on
+from it, as in curl. `--no-clobber` writes the name it chose the first time.
+
+**Who is told the password.** `Authorization` is worked out anew for each
+request of a redirect chain: what `-H` or a signature states goes to the first
+origin alone and nothing takes its place elsewhere; otherwise `-u` (first origin
+alone), the URL's, or `.netrc`'s for that host. Carried from one request to the
+next, it was lost for good at the first other host.
+
+**`--digest` and a body.** The body is held back (`probing`) until the challenge
+was met or the server answered without one, as curl does. Standard input can be
+read only once, and a request meant to be refused should not carry an upload.
+
+**Cookies of a run.** `CookieEngine` is shared by the operations `--next`
+separates, and remembers which cookies servers set or deleted: a `-b` file is
+read again by each operation and would otherwise bring old ones back.
+
+**Speed limits.** `SpeedWindow` times everything from the request on, the wait
+for the head included, by the octets of both bodies. Connecting is left to
+`--connect-timeout`, as in curl. Short bodies are not waited for whole
+(`inline_body_size` is 0), or a slow one would count as silence and one cut
+short would lose what had come.
+
+**Text.** Options are held as `String`. What is not UTF-8 is refused rather
+than replaced: U+FFFD in place of an octet sends other data than was asked for.
+Holding them as octets would touch every option; files cover the need.
+
 **QUIC and the TLS options.** `Client::connect_quic_to` builds its own context,
 without the connector the TCP options are set on. What applies to both is
 therefore set where QUIC looks: revocation lists in the store it verifies
 against (`Client::trusted`), and the pinned key checked on the certificate once
 the handshake is done and before anything is sent. A TLS option added later
 needs the same thought.
+
+## Wanted from the library
+
+- `StoredCookie` does not keep `HttpOnly`, so a cookie file cannot either.
+- A failed content coding is an `Error::Protocol` like any other; `Failure`
+  tells it by its text to give curl's exit status 61.
+- ECH GREASE, and looking a server's ECH configuration up, for `--ech`.
 
 ## What the library gained for it
 

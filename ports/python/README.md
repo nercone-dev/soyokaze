@@ -12,7 +12,7 @@ Python bindings for Soyokaze, an HTTP/1, HTTP/2 and HTTP/3 library written in Ru
 uv add soyokaze
 ```
 
-The bindings locate the shared library through, in order: the `SOYOKAZE_LIBRARY` environment variable, the copy bundled with the package, the crate's own `target/{release,debug}` directory when run from within the repository, and the system loader.
+The bindings locate the shared library through, in order: the `SOYOKAZE_LIBRARY` environment variable, the copy bundled with the package, and the crate's own `target/{release,debug}` directory when run from within the repository, the newer build of the two.
 
 ## Usage
 

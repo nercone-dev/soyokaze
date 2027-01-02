@@ -183,20 +183,29 @@ pub struct UDPSession {
     pub session: UDPProxySession,
     /// The runtime its I/O runs on.
     pub handle: tokio::runtime::Handle,
-    /// What makes a waiting call give up.
-    pub interrupt: Interrupt,
+    /// What makes a waiting send give up.
+    pub sending: Interrupt,
+    /// What makes a waiting receive give up. Apart from `sending`, as a
+    /// [`WebSocket`]'s are, so giving up on one direction leaves the other.
+    ///
+    /// [`WebSocket`]: crate::ffi::websocket::WebSocket
+    pub receiving: Interrupt,
+    /// What makes a close stop waiting for the peer and end the tunnel where
+    /// it stands. Not raised for one direction, which the close still has to
+    /// end properly.
+    pub closing: Interrupt,
 }
 
 impl UDPSession {
     /// A handle for `session`, driven on `handle`, owned by the caller.
     pub fn into_raw(session: UDPProxySession, handle: tokio::runtime::Handle) -> *mut UDPSession {
-        Box::into_raw(Box::new(Self { session, handle, interrupt: Interrupt::new() }))
+        Box::into_raw(Box::new(Self { session, handle, sending: Interrupt::new(), receiving: Interrupt::new(), closing: Interrupt::new() }))
     }
 
-    /// Runs `work` on the session's runtime until it is done or the session
-    /// is interrupted.
-    pub fn block_on<T>(&self, work: impl std::future::Future<Output = Result<T, Error>>) -> Result<T, Error> {
-        Runtime::block_on_handle(&self.handle, self.interrupt.guard(work))
+    /// Runs `work` on the session's runtime until it is done or `interrupt`,
+    /// one of the session's own, is raised.
+    pub fn block_on<T>(&self, interrupt: &Interrupt, work: impl std::future::Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        Runtime::block_on_handle(&self.handle, interrupt.guard(work))
     }
 }
 
@@ -256,7 +265,7 @@ pub unsafe extern "C" fn soyokaze_udp_session_send(
             return ErrorHandle::refuse(error, Status::Invalid);
         };
 
-        match session.block_on(session.session.send(data)) {
+        match session.block_on(&session.sending, session.session.send(data)) {
             Ok(()) => Status::Ok,
             Err(failure) => ErrorHandle::fail(error, &failure),
         }
@@ -286,7 +295,7 @@ pub unsafe extern "C" fn soyokaze_udp_session_receive(
             return ErrorHandle::refuse(error, Status::Invalid);
         }
 
-        let received = session.block_on(async {
+        let received = session.block_on(&session.receiving, async {
             let receiving = session.session.receive();
             if timeout > 0.0 {
                 let limit = std::time::Duration::try_from_secs_f64(timeout).unwrap_or(std::time::Duration::MAX);
@@ -308,27 +317,59 @@ pub unsafe extern "C" fn soyokaze_udp_session_receive(
 }
 
 /// Closes the tunnel in this direction: [`UDPProxySession::close`].
+///
+/// Works after either direction was interrupted. A capsule the stream has
+/// taken part of is finished first, which waits for the peer to read; once
+/// [`soyokaze_udp_session_interrupt`] is called, before this or meanwhile, the
+/// tunnel is ended at once instead ([`UDPProxySession::abort`]), and this
+/// returns `SOYOKAZE_CLOSED`.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_session_close(session: Option<&UDPSession>, error: Option<&mut MaybeUninit<*mut ErrorHandle>>) -> Status {
     crate::ffi::Guard::status(error, move |error| {
         let Some(session) = session else {
             return ErrorHandle::refuse(error, Status::Invalid);
         };
-        match session.block_on(session.session.close()) {
-            Ok(()) => Status::Ok,
-            Err(failure) => ErrorHandle::fail(error, &failure),
+        let result = session.block_on(&session.closing, session.session.close());
+        if session.closing.raised() {
+            Runtime::block_on_handle(&session.handle, session.session.abort());
         }
+        ErrorHandle::conclude(error, result)
     })
 }
 
 /// Makes a send, receive or close waiting on `session` give up with
 /// `SOYOKAZE_CLOSED`, and every later one; callable from any thread. The
-/// session is then fit only to be freed, once the interrupted call returns.
+/// session is then fit only to be closed and freed, once the interrupted call
+/// returns.
 #[unsafe(no_mangle)]
 pub extern "C" fn soyokaze_udp_session_interrupt(session: Option<&UDPSession>) {
     crate::ffi::Guard::run(move || {
         if let Some(session) = session {
-            session.interrupt.raise();
+            session.sending.raise();
+            session.receiving.raise();
+            session.closing.raise();
+        }
+    })
+}
+
+/// [`soyokaze_udp_session_interrupt`] for the sends alone: receiving and
+/// closing carry on.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_udp_session_interrupt_send(session: Option<&UDPSession>) {
+    crate::ffi::Guard::run(move || {
+        if let Some(session) = session {
+            session.sending.raise();
+        }
+    })
+}
+
+/// [`soyokaze_udp_session_interrupt`] for the receives alone: sending and
+/// closing carry on.
+#[unsafe(no_mangle)]
+pub extern "C" fn soyokaze_udp_session_interrupt_receive(session: Option<&UDPSession>) {
+    crate::ffi::Guard::run(move || {
+        if let Some(session) = session {
+            session.receiving.raise();
         }
     })
 }

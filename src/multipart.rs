@@ -77,6 +77,9 @@ enum State {
     Delimited,
     /// Reading a part's field section.
     Fields,
+    /// Just after a part's fields, before the blank line that its content,
+    /// if it has any, follows.
+    Blank,
     /// Reading a part's content.
     Content,
     /// The closing delimiter was read.
@@ -325,11 +328,24 @@ impl MultipartParser {
                     }
 
                     let headers = Self::fields(&self.buffer[..end])?;
-                    self.buffer.advance(end + 2);
+                    self.buffer.advance(end);
                     self.scanned = 0;
                     self.part_size = 0;
-                    self.state = State::Content;
+                    self.state = State::Blank;
                     return Ok(Some(MultipartEvent::Part(headers)));
+                }
+                State::Blank => {
+                    // `body-part := MIME-part-headers [CRLF *OCTET]` (RFC 2046
+                    // §5.1.1): the CRLF is optional, and the one here is the
+                    // delimiter's own when a delimiter is what it begins.
+                    if self.buffer.starts_with(&self.delimiter) {
+                        self.state = State::Content;
+                    } else if self.delimiter.starts_with(&self.buffer) {
+                        return self.starved();
+                    } else {
+                        self.buffer.advance(2);
+                        self.state = State::Content;
+                    }
                 }
                 State::Content => {
                     if let Some(at) = Self::find(&self.buffer, &self.delimiter) {
@@ -432,19 +448,22 @@ impl Parameters {
 
         loop {
             rest = rest.trim_start_matches([' ', '\t', ';']);
-            if rest.is_empty() {
-                return None;
-            }
 
-            let (key, after) = rest.split_once('=')?;
-            let key = key.trim();
-            let after = after.trim_start();
+            // A parameter with no `=` is passed over, and does not take the
+            // name of the one after it.
+            let end = rest.find(['=', ';'])?;
+            if rest[end..].starts_with(';') {
+                rest = &rest[end..];
+                continue;
+            }
+            let key = rest[..end].trim_matches([' ', '\t']);
+            let after = rest[end + 1..].trim_start_matches([' ', '\t']);
 
             let (found, remainder) = match after.strip_prefix('"') {
                 Some(quoted) => Self::quoted(quoted)?,
                 None => {
                     let end = after.find(';').unwrap_or(after.len());
-                    (after[..end].trim().to_string(), &after[end..])
+                    (after[..end].trim_matches([' ', '\t']).to_string(), &after[end..])
                 }
             };
 
@@ -452,7 +471,9 @@ impl Parameters {
                 return Some(found);
             }
 
-            rest = remainder;
+            // Anything between a closing quote and the next `;` belongs to no
+            // parameter.
+            rest = &remainder[remainder.find(';')?..];
         }
     }
 }
@@ -593,7 +614,11 @@ impl Form {
     /// Returns [`Error::Protocol`] for a part whose `Content-Disposition` is
     /// missing, is not `form-data`, or names no field (RFC 7578 §4.2).
     pub fn field(headers: &Headers) -> Result<FormField, Error> {
-        let disposition = headers.get("content-disposition").ok_or_else(|| Error::Protocol("a form part has no Content-Disposition".into()))?;
+        // RFC 7578 §5.1 lets a form be in another charset, and a name in one
+        // is still a name: read as the URL-encoded form is, octets that are
+        // not UTF-8 become U+FFFD.
+        let disposition = headers.get_bytes("content-disposition").ok_or_else(|| Error::Protocol("a form part has no Content-Disposition".into()))?;
+        let disposition = &*String::from_utf8_lossy(disposition);
         let kind = disposition.split(';').next().unwrap_or_default().trim();
         if !kind.eq_ignore_ascii_case("form-data") {
             return Err(Error::Protocol("a form part's Content-Disposition is not form-data".into()));

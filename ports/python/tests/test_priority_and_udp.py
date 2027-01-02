@@ -13,7 +13,7 @@ from typing import List, Optional, Tuple
 
 import pytest
 
-from soyokaze import Capsule, CapsuleProtocol, Client, ClientConfig, Handler, Headers, Method, PlainTextResponse, Port, Priority, Request, Response, Server, ServerConfig, ServerHandle, UDPForwarder, UDPProxyPolicy, UDPProxyRequest, UDPTarget, UDPTemplate, Version
+from soyokaze import Capsule, CapsuleProtocol, Client, ClientConfig, Handler, Headers, Method, PlainTextResponse, Port, Priority, Request, Response, Server, ServerConfig, ServerHandle, UDPForwarder, UDPProxyPolicy, UDPProxyRequest, UDPProxySession, UDPTarget, UDPTemplate, Version
 from soyokaze.errors import ClosedError, InvalidError, VersionError
 
 # --- RFC 9218 §4, §8: the Priority field
@@ -388,3 +388,57 @@ async def test_prioritize_over_http_1_has_no_stream_to_move():
         with pytest.raises(VersionError):
             await connection.prioritize(1, Priority(0))
         await connection.close()
+
+async def tunnel(handle: ServerHandle, version: Version, target_port: int) -> UDPProxySession:
+    client = Client(ClientConfig(versions=[version]))
+    return await client.udp_proxy(f"http://127.0.0.1:{handle.port}/.well-known/masque/udp/{{target_host}}/{{target_port}}/", "127.0.0.1", target_port)
+
+@pytest.mark.parametrize("version", [Version.V1_1, Version.V2_0])
+async def test_a_cancelled_receive_leaves_sending_and_closing(version: Version):
+    target = loopback_target()
+    target_port = target.getsockname()[1]
+    server, handle = await serve(Proxy(UDPProxyPolicy(allow=["127.0.0.1"], allow_internal=True)), [version])
+    async with handle:
+        session = await tunnel(handle, version, target_port)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(session.receive(), 0.05)
+
+        await session.send(b"after")
+        payload, _ = await echo_once(target)
+        assert payload == b"after"
+        assert await asyncio.wait_for(session.receive(), 5) is None, "the direction given up on is fit only for a close"
+        await asyncio.wait_for(session.close(), 5)
+    target.close()
+
+class Deaf(Proxy):
+    """Accepts a tunnel and reads nothing from it."""
+
+    async def on_udp_proxy(self, proxy: UDPProxyRequest) -> None:
+        self.session = await proxy.accept()
+        self.leave = asyncio.Event()
+        await self.leave.wait()
+
+async def test_a_cancelled_send_leaves_receiving_and_a_cancelled_close_ends_the_tunnel():
+    handler = Deaf(UDPProxyPolicy(allow=["127.0.0.1"], allow_internal=True))
+    server, handle = await serve(handler, [Version.V2_0])
+    async with handle:
+        session = await tunnel(handle, Version.V2_0, 9)
+
+        async def flood() -> None:
+            while True:
+                await session.send(bytes(60000))
+
+        # The peer grants no more flow control window than it began with.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(flood(), 0.5)
+
+        await handler.session.send(b"still heard")
+        assert await session.receive(5) == b"still heard"
+
+        # The peer reads nothing, so the close waits; given up on, it ends
+        # the tunnel instead, and leaves nothing waiting.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(session.close(), 0.2)
+        with pytest.raises(ClosedError):
+            await asyncio.wait_for(session.close(), 5)
+        handler.leave.set()

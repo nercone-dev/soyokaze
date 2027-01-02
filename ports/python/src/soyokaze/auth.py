@@ -70,11 +70,14 @@ class Challenge:
         handle: Optional[int] = library.soyokaze_challenge_new(scheme, len(scheme), token68, 0 if token68 is None else len(token68))
         if not handle:
             raise InvalidError("the challenge was refused")
-        for name, value in self.params:
-            encoded_name, encoded_value = ffi.Library.encoded(name), ffi.Library.encoded(value)
-            if not library.soyokaze_challenge_append_param(handle, encoded_name, len(encoded_name), encoded_value, len(encoded_value)):
-                library.soyokaze_challenge_free(handle)
-                raise InvalidError("a parameter was refused")
+        try:
+            for name, value in self.params:
+                encoded_name, encoded_value = ffi.Library.encoded(name), ffi.Library.encoded(value)
+                if not library.soyokaze_challenge_append_param(handle, encoded_name, len(encoded_name), encoded_value, len(encoded_value)):
+                    raise InvalidError("a parameter was refused")
+        except BaseException:
+            library.soyokaze_challenge_free(handle)
+            raise
         return handle
 
     @classmethod
@@ -106,8 +109,10 @@ class Challenge:
         Digest challenges :meth:`Digest.from_challenge` refuses, and other
         schemes, are passed over. ``None`` when nothing is left.
         """
-        handles = [challenge.build() for challenge in challenges]
+        handles: List[int] = []
         try:
+            for challenge in challenges:
+                handles.append(challenge.build())
             # Any: a ctypes array type is built at run time.
             array: Any = (ctypes.c_void_p * max(len(handles), 1))(*handles)
             index = ctypes.c_size_t()

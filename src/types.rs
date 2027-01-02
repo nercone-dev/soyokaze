@@ -2280,10 +2280,11 @@ pub struct Headers {
 }
 
 impl Headers {
-    /// `1 << index` when `matched`, and zero otherwise.
+    /// `1 << index` when `matched`, and zero otherwise, as it is for an
+    /// `index` past the last of the 32 bits.
     #[inline]
     pub fn bit(matched: bool, index: u32) -> u32 {
-        (matched as u32) << index
+        (matched as u32).checked_shl(index).unwrap_or(0)
     }
 
     /// The presence bit that stands for a well-known field name, or zero.
@@ -2476,6 +2477,18 @@ impl Headers {
 
         self.present |= Self::well_known(&name);
         self.fields.push(HeaderField::new(name, value));
+    }
+
+    /// [`Headers::append`], putting the field before every other.
+    ///
+    /// For a field whose place matters: RFC 9110 §7.2 has a user agent send
+    /// `Host` first.
+    pub fn prepend(&mut self, name: impl Into<Text>, value: impl Into<Octets>) {
+        let mut name = name.into();
+        name.make_ascii_lowercase();
+
+        self.present |= Self::well_known(&name);
+        self.fields.insert(0, HeaderField::new(name, value));
     }
 
     /// Adds a field, dropping every field that already carries this name.
@@ -2980,9 +2993,9 @@ impl Message {
     /// Nothing is done to a body that already carries a `Content-Encoding`, to
     /// an absent or empty body, or to a message [`Message::is_codable`] refuses.
     /// `Content-Length` is corrected where the message carries one, and a
-    /// response whose coding was settled from `Accept-Encoding` is given
-    /// `Vary: Accept-Encoding`, without which a shared cache would hand one
-    /// peer's coding to another. A response's strong `ETag` is made weak and
+    /// response whose coding was settled from `Accept-Encoding`, no coding
+    /// included, is given `Vary: Accept-Encoding`, without which a shared
+    /// cache would hand one peer's coding to another. A response's strong `ETag` is made weak and
     /// its `Accept-Ranges` taken off, since both spoke of the octets before
     /// they were coded (RFC 9110 §8.8.1, §14.3). [`Message::compression`] ends up as the
     /// coding that was applied, or `None` when none was.
@@ -3006,6 +3019,26 @@ impl Message {
             return Ok(());
         };
 
+        if self.is_compressed() || !self.is_codable() || self.body.as_ref().is_none_or(Body::is_empty) {
+            self.compression = None;
+            return Ok(());
+        }
+
+        // RFC 9110 §12.5.5: a response chosen by Accept-Encoding has to say
+        // so, or a shared cache hands the coded body to clients that never
+        // asked for it, or the plain one to clients that did; so the answer
+        // that came out uncoded says it too. An existing `Vary` is extended,
+        // not trusted to cover it.
+        if compression == Compression::Auto && self.is_response() {
+            let headers = &mut self.headers;
+            let covered =
+                headers.get_all("vary").any(|value| value.split(',').map(str::trim).any(|token| token == "*" || token.eq_ignore_ascii_case("accept-encoding")));
+
+            if !covered {
+                headers.append_lowercase("vary", "Accept-Encoding");
+            }
+        }
+
         let settled = match compression {
             Compression::Auto => accepted,
             coding => Some(coding),
@@ -3015,11 +3048,6 @@ impl Message {
             self.compression = None;
             return Ok(());
         };
-
-        if self.is_compressed() || !self.is_codable() || self.body.as_ref().is_none_or(Body::is_empty) {
-            self.compression = None;
-            return Ok(());
-        }
 
         // A stream is coded as it is read, by the `BodyReader` a connection
         // sends it through, so its coded length is not known until it has
@@ -3047,7 +3075,6 @@ impl Message {
             None => None,
         };
 
-        let varying = compression == Compression::Auto && self.is_response();
         self.compression = Some(coding);
 
         let headers = &mut self.headers;
@@ -3057,16 +3084,6 @@ impl Message {
             Some(length) if headers.contains("content-length") => headers.set("content-length", length.to_string()),
             Some(_) => {}
             None => drop(headers.remove("content-length")),
-        }
-
-        // RFC 9110 §12.5.5: a response chosen by Accept-Encoding has to say
-        // so, or a shared cache hands the coded body to clients that never
-        // asked for it. An existing `Vary` is extended, not trusted to cover it.
-        let covered =
-            headers.get_all("vary").any(|value| value.split(',').map(str::trim).any(|token| token == "*" || token.eq_ignore_ascii_case("accept-encoding")));
-
-        if varying && !covered {
-            headers.append_lowercase("vary", "Accept-Encoding");
         }
 
         // RFC 9110 §8.8.1: a strong validator changes with any octet of the
@@ -3790,9 +3807,10 @@ impl Request {
     ///
     /// Every `Cookie` field is read, in order: HTTP/2 and HTTP/3 allow the
     /// field to be split into several (RFC 9113 §8.2.3, RFC 9114 §4.2.1).
+    /// A cookie that is not UTF-8 is left out, and the others are kept.
     pub fn cookies(&self) -> crate::cookies::Cookie {
-        let joined = self.headers.get_all("cookie").collect::<Vec<_>>().join("; ");
-        crate::cookies::Cookie::parse(&joined)
+        let joined = self.headers.get_all_bytes("cookie").collect::<Vec<_>>().join(&b"; "[..]);
+        crate::cookies::Cookie::parse_bytes(&joined)
     }
 
     /// Whether the request asks to be turned into a WebSocket; see
@@ -3916,7 +3934,9 @@ impl Request {
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when the `Content-Type` is neither form
-    /// type, or names multipart with no usable boundary, and otherwise as
+    /// type, or names multipart with no usable boundary, or when the body
+    /// carries a `Content-Encoding` and so is not a form until
+    /// it has been decoded ([`Message::decompress`]), and otherwise as
     /// [`Form::urlencoded`](crate::multipart::Form::urlencoded),
     /// [`FormReader::push`](crate::multipart::FormReader::push) and
     /// [`Request::chunk`].
@@ -3925,6 +3945,10 @@ impl Request {
 
         let content_type = self.headers.get("content-type").unwrap_or_default().to_string();
         let media = content_type.split(';').next().unwrap_or_default().trim();
+
+        if self.headers.get_all_utf8("content-encoding").is_none_or(Compression::encoded) {
+            return Err(Error::Protocol("the request body is coded; decode it before reading a form".into()));
+        }
 
         if media.eq_ignore_ascii_case(Form::URLENCODED) {
             let mut body = bytes::BytesMut::new();
@@ -4418,11 +4442,20 @@ pub struct Limits {
     /// octets of body, so a peer has to move that much data for each frame it
     /// is let off.
     pub h2_progress_octets: u64,
-    /// In seconds, how long closing after a connection error keeps reading and discarding what the peer still sends (0 does not linger).
+    /// In seconds, how long an HTTP/2 connection keeps reading and discarding what the peer still sends once it has sent everything and closed its side (0 does not linger).
     ///
     /// A socket closed with unread input is reset, and the reset can overtake
-    /// the GOAWAY that explains it.
+    /// the GOAWAY that explains a connection error, or the end of the last
+    /// response. It ends as soon as the peer closes, or has sent nothing for
+    /// [`Linger::QUIET`](crate::versions::common::Linger::QUIET).
     pub h2_linger_timeout: f64,
+    /// In seconds, how long an HTTP/1.x server keeps reading and discarding what the client still sends once it has closed its side (0 does not linger).
+    ///
+    /// The staged close of RFC 9112 §9.6, done only when the client has sent,
+    /// or may still be sending, something that was not read: a body the
+    /// handler did not take, or the rest of a request that was refused. It
+    /// ends as [`Limits::h2_linger_timeout`] does.
+    pub h1_linger_timeout: f64,
     /// In bytes, the buffered output size at which a body write flushes rather than growing.
     pub output_high_water: u64,
     /// One frame in this many goes to the stream that has waited longest for its turn, whatever its priority (0 leaves the order to priority alone).
@@ -4704,7 +4737,8 @@ impl Default for Limits {
             max_encoder_table_size: 64 * 1024,
             max_idle_frames: 1000,
             h2_progress_octets: 1024,
-            h2_linger_timeout: 1.0,
+            h2_linger_timeout: 10.0,
+            h1_linger_timeout: 10.0,
             output_high_water: 64 * 1024,
             h2_fair_share: 8,
             h2_initial_window_size: 1024 * 1024,

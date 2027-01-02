@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::helpers::sync::{Lock, Timeout};
+use crate::types::{Body, Message};
 use crate::versions::connection::{AnyConnection, Connection};
 #[cfg(doc)]
 use crate::versions::h2::H2Connection;
@@ -260,6 +261,44 @@ impl Pool {
         }
         retired.push(connection);
         Self::discard(retired);
+    }
+
+    /// Hands a connection back after an exchange that `response` answered:
+    /// to the pool when it can carry another request, and closed otherwise.
+    ///
+    /// An HTTP/1.x response whose body is still arriving holds the
+    /// connection until the body has been read or let go of, so the
+    /// connection goes back, or is closed, from a task of its own once it
+    /// has ([`AnyConnection::settle`]). One that will not be used again waits
+    /// for the body too: RFC 9112 §9.6 has a client close after reading the
+    /// last response, and a server that sees the client close while it is
+    /// still sending takes the client to be gone and cuts the body off.
+    pub async fn release(self: &Arc<Self>, origin: &str, connection: AnyConnection, response: &Message) {
+        let mut connection = connection;
+
+        if !matches!(connection, AnyConnection::H1(_)) {
+            self.put(origin, connection);
+            return;
+        }
+
+        if !connection.uploading() && !matches!(response.body, Some(Body::Stream(_))) {
+            match self.enabled() && connection.reusable() {
+                true => self.put(origin, connection),
+                false => connection.close().await,
+            }
+            return;
+        }
+
+        let pool = Arc::downgrade(self);
+        let origin = origin.to_owned();
+
+        tokio::spawn(async move {
+            let _ = connection.settle().await;
+            match pool.upgrade().filter(|pool| pool.enabled() && connection.reusable()) {
+                Some(pool) => pool.put(&origin, connection),
+                None => connection.close().await,
+            }
+        });
     }
 
     /// Puts a connection back for `origin`, to be handed out again. For one

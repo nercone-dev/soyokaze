@@ -20,7 +20,7 @@ at first sight and a rejected alternative is worth knowing, it is written down.
 
 ## Getting a working tree
 
-Requirements: Rust 1.88+ (edition 2024), CMake, a C/C++ toolchain, `clang` and
+Requirements: Rust 1.95+ (edition 2024), CMake, a C/C++ toolchain, `clang` and
 `libclang` (bindgen), Go and Perl (BoringSSL's build). On macOS, `brew install cmake go`;
 on Debian/Ubuntu, `apt-get install cmake clang libclang-dev golang-go perl`.
 Python work needs [uv](https://docs.astral.sh/uv/).

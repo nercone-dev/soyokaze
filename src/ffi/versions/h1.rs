@@ -71,6 +71,9 @@ pub struct H1Limits {
     /// Whether a client connection adds `Accept-Encoding` and decodes the
     /// responses it receives (`Limits::content_codings`). Added after 0.9.0.
     pub content_codings: bool,
+    /// How long a closing server reads and discards what the client still
+    /// sends (`Limits::h1_linger_timeout`). Added after 2.0.0.
+    pub linger_timeout: f64,
 }
 
 impl H1Limits {
@@ -100,6 +103,7 @@ impl H1Limits {
             brotli_window: limits.encoder.brotli_window,
             deflate_level: limits.encoder.deflate_level,
             content_codings: limits.content_codings,
+            linger_timeout: limits.linger_timeout,
         }
     }
 }

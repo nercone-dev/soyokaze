@@ -26,7 +26,7 @@
 //! inside the ID ([`StatelessResets::issue`]):
 //!
 //! ```text
-//! connection ID = random (12) | first 4 octets of HMAC-SHA256(key, "soyokaze connection id" | random)
+//! connection ID = random (8) | first 4 octets of HMAC-SHA256(key, "soyokaze connection id" | random)
 //! ```
 
 use crate::versions::common::Error;

@@ -449,3 +449,14 @@ fn the_cache_is_shared_across_threads() {
 
     assert_eq!(cache.len(), 4);
 }
+
+/// RFC 7838 §3.1: freshness counts from when the response was generated;
+/// its example has `ma=60` beside `Age: 30` fresh for 30 seconds more.
+#[test]
+fn an_alternatives_freshness_is_less_by_the_age_of_the_response() {
+    let aged = |age| match AltSvc::parse("h3=\":443\"; ma=60").expect("parse").aged(age) {
+        AltSvc::Services(services) => services[0].max_age,
+        AltSvc::Clear => panic!("cleared"),
+    };
+    assert_eq!((aged(0), aged(30), aged(60), aged(u64::MAX)), (60, 30, 0, 0));
+}

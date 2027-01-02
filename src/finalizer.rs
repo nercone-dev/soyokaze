@@ -202,8 +202,8 @@ impl Message {
 
     /// Fills in the fields a client owes on a request.
     ///
-    /// Adds `Host` when the caller left it out and there is an `authority` to
-    /// add — a connection built over a transport the caller already had knows
+    /// Adds `Host`, before every other field (RFC 9110 §7.2), when the
+    /// caller left it out and there is an `authority` to add — a connection built over a transport the caller already had knows
     /// none. Nothing here is version specific: HTTP/1.x puts the authority in
     /// `Host` and sends it as it stands, and HTTP/2 and HTTP/3 frame the same
     /// field as `:authority`, which is what [`Fields::of`] does with it.
@@ -235,7 +235,7 @@ impl Message {
         if let Some(authority) = authority
             && !headers.contains("host")
         {
-            headers.append_lowercase("host", authority);
+            headers.prepend("host", authority);
         }
 
         if accept_encoding && !tunneling && !headers.contains("accept-encoding") {

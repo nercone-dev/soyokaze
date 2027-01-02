@@ -32,6 +32,17 @@ impl AWSSigner {
         Some(AWSSigner { provider1, provider2, region, service })
     }
 
+    /// What stands for the hash of a body that is not signed.
+    pub const UNSIGNED: &'static str = "UNSIGNED-PAYLOAD";
+    /// The field S3 takes the body's hash in.
+    pub const CONTENT_HASH: &'static str = "x-amz-content-sha256";
+
+    /// Whether the service takes [`AWSSigner::UNSIGNED`] for the hash of a
+    /// body: only S3 does.
+    pub fn unsigned_allowed(&self) -> bool {
+        self.provider2 == "amz" && self.service == "s3"
+    }
+
     /// HMAC-SHA256 (RFC 2104).
     pub fn hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
         let mut block = [0u8; 64];
@@ -72,7 +83,8 @@ impl AWSSigner {
 
     /// The headers to add for a request, `Authorization` last: `(name,
     /// value)` pairs. `headers` are the fields already on the request,
-    /// which are signed too.
+    /// which are signed too, and `payload_hash` is the body's SHA-256 in hex,
+    /// or [`AWSSigner::UNSIGNED`].
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         &self,
@@ -80,7 +92,7 @@ impl AWSSigner {
         host: &str,
         target: &str,
         headers: &[(String, String)],
-        payload: &[u8],
+        payload_hash: &str,
         access: &str,
         secret: &str,
         now: std::time::SystemTime,
@@ -91,10 +103,9 @@ impl AWSSigner {
         let date = format!("{:04}{:02}{:02}", year, month + 1, day);
         let stamp = format!("{}T{:02}{:02}{:02}Z", date, in_day / 3600, (in_day / 60) % 60, in_day % 60);
         let date_header = format!("x-{}-date", self.provider2);
-        let payload_hash = AWSSigner::hex(&SHA256::digest(payload));
         let mut added: Vec<(String, String)> = vec![(date_header.clone(), stamp.clone())];
-        if self.provider2 == "amz" && self.service == "s3" {
-            added.push(("x-amz-content-sha256".to_string(), payload_hash.clone()));
+        if self.unsigned_allowed() && !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(AWSSigner::CONTENT_HASH)) {
+            added.push((AWSSigner::CONTENT_HASH.to_string(), payload_hash.to_string()));
         }
         let mut signed: Vec<(String, String)> =
             headers.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string())).filter(|(name, _)| name != "authorization").collect();

@@ -184,7 +184,7 @@ class ServerConfig:
     ``identity`` is an :class:`Identity`, ``tls`` a :class:`TLSConfig`,
     ``ech`` an :class:`ECHKeys`, and ``hsts`` an :class:`HSTSPolicy`;
     ``certificate`` and ``key`` are the blob shorthand for an identity of one
-    chain entry.
+    chain entry; one without the other raises :class:`InvalidError`.
 
     ``address`` is the address TCP and QUIC ports bind to, as text
     (``"127.0.0.1"``, ``"::1"``); ``None`` takes ``127.0.0.1``, so a server
@@ -327,6 +327,10 @@ class ServerConfig:
         if self.identity is not None:
             struct.identity = self.identity.handle
 
+        # Taken as no identity at all, half of one would serve plaintext.
+        if self.identity is None and (self.certificate is None) != (self.key is None):
+            raise InvalidError("certificate and key are given together, or neither is")
+
         if self.certificate is not None:
             certificate = ffi.Slice.of(ffi.Library.encoded(self.certificate))
             keepalive.append(certificate)
@@ -383,7 +387,7 @@ class ServerConfig:
             encoded = ffi.Slice.of(ffi.Library.encoded(name))
             names.append(encoded)
             entries.append(ffi.NamedIdentity(encoded, identity.handle))
-        array = (ffi.NamedIdentity * max(len(entries), 1))(*entries)
+        array: Any = (ffi.NamedIdentity * max(len(entries), 1))(*entries)
         array.keepalive = (names, list(server_names))
         return array
 
@@ -436,7 +440,8 @@ class ServerHandle:
     leaves the server running; await :meth:`close` to wind it down. The
     callbacks and the runtime are held on the server's behalf in
     :class:`Callbacks` until it can no longer reach them, so letting the
-    handle go is safe, if wasteful. Usable as an async context manager, which
+    handle go is safe, if wasteful; as the interpreter exits, such a server
+    stops calling its handler. Usable as an async context manager, which
     closes it on the way out::
 
         async with await server.serve(handler, [Port.TCP(8080)]) as handle:
@@ -513,6 +518,11 @@ class ServerHandle:
         closer = Threads.single()
         try:
             await Handle.offload(lambda: self.stop(timeout), exclusive=self.native, shared=(self.runtime.native,), threads=closer)
+        except InvalidError:
+            # A close already running takes the handle at any moment, after it
+            # was looked at above too: this one then has nothing left to do.
+            if self.native:
+                raise
         finally:
             closer.shutdown(wait=False)
 

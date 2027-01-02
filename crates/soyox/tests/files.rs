@@ -181,6 +181,22 @@ fn try_files_falls_back() {
     });
 }
 
+/// RFC 9110 §15.4: a redirection that leads back to itself is a loop.
+#[test]
+fn a_fallback_that_is_a_directory_redirects_nowhere() {
+    Harness::run(async {
+        let root = tree("loop");
+        let soyox = Harness::start(&config(&root, "try_files = [\"$path\", \"/empty\"]")).await;
+        for path in ["/nothing", "/nothing/", "/empty/"] {
+            assert_eq!(get(&Harness::url(&soyox, "web", path), &[]).await.status_code, 404, "{path}");
+        }
+        // The path asked for is still sent to its slashed form.
+        let response = get(&Harness::url(&soyox, "web", "/empty"), &[]).await;
+        assert_eq!((response.status_code, response.headers.get("location")), (301, Some("/empty/")));
+        soyox.shutdown(Some(1.0)).await;
+    });
+}
+
 #[test]
 fn precompressed_siblings_follow_accept_encoding() {
     Harness::run(async {

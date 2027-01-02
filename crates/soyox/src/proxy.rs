@@ -18,7 +18,9 @@
 //!
 //! A pooled connection the server had closed while it sat idle is not held
 //! against the server; the request is sent again on a fresh connection when
-//! it is idempotent, as RFC 9112 §9.3.1 allows.
+//! it is idempotent, as RFC 9112 §9.3.1 allows. Fresh is meant strictly: the
+//! other pooled connections are as old, and likely closed for the same
+//! reason.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -240,19 +242,28 @@ impl ProxyRoute {
 
         let mut tried = Vec::new();
         let mut attempts = 0;
+        // The server a pooled connection failed on, asked again on a new one.
+        let mut again = None;
         let mut stale_retried = false;
         let mut failure = 502;
         let mut reason = String::from("no server was available");
 
         while attempts <= self.retries {
-            let Some(index) = self.group.pick(&tried) else {
+            let fresh = again.is_some();
+            let Some(index) = again.take().or_else(|| self.group.pick(&tried)) else {
                 break;
             };
             tried.push(index);
             let in_flight = InFlight::new(Arc::clone(&self.group), index);
             let peer = &self.group.peers[index];
 
-            let (mut connection, reused) = match self.group.connection(index, self.timeouts, Some(&self.pool_keys[index])).await {
+            let opening = async {
+                match fresh {
+                    true => self.group.dial(index, self.timeouts, false).await.map(|connection| (connection, false)),
+                    false => self.group.connection(index, self.timeouts, &self.pool_keys[index]).await,
+                }
+            };
+            let (mut connection, reused) = match opening.await {
                 Ok(opened) => opened,
                 Err(error) => {
                     // Nothing was sent: any request may go to another server.
@@ -310,7 +321,7 @@ impl ProxyRoute {
                         // on a fresh one, once, without counting it as a
                         // failure.
                         stale_retried = true;
-                        tried.pop();
+                        again = tried.pop();
                     } else {
                         if delivered() {
                             self.group.failed(index);
@@ -403,8 +414,8 @@ impl ProxyRoute {
             };
             tried.push(index);
             let in_flight = InFlight::new(Arc::clone(&self.group), index);
-            match self.group.connection(index, self.timeouts, None).await {
-                Ok((connection, _)) => break (index, connection, in_flight),
+            match self.group.dial(index, self.timeouts, true).await {
+                Ok(connection) => break (index, connection, in_flight),
                 Err(error) => {
                     self.group.failed(index);
                     let status = if matches!(error, Error::Timeout(_)) { 504 } else { 502 };

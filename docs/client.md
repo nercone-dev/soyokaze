@@ -132,6 +132,12 @@ does.
   sent again on a fresh connection, but only when that is safe: the method is
   idempotent (RFC 9110 §9.2.2) and the body can be sent again (not a
   `Body::Stream`).
+- **Retry of a request the server did not process**: an HTTP/2 or HTTP/3 server
+  that closes a connection, or has no stream to spare, says which requests it
+  never processed (`GOAWAY`, `REFUSED_STREAM`, `H3_REQUEST_REJECTED`). Such a
+  request is sent again on a fresh connection whatever its method, since it
+  cannot act twice (RFC 9113 §8.7, RFC 9114 §5.2), at most
+  `Client::MAX_RESENDS` (2) times and only if its body can be sent again.
 - **A response that only the close ends** (neither `Content-Length` nor
   chunks) is whole over TLS only if the server sent its closure alert first
   (RFC 9112 §9.8). Without the alert, which anyone who can cut the connection
@@ -396,8 +402,8 @@ be (RFC 7838 §6).
 config.retry = RetryPolicy { max_retries: 3, ..RetryPolicy::default() };
 ```
 
-A request is retried after an I/O error, a closed connection or a timeout, and
-after a response whose status is in `statuses` (429 and 503). Only idempotent
+A request is retried after an I/O error, a closed connection, a timeout or a
+server's refusal to process it, and after a response whose status is in `statuses` (429 and 503). Only idempotent
 methods are retried (RFC 9110 §9.2.2) unless `idempotent_only` is off, and
 never a streamed body. The wait before retry *n* is `backoff · 2ⁿ` capped at
 `max_backoff`, half of it random (0.1 s and 10 s by default). A `Retry-After`
@@ -420,7 +426,9 @@ included. Basic sends the password as it is, so it is only sent over TLS unless
 `basic_over_plaintext` is set. A request that already has `Authorization` is
 left alone. A `401` that refuses what was sent unprompted, with the same challenge
 as before, is returned as it is (RFC 9110 §15.5.2); a Digest challenge with a
-new nonce is answered.
+new nonce is answered. A request with a streamed body cannot be sent again, so its
+`401` is returned as it is, but the challenge is remembered and the next request
+carries the answer.
 
 ### Expect: 100-continue
 
@@ -433,10 +441,10 @@ once, which RFC 9110 §10.1.1 allows.
 ### Responses that arrive before the request body ends
 
 A server may answer before it has read the whole request (RFC 9113 §8.1,
-RFC 9114 §4.1). Over HTTP/2 and HTTP/3, `send` returns the response as soon as
-it arrives, even when a streamed request body (`Body::Stream`, `Body::File`)
-has not all been sent. A request body that never ends therefore does not hold
-the response back.
+RFC 9114 §4.1, RFC 9112 §9.5). `send` returns the response as soon as it
+arrives, over every version, even when a streamed request body (`Body::Stream`,
+`Body::File`) has not all been sent. A request body that never ends therefore
+does not hold the response back.
 
 The rest of the body goes on being sent on a task of its own, since a stream
 carries both ways at once and RFC 9114 §4.1 has a client keep sending unless
@@ -446,9 +454,13 @@ the server asks it to stop. It stops when:
 - the server asks for no more (`RST_STREAM` with `NO_ERROR` on HTTP/2,
   `STOP_SENDING` with `H3_NO_ERROR` on HTTP/3), which leaves the response as
   it is. This is noticed even while the body's source has nothing to give;
+- over HTTP/1.1, which has no such signal, the response is not a 2xx and says
+  `Connection: close`, or the server closes the connection once its response is
+  complete, or you let go of the response body before its end;
 - the stream is reset, or the connection closes;
-- `Limits::send_timeout` (30 minutes by default) passes from when the response
-  was handed over, which resets the stream.
+- `Limits::send_timeout` (30 minutes by default) passes, from when the response
+  was handed over over HTTP/2 and HTTP/3, which resets the stream, and from when
+  the body began to go out over HTTP/1.1, which closes the connection.
 
 A body that fails, or ends short of its declared length, after the response was
 handed over still resets the stream, and reading the response body then fails.
@@ -456,8 +468,13 @@ Until the rest of the body has been sent, the connection stays open even if
 every handle to it has been dropped. Drop or end your body's source to stop
 sending.
 
-HTTP/1.1 still sends the whole request before it reads the response. A server
-that answers early and stops reading makes the upload wait until a timeout.
+Over HTTP/1.1 the connection carries nothing else until the body has gone out,
+so other requests use other connections meanwhile. A server that answers and
+closes without reading the rest usually makes the upload fail; `send` then
+returns the response it sent rather than the failure. Only a body that is
+streamed, or held in memory and larger than `Limits::inline_body_size`
+(64 KiB), is sent while the response is watched for; a smaller one goes out with
+the head.
 
 ### HTTP/2 connection sharing
 
@@ -477,7 +494,11 @@ connection back in use.
 ## WebSocket
 
 `client.websocket(url)` opens a WebSocket over whichever version is
-negotiated; `client.websocket_with(url, &WebSocketOptions { headers,
+negotiated. A server that negotiates HTTP/2 or HTTP/3 without allowing
+WebSocket on it (RFC 8441 §3, RFC 9220 §3; many do not) is dialled once more
+offering HTTP/1.1 alone, if `versions` includes it; listing only
+`Version::V1_1` saves that first connection where the server is known.
+`udp_proxy` does the same. `client.websocket_with(url, &WebSocketOptions { headers,
 protocols })` adds request fields and offers subprotocols (RFC 6455 §4.1),
 most preferred first. The handshake carries the jar's cookies and the
 origin's credentials like any request. The fields the handshake sets itself

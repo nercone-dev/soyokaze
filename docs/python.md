@@ -85,8 +85,8 @@ asyncio.run(main())
 - A refused WebSocket upgrade arrives in `on_request` like any request; over HTTP/2
   and HTTP/3 as a `CONNECT`, which a `2xx` would turn into a tunnel, so answer it
   with a `4xx`.
-- `handle.port` is the first bound port (useful with `Port.TCP(0)`), `handle.ports`
-  and `handle.addresses` all of them, and `await handle.close(timeout)` stops the
+- `handle.port` is the first bound port (useful with `Port.TCP(0)`), `handle.ports()`
+  and `handle.addresses()` all of them, and `await handle.close(timeout)` stops the
   server. As in Rust, `timeout` is required: `None` takes `shutdown_timeout`
   (30 s by default) and `0` waits as long as it takes. Use `async with` to close
   on exit, which closes with `None`. Every open WebSocket is closed with `1001`
@@ -105,6 +105,8 @@ asyncio.run(main())
 - A close whose timeout passes returns while handlers may still be running, but none
   is called afterwards. Cancelling `close` does not stop
   one that has begun; one that has not is never made, and can be asked for again.
+- A server left open when the interpreter exits stops calling its handler then. The
+  exit waits for handlers still running, one second at most.
 - `await Server().run(handler, ports, workers=0)` runs several worker threads
   (0 means one per core) and returns a `Cluster`. Every worker's callbacks reach
   the **one** event loop `run` was awaited from, so a CPU-bound Python handler is
@@ -114,7 +116,8 @@ asyncio.run(main())
 Configuration is `ServerConfig(...)` and `ServerLimits(...)` with the Rust fields as
 keyword arguments (`address` is text, `accept_backoff` a `(initial, maximum)`
 tuple). `certificate=` and `key=` are shorthand for an identity of one chain
-entry; `identity=Identity(...)` is the general form. Unset arguments take the
+entry, and one without the other raises `InvalidError`; `identity=Identity(...)` is
+the general form. Unset arguments take the
 library's defaults. `ServerConfig.compact()`, `ServerLimits.compact()`, `Limits.compact()`,
 `ClientConfig.compact()` and `ClientLimits.compact()` are the presets for small
 memory ([Limits](limits.md#compact-limits)). The content-coding settings are
@@ -390,11 +393,12 @@ class Echo(Handler):
 
 ## Cancellation
 
-Cancelling the task that awaits a call **on a connection or a WebSocket**
+Cancelling the task that awaits a call **on a connection, a WebSocket or a UDP
+tunnel**
 interrupts the call: it gives up, and the connection is left fit only to be
 closed, since it may have stopped partway through a message. A cancelled
-WebSocket receive leaves sending working and vice versa; the direction given up
-on is fit only for `close()`.
+receive on a WebSocket or a UDP tunnel leaves sending working and vice versa; the
+direction given up on is fit only for `close()`.
 
 A call that works on no connection (`Client.send`, reading a body) runs on until
 the library returns, and only the waiting stops; the objects it uses are kept

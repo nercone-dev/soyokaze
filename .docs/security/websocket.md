@@ -199,8 +199,8 @@ content codings, and is fuzzed and widely used).
 
 ## Tunnels over HTTP/2 and HTTP/3
 
-Over HTTP/2 the whole connection becomes one tunnel's carrier; over HTTP/3 one stream is
-tunnelled and the rest of the connection keeps serving. `tunnel_backlog` is how many
+Over HTTP/2 and HTTP/3 one stream is tunnelled and the rest of the connection keeps
+serving. `tunnel_backlog` is how many
 reads or writes a tunnel holds before it applies back pressure.
 
 ## Checking

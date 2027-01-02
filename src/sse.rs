@@ -23,6 +23,7 @@ use std::borrow::Cow;
 use std::mem;
 
 use crate::errors::Error;
+use crate::helpers::text::Text;
 
 /// One event, as HTML §9.2.6 dispatches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +36,11 @@ pub struct Event {
     /// The last event ID when the event was dispatched. It is kept from event
     /// to event until an `id` field changes it, and is empty when none has
     /// been set (or one set it to empty).
-    pub id: String,
+    ///
+    /// Events under one ID share it: a peer sets a long ID once and then
+    /// sends any number of events under it for a few octets each, so copying
+    /// it into each would let those octets cost thousands.
+    pub id: Text,
 }
 
 /// How much one event stream may hold in memory.
@@ -108,7 +113,7 @@ pub struct EventStream {
     /// for each of them.
     id_changed: bool,
     /// The last event ID string: the ID buffer as of the last dispatch.
-    last_event_id: String,
+    last_event_id: Text,
     /// The reconnection time, in milliseconds.
     retry: Option<u64>,
 }
@@ -132,7 +137,7 @@ impl EventStream {
             event: String::new(),
             id: String::new(),
             id_changed: false,
-            last_event_id: String::new(),
+            last_event_id: Text::new(),
             retry: None,
         }
     }
@@ -342,7 +347,7 @@ impl EventStream {
     /// Dispatches the event gathered so far, if it has data (HTML §9.2.6).
     fn dispatch(&mut self) -> Option<Event> {
         if mem::take(&mut self.id_changed) {
-            self.id.clone_into(&mut self.last_event_id);
+            self.last_event_id = Text::from(&self.id);
         }
 
         if self.data.is_empty() {

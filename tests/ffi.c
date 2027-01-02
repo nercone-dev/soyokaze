@@ -278,7 +278,7 @@ OFFSET(soyokaze_port_t, kind, 0);
 OFFSET(soyokaze_port_t, number, 4);
 OFFSET(soyokaze_port_t, path, 8);
 OFFSET(soyokaze_port_t, path_len, 16);
-LAYOUT(soyokaze_limits_t, 368, 8);
+LAYOUT(soyokaze_limits_t, 376, 8);
 OFFSET(soyokaze_limits_t, max_message_size, 0);
 OFFSET(soyokaze_limits_t, max_message_body_size, 8);
 OFFSET(soyokaze_limits_t, max_decompressed_body_size, 16);
@@ -337,6 +337,7 @@ OFFSET(soyokaze_limits_t, h2_initial_window_size, 356);
 OFFSET(soyokaze_limits_t, h2_max_send_frame_size, 360);
 OFFSET(soyokaze_limits_t, disable_grease, 364);
 OFFSET(soyokaze_limits_t, disable_content_codings, 365);
+OFFSET(soyokaze_limits_t, h1_linger_timeout, 368);
 LAYOUT(soyokaze_rate_t, 16, 8);
 OFFSET(soyokaze_rate_t, period, 0);
 OFFSET(soyokaze_rate_t, count, 8);
@@ -373,9 +374,9 @@ OFFSET(soyokaze_security_t, quic_version, 24);
 LAYOUT(soyokaze_ech_entry_t, 32, 8);
 OFFSET(soyokaze_ech_entry_t, host, 0);
 OFFSET(soyokaze_ech_entry_t, config_list, 16);
-LAYOUT(soyokaze_client_limits_t, 376, 8);
+LAYOUT(soyokaze_client_limits_t, 384, 8);
 OFFSET(soyokaze_client_limits_t, message, 0);
-OFFSET(soyokaze_client_limits_t, connection_timeout, 368);
+OFFSET(soyokaze_client_limits_t, connection_timeout, 376);
 LAYOUT(soyokaze_client_config_t, 320, 8);
 OFFSET(soyokaze_client_config_t, versions, 0);
 OFFSET(soyokaze_client_config_t, version_count, 8);
@@ -460,16 +461,16 @@ OFFSET(soyokaze_handler_t, on_connection, 40);
 OFFSET(soyokaze_handler_t, accept_udp_proxy, 48);
 OFFSET(soyokaze_handler_t, on_udp_proxy, 56);
 OFFSET(soyokaze_handler_t, udp_proxy_template, 64);
-LAYOUT(soyokaze_server_limits_t, 424, 8);
+LAYOUT(soyokaze_server_limits_t, 432, 8);
 OFFSET(soyokaze_server_limits_t, message, 0);
-OFFSET(soyokaze_server_limits_t, backlog, 368);
-OFFSET(soyokaze_server_limits_t, max_connections, 372);
-OFFSET(soyokaze_server_limits_t, max_connections_per_ip, 376);
-OFFSET(soyokaze_server_limits_t, max_connection_rate, 384);
-OFFSET(soyokaze_server_limits_t, rate_count, 392);
-OFFSET(soyokaze_server_limits_t, max_connection_history, 400);
-OFFSET(soyokaze_server_limits_t, worker_stack_size, 408);
-OFFSET(soyokaze_server_limits_t, max_pending_handshakes_per_ip, 416);
+OFFSET(soyokaze_server_limits_t, backlog, 376);
+OFFSET(soyokaze_server_limits_t, max_connections, 380);
+OFFSET(soyokaze_server_limits_t, max_connections_per_ip, 384);
+OFFSET(soyokaze_server_limits_t, max_connection_rate, 392);
+OFFSET(soyokaze_server_limits_t, rate_count, 400);
+OFFSET(soyokaze_server_limits_t, max_connection_history, 408);
+OFFSET(soyokaze_server_limits_t, worker_stack_size, 416);
+OFFSET(soyokaze_server_limits_t, max_pending_handshakes_per_ip, 424);
 LAYOUT(soyokaze_server_config_t, 232, 8);
 OFFSET(soyokaze_server_config_t, versions, 0);
 OFFSET(soyokaze_server_config_t, version_count, 8);
@@ -532,7 +533,7 @@ LAYOUT(soyokaze_multipart_event_t, 40, 8);
 OFFSET(soyokaze_multipart_event_t, kind, 0);
 OFFSET(soyokaze_multipart_event_t, headers, 8);
 OFFSET(soyokaze_multipart_event_t, data, 16);
-LAYOUT(soyokaze_h1_limits_t, 160, 8);
+LAYOUT(soyokaze_h1_limits_t, 168, 8);
 OFFSET(soyokaze_h1_limits_t, max_message_size, 0);
 OFFSET(soyokaze_h1_limits_t, max_message_body_size, 8);
 OFFSET(soyokaze_h1_limits_t, max_decompressed_body_size, 16);
@@ -556,6 +557,7 @@ OFFSET(soyokaze_h1_limits_t, brotli_quality, 140);
 OFFSET(soyokaze_h1_limits_t, brotli_window, 144);
 OFFSET(soyokaze_h1_limits_t, deflate_level, 148);
 OFFSET(soyokaze_h1_limits_t, content_codings, 152);
+OFFSET(soyokaze_h1_limits_t, linger_timeout, 160);
 LAYOUT(soyokaze_h2_limits_t, 224, 8);
 OFFSET(soyokaze_h2_limits_t, max_message_size, 0);
 OFFSET(soyokaze_h2_limits_t, max_message_body_size, 8);
@@ -911,6 +913,7 @@ static void check_server_config(void) {
     assert(soyokaze_server_handle_callbacks(NULL) == NULL);
     assert(soyokaze_cluster_callbacks(NULL) == NULL);
     assert(soyokaze_callback_count_in_flight(NULL) == 0);
+    soyokaze_callback_count_seal(NULL);
     soyokaze_callback_count_free(NULL);
 }
 
@@ -1241,6 +1244,15 @@ static void check_altsvc(void) {
     assert(soyokaze_alt_service_max_age(first) == 86400 && soyokaze_alt_service_default_max_age() == 86400);
     assert(soyokaze_alt_service_host(soyokaze_altsvc_get(field, 1)).data == NULL);
     assert(soyokaze_altsvc_get(field, 2) == NULL);
+
+    /* RFC 7838 §3.1: 24 hours unless stated, less the response's age. */
+    soyokaze_altsvc_t *stale = NULL;
+    assert(soyokaze_altsvc_parse(LIT("h2=\":443\", h2=\":8443\"; ma=10"), &stale, NULL) == SOYOKAZE_OK);
+    assert(soyokaze_altsvc_aged(stale, 60));
+    assert(soyokaze_alt_service_max_age(soyokaze_altsvc_get(stale, 0)) == 86340);
+    assert(soyokaze_alt_service_max_age(soyokaze_altsvc_get(stale, 1)) == 0);
+    assert(!soyokaze_altsvc_aged(NULL, 60));
+    soyokaze_altsvc_free(stale);
 
     soyokaze_altsvc_cache_t *cache = soyokaze_altsvc_cache_new(NULL);
     assert(soyokaze_altsvc_cache_learn(cache, LIT("https://example.com:443"), field));
@@ -2290,6 +2302,21 @@ static void check_udp_proxy(soyokaze_runtime_t *runtime, int32_t version) {
     assert(soyokaze_udp_session_receive(session, -1.0, &answer, &error) == SOYOKAZE_INVALID);
     soyokaze_error_free(error);
     error = NULL;
+
+    /* One direction interrupted leaves the other, and the close, working. */
+    soyokaze_udp_session_interrupt_receive(session);
+    assert(soyokaze_udp_session_receive(session, 10.0, &answer, &error) == SOYOKAZE_CLOSED);
+    soyokaze_error_free(error);
+    error = NULL;
+    assert(soyokaze_udp_session_send(session, LIT("more"), &error) == SOYOKAZE_OK);
+    got = recvfrom(target, payload, sizeof(payload), 0, (struct sockaddr *)&peer, &peer_len);
+    assert(got == 4 && memcmp(payload, "more", 4) == 0);
+    soyokaze_udp_session_interrupt_send(session);
+    assert(soyokaze_udp_session_send(session, LIT("late"), &error) == SOYOKAZE_CLOSED);
+    soyokaze_error_free(error);
+    error = NULL;
+    soyokaze_udp_session_interrupt_send(NULL);
+    soyokaze_udp_session_interrupt_receive(NULL);
 
     assert(soyokaze_udp_session_close(session, &error) == SOYOKAZE_OK);
     /* RFC 9297 §2.1: nothing is sent once this end's side is closed. */

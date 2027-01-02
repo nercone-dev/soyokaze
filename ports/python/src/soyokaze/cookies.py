@@ -156,6 +156,15 @@ class Cookie(Serialized):
             raise InvalidError("the value was refused")
         return cls(handle=handle)
 
+    @classmethod
+    def parse_bytes(cls, value: bytes) -> "Cookie":
+        """:meth:`parse` for a field value as it arrived, which need not be UTF-8.
+
+        A pair that is not UTF-8 is skipped, and the others are still read.
+        """
+        octets = ffi.Library.octets(value)
+        return cls(handle=library.soyokaze_cookie_parse_bytes(octets, len(octets)))
+
     def pairs(self) -> List[Tuple[str, str]]:
         """The name and value pairs, in the order they were sent."""
         count: int = library.soyokaze_cookie_count(self.handle)

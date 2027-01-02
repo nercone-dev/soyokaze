@@ -114,6 +114,27 @@ transition to trailers. It stops on a pending read and leaves validation to
 the consuming parser. The read buffer limits each poll to the current step of
 its ramp even when an earlier message left it with spare capacity.
 
+**A close is staged, in every version over TCP** (`common::Linger`). A socket closed
+with input unread, or that receives more afterwards, answers with a reset, and the reset
+takes with it whatever the peer had not read yet. HTTP/2 lingered after a connection
+error from the start; HTTP/1.x and WebSocket did not, and a handler that answered a
+300 KB upload without reading it lost the end of a 3 MB response every time. HTTP/2's
+orderly close did not either, and a client's own WINDOW_UPDATE for the last response
+drew the reset. Now each closes its writing side, then reads and discards until the peer
+closes, until nothing has come for `Linger::QUIET` (a reset answers only what arrives, so
+a silent peer is safe to leave), or until the version's linger timeout. HTTP/1.x lingers
+only when something was left unread, so an ordinary close keeps the connection's permit
+no longer than before. A WebSocket's reading half goes with the handler, so
+`WebSocketReader` leaves it to the writers when it is dropped (`WebSocketWriter::drain`).
+Rejected: lingering for the whole timeout whatever the peer does, which made a server's
+shutdown wait for every client that leaves its socket open.
+
+**A client keeps a connection until the last body has arrived** (`Pool::release`), even
+one it will not use again. It used to close its side as soon as the head said
+`Connection: close`, and nginx and Go's server take that for a client that has gone and
+cut the body off (RFC 9112 §9.6 has the client close after reading the response).
+soyox's upstreams use the same function, so the two cannot drift.
+
 Opening another protocol goes through `AnyConnection::request_switch` in every version
 (`open_tunnel`, `open_websocket_with`, soyox's proxy): it reads past interim responses,
 takes a `101` as the answer, and holds the wait to `receive_timeout`.
@@ -142,9 +163,25 @@ leave a window legitimately negative.
 
 A message is handed over as soon as its field section has arrived; its body follows
 through an `IncomingBody`, and a stream's credit is returned only as the body is
-read, so a reader that stops reading stops the peer. A reset takes the queued
-and consumed counts under one lock. Both END_STREAM paths check the declared
-length before the reader can observe EOF or trailers.
+read, so a reader that stops reading stops the peer. Both END_STREAM paths check
+the declared length before the reader can observe EOF or trailers. A body whose
+stream is reset stays readable up to where it was cut, so what is left of it stays
+in memory, and keeps counting (`H2Session::draining`), until its reader has taken or
+dropped it.
+
+What a stream is once it is gone is decided by who ended it. RFC 9113 §5.1 has frames
+on a stream this end reset ignored, and lets frames on one that closed otherwise fail
+the connection. The resets are remembered by name up to `max_concurrent_streams`, and
+past that only the highest forgotten identifier is kept, below which a stream is given
+the benefit of the doubt: a client that cancelled 150 requests at once used to lose the
+connection to the answer to the first. A tunnel with nothing to say does not count as
+a peer that is late (`H2Session::awaiting_peer`), so `read_timeout` does not end it.
+
+GOAWAY names every request handed over, taken from the queue or not, when the
+connection fails, since a receiver may still take it. A graceful close is not announced
+with a first GOAWAY of 2^31-1 as RFC 9113 §6.8 suggests: a request that crosses with
+it is refused with `REFUSED_STREAM`, which says the same thing, that it is safe to send
+again.
 
 Each stream's receive window is `h2_initial_window_size` (1 MiB by default, as Go's
 server gives). It used to be fixed at RFC 9113's 65,535, which capped one upload at
@@ -260,6 +297,18 @@ Decisions in the HTTP/3 and QUIC layers, and why:
   open the stream (MAX_STREAMS) still opens it, to reset it: opening a later
   stream opens every earlier one (§2.1), and one skipped would count against the
   limit for good.
+- **A request cancelled before it was read is not read.** A client cancels a
+  request it has sent whole with STOP_SENDING alone (RFC 9114 §4.1.1), which can
+  arrive with the request or ahead of it, when the session knows no such stream.
+  `H3Worker::refuse_stopped` asks about every new request stream before its first
+  read, and refuses one already stopped, counting it with the other resets.
+  The stop used to be forgotten: the handler ran, `quiche` let the stream go
+  meanwhile, and the response waited for credit until `send_timeout`, counted
+  against the connection's buffer all along. `QUICTransport::send` now also tells
+  a stream `quiche` has let go of from one out of credit, as
+  `StreamWrite::Stopped(0)`. Rejected: remembering stops by stream, which needs
+  a bound and a rule for when to forget; and a new `StreamWrite` variant, for the
+  reason given for `StreamRead` above.
 - **A request belongs to whoever waits for it.** `H3Connection::request` sends
   one command (`H3Command::Request`) that opens the stream, registers the
   responder and sends the head, and holds a guard that withdraws it
@@ -279,7 +328,13 @@ Decisions in the HTTP/3 and QUIC layers, and why:
   HTTP/2's does: a caller that closes and then reads on would otherwise wait for
   itself. `Exchange::run` relies on both, closing before and after its streams
   finish. `quiche` has no way to ask about one side of a stream, so what is
-  asked is whether it still holds the stream (`stream_capacity`). Rejected:
+  asked is whether it still holds the stream (`stream_capacity`). The last
+  handle going asks for a close too, as on HTTP/2. Nobody can then finish what
+  was left to send, so streams still open for sending are reset rather than
+  waited for: `H3_REQUEST_REJECTED` for requests no handle took,
+  `H3_REQUEST_CANCELLED` for the rest, which may have been processed. A close
+  after the GOAWAY of `max_requests_per_connection` sends a second, lower one
+  (RFC 9114 §5.2), since the first named requests nobody had taken yet. Rejected:
   returning at once and having the server sleep, which is either too short or a
   delay for everybody.
 - **Commands held for want of room do not hold up the rest.** Those that frame
@@ -376,6 +431,21 @@ Decisions in the HTTP/3 and QUIC layers, and why:
   no bound on how many, so refusing cost more than the flood it turned away. The
   gate is asked after the listener hands the connection over, so `quiche`'s state for
   it has been made; making the listener ask would put admission into the transport.
+- **Early data is told by when it is read, not by its packet alone.** `quiche`
+  holds a 0-RTT packet that overtakes the end of the ClientHello and reads it
+  along with a later Initial, so comparing the readable streams around 0-RTT
+  packets only missed it, and whoever replays a flight chooses its order. A server
+  reads no 1-RTT packet before its handshake completes (RFC 9001 §5.7), so
+  `QUICDriver::take_in` counts everything readable until then as early, and
+  compares around 0-RTT packets only after it.
+- **The application goes when the peer closes**, once it has read what came before,
+  which a slow reader of a body may have held back; at the latest when `quiche`
+  calls the connection closed.
+  That comes only after a draining period of three probe
+  timeouts (RFC 9000 §10.2), during which a handle would look usable and a request
+  on it would wait for nothing. The driver stays for that period by itself. What a
+  waiting request gets is `Error::Closed`, without the peer's code: `Error` has no
+  place for a connection's.
 - **The ID a client first sent to is retired, not freed**, once its handshake
   completes. A late copy of its Initial, whose token was still valid, otherwise
   opened a second connection that lived until its handshake timed out.
@@ -508,6 +578,23 @@ in. The decisions, with what was rejected:
   failure; it remains the way to notice a dead peer while a request waits); and
   retiring on every cancelled request (a caller that cancels often, as a search
   box does, would pay a handshake each time).
+- **A request the server did not process is sent again whatever its method.**
+  HTTP/2 and HTTP/3 servers say so for certain (`REFUSED_STREAM`, GOAWAY's last
+  stream ID, `H3_REQUEST_REJECTED`), and since connections are shared, each one a
+  server winds down would otherwise fail every request opened just behind its
+  GOAWAY, where HTTP/1.1 loses none. `Client::unprocessed` is the one place that
+  knows the codes; it takes the version, because a code means nothing outside its
+  own. The resend goes over a connection dialled for it, not through the pool,
+  which may still be lending the one that refused, and is bounded
+  (`Client::MAX_RESENDS`), since the peer chooses the code. Set aside: leaving it
+  to `RetryPolicy`, which is off by default and holds back non-idempotent methods.
+- **A WebSocket falls back to HTTP/1.1.** Whether a server allows extended
+  `CONNECT` is known only from its SETTINGS, after ALPN has settled the version, so
+  `Client::open_switchable` asks and, when refused, dials once more offering
+  HTTP/1.1 alone. Set aside: offering only HTTP/1.1 for every WebSocket, as browsers
+  do without an HTTP/2 connection at hand, which would give up RFC 8441 and 9220
+  where they work; and remembering the answer per origin, which would save the
+  first dial at the cost of state that goes stale.
 - **Retries are off by default.** `RetryPolicy::max_retries` is 0, since a
   library that retries on its own hides load from the server that asked for it
   to stop; when on, only idempotent methods and replayable bodies are retried, on
@@ -532,7 +619,7 @@ in. The decisions, with what was rejected:
   (the body was announced and not sent). HTTP/2 and HTTP/3 send the body at once,
   as RFC 9110 §10.1.1 allows; waiting there would need a per-stream state the
   drivers do not have, for no protocol gain.
-- **A response is handed over before the request body ends (HTTP/2, HTTP/3).**
+- **A response is handed over before the request body ends.**
   `H2Connection::request` and `H3Connection::request` race sending the body
   against the response. If the response arrives first, it is returned, and the
   rest of the send moves to a task of its own, held to `send_timeout` from
@@ -595,12 +682,44 @@ in. The decisions, with what was rejected:
   asking about every open request stream on each read;
   leaving the idle case to `send_timeout` (30 minutes by default holds the
   source and its stream state long after the exchange ended).
-  HTTP/1.1 still sends the whole request before reading. `H1Connection` runs one
-  exchange at a time through `&mut self`. Reading while writing would mean
-  splitting it into halves. That is not done yet: RFC 9112 §9.5 asks a client
-  to watch for an error response while sending and stop when the server is
-  closing. Today, a server that answers early and closes leaves the client with
-  a write error instead of that response.
+  *HTTP/1.1 does the same with its two halves* (`H1Connection::request`). The
+  writing half (`H1Output`) is a part of its own, as the reading half
+  (`H1Input`) was already, and is moved into the future that sends the body, so
+  the connection can be read meanwhile and the send can go on as a task once the
+  response is here. The half comes back through the same `Lent` slot a body
+  being read uses, and until it does the connection is `uploading` and the pool keeps
+  it back (`Pool::release`, `H1Connection::settle`): a request written then would
+  land in the middle of the body. It used to send the whole request before
+  reading, which lost the answer of a server that answered and closed, and
+  hung on an exchange where each end waits for the other.
+  HTTP/1.1 has no way for the server to say "no more", so the client has to
+  tell from what it does say. Not a 2xx and `Connection: close` is RFC 9112
+  §9.5's "does not wish to receive the message body and is closing", and stops
+  the body at once. A 2xx does not, whatever its `Connection`, since the server
+  may be answering as it reads. Once the response is over, anything that arrives
+  (the end of the stream above all) stops it. When the send itself fails the
+  transport is read once more, for no longer than `Linger::QUIET`, since what
+  the server said before it closed is usually there.
+  While the body goes out the response has no deadline of its own, neither its
+  head nor a body it has begun: a server may send its head, then read the whole
+  upload, and only then go on. So a read that runs out of time waits again
+  (`Patience`), and the full `read_timeout` and `receive_timeout` are allowed
+  from when the request is out. A response body is streamed then however small,
+  since the head must not wait for it. The first version held the response to
+  `read_timeout` from its first octet, and cut off every upload that outlasted
+  it. HTTP/2 leaves such a stream out of `H2Session::awaiting_peer`.
+  A body whose source fails would leave each end waiting for the other, so the
+  writing side is shut, and the read of the response ends with the reason.
+  The writing half is lent, not given (`Loan`): it comes back when the send is
+  done, fails or is dropped, so a request that times out part way can still be
+  closed with TLS's closure alert (RFC 9112 §9.8), and a `settle` that is
+  dropped can be called again. `settle` says why a request that was answered did
+  not go out whole, since the response alone does not show it.
+  *Set aside:* watching for every request, a small one included (a body up to
+  `inline_body_size` goes out in one write with its head, and a task and a
+  channel for each would cost every request for nothing); stopping the body as
+  soon as a complete response is there (a server may answer first and then read
+  on, and HTTP/2 and HTTP/3 keep sending).
 
 - **Interim responses are kept, bounded, and delivered as they arrive.**
   `Message::informational` holds up to `Message::MAX_INFORMATIONAL` (16) 1xx
@@ -895,7 +1014,8 @@ integer (RFC 9000 §16), which HTTP/3 frames and capsules share.
   streams can no longer open. An update for a closed stream is discarded,
   which §7.1 permits.
 - **Announcing.** A server sends `SETTINGS_NO_RFC7540_PRIORITIES = 1` (§2.1).
-  A client sends `PRIORITY_UPDATE` only after the server's SETTINGS said 1.
+  A client sends `PRIORITY_UPDATE` until the server's SETTINGS arrive, as
+  §2.1.1 recommends, and after that only if they said 1.
   §2.1 lets a client go on as if it had been 1 when it was absent, but an
   RFC 7540-only server is entitled to treat an unknown frame type as
   noise, so sending one there buys nothing. A peer that changes the value
@@ -1016,7 +1136,10 @@ Four modules, each usable on its own:
   `UDPTemplate::new` checks all of it, so a bad template fails when it is
   made rather than producing a URI a proxy cannot read. Variables other than
   the two expand to nothing (RFC 6570 §2.3, undefined variables) and are
-  ignored when a request target is read. A template may also be only a path
+  ignored when a request target is read. Reading treats `{?a}{&b}` as the
+  `{?a,b}` it expands like (RFC 6570 §3.2.9), and ends a value at the `?` or `&`
+  a following query expression starts with, which no expanded value contains.
+  A template may also be only a path
   from `/`, which is what a server compares against;
   `ConnectUDP::request` refuses one, since a client needs the whole URI.
   Rejected: refusing other variables, as the first version did. §2 allows

@@ -251,7 +251,7 @@ impl UDPTemplate {
                 }
                 Piece::Query { continuation, names } => {
                     for (index, (name, value)) in names.iter().filter_map(|name| value(name).map(|value| (name, value))).enumerate() {
-                        out.push(if index == 0 && !continuation { '?' } else { '&' });
+                        out.push(Self::lead(*continuation || index > 0));
                         out.push_str(name);
                         out.push('=');
                         out.push_str(&value);
@@ -291,10 +291,13 @@ impl UDPTemplate {
 
         let pieces = self.path_pieces();
         for (index, piece) in pieces.iter().enumerate() {
-            // A value runs to the next literal, or else to the query when
-            // it is in the path, or to the end.
+            // A value runs to the next literal or query expression, or else
+            // to the query when it is in the path, or to the end. It holds
+            // no '?' or '&' itself, which expansion percent-encodes (RFC
+            // 6570 §3.2.2, §3.2.8, §3.2.9).
             let stop = |rest: &str, in_query: bool| match pieces.get(index + 1) {
                 Some(Piece::Literal(next)) => rest.find(next.as_str()),
+                Some(Piece::Query { continuation, .. }) => rest.find(Self::lead(*continuation)),
                 _ if in_query => Some(rest.len()),
                 _ => Some(rest.find('?').unwrap_or(rest.len())),
             };
@@ -305,13 +308,9 @@ impl UDPTemplate {
                     in_query |= text.contains('?');
                 }
                 Piece::Simple(names) => {
-                    let defined: Vec<&String> = names.iter().filter(|name| Self::defined(name)).collect();
-                    if defined.is_empty() {
-                        continue;
-                    }
                     let (value, after) = rest.split_at(stop(rest, in_query)?);
                     let mut values = value.split(',');
-                    for name in defined {
+                    for name in names.iter().filter(|name| Self::defined(name)) {
                         let value = values.next().filter(|value| !value.is_empty() && !value.contains('/'))?;
                         set(name, Percent::decode_text(value))?;
                     }
@@ -321,11 +320,7 @@ impl UDPTemplate {
                     rest = after;
                 }
                 Piece::Query { continuation, names } => {
-                    if !names.iter().any(|name| Self::defined(name)) {
-                        continue;
-                    }
-                    let lead = if *continuation { '&' } else { '?' };
-                    let query = rest.strip_prefix(lead)?;
+                    let query = rest.strip_prefix(Self::lead(*continuation))?;
                     let (query, after) = query.split_at(stop(query, true)?);
                     for (name, value) in crate::codecs::percent::Form::parse(query) {
                         if names.contains(&name) {
@@ -349,8 +344,13 @@ impl UDPTemplate {
         UDPTarget::new(&host?, port.parse().ok()?).ok()
     }
 
-    /// The pieces from the path on: a whole URI's scheme and authority are
-    /// left out, since a request's target does not carry them.
+    /// The pieces a request's target is read against: those from the path on,
+    /// since a target carries no scheme or authority, but for expressions
+    /// whose every variable is undefined, which expand to nothing (RFC 6570
+    /// §3.2.1).
+    ///
+    /// A query expression and the continuations right after it are one piece:
+    /// `{?a}{&b}` expands to what `{?a,b}` does (§3.2.8, §3.2.9).
     fn path_pieces(&self) -> Vec<Piece> {
         let mut pieces = self.pieces.clone();
         if let Some(Piece::Literal(first)) = pieces.first_mut()
@@ -361,8 +361,24 @@ impl UDPTemplate {
                 None => *first = String::new(),
             }
         }
-        pieces.retain(|piece| !matches!(piece, Piece::Literal(text) if text.is_empty()));
+        pieces.retain(|piece| match piece {
+            Piece::Literal(text) => !text.is_empty(),
+            Piece::Simple(names) | Piece::Query { names, .. } => names.iter().any(|name| Self::defined(name)),
+        });
+        pieces.dedup_by(|next, piece| match (piece, next) {
+            (Piece::Query { names, .. }, Piece::Query { continuation: true, names: more }) => {
+                names.append(more);
+                true
+            }
+            _ => false,
+        });
         pieces
+    }
+
+    /// What a query expression expands to first: `&` for a continuation
+    /// (RFC 6570 §3.2.9), and `?` otherwise (§3.2.8).
+    fn lead(continuation: bool) -> char {
+        if continuation { '&' } else { '?' }
     }
 
     /// Whether `name` is one of the variables a template is expanded with.

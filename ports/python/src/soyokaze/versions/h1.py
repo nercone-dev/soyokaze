@@ -49,6 +49,7 @@ class H1Limits:
     brotli_window: int
     deflate_level: int
     content_codings: bool
+    linger_timeout: float
 
     def __init__(self, **ceilings: Union[int, float]) -> None:
         defaults = library.soyokaze_h1_limits_default()

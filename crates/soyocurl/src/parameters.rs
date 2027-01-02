@@ -389,8 +389,8 @@ impl ConfigFile {
     ///
     /// # Errors
     ///
-    /// [`ParameterError::ReadError`] for a line over the limit or a read
-    /// that fails, and as [`ConfigFile::parse`].
+    /// [`ParameterError::ReadError`] for a line over the limit or not in
+    /// UTF-8, or a read that fails, and as [`ConfigFile::parse`].
     pub fn read_lines(mut reader: Box<dyn std::io::BufRead>, display: &str, sink: &mut dyn ParameterSink, depth: usize) -> Result<(), ParameterError> {
         let mut number = 0;
         let mut line: Vec<u8> = Vec::new();
@@ -415,8 +415,16 @@ impl ConfigFile {
                 return Err(ParameterError::ReadError);
             }
             number += 1;
-            let text = String::from_utf8_lossy(&line);
-            ConfigFile::parse_line(text.trim_end_matches('\n'), display, number, sink, depth)?;
+            match std::str::from_utf8(&line) {
+                Ok(text) => ConfigFile::parse_line(text.trim_end_matches('\n'), display, number, sink, depth)?,
+                Err(_) if line.trim_ascii_start().starts_with(b"#") => {}
+                // Replacing what is not text would be to do something else
+                // than the file says.
+                Err(_) => {
+                    crate::report::Report::error(&format!("{}:{} is not UTF-8", display, number));
+                    return Err(ParameterError::ReadError);
+                }
+            }
         }
     }
 

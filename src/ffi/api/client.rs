@@ -673,6 +673,9 @@ impl ClientConfig {
         // SAFETY: the caller promises `no_proxy` is absent or valid.
         if let Some(list) = unsafe { Slice::borrow_text(self.no_proxy.data, self.no_proxy.len) } {
             config.no_proxy = crate::proxy::NoProxy::parse(list);
+        } else if !self.no_proxy.is_absent() {
+            // Passed over, it would send to the proxy what was to go direct.
+            return None;
         }
         config.proxy_from_environment = self.proxy_from_environment;
 

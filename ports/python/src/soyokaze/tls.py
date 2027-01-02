@@ -310,7 +310,7 @@ class Identity:
         last expires, and :meth:`Server.reload
         <soyokaze.api.server.Server.reload>` with it, is the caller's.
         """
-        octets = bytes(ocsp) if ocsp else None
+        octets = ffi.Library.octets(ocsp) if ocsp else None
         if library.soyokaze_identity_set_ocsp(self.handle, octets, 0 if octets is None else len(octets)) != 0:
             raise InvalidError("the OCSP response was refused")
 

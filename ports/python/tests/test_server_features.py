@@ -14,7 +14,7 @@ import asyncio
 import ssl
 import threading
 
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import pytest
 
@@ -569,3 +569,13 @@ async def test_a_name_that_matches_nothing_is_refused_without_a_default():
         assert await presented(handle.port, "a.test") == ssl.PEM_cert_to_DER_cert(SELF_SIGNED)
         with pytest.raises((ssl.SSLError, ConnectionError)):
             await presented(handle.port, "other.test")
+
+@pytest.mark.parametrize("half", [{"certificate": SELF_SIGNED}, {"key": KEY}])
+async def test_half_an_identity_is_refused_rather_than_served_in_plaintext(half: Dict[str, str]):
+    with pytest.raises(soyokaze.InvalidError, match="certificate and key"):
+        await serve(lambda request: PlainTextResponse("ok"), ServerConfig(**half))
+
+    # An identity takes the place of both, so a stray half beside one is moot.
+    server, handle = await serve(lambda request: PlainTextResponse("ok"), ServerConfig(identity=Identity([SELF_SIGNED], KEY), **half))
+    async with handle:
+        assert await presented(handle.port, "a.test") == ssl.PEM_cert_to_DER_cert(SELF_SIGNED)

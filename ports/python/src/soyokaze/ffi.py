@@ -135,6 +135,11 @@ class Buffer(Record):
 
     _fields_: ClassVar[Sequence[Tuple[str, Any]]] = [("data", POINTER(c_uint8)), ("len", c_size_t), ("capacity", c_size_t)]
 
+    data: Any
+    """The octets; a null pointer for none. Any: a ``POINTER`` instance has no type to annotate with."""
+    len: int
+    """How many octets there are."""
+
     def take(self) -> bytes:
         """The octets held here, releasing the buffer as they are read."""
         octets = ctypes.string_at(self.data, self.len) if self.data else b""
@@ -227,6 +232,7 @@ class Limits(Record):
         ("h2_max_send_frame_size", c_uint32),
         ("disable_grease", c_bool),
         ("disable_content_codings", c_bool),
+        ("h1_linger_timeout", c_double),
     ]
 
 class ClientLimits(Record):
@@ -518,6 +524,7 @@ class H1Limits(Record):
         ("brotli_window", c_uint32),
         ("deflate_level", c_uint32),
         ("content_codings", c_bool),
+        ("linger_timeout", c_double),
     ]
 
 class H2Limits(Record):
@@ -832,7 +839,26 @@ class Library:
         """Octets for an argument that may be ``str`` or ``bytes``."""
         if isinstance(text, str):
             return text.encode()
-        return bytes(text)
+        return cls.octets(text)
+
+    @classmethod
+    def octets(cls, data: Union[bytes, bytearray, memoryview]) -> bytes:
+        """``data`` as ``bytes``; :class:`TypeError` for what is not octets.
+
+        Anything that gives out its memory as a buffer is octets, an
+        ``array.array`` say, and so is what defines ``__bytes__``, as
+        :class:`Octets <soyokaze.types.Octets>` does. ``bytes(data)`` alone
+        would take an int for a count, and make that many NUL octets of it, or
+        an iterable of ints for octets.
+        """
+        if isinstance(data, bytes):
+            return data
+        if hasattr(type(data), "__bytes__"):
+            return bytes(data)
+        try:
+            return memoryview(data).tobytes()
+        except TypeError:
+            raise TypeError(f"octets are bytes or another buffer, not {type(data).__name__}") from None
 
     @classmethod
     def version(cls) -> Optional[str]:
@@ -911,6 +937,7 @@ Library.declare("soyokaze_headers_get_bytes", Slice, c_void_p, c_char_p, c_size_
 Library.declare("soyokaze_headers_get_all_bytes_count", c_size_t, c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_headers_get_all_bytes", Slice, c_void_p, c_char_p, c_size_t, c_size_t)
 Library.declare("soyokaze_headers_append", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
+Library.declare("soyokaze_headers_prepend", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_headers_append_lowercase", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_headers_set", c_bool, c_void_p, c_char_p, c_size_t, c_char_p, c_size_t)
 Library.declare("soyokaze_headers_remove", c_bool, c_void_p, c_char_p, c_size_t)
@@ -1050,6 +1077,7 @@ Library.declare("soyokaze_response_upgrade_required", c_void_p, c_void_p, c_int3
 # ------------------------------------------------------------------ cookies
 Library.declare("soyokaze_cookie_new", c_void_p)
 Library.declare("soyokaze_cookie_parse", c_void_p, c_char_p, c_size_t)
+Library.declare("soyokaze_cookie_parse_bytes", c_void_p, c_char_p, c_size_t)
 Library.declare("soyokaze_cookie_free", None, c_void_p)
 Library.declare("soyokaze_cookie_count", c_size_t, c_void_p)
 Library.declare("soyokaze_cookie_name", Slice, c_void_p, c_size_t)
@@ -1278,6 +1306,7 @@ Library.declare("soyokaze_client_callbacks_in_flight", c_size_t)
 Library.declare("soyokaze_server_handle_callbacks", c_void_p, c_void_p)
 Library.declare("soyokaze_cluster_callbacks", c_void_p, c_void_p)
 Library.declare("soyokaze_callback_count_in_flight", c_size_t, c_void_p)
+Library.declare("soyokaze_callback_count_seal", None, c_void_p)
 Library.declare("soyokaze_callback_count_free", None, c_void_p)
 Library.declare("soyokaze_handler_default", HandlerCallbacks)
 Library.declare("soyokaze_server_handle_signal", c_void_p, c_void_p)
@@ -1884,6 +1913,7 @@ Library.declare("soyokaze_altsvc_parse", c_int32, c_char_p, c_size_t, POINTER(c_
 Library.declare("soyokaze_altsvc_new_clear", c_void_p)
 Library.declare("soyokaze_altsvc_new_services", c_void_p, POINTER(c_void_p), c_size_t)
 Library.declare("soyokaze_altsvc_free", None, c_void_p)
+Library.declare("soyokaze_altsvc_aged", c_bool, c_void_p, c_uint64)
 Library.declare("soyokaze_altsvc_is_clear", c_bool, c_void_p)
 Library.declare("soyokaze_altsvc_count", c_size_t, c_void_p)
 Library.declare("soyokaze_altsvc_get", c_void_p, c_void_p, c_size_t)
@@ -1994,6 +2024,8 @@ Library.declare("soyokaze_udp_session_send", c_int32, c_void_p, c_char_p, c_size
 Library.declare("soyokaze_udp_session_receive", c_int32, c_void_p, c_double, POINTER(Buffer), POINTER(c_void_p))
 Library.declare("soyokaze_udp_session_close", c_int32, c_void_p, POINTER(c_void_p))
 Library.declare("soyokaze_udp_session_interrupt", None, c_void_p)
+Library.declare("soyokaze_udp_session_interrupt_send", None, c_void_p)
+Library.declare("soyokaze_udp_session_interrupt_receive", None, c_void_p)
 Library.declare("soyokaze_udp_session_host", Slice, c_void_p)
 Library.declare("soyokaze_udp_session_port", c_uint16, c_void_p)
 Library.declare("soyokaze_udp_session_unreliable", c_bool, c_void_p)

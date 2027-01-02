@@ -1153,7 +1153,9 @@ impl Decoder {
     /// when all of it was used, since the decoder may still hold output.
     ///
     /// Nothing is allocated here: the decoder writes only into `out`, so the
-    /// caller decides what a call may cost. An empty `out` uses nothing.
+    /// caller decides what a call may cost. An empty `out` writes nothing,
+    /// but the decoder may still take in some of `input`; the count says how
+    /// much.
     ///
     /// # Errors
     ///

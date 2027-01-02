@@ -251,7 +251,7 @@ class RuntimeError(Error, builtins.RuntimeError):
     """The runtime could not be built, or the call was made without one.
 
     The crate's ``Error`` has no such variant: this mirrors the C ABI's
-    ``SOYOKAZE_STATUS_RUNTIME``, which the boundary raises itself when the
+    ``SOYOKAZE_RUNTIME``, which the boundary raises itself when the
     runtime a call needs is missing or cannot be built, so a status coming
     back across the boundary always has a class to be raised as.
 
@@ -265,7 +265,7 @@ class PanicError(Error):
     """The library panicked during the call: a bug in the library.
 
     The crate's ``Error`` has no such variant: this mirrors the C ABI's
-    ``SOYOKAZE_STATUS_PANIC``, which the boundary raises in place of letting a
+    ``SOYOKAZE_PANIC``, which the boundary raises in place of letting a
     panic unwind into the caller (which would abort the process). The handles
     the call was given may be left half-changed, and are fit only to be freed.
     """

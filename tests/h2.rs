@@ -1721,17 +1721,18 @@ async fn a_server_keeps_answering_after_the_peers_goaway() {
 #[tokio::test]
 async fn closing_after_an_error_drains_for_at_most_the_linger_timeout() {
     let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
-    let mut server = H2Connection::new(server_pipe, Role::Origin, id(), limits());
+    let mut server = H2Connection::new(server_pipe, Role::Origin, id(), h2::H2Limits { linger_timeout: 1.0, ..h2::H2Limits::from(limits()) });
 
     client_pipe.write_all(b"PRI * HTTP/1.1\r\n\r\nmore octets the server will not read").await.expect("the fixture did not write");
     assert!(server.receive().await.is_err());
 
+    // The transport takes what the peer sends until it is let go of.
     let started = std::time::Instant::now();
-    server.close().await;
-    let lingered = started.elapsed();
-
-    assert!(lingered >= std::time::Duration::from_millis(900), "closed after {lingered:?}, without lingering");
-    assert!(lingered < std::time::Duration::from_secs(3), "lingered {lingered:?}, past the timeout");
+    while client_pipe.write_all(b"x").await.is_ok() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "lingered past the timeout");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(started.elapsed() >= std::time::Duration::from_millis(900), "closed after {:?}, without lingering", started.elapsed());
 
     let (_client_pipe2, server_pipe) = tokio::io::duplex(64 * 1024);
     let mut quiet = H2Connection::new(server_pipe, Role::Origin, id(), h2::H2Limits { linger_timeout: 0.0, ..h2::H2Limits::from(limits()) });
@@ -4793,4 +4794,464 @@ async fn an_error_after_a_graceful_goaway_is_still_reported() {
     }
     assert_eq!(said.iter().map(|(_, code)| *code).collect::<Vec<_>>(), [h2::Code::NO_ERROR, h2::Code::PROTOCOL_ERROR]);
     assert!(said[1].0 <= said[0].0, "the last stream identifier rose: {said:?}");
+}
+
+// --------------------------------------------------- ends of connections
+
+/// RFC 9113 §6.8: GOAWAY names the highest stream this end "might have taken
+/// some action on", so a peer that reads it does not send a request again
+/// that is being acted on already.
+#[tokio::test]
+async fn the_goaway_of_an_error_names_the_requests_handed_over() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+    let request = raw.headers(1, &POST, true);
+    raw.send(&[request]).await;
+    server.receive_message().await.expect("no request");
+
+    // RST_STREAM on an idle stream is a connection error (§6.4).
+    raw.send(&[Frame::RstStream { stream_id: StreamID(99), error_code: 0 }]).await;
+    assert_eq!(goaway_of(&raw.frames().await), Some((StreamID(1), h2::Code::PROTOCOL_ERROR)));
+}
+
+/// RFC 9113 §6.8: an endpoint SHOULD send GOAWAY before it closes, whatever
+/// the reason, a deadline included.
+#[tokio::test]
+async fn a_read_timeout_says_goaway() {
+    let (mut raw, server) = facing(Role::Origin, Limits { read_timeout: 0.2, ..limits() }, Vec::new()).await;
+    let request = raw.headers(1, &POST, false);
+    raw.send(&[request]).await;
+    let _request = server.receive_message().await.expect("no request");
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(goaway_of(&raw.frames().await), Some((StreamID(1), h2::Code::NO_ERROR)));
+}
+
+/// A tunnel is quiet when neither end has anything to say, which is no
+/// failure of the connection: RFC 9298 §3.1 wants a UDP tunnel kept for two
+/// minutes, and other streams have nothing to do with it.
+#[tokio::test]
+async fn a_quiet_tunnel_does_not_end_the_connection() {
+    let (mut raw, server) = facing(Role::Origin, Limits { read_timeout: 0.2, ..limits() }, Vec::new()).await;
+    let tunnel = raw.headers(1, &[(":method", "CONNECT"), (":authority", "a.test:1")], false);
+    raw.send(&[tunnel]).await;
+    let request = server.receive_message().await.expect("no request");
+    let mut accepted = Message::response(200, Version::V2_0);
+    accepted.stream_id = request.stream_id;
+    server.send_message(accepted).await.expect("the tunnel was not accepted");
+
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let other = raw.headers(3, &GET, true);
+    raw.send(&[other]).await;
+    assert_eq!(server.receive_message().await.expect("the connection ended").stream_id, Some(StreamID(3)));
+}
+
+/// RFC 9113 §5.1: after sending RST_STREAM an endpoint "MUST ignore frames"
+/// the peer had sent already, however many streams it reset meanwhile.
+#[tokio::test]
+async fn frames_on_any_stream_this_end_reset_are_ignored() {
+    let (mut raw, server) = facing(Role::Origin, Limits { max_concurrent_streams: 4, ..limits() }, Vec::new()).await;
+    let opened: Vec<Frame> = (0..40).map(|index| raw.headers(1 + 2 * index, &POST, false)).collect();
+    raw.send(&opened).await;
+    let refused = raw.frames().await;
+    assert!((4..40).all(|index| reset_with(&refused, 1 + 2 * index, h2::Code::REFUSED_STREAM)));
+
+    let late: Vec<Frame> = (4..40).map(|index| data(1 + 2 * index, b"late", true)).collect();
+    raw.send(&late).await;
+    assert_eq!(goaway_of(&raw.frames().await), None);
+    assert!(server.status().await.is_ok());
+}
+
+/// Octets a peer had on their way when its uploads were refused count as the
+/// data they are, not as a flood.
+#[tokio::test]
+async fn uploads_under_way_when_they_are_refused_are_no_flood() {
+    let (mut raw, server) = facing(Role::Origin, Limits { max_idle_frames: 50, ..limits() }, Vec::new()).await;
+    let request = raw.headers(1, &POST, false);
+    raw.send(&[request]).await;
+    let request = server.receive_message().await.expect("no request");
+    let mut refusal = Message::response(413, Version::V2_0);
+    refusal.stream_id = request.stream_id;
+    drop(request);
+    server.send_message(refusal).await.expect("no refusal");
+    assert!(reset_with(&raw.frames().await, 1, h2::Code::NO_ERROR));
+
+    let late: Vec<Frame> = (0..200).map(|_| data_of(1, vec![0; 4096], false)).collect();
+    raw.send(&late).await;
+    assert_eq!(goaway_of(&raw.frames().await), None);
+}
+
+/// A body stays in memory until its reader takes it, so it counts against
+/// `max_connection_buffer_size` until then, its stream reset or not.
+#[tokio::test]
+async fn a_body_left_unread_counts_after_its_stream_was_reset() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+    let head = raw.headers(1, &POST, false);
+    raw.send(&[head]).await;
+    let mut request = soyokaze::Request::try_from(server.receive_message().await.expect("no request")).expect("not a request");
+    raw.send(&[data_of(1, vec![1; 10_000], false), Frame::RstStream { stream_id: StreamID(1), error_code: h2::Code::CANCEL }]).await;
+    raw.frames().await;
+    assert_eq!(server.status().await.expect("status").buffered, 10_000);
+
+    // What arrived before the reset is still the reader's.
+    let first = request.chunk().await.expect("the octets were lost").expect("no octets");
+    assert!(!first.is_empty());
+    drop(request);
+    raw.frames().await;
+    assert_eq!(server.status().await.expect("status").buffered, 0);
+}
+
+/// A request nobody is left to answer is reset, and the connection closes:
+/// its peer would otherwise wait for good.
+#[tokio::test]
+async fn letting_go_of_a_server_resets_what_it_never_answered() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+    let request = raw.headers(1, &GET, true);
+    raw.send(&[request]).await;
+    drop(server.receive_message().await.expect("no request"));
+    drop(server);
+
+    let frames = raw.frames().await;
+    assert!(reset_with(&frames, 1, h2::Code::INTERNAL_ERROR), "{frames:?}");
+    assert_eq!(goaway_of(&frames), Some((StreamID(1), h2::Code::NO_ERROR)));
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(3), raw.inbox.fill(&mut raw.pipe, 0.0)).await.expect("the transport stayed open");
+    assert!(matches!(ended, Ok(false)), "{ended:?}");
+}
+
+/// A client still reading the last response sends WINDOW_UPDATE as it goes;
+/// a server that had let go of the socket would answer with a reset and cut
+/// the response short.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graceful_close_does_not_cut_off_the_last_response() {
+    const LENGTH: usize = 1_500_000;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("no listener");
+    let address = listener.local_addr().expect("no address");
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("no connection");
+        socket2::SockRef::from(&stream).set_send_buffer_size(1 << 20).expect("no buffer");
+        let mut server = H2Connection::new(stream, Role::Origin, id(), limits());
+        let request = server.receive_message().await.expect("no request");
+        let mut response = Message::response(200, Version::V2_0);
+        response.stream_id = request.stream_id;
+        response.body = Some(Body::Data(vec![7; LENGTH].into()));
+        server.send_message(response).await.expect("no response");
+        server.close().await;
+    });
+
+    let socket = tokio::net::TcpSocket::new_v4().expect("no socket");
+    socket.set_recv_buffer_size(32 * 1024).expect("no buffer");
+    let mut stream = socket.connect(address).await.expect("no connection");
+    let mut encoder = soyokaze::codecs::hpack::Encoder::new();
+    let fields: Vec<HeaderField> =
+        [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "a")].map(|(name, value)| HeaderField::new(name, value)).into();
+    let mut out = BytesMut::from(h2::PREFACE);
+    for frame in [
+        Frame::Settings { ack: false, params: vec![(h2::Settings::INITIAL_WINDOW_SIZE, 1 << 24)] },
+        Frame::WindowUpdate { stream_id: StreamID(0), increment: 1 << 24 },
+        Frame::Headers { stream_id: StreamID(1), end_stream: true, end_headers: true, dependency: None, block: encoder.encode(&fields).into() },
+    ] {
+        frame.encode_into(&mut out);
+    }
+    stream.write_all(&out).await.expect("no request");
+
+    let (mut inbox, mut received, mut whole) = (common::Buffer::new(), 0, false);
+    while !whole && inbox.fill(&mut stream, 5.0).await.expect("the connection was reset") {
+        while let Ok(Some((frame, _))) = Frame::take(inbox.as_bytes_mut(), h2::Settings::MAXIMUM_FRAME_SIZE) {
+            if let Ok(Frame::Data { data, end_stream, .. }) = frame {
+                received += data.len();
+                whole |= end_stream;
+                let mut credit = BytesMut::new();
+                Frame::WindowUpdate { stream_id: StreamID(0), increment: data.len().max(1) as u32 }.encode_into(&mut credit);
+                let _ = stream.write_all(&credit).await;
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+    }
+    assert_eq!((received, whole), (LENGTH, true));
+    server.await.expect("the server failed");
+}
+
+/// A response that arrived whole stands, though a later frame in the same
+/// read fails the connection.
+#[tokio::test]
+async fn a_whole_response_ahead_of_a_connection_error_is_kept() {
+    let (mut raw, client) = facing(Role::UserAgent, limits(), Vec::new()).await;
+    let asking = {
+        let client = client.clone();
+        tokio::spawn(async move { client.request(request(None)).await })
+    };
+    raw.frames().await;
+    let response = raw.headers(1, &[(":status", "204")], true);
+    raw.send(&[response, Frame::WindowUpdate { stream_id: StreamID(77), increment: 1 }]).await;
+    assert_eq!(asking.await.expect("join").expect("the response was lost").status_code, Some(204));
+}
+
+// ------------------------------------------------------------- reservations
+
+/// A reserved stream is given back when the send it was for is dropped while
+/// it waits for room, and belongs to the handle it was reserved for alone.
+#[tokio::test]
+async fn a_reservation_is_neither_leaked_nor_given_back_early() {
+    let (_raw, client) = facing(Role::UserAgent, Limits { command_backlog: 1, ..limits() }, vec![(h2::Settings::MAX_CONCURRENT_STREAMS, 2)]).await;
+    client.settings_remote().await.expect("no settings");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    for round in 0..5 {
+        let (first, second) = (client.reserve().expect("a slot leaked"), client.reserve().unwrap_or_else(|| panic!("a slot leaked in round {round}")));
+        assert!(client.reserve().is_none(), "RFC 9113 §5.1.2: two streams at most");
+        drop(first.clone());
+        assert!(client.reserve().is_none(), "a clone gave back a reservation that was not its own");
+
+        // Both polled before the driver runs, so the second finds no room.
+        let (mut one, mut two) = (Box::pin(first.request(request(None))), Box::pin(second.request(request(None))));
+        std::future::poll_fn(|context| {
+            let _ = std::future::Future::poll(one.as_mut(), context);
+            let _ = std::future::Future::poll(two.as_mut(), context);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop((one, two));
+        drop((first, second));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// RFC 9113 §6.8: no stream is opened after this end sent GOAWAY.
+#[tokio::test]
+async fn a_client_opens_nothing_after_it_closed() {
+    let (mut raw, mut client) = facing(Role::UserAgent, limits(), Vec::new()).await;
+    client.settings_remote().await.expect("no settings");
+    let other = client.clone();
+    let asking = {
+        let client = client.clone();
+        tokio::spawn(async move { client.request(request(None)).await })
+    };
+    raw.frames().await;
+    client.close().await;
+    assert!(!Connection::reusable(&client) && other.reserve().is_none());
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(1), other.request(request(None))).await.expect("it waited").is_err());
+    assert!(!raw.frames().await.iter().any(|frame| matches!(frame, Frame::Headers { .. })));
+    asking.abort();
+}
+
+// ----------------------------------------------------------------- messages
+
+/// RFC 9113 §8.2.3: split `cookie` fields MUST be joined with "; " before
+/// they are passed on to anything that is not HTTP/2.
+#[test]
+fn split_cookies_are_joined_into_one_field() {
+    let fields: Vec<HeaderField> =
+        [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "a"), ("cookie", "a=b"), ("x-a", "1"), ("cookie", "c=d"), ("cookie", "e=f")]
+            .map(|(name, value)| HeaderField::new(name, value))
+            .into();
+    for version in [Version::V2_0, Version::V3_0] {
+        let message = common::Fields::into_message(fields.clone(), version).expect("refused");
+        assert_eq!(message.headers.get_all("cookie").collect::<Vec<_>>(), ["a=b; c=d; e=f"]);
+        assert_eq!(message.headers.get("x-a"), Some("1"));
+    }
+}
+
+/// RFC 9113 §8.1.1: a message whose body is not the length it declares is
+/// malformed, and this end generates none. RFC 9110 §8.6 lets a response to
+/// HEAD, and a 304, declare the length they leave out.
+#[tokio::test]
+async fn a_body_that_is_not_its_declared_length_is_not_sent() {
+    let head = [(":method", "HEAD"), (":scheme", "http"), (":path", "/")];
+    for (fields, status, body, sent) in [(&GET, 200, 3, false), (&GET, 200, 10, true), (&GET, 200, 0, false), (&head, 200, 0, true), (&GET, 304, 0, true)] {
+        let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+        let request = raw.headers(1, fields, true);
+        raw.send(&[request]).await;
+        let request = server.receive_message().await.expect("no request");
+        let mut response = Message::response(status, Version::V2_0);
+        response.stream_id = request.stream_id;
+        response.headers.append("content-length", "10");
+        response.body = (body > 0).then(|| Body::Data(vec![1; body].into()));
+        assert_eq!(server.send_message(response).await.is_ok(), sent, "{status} to {fields:?} with {body} octets");
+        assert_eq!(status_on(&raw.frames().await, 1).is_some(), sent);
+    }
+}
+
+/// What is written to a tunnel goes out without a flush, as on a socket: a
+/// protocol that writes and then waits for the answer would hang otherwise.
+#[tokio::test]
+async fn octets_written_to_a_tunnel_go_out_without_a_flush() {
+    let (mut raw, server) = facing(Role::Origin, limits(), Vec::new()).await;
+    let tunnel = raw.headers(1, &[(":method", "CONNECT"), (":authority", "a.test:1")], false);
+    raw.send(&[tunnel]).await;
+    let request = server.receive_message().await.expect("no request");
+    let mut accepted = Message::response(200, Version::V2_0);
+    accepted.stream_id = request.stream_id;
+    server.send_message(accepted).await.expect("the tunnel was not accepted");
+
+    let mut tunnel = server.tunnel(StreamID(1), None);
+    tunnel.write_all(b"hello").await.expect("write");
+    assert!(raw.frames().await.iter().any(|frame| matches!(frame, Frame::Data { data, .. } if &data[..] == b"hello")));
+}
+
+/// A timeout too long for the clock is a timeout that never comes.
+#[tokio::test]
+async fn a_timeout_past_the_end_of_the_clock_is_no_failure() {
+    for forever in [1e18, 1e19, 1e300] {
+        let (_raw, server) =
+            facing(Role::Origin, Limits { read_timeout: forever, write_timeout: forever, keepalive_interval: forever, ..limits() }, Vec::new()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(server.status().await.is_ok(), "{forever}");
+    }
+}
+
+/// RFC 9113 §6.8, §8.7: a request the connection could no longer send was not
+/// processed, and its error says so, as for one the GOAWAY left out.
+#[tokio::test]
+async fn a_request_after_goaway_fails_as_one_never_processed() {
+    let (mut raw, client) = facing(Role::UserAgent, limits(), Vec::new()).await;
+    client.settings_remote().await.expect("no settings");
+    raw.send(&[Frame::GoAway { last_stream_id: StreamID(0), error_code: h2::Code::NO_ERROR, debug_data: Vec::new() }]).await;
+    raw.frames().await;
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(2), client.request(request(None))).await.expect("it waited");
+    assert!(matches!(refused, Err(Error::Stream { code, .. }) if code == u64::from(h2::Code::REFUSED_STREAM)), "{refused:?}");
+}
+
+/// A server that goes away closes once its GOAWAY is out, so a client may
+/// find that it can no longer write before it has read the GOAWAY. What it
+/// says of the requests under way holds all the same.
+#[tokio::test]
+async fn a_goaway_is_heard_though_the_transport_takes_no_more() {
+    let (near, far) = tokio::io::duplex(1 << 20);
+    let (mut reading, mut writing) = tokio::io::split(far);
+    struct Deaf<T>(T, std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Deaf<T> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            context: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            // Nothing is read until a write has failed: the order the kernel
+            // may well report the two in.
+            match self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                true => std::pin::Pin::new(&mut self.0).poll_read(context, buffer),
+                false => std::task::Poll::Pending,
+            }
+        }
+    }
+    impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Deaf<T> {
+        fn poll_write(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>, data: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+            // The opening goes out; the request after it finds nobody.
+            if data.starts_with(b"PRI") {
+                return std::pin::Pin::new(&mut self.0).poll_write(context, data);
+            }
+            self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(context)
+        }
+        fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(context)
+        }
+    }
+
+    let client = H2Connection::new(Deaf(near, Default::default()), Role::UserAgent, id(), limits());
+    let mut preface = vec![0u8; h2::PREFACE.len()];
+    tokio::io::AsyncReadExt::read_exact(&mut reading, &mut preface).await.expect("no preface");
+
+    let mut out = BytesMut::new();
+    Frame::Settings { ack: false, params: Vec::new() }.encode_into(&mut out);
+    Frame::GoAway { last_stream_id: StreamID(0), error_code: h2::Code::NO_ERROR, debug_data: Vec::new() }.encode_into(&mut out);
+    writing.write_all(&out).await.expect("no GOAWAY");
+    writing.shutdown().await.expect("no end");
+
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(5), client.request(request(None))).await.expect("it waited");
+    assert!(matches!(refused, Err(Error::Stream { code, .. }) if code == u64::from(h2::Code::REFUSED_STREAM)), "{refused:?}");
+}
+
+/// A request made at the very moment the connection ends is answered with an
+/// error, never left waiting, whichever of the two comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_races_the_end_of_the_connection_never_hangs() {
+    for _ in 0..300 {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let client = H2Connection::new(near, Role::UserAgent, id(), limits());
+        let asking: Vec<_> = (0..8)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(async move { while client.request(request(None)).await.is_ok() {} })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        drop(far);
+        for asking in asking {
+            tokio::time::timeout(std::time::Duration::from_secs(5), asking).await.expect("a request was left waiting").expect("join");
+        }
+    }
+}
+
+/// What the peer does after the connection has ended keeps nobody waiting: a
+/// peer that goes on sending is read for a while, but the calls on the
+/// connection return at once.
+#[tokio::test]
+async fn a_peer_that_goes_on_sending_keeps_no_call_waiting() {
+    let (mut client_pipe, server_pipe) = tokio::io::duplex(64 * 1024);
+    let server = H2Connection::new(server_pipe, Role::Origin, id(), limits());
+    client_pipe.write_all(b"PRI * HTTP/1.1\r\n\r\n").await.expect("the fixture did not write");
+    assert!(server.receive_message().await.is_err());
+    let trickling = tokio::spawn(async move {
+        while client_pipe.write_all(b"x").await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+
+    let started = std::time::Instant::now();
+    assert!(server.receive_message().await.is_err());
+    assert!(server.status().await.is_err());
+    let mut response = Message::response(200, Version::V2_0);
+    response.stream_id = Some(StreamID(1));
+    assert!(server.send_message(response).await.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_millis(500), "the calls took {:?}", started.elapsed());
+    trickling.abort();
+}
+
+/// RFC 9110 §9.3.6, RFC 9113 §8.5, RFC 9114 §4.4: a CONNECT names a host and
+/// a port, and one with an empty or invalid port MUST be rejected. An
+/// extended CONNECT (RFC 8441 §4) names an authority as any request does.
+#[test]
+fn a_connect_with_an_unusable_port_is_malformed() {
+    let fields = |fields: &[(&str, &str)]| fields.iter().map(|(name, value)| HeaderField::new(*name, *value)).collect::<Vec<_>>();
+    for version in [Version::V2_0, Version::V3_0] {
+        for (authority, usable) in
+            [("a.test:443", true), ("[::1]:1", true), ("a.test", false), ("a.test:", false), ("a.test:0", false), ("a.test:99999", false)]
+        {
+            let message = common::Fields::into_message(fields(&[(":method", "CONNECT"), (":authority", authority)]), version);
+            assert_eq!(message.is_ok(), usable, "{authority} over {version}");
+        }
+        let extended = [(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "https"), (":path", "/"), (":authority", "a.test")];
+        assert!(common::Fields::into_message(fields(&extended), version).is_ok());
+    }
+}
+
+/// A server that has begun to answer may wait for the rest of the request
+/// before it goes on (RFC 9113 §8.1), so it is not late while that is still
+/// being sent, and is once it has been.
+#[tokio::test]
+async fn a_response_begun_early_waits_for_the_upload() {
+    let (mut raw, client) = facing(Role::UserAgent, Limits { read_timeout: 0.2, ..limits() }, Vec::new()).await;
+    client.settings_remote().await.expect("no settings");
+    let (sender, body) = soyokaze::types::BodyStream::channel(1, None);
+    let mut upload = request(None);
+    upload.method = Some(Method::POST);
+    upload.body = Some(Body::Stream(body));
+    let asking = {
+        let client = client.clone();
+        tokio::spawn(async move { client.request(upload).await })
+    };
+    raw.frames().await;
+    let head = raw.headers(1, &[(":status", "200")], false);
+    raw.send(&[head]).await;
+    let mut response = soyokaze::Response::try_from(asking.await.expect("join").expect("no response")).expect("not a response");
+
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    sender.send("late").await.expect("the upload was cut");
+    drop(sender);
+    let late = raw.frames().await;
+    assert!(late.iter().any(|frame| matches!(frame, Frame::Data { data, .. } if &data[..] == b"late")), "{late:?}");
+
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(3), response.bytes()).await.expect("the response has no deadline left");
+    assert!(waited.is_err());
 }

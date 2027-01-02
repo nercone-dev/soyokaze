@@ -8,6 +8,8 @@ drifted rendering is caught rather than taken for the behaviour.
 
 import builtins
 import inspect
+import pathlib
+import re
 
 from typing import Any, Callable, List, Type
 
@@ -856,3 +858,17 @@ def test_functions_are_on_the_type_the_crate_puts_them_on(module: str, owner: st
     # Dunder names are the interpreter's own (Python 3.14 adds `__annotate__`).
     free = [name for name, value in vars(loaded).items() if inspect.isfunction(value) and value.__module__ == loaded.__name__ and not name.startswith("__")]
     assert free == [], f"{module} has functions at its top level: {free}"
+
+# ----------------------------------------------------------------- names
+
+REPOSITORY: pathlib.Path = pathlib.Path(__file__).resolve().parents[3]
+
+def test_every_status_the_texts_name_is_one_the_header_declares():
+    header = (REPOSITORY / "include" / "soyokaze.h").read_text(encoding="utf-8")
+    declared = set(re.findall(r"\bSOYOKAZE_\w+", re.sub(r"/\*.*?\*/", "", header, flags=re.S))) | {"SOYOKAZE_LIBRARY"}
+    texts = [REPOSITORY / "include" / "soyokaze.h", REPOSITORY / "docs" / "c.md", REPOSITORY / ".docs" / "ffi.md", *(REPOSITORY / "src" / "ffi").rglob("*.rs"), *(REPOSITORY / "ports" / "python" / "src").rglob("*.py")]
+    unknown = {(text.name, name) for text in texts for name in re.findall(r"\bSOYOKAZE_\w*[A-Z0-9]\b", text.read_text(encoding="utf-8")) if name not in declared}
+    assert unknown == set()
+
+def test_what_the_package_exports_is_its_own():
+    assert not {"Optional", "TypeAlias"} & set(soyokaze.__all__), "the typing module's names are not the package's"

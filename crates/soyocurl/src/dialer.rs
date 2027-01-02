@@ -86,46 +86,57 @@ pub struct ConnectTo {
     pub from_port: Option<u16>,
     /// The host to connect to instead, or empty to keep it.
     pub to_host: String,
-    /// The port to connect to instead, or `None` to keep it.
-    pub to_port: Option<u16>,
+    /// The port to connect to instead as it was written, or empty to keep
+    /// it. Read only when the entry applies, as curl does.
+    pub to_port: String,
 }
 
 impl ConnectTo {
-    /// Reads one `--connect-to` argument.
+    /// Reads one `--connect-to` argument; the last colon may be left out.
+    /// `None` for one that can match no connection.
     pub fn parse(text: &str) -> Option<ConnectTo> {
         let mut parts: Vec<String> = Vec::with_capacity(4);
         let mut rest = text;
-        for index in 0..4 {
-            if index == 3 {
-                parts.push(rest.to_string());
-                break;
-            }
-            if let Some(inner) = rest.strip_prefix('[') {
-                let (host, after) = inner.split_once(']')?;
-                parts.push(host.to_string());
-                rest = after.strip_prefix(':')?;
-            } else {
-                let (part, after) = rest.split_once(':')?;
-                parts.push(part.to_string());
-                rest = after;
-            }
+        for index in 0..3 {
+            let (part, after) = match rest.strip_prefix('[') {
+                Some(inner) => inner.split_once(']')?,
+                None => rest.split_at(rest.find(':').unwrap_or(rest.len())),
+            };
+            parts.push(part.to_string());
+            rest = match after.strip_prefix(':') {
+                Some(after) => after,
+                None if index == 2 && after.is_empty() => "",
+                None => return None,
+            };
         }
         let port = |text: &str| -> Option<Option<u16>> { if text.is_empty() { Some(None) } else { text.parse().ok().map(Some) } };
-        Some(ConnectTo { from_host: parts[0].to_ascii_lowercase(), from_port: port(&parts[1])?, to_host: parts[2].clone(), to_port: port(&parts[3])? })
+        Some(ConnectTo { from_host: parts[0].to_ascii_lowercase(), from_port: port(&parts[1])?, to_host: parts[2].clone(), to_port: rest.to_string() })
     }
 
     /// Where `host:port` is to be connected, after the first entry that
     /// matches.
-    pub fn apply(entries: &[ConnectTo], host: &str, port: u16) -> (String, u16) {
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::SETOPT_OPTION_SYNTAX`] when that entry's port is none:
+    /// going to the original host instead would reach the very server the
+    /// option is there to avoid.
+    pub fn apply(entries: &[ConnectTo], host: &str, port: u16) -> Result<(String, u16), Failure> {
         for entry in entries {
             let host_matches = entry.from_host.is_empty() || entry.from_host.eq_ignore_ascii_case(host);
             let port_matches = entry.from_port.is_none_or(|from| from == port);
             if host_matches && port_matches {
                 let to_host = if entry.to_host.is_empty() { host.to_string() } else { entry.to_host.clone() };
-                return (to_host, entry.to_port.unwrap_or(port));
+                let to_port = match entry.to_port.as_str() {
+                    "" => port,
+                    digits => digits
+                        .parse()
+                        .map_err(|_| Failure::new(Failure::SETOPT_OPTION_SYNTAX, format!("No valid port number in '{}:{}'", entry.to_host, digits)))?,
+                };
+                return Ok((to_host, to_port));
             }
         }
-        (host.to_string(), port)
+        Ok((host.to_string(), port))
     }
 }
 
@@ -325,7 +336,10 @@ impl<'a> Dialer<'a> {
     /// [`Failure::COULDNT_RESOLVE_HOST`] when nothing is left.
     pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, Failure> {
         let lower = host.to_ascii_lowercase();
-        let entry = self.resolve.iter().find(|entry| entry.port == port && (entry.host == lower || entry.host == "*"));
+        // A later entry replaces an earlier one, and `*` is for the hosts no
+        // entry names.
+        let named = |name: &str| self.resolve.iter().rev().find(|entry| entry.port == port && entry.host == name);
+        let entry = named(&lower).or_else(|| named("*"));
         let mut addresses: Vec<SocketAddr> = match entry {
             Some(entry) => {
                 self.trace.info(&format!("Resolve address '{}' found illegal", host).replace(" found illegal", " from --resolve"), self.transfer, None);
@@ -565,12 +579,21 @@ impl<'a> Dialer<'a> {
         stream.write_all(line.as_bytes()).await.map_err(|error| Failure::new(Failure::SEND_ERROR, error.to_string()))
     }
 
-    /// Opens a connection to `scheme://host:port`.
+    /// Opens a connection to `scheme://host:port`. With an `alternative`
+    /// (RFC 7838 §2), HTTP/3 is tried at its host and port; the certificate
+    /// is still checked for `host` (§2.1).
     ///
     /// # Errors
     ///
     /// The failure, with curl's code.
-    pub async fn open(&self, scheme: &str, host: &str, port: u16, started: Instant) -> Result<Connected, Failure> {
+    pub async fn open(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        alternative: Option<&crate::caches::AltEntry>,
+        started: Instant,
+    ) -> Result<Connected, Failure> {
         let secure = matches!(scheme, "https" | "wss");
         let versions = Dialer::versions(self.operation.http, secure, self.operation.no_alpn);
         let authority = soyokaze::URL::authority_of(if secure { "https" } else { "http" }, host, port);
@@ -596,32 +619,30 @@ impl<'a> Dialer<'a> {
         }
 
         let proxy = ProxyChoice::choose(self.operation, scheme, host, port)?;
-        let (target_host, target_port) = ConnectTo::apply(&self.connect_to, host, port);
+        let (target_host, target_port) = ConnectTo::apply(&self.connect_to, host, port)?;
 
         if let Some(proxy) = proxy {
             return self.through_proxy(proxy, scheme, secure, host, &target_host, target_port, id, &authority, &versions, started).await;
         }
 
-        let addresses = self.resolve(&target_host, target_port).await?;
-        let namelookup = started.elapsed().as_secs_f64();
-
         if versions.first() == Some(&Version::V3_0) && secure {
-            self.trace.info(&format!("  Trying {} with QUIC...", Dialer::display(addresses[0])), self.transfer, None);
-            let quic_id = self.client.id(host, &Port::QUIC(target_port));
+            // --connect-to says where to go whatever the server offers.
+            let (quic_host, quic_port) = match alternative {
+                Some(entry) if (target_host.as_str(), target_port) == (host, port) => (entry.to_host.as_str(), entry.to_port),
+                _ => (target_host.as_str(), target_port),
+            };
+            let quic_id = self.client.id(host, &Port::QUIC(quic_port));
             let attempt = match self.operation.tls_max {
                 1..=3 => Err(Failure::new(Failure::SSL_CONNECT_ERROR, "QUIC needs at least TLS version 1.3")),
-                _ => match self.client.connect_quic_to(host, &addresses, quic_id, &authority).await {
-                    Ok(connection) => crate::tls::TLSSetup::check_pin(self.operation, connection).await,
-                    Err(error) => Err(Failure::new(Failure::QUIC_CONNECT_ERROR, format!("QUIC connection error: {}", error))),
-                },
+                _ => self.quic(host, quic_host, quic_port, quic_id, &authority, started).await,
             };
             match attempt {
-                Ok(connection) => {
+                Ok((connection, remote, namelookup)) => {
                     let now = started.elapsed().as_secs_f64();
-                    self.trace.info(&format!("Connected to {} ({}) port {} using HTTP/3", host, addresses[0].ip(), target_port), self.transfer, None);
+                    self.trace.info(&format!("Connected to {} ({}) port {} using HTTP/3", host, remote.ip(), remote.port()), self.transfer, None);
                     return Ok(Connected {
                         connection,
-                        remote: Some(addresses[0]),
+                        remote: Some(remote),
                         local: None,
                         namelookup,
                         connect: now,
@@ -636,6 +657,8 @@ impl<'a> Dialer<'a> {
             }
         }
 
+        let addresses = self.resolve(&target_host, target_port).await?;
+        let namelookup = started.elapsed().as_secs_f64();
         let mut stream = self.tcp(&target_host, &addresses, started).await?;
         let connect = started.elapsed().as_secs_f64();
         let remote = stream.peer_addr().ok();
@@ -650,6 +673,40 @@ impl<'a> Dialer<'a> {
         let connection = self.finish(secure, host, Box::new(stream), id, &authority, &stream_versions).await?;
         let appconnect = if secure { started.elapsed().as_secs_f64() } else { 0.0 };
         Ok(Connected { connection, remote, local, namelookup, connect, appconnect, proxy_used: false, forwarding: None, connect_code: 0 })
+    }
+
+    /// Opens an HTTP/3 connection for `host` to `to_host:to_port`, and says
+    /// which address answered and when the name was resolved.
+    ///
+    /// The addresses are raced here, one to each call of the library, which
+    /// does not say which of several it connected to.
+    ///
+    /// # Errors
+    ///
+    /// As [`Dialer::resolve`], [`Failure::QUIC_CONNECT_ERROR`] when no address
+    /// answers, and as [`crate::tls::TLSSetup::check_pin`].
+    async fn quic(
+        &self,
+        host: &str,
+        to_host: &str,
+        to_port: u16,
+        id: soyokaze::ConnectionID,
+        authority: &str,
+        started: Instant,
+    ) -> Result<(AnyConnection, SocketAddr, f64), Failure> {
+        let addresses = self.resolve(to_host, to_port).await?;
+        let namelookup = started.elapsed().as_secs_f64();
+        let attempt = |address: SocketAddr| {
+            self.trace.info(&format!("  Trying {} with QUIC...", Dialer::display(address)), self.transfer, None);
+            let id = id.clone();
+            async move { self.client.connect_quic_to(host, &[address], id, authority).await.map(|connection| (connection, address)) }
+        };
+        let none = || soyokaze::Error::Invalid(format!("{} resolved to no address", to_host));
+        let (connection, remote) = Client::race(&Client::interleave(&addresses), self.client.config.connection_attempt_delay, attempt, none)
+            .await
+            .map_err(|error| Failure::new(Failure::QUIC_CONNECT_ERROR, format!("QUIC connection error: {}", error)))?;
+        let connection = crate::tls::TLSSetup::check_pin(self.operation, connection).await?;
+        Ok((connection, remote, namelookup))
     }
 
     /// Runs TLS (for `secure`) and builds the connection over `transport`.

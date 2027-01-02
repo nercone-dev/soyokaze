@@ -2006,3 +2006,44 @@ fn a_default_client_reaches_the_public_web() {
     let response = runtime.block_on(async { client.get("https://example.com/").send().await }).expect("example.com must be reachable with the platform roots");
     assert_eq!(response.status_code, 200);
 }
+
+/// The alert a TLS server with an identity for `other.test` alone ends the
+/// handshake of a client with that asks for `name`, or for none; `None` when
+/// the handshake completes.
+fn refusal_of(name: Option<&str>) -> Option<i32> {
+    let issued = issue("other.test");
+    let identity = Identity::new(vec![issued.certificate_pem.clone().into_bytes()], issued.key_pem.clone().into_bytes());
+    let config = ServerConfig { versions: vec![Version::V1_1], server_names: vec![tls::NamedIdentity::new("other.test", identity)], ..ServerConfig::default() };
+    let cluster = Server::new(config).run(Echo, &[Port::TCP(0)], 1).expect("the port did not open");
+    let port = cluster.address().expect("the cluster has no address").port();
+
+    let transport = std::net::TcpStream::connect(("127.0.0.1", port)).expect("no connection");
+    let connector = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).expect("no connector").build();
+    let mut config = connector.configure().expect("no configuration");
+    config.set_verify(boring::ssl::SslVerifyMode::NONE);
+    config.set_verify_hostname(false);
+    config.set_use_server_name_indication(name.is_some());
+
+    let alert = match config.connect(name.unwrap_or("unnamed.test"), transport) {
+        Ok(_) => None,
+        Err(boring::ssl::HandshakeError::Failure(failed)) => {
+            let errors = failed.error().ssl_error().expect("the transport failed rather than TLS").errors();
+            // BoringSSL reports an alert it received as 1000 more than its number.
+            Some(errors.first().expect("no error was reported").reason_code() - 1000)
+        }
+        Err(error) => panic!("{error}"),
+    };
+    cluster.close(Some(1.0));
+    alert
+}
+
+/// RFC 6066 §3: a server that "does not recognize the server name" and aborts
+/// does so "by sending a fatal-level unrecognized_name(112) alert"; RFC 8446
+/// §9.2 has one that requires a name answer a ClientHello without one with
+/// `missing_extension` (109, §6).
+#[test]
+fn a_server_name_no_identity_is_for_is_refused_by_the_alert_that_says_so() {
+    assert_eq!(refusal_of(Some("other.test")), None);
+    assert_eq!(refusal_of(Some("unknown.test")), Some(112));
+    assert_eq!(refusal_of(None), Some(109));
+}

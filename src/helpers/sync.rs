@@ -76,6 +76,19 @@ impl Timeout {
         Self::armed(seconds).then(|| Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX))
     }
 
+    /// When a timeout in seconds that starts now runs out, or `None` when it
+    /// means "wait forever".
+    ///
+    /// As [`Timeout::duration`], a value too large for the clock gives a time
+    /// decades away rather than overflowing it.
+    pub fn deadline(seconds: f64) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        Self::duration(seconds).map(|wait| now.checked_add(wait).unwrap_or(now + Self::FOREVER))
+    }
+
+    /// A wait no connection outlives: 30 years, which every clock can add.
+    pub const FOREVER: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
     /// Runs an operation under a deadline.
     ///
     /// A `seconds` that [`Timeout::duration`] rejects means no deadline at all,

@@ -250,8 +250,13 @@ impl StaticFiles {
             };
             match self.lookup(&candidate).await {
                 Lookup::File(file) => return self.file(request, &file).await,
+                // Only the request's own path can be answered by sending the
+                // client to it slashed. A fallback that is a directory would
+                // send it from one path of its own to the next for ever.
                 Lookup::Directory(directory) => {
-                    if let Some(response) = self.directory(&candidate, &directory, values).await {
+                    if (candidate.ends_with('/') || candidate == path)
+                        && let Some(response) = self.directory(&candidate, &directory, values).await
+                    {
                         return response;
                     }
                 }

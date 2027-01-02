@@ -5,7 +5,86 @@
 //! does not look like one is read as `Set-Cookie` lines, as curl does.
 
 use soyokaze::cookies::{CookieJar, StoredCookie};
+use std::collections::HashSet;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The cookies of a run, which every operation shares, and which of them a
+/// server set.
+///
+/// Each operation reads its `-b` files anew, and what a file says of a cookie
+/// a server has set or deleted meanwhile is out of date: as in curl, it does
+/// not replace it.
+#[derive(Default)]
+pub struct CookieEngine {
+    /// The cookies.
+    pub jar: CookieJar,
+    /// The cookies servers have set or deleted.
+    live: Mutex<HashSet<CookieKey>>,
+}
+
+/// What makes two cookies one (RFC 6265 §5.3 step 11), and whether its
+/// domain is that host alone.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CookieKey {
+    /// The name.
+    pub name: String,
+    /// The domain.
+    pub domain: String,
+    /// The path.
+    pub path: String,
+    /// Whether it is for that host alone.
+    pub host_only: bool,
+}
+
+impl CookieKey {
+    /// The key of `cookie`.
+    pub fn of(cookie: &StoredCookie) -> CookieKey {
+        CookieKey { name: cookie.name.clone(), domain: cookie.domain.clone(), path: cookie.path.clone(), host_only: cookie.host_only }
+    }
+}
+
+impl CookieEngine {
+    /// Takes in the `Set-Cookie` values of a response from `url`.
+    pub fn learn(&self, url: &soyokaze::URL, values: &[&str], now: Instant) {
+        self.jar.learn(url, values, now);
+        // A jar leaves no trace of a cookie it deletes, so the names are
+        // taken from the same values without what would expire them.
+        let lasting = |attribute: &&str| {
+            let name = attribute.split('=').next().unwrap_or("").trim();
+            !name.eq_ignore_ascii_case("max-age") && !name.eq_ignore_ascii_case("expires")
+        };
+        let kept: Vec<String> = values
+            .iter()
+            .filter_map(|value| {
+                let mut parts = value.split(';');
+                let pair = parts.next()?;
+                Some(std::iter::once(pair).chain(parts.filter(lasting)).collect::<Vec<_>>().join(";"))
+            })
+            .collect();
+        let named = CookieJar::new();
+        named.learn(url, &kept.iter().map(String::as_str).collect::<Vec<_>>(), now);
+        let named = named.entries.into_inner().unwrap_or_else(PoisonError::into_inner);
+        self.live.lock().unwrap_or_else(PoisonError::into_inner).extend(named.iter().map(CookieKey::of));
+    }
+
+    /// Takes in a cookie file, as [`CookieFile::load`] reads it, but for the
+    /// cookies servers have had their say on.
+    pub fn load(&self, text: &[u8], junk_session: bool) {
+        let read = CookieJar::new();
+        CookieFile::load(&read, text, junk_session);
+        let read = read.entries.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.jar.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        for cookie in read {
+            let key = CookieKey::of(&cookie);
+            if !live.contains(&key) {
+                entries.retain(|existing| CookieKey::of(existing) != key);
+                entries.push(cookie);
+            }
+        }
+    }
+}
 
 /// The Netscape cookie file format.
 pub struct CookieFile;

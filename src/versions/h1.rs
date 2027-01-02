@@ -87,6 +87,8 @@ pub struct H1Limits {
     pub encoder: EncoderSettings,
     /// Whether a client connection adds `Accept-Encoding` and decodes what comes back; see [`Limits::content_codings`].
     pub content_codings: bool,
+    /// In seconds, how long a closing server reads and discards what the client still sends; see [`Limits::h1_linger_timeout`].
+    pub linger_timeout: f64,
 }
 
 impl Default for H1Limits {
@@ -118,6 +120,7 @@ impl From<Limits> for H1Limits {
             body_rate_grace: limits.body_rate_grace,
             encoder: limits.encoder(),
             content_codings: limits.content_codings,
+            linger_timeout: limits.h1_linger_timeout,
         }
     }
 }
@@ -528,8 +531,6 @@ impl StartLine {
 
     /// [`StartLine::version`] over raw octets.
     ///
-    /// # Errors
-    ///
     /// Any `HTTP/1.x` (RFC 9112 §2.3: one digit on each side of the dot) is
     /// read: `HTTP/1.0` as HTTP/1.0, and `HTTP/1.1` or any higher minor
     /// version as HTTP/1.1. RFC 9110 §2.5 has a recipient process a message
@@ -873,6 +874,10 @@ impl Routing {
             return Err(Error::Protocol(format!("request target {target:?} is not an origin-form path and query")));
         }
 
+        if form == TargetForm::Authority && !Authority::is_tunnel_target(target) {
+            return Err(Error::Protocol(format!("CONNECT target {target:?} names no usable port")));
+        }
+
         let authority = match form {
             TargetForm::Absolute => TargetForm::authority(target),
             _ => None,
@@ -1040,13 +1045,16 @@ pub struct Field;
 impl Field {
     /// Appends one field line, terminator included, in the given casing.
     ///
+    /// The value is written exactly as given, `obs-text` included (RFC 9110
+    /// §5.5).
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Protocol`] when the name is not a token or the value
     /// carries a control octet — either of which would let the field break out
-    /// of its line and inject another.
-    /// The value is written exactly as given, `obs-text` included (RFC 9110
-    /// §5.5).
+    /// of its line and inject another — and when the value starts or ends
+    /// with whitespace, which is no part of a value (RFC 9110 §5.5) and which
+    /// HTTP/2 and HTTP/3 refuse too.
     pub fn write(name: &str, value: impl AsRef<[u8]>, case: HeaderCase, out: &mut BytesMut) -> Result<(), Error> {
         let value = value.as_ref();
 
@@ -1056,6 +1064,10 @@ impl Field {
 
         if !Scan::is_field_value(value) {
             return Err(Error::Protocol(format!("field value of {name:?} contains a control character")));
+        }
+
+        if Scan::trim_whitespace(value).len() != value.len() {
+            return Err(Error::Protocol(format!("field value of {name:?} starts or ends with whitespace")));
         }
 
         let start = out.len();
@@ -1976,6 +1988,18 @@ where
         }
     }
 
+    /// Whether the transport holds octets nobody has read, asked once without
+    /// waiting. What is found is gone, so this is for an input nothing will
+    /// be read from again.
+    fn waiting(&mut self) -> bool {
+        let mut probe = [0u8; 1];
+        let mut window = tokio::io::ReadBuf::new(&mut probe);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let polled = std::pin::Pin::new(&mut self.reader).poll_read(&mut context, &mut window);
+
+        matches!(polled, std::task::Poll::Ready(Ok(()))) && !window.filled().is_empty()
+    }
+
     /// Whether a whole chunked body has already arrived, taking in what the
     /// transport already has without waiting for more.
     ///
@@ -2201,42 +2225,316 @@ where
     }
 }
 
-/// Where an [`H1Input`] lent to a body being read comes back to.
-pub struct Lent<R> {
-    /// The input once it is back, and whether the connection can go on.
-    slot: std::sync::Mutex<Option<(H1Input<R>, bool)>>,
-    /// Signalled when the input comes back.
+/// Where a half of a connection lent to a task comes back to: an
+/// [`H1Input`] lent to a body being read, or an [`H1Output`] lent to one being
+/// sent.
+pub struct Lent<H> {
+    /// The half once it is back, and whether the connection can go on.
+    slot: std::sync::Mutex<Option<(H, bool)>>,
+    /// Signalled when the half comes back.
     returned: tokio::sync::Notify,
 }
 
-impl<R> Lent<R> {
+impl<H> Lent<H> {
     /// An empty slot.
     pub fn new() -> Arc<Self> {
         Arc::new(Self { slot: std::sync::Mutex::new(None), returned: tokio::sync::Notify::new() })
     }
 
-    /// Hands the input back.
-    pub fn give_back(&self, input: H1Input<R>, usable: bool) {
-        *Lock::on(&self.slot) = Some((input, usable));
+    /// Hands the half back.
+    pub fn give_back(&self, half: H, usable: bool) {
+        *Lock::on(&self.slot) = Some((half, usable));
         self.returned.notify_one();
     }
 
-    /// The input, if it is already back.
-    pub fn try_take_back(&self) -> Option<(H1Input<R>, bool)> {
+    /// The half, if it is already back.
+    pub fn try_take_back(&self) -> Option<(H, bool)> {
         Lock::on(&self.slot).take()
     }
 
-    /// Waits for the input to come back.
-    pub async fn take_back(&self) -> (H1Input<R>, bool) {
+    /// Waits for the half to come back.
+    pub async fn take_back(&self) -> (H, bool) {
         loop {
-            let returned = self.returned.notified();
-
+            self.back().await;
             if let Some(back) = self.try_take_back() {
                 return back;
             }
+        }
+    }
 
+    /// Waits until the half is back, and leaves it there, so that nothing is
+    /// lost when this is dropped.
+    pub async fn back(&self) {
+        loop {
+            let returned = self.returned.notified();
+            if Lock::on(&self.slot).is_some() {
+                return;
+            }
             returned.await;
         }
+    }
+}
+
+/// An [`H1Output`] out on loan to a body being sent, which goes back whichever
+/// way that ends: done, failed or dropped part way. The connection can then
+/// still be closed as it should, a TLS closure alert included (RFC 9112 §9.8).
+struct Loan<W> {
+    output: Option<H1Output<W>>,
+    lent: Arc<Lent<H1Output<W>>>,
+    patience: Arc<common::Patience>,
+    /// Whether the body has gone out whole.
+    whole: bool,
+}
+
+impl<W> Loan<W> {
+    /// Notes how the send ended, `None` when it was made to give up.
+    fn conclude(&mut self, sent: Option<Result<(), Error>>) {
+        self.whole = matches!(sent, Some(Ok(())));
+        // A server that takes no more of the body is not waiting for it, and
+        // may be in the middle of its answer; one that was promised more and
+        // will not get it may be.
+        if let Some(Err(error)) = &sent
+            && self.output.as_ref().is_some_and(|output| !output.failed)
+        {
+            self.patience.fail(error);
+        }
+        if let Some(output) = &mut self.output {
+            output.failure = sent.and_then(Result::err);
+        }
+    }
+}
+
+impl<W> Drop for Loan<W> {
+    fn drop(&mut self) {
+        self.patience.end();
+        if let Some(output) = self.output.take() {
+            self.lent.give_back(output, self.whole);
+        }
+    }
+}
+
+/// A body being sent from a half lent to it.
+struct Sending<H> {
+    /// Where the half comes back to.
+    lent: Arc<Lent<H>>,
+    /// Has the send give up, and hand the half back at once. Dropping it does
+    /// not.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// What reads wait for meanwhile.
+    patience: Arc<common::Patience>,
+}
+
+impl<H> Sending<H> {
+    /// Has the send give up.
+    fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+/// What is left to write of one message once its head has been composed: the
+/// counterpart of a body being read.
+pub struct Outgoing {
+    /// The head, and whatever is small enough to go out with it.
+    pub out: BytesMut,
+    /// A large body held in memory, written on its own rather than copied.
+    pub body: Option<Bytes>,
+    /// What follows `body`: the end of its chunk, the last chunk and the
+    /// trailer section.
+    pub tail: BytesMut,
+    /// A body read as it is sent, which follows `out` a piece at a time.
+    pub stream: Option<BodyReader>,
+    /// Whether the body is framed in chunks.
+    pub chunked: bool,
+    /// The trailer section of a streamed body, when there is one.
+    pub trailers: Option<Headers>,
+    /// The casing its field names are written in.
+    pub case: HeaderCase,
+}
+
+impl Outgoing {
+    /// Whether anything follows what goes out with the head, and so whether
+    /// sending it may take as long as the peer, or the body's source, likes.
+    pub fn lasts(&self) -> bool {
+        self.body.is_some() || self.stream.is_some()
+    }
+}
+
+/// The writing half of an HTTP/1.x connection: the counterpart of
+/// [`H1Input`].
+///
+/// Kept apart from the reading half for the same reason: a request body can
+/// go on being sent, by a task of its own, while the response to it is read.
+pub struct H1Output<W> {
+    /// The transport's write side.
+    pub writer: W,
+    /// In seconds, how long the peer may take nothing; see
+    /// [`Limits::write_timeout`].
+    pub write_timeout: f64,
+    /// Whether the transport has failed to take something, as opposed to a
+    /// body whose source failed.
+    pub failed: bool,
+    /// What the last body sent from it on loan failed with.
+    pub failure: Option<Error>,
+}
+
+impl<W> H1Output<W>
+where
+    W: AsyncWrite + Unpin,
+{
+    /// The writing half over `writer`, which nothing has been written to.
+    pub fn new(writer: W, write_timeout: f64) -> Self {
+        Self { writer, write_timeout, failed: false, failure: None }
+    }
+
+    /// Writes octets without flushing.
+    ///
+    /// [`Limits::write_timeout`] is how long the peer may take nothing, so it
+    /// starts again each time some of the octets are taken: a large body goes
+    /// out whole to a peer that is slow but keeps reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Timeout`] past [`Limits::write_timeout`], and
+    /// [`Error::IO`] when the transport fails.
+    pub async fn write(&mut self, data: &[u8]) -> Result<(), Error> {
+        let mut rest = data;
+
+        while !rest.is_empty() {
+            let written = match sync::Timeout::within(self.write_timeout, self.writer.write(rest)).await {
+                Ok(Ok(0)) => Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+                Ok(written) => written.map_err(Error::from),
+                Err(elapsed) => Err(elapsed.into()),
+            };
+            self.failed = written.is_err();
+            rest = &rest[written?..];
+        }
+
+        Ok(())
+    }
+
+    /// Writes octets and flushes.
+    ///
+    /// # Errors
+    ///
+    /// As [`H1Output::write`].
+    pub async fn write_flushed(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.write(data).await?;
+        self.flush().await
+    }
+
+    /// Flushes whatever the transport has buffered.
+    ///
+    /// # Errors
+    ///
+    /// As [`H1Output::write`].
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        let flushed = match sync::Timeout::within(self.write_timeout, self.writer.flush()).await {
+            Ok(flushed) => flushed.map_err(Error::from),
+            Err(elapsed) => Err(elapsed.into()),
+        };
+        self.failed = flushed.is_err();
+        flushed
+    }
+
+    /// Writes the whole of `outgoing` and flushes, gathering pieces of up to
+    /// `gather` octets; see [`H1Output::send_stream`].
+    ///
+    /// # Errors
+    ///
+    /// As [`H1Output::write`] and [`H1Output::send_stream`]. The message is
+    /// then left unfinished.
+    pub async fn deliver(&mut self, outgoing: &mut Outgoing, gather: usize) -> Result<(), Error> {
+        if let Some(stream) = outgoing.stream.take() {
+            let trailers = outgoing.trailers.take();
+            return self.send_stream(&mut outgoing.out, stream, outgoing.chunked, trailers, outgoing.case, gather).await;
+        }
+
+        let Some(body) = outgoing.body.take() else {
+            return self.write_flushed(&outgoing.out).await;
+        };
+
+        self.write(&outgoing.out).await?;
+        if outgoing.tail.is_empty() {
+            return self.write_flushed(&body).await;
+        }
+        self.write(&body).await?;
+        self.write_flushed(&outgoing.tail).await
+    }
+
+    /// Writes a streamed body after a head already in `out`, a piece at a
+    /// time.
+    ///
+    /// Pieces up to `gather` octets are gathered in `out` and written together; a larger one is handed to the transport on its own
+    /// rather than copied. Whatever is gathered is flushed whenever the
+    /// source pauses, so a body produced over time reaches the peer as it is
+    /// produced. With `chunked`, each piece is framed as a chunk and the body
+    /// ends with the last chunk and a trailer section: `trailers`, followed by
+    /// the one the stream ended with ([`BodyReader::end_trailers`]). Without,
+    /// there is nowhere to put one, and neither is sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IO`] when the source fails or ends short of its
+    /// length, and otherwise as [`H1Output::write`]. The body is then
+    /// left unfinished, which is what tells the peer it is incomplete.
+    pub async fn send_stream(
+        &mut self,
+        out: &mut BytesMut,
+        reader: BodyReader,
+        chunked: bool,
+        trailers: Option<Headers>,
+        case: HeaderCase,
+        gather: usize,
+    ) -> Result<(), Error> {
+        let mut reader = reader;
+
+        loop {
+            let piece = match reader.next(false).await? {
+                Piece::Pending => {
+                    self.write_flushed(out).await?;
+                    out.clear();
+                    reader.next(true).await?
+                }
+                piece => piece,
+            };
+
+            let Piece::Data(data) = piece else {
+                break;
+            };
+
+            if chunked {
+                Chunk::write_size(data.len() as u64, out);
+            }
+
+            if data.len() <= gather {
+                out.extend_from_slice(&data);
+            } else {
+                self.write(out).await?;
+                out.clear();
+                self.write(&data).await?;
+            }
+
+            if chunked {
+                out.extend_from_slice(b"\r\n");
+            }
+
+            if out.len() >= gather {
+                self.write(out).await?;
+                out.clear();
+            }
+        }
+
+        if chunked {
+            out.extend_from_slice(b"0\r\n");
+            if let Some(trailers) = reader.end_trailers(trailers) {
+                Field::write_all(&trailers, case, out)?;
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+
+        self.write_flushed(out).await
     }
 }
 
@@ -2342,6 +2640,54 @@ struct InboundHead {
     size: u64,
 }
 
+/// What sending a composed message means for the exchanges in progress; see
+/// [`H1Connection::record`].
+struct Composed {
+    method: Option<Method>,
+    version: Version,
+    informational: bool,
+    status_code: Option<u16>,
+    /// Whether it accepts a `CONNECT`.
+    tunnel: bool,
+    /// Whether it waited for `100 Continue`.
+    expecting: bool,
+}
+
+/// What a client gathers on the way to the final response of one request.
+struct Answers {
+    /// Where interim responses are posted as they arrive.
+    delivery: Option<crate::types::Interim>,
+    /// Those kept, to be handed back with the final response.
+    informational: Vec<Message>,
+    /// How many more interim responses are allowed.
+    left: u32,
+}
+
+impl Answers {
+    /// Takes in one response: hands the final one back with the interim ones
+    /// before it, and keeps and posts any other.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Limit`] for one interim response too many.
+    fn take(&mut self, mut response: Message) -> Result<Option<Message>, Error> {
+        if !response.is_informational() {
+            response.informational = std::mem::take(&mut self.informational);
+            return Ok(Some(response));
+        }
+
+        if self.informational.len() < Message::MAX_INFORMATIONAL {
+            if let Some(delivery) = &self.delivery {
+                delivery.post_message(&response);
+            }
+            self.informational.push(response);
+        }
+
+        self.left = self.left.checked_sub(1).ok_or_else(|| Error::Limit("the server sent more interim responses than allowed without a final one".into()))?;
+        Ok(None)
+    }
+}
+
 /// A request on a server connection whose body is being read as it
 /// arrives, while the handler may already be answering it.
 #[derive(Debug, Clone)]
@@ -2363,10 +2709,17 @@ pub struct StreamedRequest {
 /// [`H1Connection::upgrade`], which gives up the transport along with whatever
 /// has already been buffered.
 pub struct H1Connection<T> {
-    writer: WriteHalf<T>,
+    /// The writing half; `None` while a request body is being sent from it.
+    output: Option<H1Output<WriteHalf<T>>>,
+    /// The request body being sent while the connection is read, if there is
+    /// one.
+    sent: Option<Sending<H1Output<WriteHalf<T>>>>,
+    /// Why the last request did not go out whole, when its response came all
+    /// the same; what the next [`H1Connection::settle`] reports.
+    unsent: Option<Error>,
     /// The reading half; `None` while a body is being read from it.
     input: Option<H1Input<ReadHalf<T>>>,
-    lent: Arc<Lent<ReadHalf<T>>>,
+    lent: Arc<Lent<H1Input<ReadHalf<T>>>>,
     signal: Arc<BodySignal>,
     role: Role,
     version: Version,
@@ -2381,6 +2734,9 @@ pub struct H1Connection<T> {
     /// A body was not read to its end, so nothing more can be read: what
     /// follows in the transport may be the rest of that body.
     broken: bool,
+    /// A message was refused part way, so the rest of it may still be
+    /// arriving when the connection closes; see [`H1Connection::linger`].
+    refused: bool,
     /// Octets of a message have been consumed and the rest of it has not:
     /// set for as long as one is being read, so that it stays set when the
     /// receive is dropped part way.
@@ -2428,7 +2784,9 @@ where
         let (reader, writer) = tokio::io::split(transport);
 
         Self {
-            writer,
+            output: Some(H1Output::new(writer, limits.write_timeout)),
+            sent: None,
+            unsent: None,
             input: Some(H1Input { reader, buffer }),
             lent: Lent::new(),
             signal: BodySignal::single(),
@@ -2442,6 +2800,7 @@ where
             streamed: None,
             closing: false,
             broken: false,
+            refused: false,
             receiving: false,
             sending: false,
             switched: false,
@@ -2609,12 +2968,13 @@ where
     ///
     /// Returns [`Error::Protocol`] while a body is still being read from the
     /// connection, or when one was not read to its end, since what follows is
-    /// not the other protocol's then. [`H1Connection::recover`] waits for the
-    /// body.
+    /// not the other protocol's then ([`H1Connection::recover`] waits for the
+    /// body); and the same for a message being sent.
     pub fn upgrade(self) -> Result<(T, Buffer), Error> {
         let returned = || self.lent.try_take_back().filter(|(_, usable)| *usable).map(|(input, _)| input);
         let input = self.input.or_else(returned).ok_or_else(|| Error::Protocol("a body is still being read from the connection".into()))?;
-        Ok((input.reader.unsplit(self.writer), input.buffer))
+        let output = self.output.filter(|_| !self.sending).ok_or_else(|| Error::Protocol("a message has not been sent whole on the connection".into()))?;
+        Ok((input.reader.unsplit(output.writer), input.buffer))
     }
 
     /// Waits for the reading half to come back from a body that was being
@@ -2633,15 +2993,60 @@ where
     pub async fn recover(&mut self) -> Result<(), Error> {
         if self.input.is_none() {
             let (input, usable) = self.lent.take_back().await;
-            self.input = Some(input);
-
-            if !usable {
-                self.closing = true;
-                self.broken = true;
-            }
+            self.regain(input, usable);
         }
 
         if self.broken { Err(Error::Closed) } else { Ok(()) }
+    }
+
+    /// Takes the reading half back if it is there to take, without waiting;
+    /// see [`H1Connection::recover`].
+    pub fn take_back(&mut self) {
+        if self.input.is_none()
+            && let Some((input, usable)) = self.lent.try_take_back()
+        {
+            self.regain(input, usable);
+        }
+    }
+
+    /// Holds the reading half again. One that is not `usable` was left part
+    /// way through a body, so nothing more is read from it.
+    fn regain(&mut self, input: H1Input<ReadHalf<T>>, usable: bool) {
+        self.input = Some(input);
+
+        if !usable {
+            self.closing = true;
+            self.broken = true;
+        }
+    }
+
+    /// Reads and discards what the client still sends after the last
+    /// response, once the writing side is closed, for at most
+    /// [`H1Limits::linger_timeout`]: the staged close of RFC 9112 §9.6 (see
+    /// [`common::Linger`]).
+    ///
+    /// Does nothing when everything the client sent was read and it has sent
+    /// nothing since, which is how most connections end: there is nothing a
+    /// reset could be the answer to, and waiting would only hold the
+    /// connection's place.
+    async fn linger(&mut self) {
+        let timeout = self.limits.linger_timeout;
+        if !self.role.is_server() || !sync::Timeout::armed(timeout) {
+            return;
+        }
+
+        let _ = sync::Timeout::within(timeout, async {
+            let whole = self.recover().await.is_ok() && !self.refused;
+            let Some(input) = self.input.as_mut() else {
+                return;
+            };
+
+            if whole && input.buffer.is_empty() && !input.waiting() {
+                return;
+            }
+            common::Linger::drain(&mut input.reader, timeout).await;
+        })
+        .await;
     }
 
     /// The reading half, once it is back from a body that was being read; see
@@ -2706,28 +3111,19 @@ where
         }
     }
 
+    /// The writing half, unless a request body is being sent from it.
+    fn output(&mut self) -> Result<&mut H1Output<WriteHalf<T>>, Error> {
+        self.output.as_mut().ok_or(Error::Closed)
+    }
+
     /// Writes octets without flushing.
-    ///
-    /// [`Limits::write_timeout`] is how long the peer may take nothing, so it
-    /// starts again each time some of the octets are taken: a large body goes
-    /// out whole to a peer that is slow but keeps reading.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Timeout`] past [`Limits::write_timeout`], and
-    /// [`Error::IO`] when the transport fails.
+    /// As [`H1Output::write`], and [`Error::Closed`] while a request body is
+    /// being sent.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), Error> {
-        let mut rest = data;
-
-        while !rest.is_empty() {
-            let written = sync::Timeout::within(self.limits.write_timeout, self.writer.write(rest)).await??;
-            if written == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
-            }
-            rest = &rest[written..];
-        }
-
-        Ok(())
+        self.output()?.write(data).await
     }
 
     /// Writes octets and flushes.
@@ -2736,8 +3132,7 @@ where
     ///
     /// As [`H1Connection::write`].
     pub async fn write_flushed(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.write(data).await?;
-        self.flush().await
+        self.output()?.write_flushed(data).await
     }
 
     /// Flushes whatever the transport has buffered.
@@ -2746,8 +3141,7 @@ where
     ///
     /// As [`H1Connection::write`].
     pub async fn flush(&mut self) -> Result<(), Error> {
-        sync::Timeout::within(self.limits.write_timeout, self.writer.flush()).await??;
-        Ok(())
+        self.output()?.flush().await
     }
 
     /// Answers with a bare status and marks the connection for closing.
@@ -2831,7 +3225,7 @@ where
     /// closing or that has received octets nothing asked for, and for any
     /// message once the connection has switched protocols or an earlier
     /// message was cut off part way, [`Error::Invalid`] for a request [`Routing::address`]
-    /// refuses, [`Error::Limit`] when more than [`H1Connection::pipeline_depth`]
+    /// refuses and for a 1xx to an HTTP/1.0 request (RFC 9110 §15.2), [`Error::Limit`] when more than [`H1Connection::pipeline_depth`]
     /// requests are already awaiting a response or when an HTTP/1.0 request's
     /// stream of unknown length, which has to be measured before it is sent,
     /// runs past [`H1Limits::max_message_body_size`], [`Error::IO`] when a
@@ -2843,7 +3237,342 @@ where
     /// §8.6), a `Content-Length` that is not the length of the body, and a
     /// trailer RFC 9110 §6.5.1 forbids. Otherwise as [`StartLine::write`],
     /// [`Field::write`] and [`H1Connection::write_flushed`].
-    pub async fn send_message(&mut self, mut message: Message) -> Result<(), Error> {
+    pub async fn send_message(&mut self, message: Message) -> Result<(), Error> {
+        let Some((mut outgoing, composed)) = self.compose(message).await? else {
+            return Ok(());
+        };
+
+        // Marked closing for as long as octets are going out: a send cut off
+        // part way — by an error, or by the send deadline dropping this
+        // future — leaves the peer reading the rest of the message from
+        // whatever comes next, so the connection cannot carry another.
+        let closing = std::mem::replace(&mut self.closing, true);
+        let gather = self.limits.inline_body_size as usize;
+        let sent = self.output()?.deliver(&mut outgoing, gather).await;
+        self.keep_scratch(outgoing.out);
+
+        sent?;
+        self.closing = closing;
+        self.sending = false;
+        self.record(&composed);
+        Ok(())
+    }
+
+    /// Keeps the buffer a message was composed in for the next one.
+    fn keep_scratch(&mut self, mut out: BytesMut) {
+        out.clear();
+        common::Buffer::reclaim_bytes(&mut out, self.limits.idle_capacity as usize);
+        self.scratch = out;
+    }
+
+    /// Settles what a message that has gone out means for the exchanges in
+    /// progress: a request now awaits its response, a final response answers
+    /// the oldest request, and a switch ends HTTP/1.x here.
+    fn record(&mut self, composed: &Composed) {
+        // RFC 9110 §15.2.2 and §9.3.6: the transport now carries what the
+        // upgrade or the tunnel put on it.
+        if self.role.is_server() && (composed.status_code == Some(101) || composed.tunnel) {
+            self.switched = true;
+        }
+
+        match composed.method {
+            // An exchange that waited for `100 Continue` was queued then.
+            Some(_) if composed.expecting => {}
+            Some(method) => self.pending.push_back(Exchange::new(method, None, composed.version)),
+            None if self.role.is_server() && !composed.informational => {
+                self.pending.pop_front();
+                self.streamed = match self.streamed.take() {
+                    Some(StreamedRequest { ahead: 0, .. }) | None => None,
+                    Some(StreamedRequest { ahead, owed }) => Some(StreamedRequest { ahead: ahead - 1, owed }),
+                };
+            }
+            None => {}
+        }
+    }
+
+    /// Sends a request and waits for its final response, which may come, and
+    /// is handed over, before the request has gone out whole: the HTTP/1.x
+    /// counterpart of [`H2Connection::request`](crate::versions::h2::H2Connection::request).
+    ///
+    /// Interim (1xx) responses on the way are posted to the request's
+    /// [`Message::interim`] as they arrive, and the first
+    /// [`Message::MAX_INFORMATIONAL`] are handed back as
+    /// [`Message::informational`].
+    ///
+    /// RFC 9112 §9.5 has a client watch for a response while it sends, so a
+    /// body that takes a while is sent while the connection is read. What
+    /// happens to the rest of it once the final response is here:
+    ///
+    /// - A response outside 2xx that closes the connection says that the
+    ///   server wants no more of it: sending stops at once (§9.5).
+    /// - Otherwise it goes on being sent, by a task of its own held to
+    ///   [`Limits::send_timeout`], since the server may be answering as it
+    ///   reads. [`H1Connection::settle`] waits for it, and until then the
+    ///   connection takes no other request.
+    ///
+    /// A server that answers, closes and so fails the send is heard all the
+    /// same: the response it sent first is what this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Limit`] past `max_interim` interim responses,
+    /// [`Error::Closed`] when the server closes without a final one, and
+    /// otherwise as [`H1Connection::send_message`] and
+    /// [`H1Connection::receive_message`]. The connection cannot be used again
+    /// then, nor after this is dropped part way.
+    pub async fn request(&mut self, request: Message, max_interim: u32) -> Result<Message, Error> {
+        let mut answers = Answers { delivery: request.interim.clone().filter(|_| request.is_request()), informational: Vec::new(), left: max_interim };
+        let timeout = self.limits.send_timeout;
+
+        let composed = {
+            let composing = std::pin::pin!(self.compose(request));
+            sync::Timeout::within(timeout, composing).await??
+        };
+        // Nothing is left to send when the answer to `Expect` was final.
+        let Some((mut outgoing, composed)) = composed else {
+            return self.answer(&mut answers).await;
+        };
+
+        let gather = self.limits.inline_body_size as usize;
+        if !outgoing.lasts() {
+            let closing = std::mem::replace(&mut self.closing, true);
+            sync::Timeout::within(timeout, self.output()?.deliver(&mut outgoing, gather)).await??;
+            self.keep_scratch(outgoing.out);
+            self.closing = closing;
+            self.sending = false;
+            self.record(&composed);
+            return self.answer(&mut answers).await;
+        }
+
+        self.record(&composed);
+        self.unsent = None;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (lent, patience) = (Lent::new(), common::Patience::new());
+        let mut loan = Loan { output: self.output.take(), lent: lent.clone(), patience: patience.clone(), whole: false };
+        self.sent = Some(Sending { lent, stop: Some(stop), patience });
+
+        // Holds the writing half itself, so that it can go on without the
+        // connection.
+        let mut sending = Box::pin(async move {
+            let Some(output) = &mut loan.output else {
+                return;
+            };
+            let sent = {
+                let delivering = Box::pin(output.deliver(&mut outgoing, gather));
+                tokio::select! {
+                    biased;
+                    sent = sync::Timeout::within(timeout, delivering) => Some(sent.unwrap_or_else(|elapsed| Err(elapsed.into()))),
+                    // Gone with the connection, it asks for nothing.
+                    Ok(()) = stopped => None,
+                }
+            };
+            loan.conclude(sent);
+
+            // A body that broke off leaves the server waiting for the rest of
+            // it, perhaps with the response half sent: the end of the
+            // transport tells it that none will come. One the transport itself
+            // refused needs no telling.
+            if let Some(output) = loan.output.as_mut().filter(|output| output.failure.is_some() && !output.failed) {
+                let _ = sync::Timeout::within(common::Linger::QUIET, output.writer.shutdown()).await;
+            }
+        });
+
+        loop {
+            // No deadline on this wait: the response is not owed until the
+            // request has gone out, which has deadlines of its own.
+            let arrived = tokio::select! {
+                biased;
+                () = &mut sending => return self.conclude(&mut answers).await,
+                arrived = self.arrival() => arrived?,
+            };
+            if !arrived {
+                return Err(Error::Closed);
+            }
+
+            // Nor on the response once it has begun, since the server may
+            // wait for the rest of the request before it goes on with it. Once
+            // the request is out it has as long as any other.
+            let mut finished = false;
+            let response = {
+                let wait = self.limits.receive_timeout;
+                let mut receiving = std::pin::pin!(self.receive_message());
+                let early = tokio::select! {
+                    biased;
+                    response = &mut receiving => Some(response),
+                    () = &mut sending => None,
+                };
+                finished |= early.is_none();
+                match early {
+                    Some(response) => Ok(response),
+                    None => sync::Timeout::within(wait, receiving).await,
+                }
+            };
+            // As in `Connection::receive`.
+            self.closing = self.closing || response.is_err();
+            let response = match response? {
+                Err(Error::Closed) if finished => return Err(self.collect().err().unwrap_or(Error::Closed)),
+                response => response?,
+            };
+
+            match (answers.take(response)?, finished) {
+                (None, false) => {}
+                (None, true) => return self.conclude(&mut answers).await,
+                (Some(response), true) => {
+                    self.unsent = self.collect().err();
+                    return Ok(response);
+                }
+                (Some(response), false) => {
+                    if self.closing && !matches!(response.status_code, Some(200..=299)) {
+                        if let Some(sent) = &mut self.sent {
+                            sent.stop();
+                        }
+                        sending.await;
+                        let _ = self.collect();
+                    } else {
+                        tokio::spawn(sending);
+                    }
+                    return Ok(response);
+                }
+            }
+        }
+    }
+
+    /// Takes the writing half back from a body that is done with it.
+    ///
+    /// # Errors
+    ///
+    /// What the send failed with. The connection carries no other message
+    /// then, nor when the send was made to give up.
+    fn collect(&mut self) -> Result<(), Error> {
+        let Some((mut output, whole)) = self.sent.take().and_then(|sent| sent.lent.try_take_back()) else {
+            return Ok(());
+        };
+
+        self.sending = !whole;
+        let failure = output.failure.take();
+        self.output = Some(output);
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Takes the writing half back from a request that has been sent, or has
+    /// failed to be, and receives up to the final response.
+    ///
+    /// A transport that takes no more may still hold what the server said
+    /// before it closed. It has arrived by now if it ever will, so it is
+    /// waited for no longer than [`common::Linger::QUIET`].
+    ///
+    /// # Errors
+    ///
+    /// The error the send failed with, when no response was there, and
+    /// otherwise as [`H1Connection::request`].
+    async fn conclude(&mut self, answers: &mut Answers) -> Result<Message, Error> {
+        let Err(error) = self.collect() else {
+            return self.answer(answers).await;
+        };
+
+        if self.output.as_ref().is_some_and(|output| output.failed)
+            && let Ok(Ok(response)) = sync::Timeout::within(common::Linger::QUIET, Box::pin(self.answer(answers))).await
+        {
+            self.unsent = Some(error);
+            return Ok(response);
+        }
+        Err(error)
+    }
+
+    /// Receives up to the final response, taking in the interim ones.
+    async fn answer(&mut self, answers: &mut Answers) -> Result<Message, Error> {
+        loop {
+            let response = Connection::receive(self).await?;
+            if let Some(response) = answers.take(response)? {
+                return Ok(response);
+            }
+        }
+    }
+
+    /// Waits, without a deadline, until octets are there to be read, and says
+    /// whether any are: not once the peer has closed. Nothing is lost when
+    /// this is dropped.
+    async fn arrival(&mut self) -> Result<bool, Error> {
+        if !self.stashed.is_empty() {
+            return Ok(true);
+        }
+        let patience = self.sent.as_ref().map(|sent| sent.patience.clone());
+        let input = self.reclaim().await?;
+        input.buffer.set_patience(patience);
+        if !input.buffer.is_empty() {
+            return Ok(true);
+        }
+        input.buffer.fill(&mut input.reader, 0.0).await
+    }
+
+    /// Whether the body of the last request is still being sent, though its
+    /// response is here; [`H1Connection::settle`] waits for it.
+    pub fn uploading(&self) -> bool {
+        self.sent.is_some()
+    }
+
+    /// Waits until the last exchange is over as far as the connection is
+    /// concerned: the response body has been read, or let go of, and what was
+    /// left of the request body has been sent.
+    ///
+    /// Sending gives up once it serves nobody: when the server closes the
+    /// connection or sends what nothing asked for, and when the response was
+    /// let go of part way, after which nothing more can be read. Check
+    /// [`Connection::reusable`] afterwards. Dropped part way, this may be
+    /// called again.
+    ///
+    /// # Errors
+    ///
+    /// Why the request did not go out whole, when that was not this end's
+    /// choice: the response is there, but the server may not have had all it
+    /// was to answer. Not after a refusal that closes the connection, which
+    /// [`H1Connection::request`] stops sending for, nor after the response was
+    /// let go of.
+    pub async fn settle(&mut self) -> Result<(), Error> {
+        let readable = self.recover().await.is_ok() && !self.switched;
+
+        let Some(sent) = &mut self.sent else {
+            return self.unsent.take().map_or(Ok(()), Err);
+        };
+        let lent = sent.lent.clone();
+        let ended = match readable {
+            false => Some(Ok(())),
+            true => tokio::select! {
+                biased;
+                () = lent.back() => None,
+                arrived = self.arrival() => Some(match arrived {
+                    Ok(true) => Err(Error::Protocol("the server sent more than the response".into())),
+                    Ok(false) => Err(Error::Closed),
+                    Err(error) => Err(error),
+                }),
+            },
+        };
+
+        let Some(ended) = ended else {
+            return self.collect();
+        };
+        self.closing = true;
+        if let Some(sent) = &mut self.sent {
+            sent.stop();
+        }
+        lent.back().await;
+        let collected = self.collect();
+        // It may have gone out whole in the meantime after all.
+        if self.sending { collected.and(ended) } else { Ok(()) }
+    }
+
+    /// Composes a message: everything [`H1Connection::send_message`] does
+    /// before the head goes out. Returns what is left to write, or `None` when
+    /// a final response to `Expect: 100-continue` has settled that nothing is.
+    ///
+    /// The connection counts as sending from here on, until whoever writes
+    /// the rest has.
+    async fn compose(&mut self, mut message: Message) -> Result<Option<(Outgoing, Composed)>, Error> {
+        // A body still going out comes first.
+        if self.sent.is_some() {
+            let _ = self.settle().await;
+        }
+
         // RFC 9112 §9.6: a client that sent or received `close` sends no
         // further request on the connection, and one whose last body was cut
         // off cannot have its answer told apart from what is left of it.
@@ -2861,6 +3590,18 @@ where
         if message.method.is_some() && self.pending.len() >= self.pipeline_depth() {
             let reason = format!("more than {} requests are awaiting a response", self.pipeline_depth());
             return Err(Error::Limit(reason));
+        }
+
+        // RFC 9110 §15.2: "A server MUST NOT send a 1xx response to an
+        // HTTP/1.0 client", which would take it for the answer.
+        if self.role.is_server() && message.is_informational() && self.pending.front().is_some_and(|exchange| exchange.version == Version::V1_0) {
+            return Err(Error::Invalid("an HTTP/1.0 client is sent no interim response".into()));
+        }
+
+        // A body the handler let go of may already be known to be too long to
+        // read past, and then the response says that the connection closes.
+        if self.role.is_server() {
+            self.take_back();
         }
 
         message = self.owed(message);
@@ -2928,8 +3669,13 @@ where
         // that would be taken for its next request.
         let rejecting = answering == Some(Method::CONNECT) && !message.is_informational() && !message.opens_tunnel(answering);
 
-        self.closing = self.closing || self.receiving || !Persistence::keep_alive(Some(&message.headers), Version::V1_1) || framing.delimiting || rejecting;
+        let last = self.receiving || self.broken || !Persistence::keep_alive(Some(&message.headers), Version::V1_1) || framing.delimiting || rejecting;
+        self.closing = self.closing || last;
         let closing = self.closing;
+        // RFC 9112 §9.6: `close` goes on the last response the connection
+        // carries, since the client closes once it has read that one. Later
+        // requests it pipelined, and that were received, are still answered.
+        let announcing = closing && (last || !self.role.is_server() || self.pending.len() <= 1);
         // HTTP/1.0 closes after every message unless it says otherwise
         // (RFC 9112 §9.3), in either direction.
         let persisting = !closing && !message.is_informational() && (message.version == Version::V1_0 || request_version == Some(Version::V1_0));
@@ -2944,7 +3690,7 @@ where
         // A 1xx is not the message the connection's fate rides on: the final
         // response after it says `close` or `keep-alive`, and a 101's own
         // `Connection` names the upgrade.
-        let connection = match (closing, persisting) {
+        let connection = match (announcing, persisting) {
             _ if message.is_informational() => None,
             (true, _) => Some("close"),
             (false, true) => Some("keep-alive"),
@@ -2991,7 +3737,7 @@ where
                 // another request.
                 self.scratch = out;
                 self.closing = true;
-                return Ok(());
+                return Ok(None);
             }
 
             self.closing = closing;
@@ -3001,7 +3747,7 @@ where
         // enough to copy, and a large body follows on its own, chunk framing
         // around it in `out` before it and in `tail` after it.
         let mut tail = BytesMut::new();
-        let separate = match (stream.is_some(), framing.chunked, body) {
+        let body = match (stream.is_some(), framing.chunked, body) {
             // A streamed body follows the head piece by piece, below.
             (true, _, _) => None,
             (false, true, body) => {
@@ -3037,74 +3783,18 @@ where
             (false, false, body) => body,
         };
 
-        let method = message.method;
-        let version = message.version;
-        let informational = message.is_informational();
-        let status_code = message.status_code;
-        let tunnel = message.is_response() && message.opens_tunnel(answering);
-
-        // Marked closing for as long as octets are going out: a send cut off
-        // part way — by an error, or by the send deadline dropping this
-        // future — leaves the peer reading the rest of the message from
-        // whatever comes next, so the connection cannot carry another.
-        // `closing` itself was settled above, for the head.
-        self.closing = true;
-        self.sending = true;
-
-        let sent = match stream {
-            Some(reader) => {
-                let trailers = message.trailers.as_ref().filter(|_| framing.chunked);
-                self.send_stream(&mut out, reader, framing.chunked, trailers, case).await
-            }
-            None => {
-                async {
-                    match separate {
-                        Some(body) if !tail.is_empty() => {
-                            self.write(&out).await?;
-                            self.write(&body).await?;
-                            self.write_flushed(&tail).await
-                        }
-                        Some(body) => {
-                            self.write(&out).await?;
-                            self.write_flushed(&body).await
-                        }
-                        None => self.write_flushed(&out).await,
-                    }
-                }
-                .await
-            }
+        let composed = Composed {
+            method: message.method,
+            version: message.version,
+            informational: message.is_informational(),
+            status_code: message.status_code,
+            tunnel: message.is_response() && message.opens_tunnel(answering),
+            expecting,
         };
-        drop(message);
+        let trailers = message.trailers.take().filter(|_| framing.chunked && stream.is_some());
 
-        out.clear();
-        common::Buffer::reclaim_bytes(&mut out, self.limits.idle_capacity as usize);
-        self.scratch = out;
-
-        sent?;
-        self.closing = closing;
-        self.sending = false;
-
-        // RFC 9110 §15.2.2 and §9.3.6: the transport now carries what the
-        // upgrade or the tunnel put on it.
-        if self.role.is_server() && (status_code == Some(101) || tunnel) {
-            self.switched = true;
-        }
-
-        match method {
-            // An exchange that waited for `100 Continue` was queued then.
-            Some(_) if expecting => {}
-            Some(method) => self.pending.push_back(Exchange::new(method, None, version)),
-            None if self.role.is_server() && !informational => {
-                self.pending.pop_front();
-                self.streamed = match self.streamed.take() {
-                    Some(StreamedRequest { ahead: 0, .. }) | None => None,
-                    Some(StreamedRequest { ahead, owed }) => Some(StreamedRequest { ahead: ahead - 1, owed }),
-                };
-            }
-            None => {}
-        }
-
-        Ok(())
+        self.sending = true;
+        Ok(Some((Outgoing { out, body, tail, stream, chunked: framing.chunked, trailers, case }, composed)))
     }
 
     /// Whether a client holds octets that arrived with no request
@@ -3193,81 +3883,6 @@ where
         Ok(())
     }
 
-    /// Writes a streamed body after a head already in `out`, a piece at a
-    /// time.
-    ///
-    /// Pieces up to [`Limits::inline_body_size`] are gathered in `out` and
-    /// written together; a larger one is handed to the transport on its own
-    /// rather than copied. Whatever is gathered is flushed whenever the
-    /// source pauses, so a body produced over time reaches the peer as it is
-    /// produced. With `chunked`, each piece is framed as a chunk and the body
-    /// ends with the last chunk and a trailer section: `trailers`, followed by
-    /// the one the stream ended with ([`BodyReader::end_trailers`]). Without,
-    /// there is nowhere to put one, and neither is sent.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::IO`] when the source fails or ends short of its
-    /// length, and otherwise as [`H1Connection::write`]. The body is then
-    /// left unfinished, which is what tells the peer it is incomplete.
-    pub async fn send_stream(
-        &mut self,
-        out: &mut BytesMut,
-        reader: BodyReader,
-        chunked: bool,
-        trailers: Option<&Headers>,
-        case: HeaderCase,
-    ) -> Result<(), Error> {
-        let mut reader = reader;
-        let gather = self.limits.inline_body_size as usize;
-
-        loop {
-            let piece = match reader.next(false).await? {
-                Piece::Pending => {
-                    self.write_flushed(out).await?;
-                    out.clear();
-                    reader.next(true).await?
-                }
-                piece => piece,
-            };
-
-            let Piece::Data(data) = piece else {
-                break;
-            };
-
-            if chunked {
-                Chunk::write_size(data.len() as u64, out);
-            }
-
-            if data.len() <= gather {
-                out.extend_from_slice(&data);
-            } else {
-                self.write(out).await?;
-                out.clear();
-                self.write(&data).await?;
-            }
-
-            if chunked {
-                out.extend_from_slice(b"\r\n");
-            }
-
-            if out.len() >= gather {
-                self.write(out).await?;
-                out.clear();
-            }
-        }
-
-        if chunked {
-            out.extend_from_slice(b"0\r\n");
-            if let Some(trailers) = reader.end_trailers(trailers.cloned()) {
-                Field::write_all(&trailers, case, out)?;
-            }
-            out.extend_from_slice(b"\r\n");
-        }
-
-        self.write_flushed(out).await
-    }
-
     /// Reads one whole message: its head, then the checks that decide whether
     /// and how its body is read, then the body. The three steps are private
     /// and run only in this order, once each, since a step skipped or
@@ -3333,6 +3948,7 @@ where
         };
 
         self.closing = true;
+        self.refused = self.refused || refused.status.is_some();
         if let Some(status) = refused.status.filter(|_| self.role.is_server() && self.pending.is_empty()) {
             let _ = Box::pin(self.reject(status)).await;
         }
@@ -3584,10 +4200,16 @@ where
             // told to, so its body cannot be read in before the handler is
             // asked; it streams, and asking for it is what sends the 100.
             let expecting = self.role.is_server() && Expectation::requested(Some(&message.headers), message.version);
+            // The server may send the rest only once it has the rest of the
+            // request, which may itself depend on the head of the response: so
+            // that is handed over without waiting, and nothing is held to a
+            // rate.
+            let answering_early = self.role.is_client() && self.sent.is_some();
             let whole = match length {
                 BodyLength::None => true,
                 BodyLength::Fixed(size) => {
-                    (size <= limits.inline_body_size && !expecting) || self.input.as_ref().is_some_and(|input| input.buffer.len() as u64 >= size)
+                    (size <= limits.inline_body_size && !expecting && !answering_early)
+                        || self.input.as_ref().is_some_and(|input| input.buffer.len() as u64 >= size)
                 }
                 BodyLength::Chunked => match self.input.as_mut() {
                     Some(input) => input.arrived_whole(limits.inline_body_size).await,
@@ -3610,7 +4232,9 @@ where
                 };
 
                 let (feed, mut body) = BodyFeed::channel(crate::types::StreamID(0), self.signal.clone(), declared);
-                body.pace(Pace::new(limits.min_body_rate, limits.body_rate_grace));
+                if !answering_early {
+                    body.pace(Pace::new(limits.min_body_rate, limits.body_rate_grace));
+                }
                 let signal = self.signal.clone();
                 let lent = self.lent.clone();
 
@@ -3626,6 +4250,13 @@ where
                     let usable = match input.feed(&feed, signal, length, budget, limits).await {
                         Ok(usable) => usable,
                         Err(error) => {
+                            // A server cut off in the middle of the request
+                            // closes in the middle of the response: the reason
+                            // is this end's.
+                            let error = match error {
+                                Error::Closed => input.buffer.failure().unwrap_or(Error::Closed),
+                                error => error,
+                            };
                             if let Some(status) = Refused::status(&error, 413) {
                                 let _ = owed.set(status);
                             }
@@ -3690,7 +4321,7 @@ where
     }
 
     fn reusable(&self) -> bool {
-        !self.closing && !self.broken && !self.receiving && !self.sending && !self.switched
+        !self.closing && !self.broken && !self.receiving && !self.sending && !self.switched && self.output.is_some()
     }
 
     fn security(&self) -> Security {
@@ -3727,10 +4358,26 @@ where
         // A TLS transport owes the peer a `close_notify`, which waits for
         // room in the socket: a peer that reads nothing would hold it, and
         // whatever waits for this to finish, for as long as it liked.
+        let timeout = self.limits.write_timeout;
         let closing = async {
-            let _ = self.writer.flush().await;
-            let _ = self.writer.shutdown().await;
+            if let Some(sent) = &mut self.sent {
+                sent.stop();
+                let lent = sent.lent.clone();
+                lent.back().await;
+                let _ = self.collect();
+            }
+            if let Some(output) = &mut self.output {
+                let _ = output.writer.flush().await;
+                let _ = output.writer.shutdown().await;
+            }
         };
-        let _ = sync::Timeout::within(self.limits.write_timeout, closing).await;
+        let closed = sync::Timeout::within(timeout, closing).await;
+
+        // A connection that has switched is the other protocol's to close,
+        // and a peer that took nothing for that long will not be told more.
+        if closed.is_ok() && !self.switched {
+            // Boxed: lingering reads into room of its own.
+            Box::pin(self.linger()).await;
+        }
     }
 }

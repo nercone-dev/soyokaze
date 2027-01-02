@@ -54,9 +54,18 @@ impl Address {
         if text.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(malformed("Malformed input to a URL function"));
         }
-        let (scheme, rest) = match text.find("://") {
-            Some(index) if index > 0 && text[..index].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) => {
-                (Some(text[..index].to_ascii_lowercase()), &text[index + 3..])
+        // As curl, one to three slashes will do after the scheme, and a name
+        // and colon with none after them are a host and its port.
+        let (scheme, rest) = match Address::scheme_of(text) {
+            Some((scheme, after)) if after.starts_with('/') => {
+                let slashes = after.bytes().take_while(|b| *b == b'/').count();
+                let rest = match scheme.as_str() {
+                    "file" if slashes == 1 => after,
+                    "file" => &after[2..],
+                    _ if slashes > 3 => return Err(malformed("Unsupported number of slashes following scheme")),
+                    _ => &after[slashes..],
+                };
+                (Some(scheme), rest)
             }
             _ => (None, text),
         };
@@ -100,6 +109,9 @@ impl Address {
         if host.is_empty() {
             return Err(malformed("No host part in the URL"));
         }
+        if host.contains(':') && !hostport.starts_with('[') {
+            return Err(malformed("Port number was not a decimal number between 0 and 65535"));
+        }
         let host = Address::idna(&host).ok_or_else(|| malformed("Bad hostname"))?;
         let scheme = scheme.unwrap_or_else(|| Address::guess_scheme(&host, default_scheme));
         let (path, query) = match tail.split_once('?') {
@@ -118,6 +130,15 @@ impl Address {
         Ok(Address { scheme, user, password, host, port, target })
     }
 
+    /// The scheme `text` begins with (RFC 3986 §3.1), lower case, and what
+    /// follows its colon.
+    pub fn scheme_of(text: &str) -> Option<(String, &str)> {
+        let (scheme, after) = text.split_once(':')?;
+        let valid =
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        valid.then(|| (scheme.to_ascii_lowercase(), after))
+    }
+
     /// Percent-encodes the octets curl encodes in a path or query: spaces
     /// and those outside ASCII.
     pub fn encode_unsafe(text: &str) -> String {
@@ -130,6 +151,54 @@ impl Address {
             }
         }
         out
+    }
+
+    /// Where a `Location` field leads from this URL, percent-encoded as curl
+    /// encodes it: servers write spaces and octets outside ASCII into it as
+    /// they are. A space in the query becomes `+`, one before it `%20`. The
+    /// credentials of this URL stay with a path, and go from a URL that
+    /// names a host.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::URL_MALFORMAT`] for what cannot be a URL, and
+    /// [`Failure::UNSUPPORTED_PROTOCOL`] for one that names no host, such as
+    /// `mailto:`.
+    pub fn redirected(&self, location: &[u8], path_as_is: bool) -> Result<Address, Failure> {
+        let malformed = |why: String| Failure::new(Failure::URL_MALFORMAT, format!("The redirect target URL could not be parsed: {}", why));
+        let mut reference = String::with_capacity(location.len());
+        for &b in location.trim_ascii() {
+            match b {
+                b' ' if reference.contains('?') => reference.push('+'),
+                b' ' | 0x80.. => reference.push_str(&format!("%{:02X}", b)),
+                _ => reference.push(b as char),
+            }
+        }
+        // An absolute URL is read as it is, credentials included; the
+        // library's resolver gives those up, and knows only the schemes it
+        // can dial, where another is to be refused as a protocol.
+        if let Some((scheme, after)) = Address::scheme_of(&reference) {
+            let web = matches!(scheme.as_str(), "http" | "https");
+            if !after.starts_with('/') {
+                return Err(match web {
+                    true => malformed("no host follows the scheme".into()),
+                    false => Failure::new(Failure::UNSUPPORTED_PROTOCOL, format!("Protocol \"{}\" not supported", scheme)),
+                });
+            }
+            let address = Address::parse(&reference, None, path_as_is)?;
+            if web {
+                soyokaze::URL::parse(&address.url()).map_err(|error| malformed(error.to_string()))?;
+            }
+            return Ok(address);
+        }
+        let base = soyokaze::URL::parse(&self.url()).map_err(|error| malformed(error.to_string()))?;
+        let url = base.resolve(&reference).map_err(|error| malformed(error.to_string()))?;
+        let host = if url.host.contains(':') { format!("[{}]", url.host) } else { url.host };
+        let mut address = Address::parse(&format!("{}://{}:{}{}", url.scheme, host, url.port, url.target), None, path_as_is)?;
+        if !reference.starts_with("//") {
+            (address.user, address.password) = (self.user.clone(), self.password.clone());
+        }
+        Ok(address)
     }
 
     /// A host name with every non-ASCII label as an A-label (`xn--`),

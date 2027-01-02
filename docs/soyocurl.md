@@ -97,6 +97,37 @@ Build it with `cargo build --release -p soyocurl`; the binary is
   `--http0.9` does not make an HTTP/0.9 answer acceptable, and `--ca-native`
   and `--proxy-ca-native` add nothing to a `--cacert` (without one, the
   platform's store is what is used).
+- **ECH** is offered only with a configuration given by `--ech ecl:BASE64`.
+  `--ech true`, `hard`, `grease` and `pn:NAME` are refused with exit status 4:
+  this build does not look a server's configuration up in DNS, and going on
+  without it would send the name in the clear.
+- **Arguments must be UTF-8.** One that is not is refused with exit status 2,
+  and so is a line of a config file (or a file of `-H @file`) with exit status
+  26. Data of any kind can be sent from a file, with `--data-binary @FILE` or
+  `-T`.
+- **`--aws-sigv4`** signs `-d` data and `-T` files. For a form or a body read
+  as it is sent (`-T -`, a FIFO), whose hash cannot be known beforehand, it
+  works with S3 alone, which takes `UNSIGNED-PAYLOAD`; with another service it
+  is refused with exit status 4. An upload to another service is signed with
+  the file's own hash, where curl signs an empty body.
+- **`-c`** writes no `#HttpOnly_` before a cookie only HTTP may read, and
+  forgets the mark when it reads one: the cookie itself is kept and sent as
+  before, but a program that reads the file is not told.
+- **`-F name=@FIFO`** reads the FIFO (or the shell's `<(command)`) whole into
+  memory first and announces the length; curl sends it chunked. `-T` streams it.
+- **`-X POST` or `-X PUT` without a body** (and the request a redirect makes of
+  one with a body) says `Content-Length: 0`, as RFC 9110 §8.6 asks; curl says
+  nothing.
+- **`%{redirect_url}`** is empty for a `Location` that cannot be followed
+  (`mailto:x`, `http:x`), and has no fragment; curl prints both as they came.
+- **`-i` does not print trailer fields**, which curl puts after the body.
+- **`--json` and a redirect that turns the request into a `GET`**: the
+  `Content-Type` goes with the body; curl goes on sending it.
+- **A file that `-C` finds whole already** is left as it is under `-i` too; curl
+  puts the response's head after it.
+- **A 404 whose page is as long as the file** `-C` resumes fails like any other
+  (exit status 33); curl takes the file for whole.
+- **A `br` body that does not decode** is exit status 61; curl's is 23.
 - **A `POST` on a reused connection that the server closes without answering** fails
   with exit code 52, where curl sends it again on a new connection: the server may
   have acted on it. Requests whose method is idempotent are sent again.
@@ -126,12 +157,15 @@ Build it with `cargo build --release -p soyocurl`; the binary is
 | 23 | Could not write the output |
 | 26 | Could not read a file |
 | 28 | Timeout |
-| 33 | `-C` and a server that ignores ranges |
+| 33 | `-C` and an answer that is not the rest of the file (22 for an HTTP error under `--fail` or `--fail-with-body`) |
 | 35 | TLS handshake failed |
+| 43 | `-C` with an upload |
 | 47 | Too many redirects |
+| 49 | A `--connect-to` port that is no number |
 | 52 | Empty reply |
 | 56 | Receive failure (also a refused `CONNECT`) |
 | 60 | Certificate verification failed |
+| 61 | `--compressed` and a body that does not decode, or whose coding is not known |
 | 63 | `--max-filesize` exceeded |
 | 65 | Standard input would have to be sent twice |
 | 90 | `--pinnedpubkey` did not match |

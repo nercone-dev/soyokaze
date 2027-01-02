@@ -7,9 +7,8 @@
 //! the same [`WebSocketConnection`].
 //!
 //! What the connection runs over differs too: HTTP/1.1 gives up its transport
-//! outright, HTTP/2 turns the whole connection into a tunnel over one stream,
-//! and HTTP/3 tunnels one stream and leaves the rest of the connection
-//! running.
+//! outright, while HTTP/2 and HTTP/3 tunnel one stream and leave the rest of
+//! the connection running.
 //!
 //! Framing is enforced in both directions: clients must mask and servers must
 //! not, control frames must be short and unfragmented, text must be valid
@@ -31,9 +30,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use crate::codecs::base64::Base64;
 use crate::helpers::scan::Scan;
 use crate::helpers::sha1::SHA1;
-use crate::helpers::sync::Timeout;
+use crate::helpers::sync::{Lock, Timeout};
 use crate::types::{ConnectionID, Headers, Limits, Message, Method, Role, Version};
-use crate::versions::common::{Buffer, Error};
+use crate::versions::common::{Buffer, Error, Linger};
 use crate::versions::connection::{AnyConnection, Connection, Transport};
 
 pub mod deflate;
@@ -1148,13 +1147,13 @@ impl AnyConnection {
     /// Accepts a WebSocket handshake and takes the connection over.
     ///
     /// What the socket ends up running over depends on the version: HTTP/1.1
-    /// gives up its transport along with anything already buffered, HTTP/2
-    /// turns the whole connection into a tunnel over the request's stream, and
-    /// HTTP/3 tunnels that one stream while the connection keeps running.
+    /// gives up its transport along with anything already buffered, while
+    /// HTTP/2 and HTTP/3 tunnel the request's stream and the connection keeps
+    /// running.
     ///
-    /// The connection is consumed either way, so a caller that wants to keep
-    /// serving other HTTP/3 streams should tunnel the stream itself rather
-    /// than going through here.
+    /// This handle is consumed either way, so a caller that wants to keep
+    /// serving the other streams takes another first
+    /// ([`AnyConnection::share`]).
     ///
     /// A handshake from an origin [`WebSocketLimits::origins`] does not
     /// permit is answered with [`Handshake::forbidden`] before failing. The
@@ -2058,6 +2057,9 @@ pub struct WebSocketWriter<T> {
     /// locked while `sink` is held, so messages are compressed in the order
     /// they go out, which the peer's window depends on.
     deflater: Arc<std::sync::Mutex<Option<MessageDeflater>>>,
+    /// The transport's reading half once the [`WebSocketReader`] has been
+    /// dropped, for [`WebSocketWriter::drain`].
+    source: Arc<std::sync::Mutex<Option<ReadHalf<T>>>>,
     role: Role,
     limits: WebSocketLimits,
 }
@@ -2069,6 +2071,7 @@ impl<T> Clone for WebSocketWriter<T> {
             replies: Arc::clone(&self.replies),
             close: Arc::clone(&self.close),
             deflater: Arc::clone(&self.deflater),
+            source: Arc::clone(&self.source),
             role: self.role,
             limits: self.limits,
         }
@@ -2089,6 +2092,7 @@ where
             replies: Arc::new(std::sync::Mutex::new(Replies::new())),
             close: Arc::new(CloseState::new()),
             deflater: Arc::new(std::sync::Mutex::new(None)),
+            source: Arc::new(std::sync::Mutex::new(None)),
             role,
             limits,
         }
@@ -2406,6 +2410,24 @@ where
         let _ = sink.shutdown().await;
         self.close.mark_shut_down();
     }
+
+    /// Reads and discards what the peer still sends until it ends the
+    /// transport, for at most [`WebSocketLimits::websocket_linger_timeout`]:
+    /// the last step of a clean close, after [`WebSocketWriter::shutdown`]
+    /// (RFC 6455 §7.1.1, which has an endpoint receive until the peer has
+    /// closed, "discarding any trailing bytes").
+    ///
+    /// Without it, a TCP socket let go of with frames unread is reset, and
+    /// the reset may take with it the last messages this end sent. Does
+    /// nothing while the [`WebSocketReader`] is still held: reading is its
+    /// business then.
+    pub async fn drain(&self) {
+        let source = Lock::on(&self.source).take();
+
+        if let Some(mut source) = source {
+            Box::pin(Linger::drain(&mut source, self.limits.linger().as_secs_f64())).await;
+        }
+    }
 }
 
 /// The half of a WebSocket connection that receives.
@@ -2421,7 +2443,8 @@ where
 /// the transport is shut down for writing. A close the caller makes
 /// afterwards does nothing.
 pub struct WebSocketReader<T> {
-    source: ReadHalf<T>,
+    /// The transport's reading half, held until this is dropped.
+    source: Option<ReadHalf<T>>,
     writer: WebSocketWriter<T>,
     id: ConnectionID,
     limits: WebSocketLimits,
@@ -2443,6 +2466,15 @@ pub struct WebSocketReader<T> {
     inflating: Option<u64>,
 }
 
+/// Leaves the transport's reading half to the writers, one of which may still
+/// have to drain it; see [`WebSocketWriter::drain`]. It goes with the last of
+/// them.
+impl<T> Drop for WebSocketReader<T> {
+    fn drop(&mut self) {
+        *Lock::on(&self.writer.source) = self.source.take();
+    }
+}
+
 impl<T> WebSocketReader<T>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -2458,7 +2490,7 @@ where
         let mut buffer = buffer;
         buffer.set_chunk_size(limits.read_chunk_size as usize);
 
-        Self { source: half, writer, id, limits, buffer, fragments: None, text: None, checked: 0, scratch: Vec::new(), inflater: None, inflating: None }
+        Self { source: Some(half), writer, id, limits, buffer, fragments: None, text: None, checked: 0, scratch: Vec::new(), inflater: None, inflating: None }
     }
 
     /// Decompresses the data messages received as `deflate` agreed, or
@@ -2681,7 +2713,8 @@ where
                 return Err(self.fail(CloseCode::MessageTooBig, error).await);
             }
 
-            if !self.buffer.fill(&mut self.source, self.limits.read_timeout).await? {
+            let source = self.source.as_mut().ok_or(Error::Closed)?;
+            if !self.buffer.fill(source, self.limits.read_timeout).await? {
                 return Err(Error::Closed);
             }
         }

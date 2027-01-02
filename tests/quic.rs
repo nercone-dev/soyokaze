@@ -1515,8 +1515,11 @@ mod early_data {
 
     /// A first connection, which leaves a session behind to resume.
     async fn session(server: std::net::SocketAddr) -> Vec<u8> {
+        session_with(server, config()).await
+    }
+
+    async fn session_with(server: std::net::SocketAddr, mut config: quiche::Config) -> Vec<u8> {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
-        let mut config = config();
         let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x21; 16]), socket.local_addr().unwrap(), server, &mut config)
             .expect("no client connection");
 
@@ -1712,6 +1715,62 @@ mod early_data {
 
         assert!(coalesced, "the Finished and the request must share a datagram for this test to mean anything");
         assert_eq!(reported.as_deref(), Some("false"), "a request sent in 1-RTT must not report early data");
+    }
+
+    /// RFC 9001 §9.2: 0-RTT may be replayed in whatever order suits whoever
+    /// replays it. A ClientHello that takes several Initials, as one with a
+    /// post-quantum key share does, can have its last one overtaken by the
+    /// 0-RTT beside it, which the server then reads only once it has the
+    /// keys; the request is no less early.
+    #[test]
+    fn a_0_rtt_request_ahead_of_the_end_of_the_client_hello_says_so() {
+        let config = || {
+            // Protocols no one speaks, to make the ClientHello long.
+            let offers: Vec<Vec<u8>> = (0..7).map(|index| vec![b'a' + index; 200]).collect();
+            let mut protocols: Vec<&[u8]> = vec![b"h3"];
+            protocols.extend(offers.iter().map(Vec::as_slice));
+            let mut config = config();
+            config.set_application_protos(&protocols).expect("no ALPN");
+            config
+        };
+        let (cluster, address) = server(true, false);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("no runtime");
+
+        let (overtaken, reported) = runtime.block_on(async {
+            let session = session_with(address, config()).await;
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
+            let mut conn =
+                quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x26; 16]), socket.local_addr().unwrap(), address, &mut config())
+                    .expect("no client connection");
+            conn.set_session(&session).expect("the session was refused");
+            conn.stream_send(2, &control(), false).expect("no control stream in 0-RTT");
+            conn.stream_send(0, &request(), true).expect("no request in 0-RTT");
+
+            let mut buffer = vec![0u8; 65535];
+            let (mut datagrams, mut overtaken) = (0, false);
+            while let Ok((len, info)) = conn.send(&mut buffer) {
+                // Each datagram with its 0-RTT packets first.
+                let mut packets = soyokaze::versions::quic::InitialHeader::packets(&buffer[..len]);
+                overtaken |= datagrams > 0 && packets.iter().any(|(_, early)| *early) && packets.iter().any(|(_, early)| !*early);
+                packets.sort_by_key(|(_, early)| !*early);
+                let datagram: Vec<u8> = packets.into_iter().flat_map(|(range, _)| buffer[range].to_vec()).collect();
+                socket.send_to(&datagram, info.to).await.expect("a packet did not go out");
+                datagrams += 1;
+            }
+
+            let mut received = Vec::new();
+            let mut answered = None;
+            drive(&mut conn, &socket, |conn| {
+                answered = answered.take().or_else(|| head(conn, 0, &mut received));
+                answered.is_some()
+            })
+            .await;
+            (overtaken, early(&answered.unwrap()))
+        });
+        cluster.close(Some(1.0));
+
+        assert!(overtaken, "the 0-RTT must share a datagram with the end of the ClientHello for this test to mean anything");
+        assert_eq!(reported.as_deref(), Some("true"), "a request that arrived in 0-RTT must report early data");
     }
 
     /// A Retry answers the client's first flight, 0-RTT packets and all,
@@ -3069,7 +3128,16 @@ mod exchanges {
 
                 for number in 0..40u64 {
                     let stream_id = number * 4;
-                    peer.stream_send(stream_id, &Peer::request(), false).unwrap_or_else(|error| panic!("stream {number} could not be opened: {error}"));
+                    // The credit may have to be sent again when a busy
+                    // machine drops datagrams: it has to come, not at once.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while let Err(error) = peer.stream_send(stream_id, &Peer::request(), false) {
+                        assert!(
+                            matches!(error, quiche::Error::StreamLimit) && std::time::Instant::now() < deadline,
+                            "stream {number} could not be opened: {error}"
+                        );
+                        Peer::pump(&mut peer, &socket).await;
+                    }
                     if sent {
                         Peer::pump(&mut peer, &socket).await;
                     }
@@ -3550,5 +3618,197 @@ mod exchanges {
             let packets = peer.stats().recv - before;
             assert!(packets < 50, "{packets} packets arrived from a connection with nothing it may send");
         });
+    }
+}
+
+mod endings {
+    //! How an HTTP/3 connection ends over real QUIC, as a bare `quiche`
+    //! client sees it.
+
+    use std::time::{Duration, Instant};
+
+    use soyokaze::types::{Limits, Role};
+    use soyokaze::versions::h3::{Code, H3Connection, H3Session};
+    use soyokaze::versions::quic::{QUICTransport, StreamWrite};
+
+    use super::early_data::{config, control, drive, head, request};
+    use super::*;
+
+    /// A client connected to a server whose end of the connection is the
+    /// handle returned.
+    async fn pair(limits: Limits) -> (quiche::Connection, tokio::net::UdpSocket, H3Connection) {
+        let (address, mut incoming) = quic_listener(QUICConfig { address_validation: false, ..QUICConfig::default() });
+        let (handle, worker) = H3Connection::pair(H3Session::new(Role::Origin, ConnectionID(Bytes::from_static(b"test")), limits));
+        tokio::spawn(async move {
+            incoming.recv().await.expect("no connection arrived").start(worker);
+            // The listener stops once nothing is routed and this has gone.
+            std::future::pending::<()>().await;
+            drop(incoming);
+        });
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("no client socket");
+        let mut conn = quiche::connect(Some("localhost"), &quiche::ConnectionId::from_ref(&[0x31; 16]), socket.local_addr().unwrap(), address, &mut config())
+            .expect("no client connection");
+        drive(&mut conn, &socket, |conn| conn.is_established()).await;
+        conn.stream_send(2, &control(), false).expect("no control stream");
+        (conn, socket, handle)
+    }
+
+    /// RFC 9114 §4.1.1: a server that will not answer a request cancels it,
+    /// and one it never took is rejected, safe to retry. With nobody left to
+    /// answer, the connection then closes rather than stay for as long as the
+    /// client does.
+    #[tokio::test]
+    async fn a_connection_nobody_holds_cancels_its_requests_and_closes() {
+        let (mut conn, socket, handle) = pair(Limits::default()).await;
+        conn.stream_send(0, &request(), true).expect("no request");
+        conn.stream_send(4, &request(), true).expect("no request");
+
+        let taking = tokio::spawn(async move {
+            handle.receive_message().await.expect("no request arrived");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let mut reset = std::collections::BTreeMap::new();
+        drive(&mut conn, &socket, |conn| {
+            for stream in [0, 4] {
+                if let Err(quiche::Error::StreamReset(code)) = conn.stream_recv(stream, &mut [0; 64]) {
+                    reset.insert(stream, code);
+                }
+            }
+            conn.peer_error().is_some()
+        })
+        .await;
+        taking.await.expect("the server panicked");
+
+        assert_eq!(reset.into_iter().collect::<Vec<_>>(), [(0, Code::REQUEST_CANCELLED), (4, Code::REQUEST_REJECTED)]);
+        assert_eq!(conn.peer_error().map(|error| (error.is_app, error.error_code)), Some((true, Code::NO_ERROR)));
+    }
+
+    /// RFC 9114 §5.2: a GOAWAY may be followed by one with a smaller
+    /// identifier, and the requests at or above it are refused. So a close
+    /// after the GOAWAY of the request ceiling, which named every request
+    /// that had arrived, still refuses what nobody took.
+    #[tokio::test]
+    async fn a_close_after_the_request_ceiling_refuses_what_nobody_took() {
+        let (mut conn, socket, mut handle) = pair(Limits { max_requests_per_connection: 2, ..Limits::default() }).await;
+        conn.stream_send(0, &request(), true).expect("no request");
+        conn.stream_send(4, &request(), true).expect("no request");
+
+        let serving = tokio::spawn(async move {
+            let request = handle.receive_message().await.expect("no request arrived");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut response = Message::response(200, Version::V3_0);
+            response.stream_id = request.stream_id;
+            handle.send_message(response).await.expect("the response was refused");
+            tokio::time::timeout(Duration::from_secs(4), handle.close()).await.expect("the connection did not close");
+            handle
+        });
+
+        let (mut reset, mut received, mut answered) = (None, Vec::new(), false);
+        drive(&mut conn, &socket, |conn| {
+            answered |= head(conn, 0, &mut received).is_some();
+            if let Err(quiche::Error::StreamReset(code)) = conn.stream_recv(4, &mut [0; 64]) {
+                reset = Some(code);
+            }
+            conn.peer_error().is_some()
+        })
+        .await;
+        serving.await.expect("the server panicked");
+        assert!(answered, "the request that was taken went unanswered");
+        assert_eq!(reset, Some(Code::REQUEST_REJECTED));
+    }
+
+    /// A request cancelled in the packet that brought it is not served, and
+    /// leaves nothing behind that holds up the next.
+    #[tokio::test]
+    async fn a_request_that_arrives_cancelled_leaves_the_connection_to_others() {
+        let (mut conn, socket, handle) = pair(Limits::default()).await;
+        conn.stream_send(0, &request(), true).expect("no request");
+        conn.stream_shutdown(0, quiche::Shutdown::Read, Code::REQUEST_CANCELLED).expect("no STOP_SENDING");
+        conn.stream_send(4, &request(), true).expect("no request");
+
+        let serving = tokio::spawn(async move {
+            let request = handle.receive_message().await.expect("no request arrived");
+            let mut response = Message::response(200, Version::V3_0);
+            response.stream_id = request.stream_id;
+            handle.send_message(response).await.expect("the response was refused");
+            (handle, request.stream_id)
+        });
+        let mut received = Vec::new();
+        drive(&mut conn, &socket, |conn| head(conn, 4, &mut received).is_some()).await;
+
+        let (_handle, served) = serving.await.expect("the server panicked");
+        assert_eq!(served.map(|stream| stream.0), Some(4), "the cancelled request was served");
+    }
+
+    /// RFC 9000 §10.2.2: once the peer has closed a connection nothing more
+    /// can be sent on it, so whoever uses it is told at once, not after the
+    /// three probe timeouts the draining period lasts.
+    #[tokio::test]
+    async fn a_connection_its_peer_closed_ends_at_once() {
+        let (mut conn, socket, handle) = pair(Limits::default()).await;
+        conn.stream_send(0, &request(), true).expect("no request");
+
+        // A path slow to answer, so that a probe timeout is long: packets
+        // are taken in, but what answers them is held back for a while.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            conn.send_ack_eliciting().expect("no PING");
+            let _ = tokio::time::timeout(Duration::from_millis(100), drive(&mut conn, &socket, |_| false)).await;
+        }
+
+        conn.stream_send(4, &request(), true).expect("no request");
+        conn.close(true, Code::NO_ERROR, b"").expect("no close");
+        let mut buffer = vec![0u8; 65535];
+        while let Ok((len, info)) = conn.send(&mut buffer) {
+            socket.send_to(&buffer[..len], info.to).await.expect("a packet did not go out");
+        }
+
+        let closed = Instant::now();
+        while handle.receive_message().await.is_ok() {}
+        assert!(closed.elapsed() < Duration::from_millis(500), "the handle learnt of the close after {:?}", closed.elapsed());
+        assert!(!handle.reusable());
+    }
+
+    /// RFC 9000 §3.5 has QUIC answer a STOP_SENDING by itself, after which
+    /// the stream may be gone before anything is written to it: a write then
+    /// says so, rather than wait for credit that never comes.
+    #[tokio::test]
+    async fn a_write_to_a_stream_that_is_gone_is_not_held_back() {
+        let certificate = certificate();
+        let tls = QUICServerTLS {
+            identity: Identity::new(vec![certificate.der], certificate.key),
+            ech: None,
+            tls: soyokaze::tls::TLSConfig::default(),
+            tickets: None,
+            client_auth: None,
+            identities: None,
+        };
+        let mut accepting = QUICConfig::default().quiche(tls.context().expect("no TLS context")).expect("no server config");
+        let (server, client) = (std::net::SocketAddr::from(([127, 0, 0, 1], 1)), std::net::SocketAddr::from(([127, 0, 0, 1], 2)));
+        let mut near = quiche::accept(&quiche::ConnectionId::from_ref(&[1; 12]), None, server, client, &mut accepting).expect("no server connection");
+        let mut far = quiche::connect(None, &quiche::ConnectionId::from_ref(&[2; 16]), client, server, &mut config()).expect("no client connection");
+
+        let mut buffer = vec![0u8; 65535];
+        let mut exchange = |near: &mut quiche::Connection, far: &mut quiche::Connection| {
+            for _ in 0..8 {
+                while let Ok((len, _)) = far.send(&mut buffer) {
+                    let _ = near.recv(&mut buffer[..len], quiche::RecvInfo { from: client, to: server });
+                }
+                while let Ok((len, _)) = near.send(&mut buffer) {
+                    let _ = far.recv(&mut buffer[..len], quiche::RecvInfo { from: server, to: client });
+                }
+            }
+        };
+        exchange(&mut near, &mut far);
+        far.stream_send(0, b"request", true).expect("no request");
+        far.stream_shutdown(0, quiche::Shutdown::Read, Code::REQUEST_CANCELLED).expect("no STOP_SENDING");
+        exchange(&mut near, &mut far);
+
+        assert_eq!(near.stopped(0), Some(Code::REQUEST_CANCELLED));
+        assert_eq!(near.stream_recv(0, &mut [0; 64]), Ok((7, true)));
+        exchange(&mut near, &mut far);
+        assert!(matches!(QUICTransport::send(&mut near, 0, b"response", true), Ok(StreamWrite::Stopped(_))));
     }
 }

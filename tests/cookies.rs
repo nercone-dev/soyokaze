@@ -1145,3 +1145,55 @@ fn making_room_does_not_cost_a_walk_of_the_jar_for_every_cookie() {
     assert_eq!(entries.len(), 100);
     assert_eq!(entries.last().map(|stored| stored.name.as_str()), Some("n39"), "the newest cookie is kept");
 }
+
+/// RFC 6265bis §5.6 takes only WSP, the space and the tab, off a name and a
+/// value. Any other whitespace taken off would turn a name a browser lets
+/// any origin of the site set into the one a prefix protects.
+#[test]
+fn only_spaces_and_tabs_are_taken_off_a_cookie_name() {
+    for odd in ['\u{a0}', '\u{85}', '\u{2000}', '\u{3000}'] {
+        let cookie = Cookie::parse(&format!("{odd}__Host-session=evil; \t__Host-session\t=\t good \t"));
+        assert_eq!(cookie.get("__Host-session"), Some("good"), "{odd:?} was taken off the name");
+        assert_eq!(cookie.get(&format!("{odd}__Host-session")), Some("evil"));
+
+        let set = SetCookie::parse(&format!("{odd}a=b{odd}; Path=/x{odd}")).expect("the cookie was refused");
+        assert_eq!((set.name, set.value, set.path), (format!("{odd}a"), format!("b{odd}"), Some(format!("/x{odd}"))));
+    }
+}
+
+/// A browser sends back whatever octets it was given, so a pair that is not
+/// UTF-8 costs only itself.
+#[test]
+fn a_cookie_that_is_not_utf8_does_not_hide_the_others() {
+    let cookie = Cookie::parse_bytes(b"session=s; pref=caf\xe9; \xff=x; last=1");
+    assert_eq!(cookie.get("session"), Some("s"));
+    assert_eq!(cookie.get("last"), Some("1"));
+    assert_eq!(cookie.get("pref"), None);
+
+    let mut request = soyokaze::Request::new(soyokaze::Method::GET, "/");
+    request.headers.append("cookie", &b"session=s; pref=caf\xe9"[..]);
+    request.headers.append("cookie", "other=2");
+    assert_eq!(request.cookies().get("session"), Some("s"));
+    assert_eq!(request.cookies().get("other"), Some("2"));
+}
+
+/// Reading a field costs in proportion to its length, however many names a
+/// peer puts in it: ten times the pairs may not cost anywhere near a hundred
+/// times the time.
+#[test]
+fn many_cookie_names_do_not_cost_quadratic_time() {
+    let field = |pairs: usize| (0..pairs).map(|index| format!("{index:x}=")).collect::<Vec<_>>().join(";");
+    let time = |field: &str| {
+        (0..5)
+            .map(|_| {
+                let started = Instant::now();
+                assert!(Cookie::parse(field).get("0").is_some());
+                started.elapsed()
+            })
+            .min()
+            .expect("no run")
+    };
+
+    let (few, many) = (time(&field(4_000)), time(&field(40_000)));
+    assert!(many < few * 40, "4,000 pairs took {few:?} and 40,000 took {many:?}");
+}

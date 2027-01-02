@@ -174,11 +174,27 @@ impl AnyConnection {
     /// arriving holds the connection's read half until it ends — whole, or
     /// cut short, or let go of by its reader. This waits for that; check
     /// [`Connection::reusable`] after it. HTTP/2 and HTTP/3 carry each body
-    /// on a stream of its own, so for them there is nothing to wait for.
-    pub async fn settle(&mut self) {
-        if let Self::H1(connection) = self {
-            let _ = connection.reclaim().await;
+    /// on a stream of its own, so for them there is nothing to wait for. The
+    /// same goes for a request body still being sent once the response is
+    /// here; see [`H1Connection::settle`].
+    ///
+    /// # Errors
+    ///
+    /// As [`H1Connection::settle`]: why a request that was answered did not go
+    /// out whole.
+    pub async fn settle(&mut self) -> Result<(), Error> {
+        match self {
+            Self::H1(connection) => connection.settle().await,
+            _ => Ok(()),
         }
+    }
+
+    /// Whether the body of the last request is still being sent, though its
+    /// response is here, so that the connection is fit for nothing else until
+    /// [`AnyConnection::settle`] returns. Never over HTTP/2 and HTTP/3, which
+    /// carry each exchange on a stream of its own.
+    pub fn uploading(&self) -> bool {
+        matches!(self, Self::H1(connection) if connection.uploading())
     }
 
     /// Finishes with the body of `request`, which is about to be accepted
@@ -340,46 +356,10 @@ impl AnyConnection {
     /// than send another request over it.
     pub async fn request(&mut self, request: Message, max_interim: u32) -> Result<Message, Error> {
         match self {
-            Self::H2(connection) => return connection.request(request).await,
+            Self::H1(connection) => connection.request(request, max_interim).await,
+            Self::H2(connection) => connection.request(request).await,
             #[cfg(feature = "http3")]
-            Self::H3(connection) => return connection.request(request).await,
-            Self::H1(_) => {}
-        }
-
-        let stream = request.stream_id;
-        let delivery = request.interim.clone().filter(|_| request.is_request());
-        self.send(request).await?;
-
-        let mut interim: u32 = 0;
-        let mut informational = Vec::new();
-
-        loop {
-            let received = match self.receive().await {
-                Ok(response) => Some(response),
-                Err(Error::Stream { id, .. }) if stream.is_some_and(|ours| ours != id) => None,
-                Err(error) => return Err(error),
-            };
-
-            let ours = received.filter(|response| stream.is_none() || response.stream_id.is_none() || response.stream_id == stream);
-
-            match ours {
-                Some(mut response) if !response.is_informational() => {
-                    response.informational = informational;
-                    return Ok(response);
-                }
-                Some(response) if informational.len() < Message::MAX_INFORMATIONAL => {
-                    if let Some(delivery) = &delivery {
-                        delivery.post_message(&response);
-                    }
-                    informational.push(response);
-                }
-                Some(_) | None => {}
-            }
-
-            interim += 1;
-            if interim > max_interim {
-                return Err(Error::Limit(format!("the server sent more than {max_interim} interim responses without a final one")));
-            }
+            Self::H3(connection) => connection.request(request).await,
         }
     }
 

@@ -374,10 +374,11 @@ impl Generation {
         upstreams: &HashMap<String, Arc<UpstreamGroup>>,
         place: &Place<'_>,
     ) -> Result<Route, ConfigError> {
+        let read = |key: &str, text: &str| PathPattern::read(text, key == "prefix").map_err(|message| place.key(key).error(message));
         let pattern = match (&section.exact, &section.prefix, &section.glob) {
-            (Some(path), None, None) if path.starts_with('/') => PathPattern::Exact(path.clone()),
-            (None, Some(path), None) if path.starts_with('/') => PathPattern::Prefix(path.clone()),
-            (None, None, Some(pattern)) => PathPattern::Glob(Glob::parse(pattern).map_err(|message| place.key("glob").error(message))?),
+            (Some(path), None, None) if path.starts_with('/') => PathPattern::Exact(read("exact", path)?),
+            (None, Some(path), None) if path.starts_with('/') => PathPattern::Prefix(read("prefix", path)?),
+            (None, None, Some(pattern)) => PathPattern::Glob(Glob::parse(&read("glob", pattern)?).map_err(|message| place.key("glob").error(message))?),
             (None, None, None) => return Err(place.error("a route needs one of exact, prefix or glob")),
             (Some(_), None, None) | (None, Some(_), None) => return Err(place.error("a route's path must begin with /")),
             _ => return Err(place.error("a route takes only one of exact, prefix and glob")),
@@ -423,7 +424,8 @@ impl Generation {
             if !matches!(redirect.status, 301 | 302 | 303 | 307 | 308) {
                 return Err(place.key("redirect.status").error("must be 301, 302, 303, 307 or 308"));
             }
-            Action::Redirect(redirect.status, Template::parse(&redirect.to).map_err(|message| place.key("redirect.to").error(message))?)
+            let to = Template::parse(&redirect.to).and_then(|to| to.check_field().map(|()| to)).map_err(|message| place.key("redirect.to").error(message))?;
+            Action::Redirect(redirect.status, to)
         } else if let Some(respond) = &section.respond {
             Action::Respond(FixedResponse::from_section(respond).map_err(|message| place.key("respond").error(message))?)
         } else {

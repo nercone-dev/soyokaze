@@ -6,14 +6,17 @@ hands back: the worker threads and the ports they bound.
 better number.
 """
 
+import atexit
 import itertools
 import os
 import threading
+import time
 
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple, Type
 
 from .. import ffi
+from ..errors import InvalidError
 from ..ffi import library
 from ..runtime import Handle, Threads
 
@@ -39,6 +42,11 @@ class Retained:
     def idle(self) -> bool:
         """Whether none of this server's callbacks is queued or running."""
         return self.count is None or library.soyokaze_callback_count_in_flight(self.count) == 0
+
+    def seal(self) -> None:
+        """Lets none of this server's callbacks start from now on."""
+        if self.count is not None:
+            library.soyokaze_callback_count_seal(self.count)
 
     def release(self) -> None:
         """Lets go of the callbacks and the count."""
@@ -137,6 +145,32 @@ class Callbacks:
             cls.scheduled = False
         cls.prune()
 
+    #: How long, in seconds, the interpreter's exit waits for callbacks still running.
+    patience: float = 1.0
+
+    @classmethod
+    def silence(cls) -> None:
+        """Stops every server calling into Python, as the interpreter exits.
+
+        A server nobody closed runs on the library's own threads until the
+        process ends, and a callback that starts once the interpreter is being
+        taken down calls into what is no longer there. So none may start, and
+        those running are given :attr:`patience` seconds to return. One that
+        takes longer is left as the interpreter leaves any daemon thread.
+        """
+        deadline = time.monotonic() + cls.patience
+        while True:
+            # Under the guard, which an entry is taken out of these lists
+            # under before its count is freed.
+            with cls.guard:
+                entries = [*cls.live.values(), *cls.retired]
+                for entry in entries:
+                    entry.seal()
+                waiting = any(not entry.idle() for entry in entries)
+            if not waiting or time.monotonic() >= deadline:
+                return
+            time.sleep(0.005)
+
     @classmethod
     def renew(cls) -> None:
         """Forgets, in a forked child, the servers left in its parent."""
@@ -152,6 +186,7 @@ class Callbacks:
             return len(cls.live) + len(cls.retired)
 
 os.register_at_fork(after_in_child=Callbacks.renew)
+atexit.register(Callbacks.silence)
 
 class Cluster:
     """A server running across several threads, as :meth:`Server.run` returns it.
@@ -237,6 +272,11 @@ class Cluster:
         closer = Threads.single()
         try:
             await Handle.offload(lambda: self.stop(timeout), exclusive=self.native, threads=closer)
+        except InvalidError:
+            # A close already running takes the handle at any moment, after it
+            # was looked at above too: this one then has nothing left to do.
+            if self.native:
+                raise
         finally:
             closer.shutdown(wait=False)
 

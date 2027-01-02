@@ -54,7 +54,7 @@ def test_the_config_structs_have_the_layout_the_header_declares():
     assert ffi.HandlerCallbacks.accept_udp_proxy.offset == 48
     assert ffi.HandlerCallbacks.on_udp_proxy.offset == 56
     assert ffi.HandlerCallbacks.udp_proxy_template.offset == 64
-    assert ctypes.sizeof(ffi.Limits) == 368
+    assert ctypes.sizeof(ffi.Limits) == 376
     assert ffi.Limits.keepalive_interval.offset == 312
     assert ffi.Limits.keepalive_timeout.offset == 320
     assert ffi.Limits.h2_fair_share.offset == 328
@@ -67,15 +67,16 @@ def test_the_config_structs_have_the_layout_the_header_declares():
     assert ffi.Limits.h2_max_send_frame_size.offset == 360
     assert ffi.Limits.disable_grease.offset == 364
     assert ffi.Limits.disable_content_codings.offset == 365
-    assert ctypes.sizeof(ffi.Limits) == 368, "disable_content_codings took padding"
-    assert ctypes.sizeof(ffi.ServerLimits) == 424
-    assert ffi.ServerLimits.backlog.offset == 368
-    assert ffi.ServerLimits.worker_stack_size.offset == 408
-    assert ffi.ServerLimits.max_pending_handshakes_per_ip.offset == 416
+    assert ffi.Limits.h1_linger_timeout.offset == 368
+    assert ctypes.sizeof(ffi.ServerLimits) == 432
+    assert ffi.ServerLimits.backlog.offset == 376
+    assert ffi.ServerLimits.worker_stack_size.offset == 416
+    assert ffi.ServerLimits.max_pending_handshakes_per_ip.offset == 424
     assert ctypes.sizeof(ffi.H2Limits) == 224
     assert ffi.H2Limits.content_codings.offset == 216
-    assert ctypes.sizeof(ffi.H1Limits) == 160
+    assert ctypes.sizeof(ffi.H1Limits) == 168
     assert ffi.H1Limits.content_codings.offset == 152
+    assert ffi.H1Limits.linger_timeout.offset == 160
     assert ffi.H2Limits.fair_share.offset == 192
     assert ffi.H2Limits.initial_window_size.offset == 196
     assert ffi.H2Limits.max_send_frame_size.offset == 200

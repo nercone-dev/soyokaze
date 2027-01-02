@@ -441,6 +441,16 @@ fn a_transfer_is_too_slow_only_by_its_octets() {
     assert_eq!(curl(&["--noproxy", "*", "--out-null", "-Y", "1000", "-y", "1", &site.url("/steady")], "").0, 0);
     // CURLE_OPERATION_TIMEDOUT.
     assert_eq!(curl(&["--noproxy", "*", "--out-null", "-Y", "1000", "-y", "1", &site.url("/stuck")], "").0, 28);
+    // A short body is counted as it comes, too.
+    let short = Site::new(|_, stream| {
+        let _ = stream.write_all(b"HTTP/1.1 200 X\r\nContent-Length: 250\r\n\r\n");
+        for _ in 0..25 {
+            let _ = stream.write_all(b"0123456789");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    });
+    assert_eq!(curl(&["--noproxy", "*", "--out-null", "-Y", "20", "-y", "1", &short.url("/")], "").0, 0);
 }
 
 /// curl's --retry-max-time covers a server's Retry-After too.
@@ -555,7 +565,8 @@ fn a_session_sets_no_time_limit_of_its_own() {
     let mut invocation = soyocurl::operation::Invocation::new();
     let operation = invocation.current();
     let trace = Arc::new(soyocurl::trace::Trace::none());
-    let session = soyocurl::transfer::Session::new(operation, trace).unwrap_or_else(|failure| panic!("{}", failure.message));
+    let session = soyocurl::transfer::Session::new(operation, trace, Arc::new(soyocurl::cookiefile::CookieEngine::default()))
+        .unwrap_or_else(|failure| panic!("{}", failure.message));
     let limits = session.client.config.limits.message;
     assert_eq!([limits.read_timeout, limits.write_timeout, limits.receive_timeout, limits.send_timeout], [0.0; 4]);
 }
@@ -587,4 +598,767 @@ fn a_file_is_not_copied_onto_itself() {
     assert_eq!(curl(&[&format!("file://{file_name}"), "-o", &link_name], "").0, 23);
     assert_eq!(curl(&["-T", &file_name, &format!("file://{link_name}")], "").0, 23);
     assert_eq!(std::fs::read_to_string(&file).expect("not read"), "0123456789");
+}
+
+/// curl's --fail is "fail fast with no output on server errors"; running out
+/// of --retry does not make one a success.
+#[test]
+fn a_failure_is_still_one_when_no_retry_is_left() {
+    let site = Site::new(|_, stream| respond(stream, 503, "", "down"));
+    let url = site.url("/");
+    for (fail, output) in [("--fail", ""), ("--fail-with-body", "downdown")] {
+        // CURLE_HTTP_RETURNED_ERROR.
+        assert_eq!(curl(&["--noproxy", "*", fail, "--retry", "1", "--retry-delay", "0.01", &url], ""), (22, output.to_owned()), "{fail}");
+    }
+    assert_eq!(site.seen().len(), 4);
+    assert_eq!(curl(&["--noproxy", "*", "--retry", "1", "--retry-delay", "0.01", &url], "").0, 0, "a response is a success without --fail");
+}
+
+/// RFC 9110 §15.4.5: a 304 says the client's copy is still good; curl leaves
+/// the output file alone when a condition is not met, and writes an empty
+/// one for an empty document.
+#[test]
+fn a_file_is_opened_only_for_what_goes_into_it() {
+    let site = Site::new(|request, stream| match request.target() {
+        "/304" => stream.write_all(b"HTTP/1.1 304 X\r\nETag: \"a\"\r\n\r\n").is_ok(),
+        "/empty" => respond(stream, 200, "", ""),
+        _ => respond(stream, 200, "", &"x".repeat(1000)),
+    });
+    let directory = directory("lazy");
+    let (file, tag) = (directory.join("out").display().to_string(), directory.join("tag").display().to_string());
+    std::fs::write(&tag, "\"a\"\n").expect("not written");
+    for (arguments, code) in
+        [(vec!["-z", "2020-01-01", "/304"], 0), (vec!["--etag-compare", &tag, "/304"], 0), (vec!["--max-filesize", "10", "/big"], 63), (vec!["/empty"], 0)]
+    {
+        std::fs::write(&file, "keepme").expect("not written");
+        let (path, options) = arguments.split_last().expect("no path");
+        let url = site.url(path);
+        let mut all = vec!["--noproxy", "*", "-o", &file, &url];
+        all.extend(options);
+        assert_eq!(curl(&all, "").0, code, "{arguments:?}");
+        assert_eq!(std::fs::read_to_string(&file).expect("gone"), if *path == "/empty" { "" } else { "keepme" }, "{arguments:?}");
+    }
+}
+
+/// RFC 9110 §14.4 and §15.3.7: what a 206 carries is where its Content-Range
+/// says. Nothing else may be put after a partial file; a file that is whole
+/// leaves nothing to do, which curl counts as a success.
+#[test]
+fn only_the_rest_of_a_file_is_put_after_it() {
+    let site = Site::new(|request, stream| match request.target() {
+        "/rest" => respond(stream, 206, "Content-Range: bytes 5-9/10\r\n", "56789"),
+        "/wrong" => respond(stream, 206, "Content-Range: bytes 0-9/10\r\n", "0123456789"),
+        "/unsaid" => respond(stream, 206, "", "56789"),
+        "/missing" => respond(stream, 404, "", "no such page"),
+        "/whole" => respond(stream, 200, "", "01234"),
+        "/longer" => respond(stream, 200, "", "0123456789"),
+        _ => respond(stream, 416, "Content-Range: bytes */5\r\n", "no such range"),
+    });
+    let file = directory("resume").join("out");
+    let path = file.display().to_string();
+    for (target, more, code) in [
+        ("/rest", &[][..], 0),
+        ("/wrong", &[], 33),
+        ("/unsaid", &[], 33),
+        ("/missing", &[], 33),
+        ("/missing", &["-f"], 22),
+        ("/missing", &["--fail-with-body"], 22),
+        ("/whole", &[], 0),
+        ("/longer", &[], 33),
+        ("/416", &[], 0),
+        ("/416", &["-f"], 0),
+        ("/416", &["--fail-with-body"], 22),
+    ] {
+        std::fs::write(&file, "01234").expect("not written");
+        let url = site.url(target);
+        let mut arguments = vec!["--noproxy", "*", "-C", "-", "-o", &path, &url];
+        arguments.extend(more);
+        assert_eq!(curl(&arguments, "").0, code, "{target} {more:?}");
+        assert_eq!(std::fs::read_to_string(&file).expect("gone"), if target == "/rest" { "0123456789" } else { "01234" }, "{target} {more:?}");
+    }
+    // CURLE_BAD_FUNCTION_ARGUMENT: an upload is not resumed, nor sent whole.
+    let before = site.seen().len();
+    assert_eq!(curl(&["--noproxy", "*", "-C", "2", "-T", &path, &site.url("/rest")], "").0, 43);
+    assert_eq!(site.seen().len(), before);
+}
+
+/// RFC 3986 §2.1: what a URI cannot hold is percent-encoded. curl does so
+/// for a Location, follows one on any 3xx, and fails on one it cannot read.
+#[test]
+fn a_redirect_is_followed_or_fails() {
+    let site = Site::new(|request, stream| match request.target() {
+        "/spaces" => stream.write_all(b"HTTP/1.1 302 X\r\nLocation: /to/a b/\xe9?c d\r\nContent-Length: 0\r\n\r\n").is_ok(),
+        "/bad" => respond(stream, 302, "Location: http://[bad/\r\n", ""),
+        "/ftp" => respond(stream, 302, "Location: ftp://127.0.0.1/\r\n", ""),
+        "/300" => respond(stream, 300, "Location: /to\r\n", ""),
+        _ => respond(stream, 200, "", "there"),
+    });
+    for (target, outcome) in [("/spaces", (0, "there")), ("/300", (0, "there")), ("/bad", (3, "")), ("/ftp", (1, ""))] {
+        let (code, output) = curl(&["--noproxy", "*", "-L", &site.url(target)], "");
+        assert_eq!((code, output.as_str()), outcome, "{target}");
+    }
+    assert_eq!(site.seen()[1].target(), "/to/a%20b/%E9?c+d");
+}
+
+/// curl's --skip-existing: "if there is a local file present when a download
+/// is requested, the operation is skipped", whatever named the file.
+#[test]
+fn an_existing_file_is_skipped_by_its_url_too() {
+    let site = Site::new(|_, stream| respond(stream, 200, "", "new"));
+    let directory = directory("skip");
+    std::fs::write(directory.join("page"), "old").expect("not written");
+    let place = directory.display().to_string();
+    assert_eq!(curl(&["--noproxy", "*", "--skip-existing", "--output-dir", &place, "-O", &site.url("/page"), "-O", &site.url("/other")], "").0, 0);
+    assert_eq!(std::fs::read_to_string(directory.join("page")).expect("gone"), "old");
+    assert_eq!(std::fs::read_to_string(directory.join("other")).expect("not fetched"), "new");
+    assert_eq!(site.seen().len(), 1);
+}
+
+/// What --ech asks for and this build cannot do is refused (curl built
+/// without it does the same), never sent in the clear.
+#[test]
+fn ech_that_cannot_be_honored_is_refused() {
+    let site = Site::new(|_, stream| respond(stream, 200, "", "sent"));
+    for value in ["hard", "true", "grease", "pn:outer.test"] {
+        assert_eq!(curl(&["--noproxy", "*", "--ech", value, &site.url("/")], ""), (4, String::new()), "{value}");
+    }
+    assert!(site.seen().is_empty());
+    assert_eq!(curl(&["--noproxy", "*", "--ech", "false", &site.url("/")], "").0, 0);
+}
+
+/// curl's --connect-to HOST1:PORT1:HOST2:PORT2, where "PORT2 may be empty",
+/// and its --resolve, where a later entry replaces an earlier one and `*` is
+/// for hosts no entry names.
+#[test]
+fn a_request_goes_where_the_overrides_say() {
+    let site = Site::new(|_, stream| respond(stream, 200, "", "here"));
+    let here = (0, "here".to_owned());
+    let (port, elsewhere) = (site.port, Site::new(|_, stream| respond(stream, 200, "", "elsewhere")));
+    let origin = format!("http://origin.test:{port}/");
+    for entry in ["::127.0.0.1", "::127.0.0.1:", &format!("origin.test:{port}:127.0.0.1:{port}"), &format!("::[::ffff:127.0.0.1]:{port}")] {
+        assert_eq!(curl(&["--noproxy", "*", "--connect-to", entry, &origin], ""), here, "{entry}");
+    }
+    // CURLE_SETOPT_OPTION_SYNTAX, rather than the server it was to avoid.
+    assert_eq!(curl(&["--noproxy", "*", "--connect-to", "::localhost:bad", &elsewhere.url("/")], "").0, 49);
+    assert!(elsewhere.seen().is_empty());
+    let (right, wrong, any) = (format!("origin.test:{port}:127.0.0.1"), format!("origin.test:{port}:127.0.0.99"), format!("*:{port}:127.0.0.99"));
+    for entries in [[&wrong, &right], [&any, &right], [&right, &any]] {
+        let (first, second) = (entries[0].as_str(), entries[1].as_str());
+        assert_eq!(curl(&["--noproxy", "*", "--connect-timeout", "2", "--resolve", first, "--resolve", second, &origin], ""), here, "{entries:?}");
+    }
+}
+
+/// RFC 9110 §7.2: Host names the target's own host. curl sends one given
+/// with -H only to the host first asked for.
+#[test]
+fn a_host_field_is_for_the_first_host() {
+    let site = Site::new(|request, stream| match request.target() {
+        "/go" => respond(stream, 302, &format!("Location: http://other.test:{}/there\r\n", stream.local_addr().expect("no address").port()), ""),
+        "/there" => respond(stream, 302, &format!("Location: http://127.0.0.1:{}/back\r\n", stream.local_addr().expect("no address").port()), ""),
+        _ => respond(stream, 200, "", ""),
+    });
+    let resolve = format!("other.test:{}:127.0.0.1", site.port);
+    assert_eq!(curl(&["--noproxy", "*", "-L", "-H", "Host: custom.test", "--resolve", &resolve, &site.url("/go")], "").0, 0);
+    let hosts: Vec<bool> = site.seen().iter().map(|request| request.head.contains("host: custom.test\r\n")).collect();
+    assert_eq!(hosts, [true, false, true]);
+    assert!(site.seen()[1].head.contains(&format!("host: other.test:{}\r\n", site.port)));
+}
+
+/// RFC 7838 §2: an alternative service is reached at its own host and port,
+/// and §2.1: its certificate is checked for the origin. The address reported
+/// is the one that answered.
+#[test]
+fn an_alternative_service_is_reached_where_it_is() {
+    use soyokaze::{Identity, Port, Request, Server, ServerConfig, Version};
+
+    let issued = rcgen::generate_simple_self_signed(vec!["origin.test".to_owned()]).expect("no certificate");
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(8 << 20).enable_all().build().expect("no runtime");
+    let identity = Identity::new(vec![issued.cert.pem().into_bytes()], issued.signing_key.serialize_pem().into_bytes());
+    let config = ServerConfig { versions: vec![Version::V3_0], identity: Some(identity), ..ServerConfig::default() };
+    let server = Server::new(config);
+    let handle =
+        runtime.block_on(server.serve(|_request: Request| async { soyokaze::PlainTextResponse::new("alternative ") }, &[Port::QUIC(0)])).expect("no server");
+    let port = handle.address().expect("no address").port();
+    let directory = directory("alternative");
+    let (cache, root) = (directory.join("cache").display().to_string(), directory.join("root.pem").display().to_string());
+    std::fs::write(&cache, format!("h2 origin.test 1 h3 other.test {port} \"20991231 00:00:00\" 0 0\n")).expect("not written");
+    std::fs::write(&root, issued.cert.pem()).expect("not written");
+    // Nothing listens on ::1, which is tried first.
+    let resolve = format!("other.test:{port}:[::1],127.0.0.1");
+    let arguments = [
+        "--noproxy",
+        "*",
+        "-m",
+        "30",
+        "--cacert",
+        &root,
+        "--alt-svc",
+        &cache,
+        "--resolve",
+        &resolve,
+        "-w",
+        "%{remote_ip} %{remote_port}",
+        "https://origin.test:1/",
+    ];
+    assert_eq!(curl(&arguments, ""), (0, format!("alternative 127.0.0.1 {port}")));
+}
+
+/// AWS's Signature Version 4: the payload hash is that of the body sent, or
+/// UNSIGNED-PAYLOAD for S3, which is what curl says of an upload.
+#[test]
+fn a_signature_is_for_the_body_sent() {
+    let site = Site::new(|_, stream| respond(stream, 200, "", ""));
+    let file = directory("sigv4").join("body");
+    std::fs::write(&file, "hello").expect("not written");
+    let path = file.display().to_string();
+    let url = site.url("/key");
+    let sign = |service: &str, more: &[&str]| {
+        let service = format!("aws:amz:us-east-1:{service}");
+        let mut arguments = vec!["--noproxy", "*", "--aws-sigv4", &service, "-u", "id:secret", &url];
+        arguments.extend(more);
+        curl(&arguments, "").0
+    };
+    let hash = |index: usize| {
+        let head = site.seen()[index].head.clone();
+        head.lines().find_map(|line| line.strip_prefix("x-amz-content-sha256: ").map(str::to_owned)).expect("no hash")
+    };
+    assert_eq!(sign("s3", &["-T", &path]), 0);
+    assert_eq!(hash(0), "unsigned-payload");
+    assert_eq!(sign("s3", &["-d", "hello"]), 0);
+    // SHA-256 of "hello".
+    assert_eq!(hash(1), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+    // Elsewhere a body of a file is signed as the same octets in -d are.
+    let signer = soyocurl::aws::AWSSigner::parse("aws:amz:us-east-1:es", "127.0.0.1").expect("no signer");
+    assert!(!signer.unsigned_allowed());
+    assert_eq!(sign("es", &["-T", &path]), 0);
+    // A form's octets are not known before they are sent.
+    assert_eq!(sign("es", &["-F", "a=b"]), 4);
+    assert_eq!(site.seen().len(), 3);
+}
+
+/// curl's --speed-time covers the whole transfer: a server that takes the
+/// request and says nothing is too slow as well.
+#[test]
+fn a_silent_server_is_too_slow() {
+    let site = Site::new(|request, stream| {
+        if request.target() == "/redirect" {
+            let _ = stream.write_all(b"HTTP/1.1 302 X\r\nLocation: /\r\nContent-Length: 5\r\n\r\n");
+        }
+        std::thread::sleep(Duration::from_secs(10));
+        false
+    });
+    for target in ["/silent", "/redirect"] {
+        let started = Instant::now();
+        assert_eq!(curl(&["--noproxy", "*", "-L", "-y", "1", "-Y", "10", &site.url(target)], "").0, 28);
+        assert!(started.elapsed() < Duration::from_secs(8));
+    }
+}
+
+/// curl's --max-time is for "the entire operation", standard input that
+/// never ends included.
+#[test]
+fn time_runs_out_while_standard_input_is_open() {
+    let site = Site::new(|_, stream| respond(stream, 200, "", ""));
+    let mut client = Command::new(env!("CARGO_BIN_EXE_soyocurl"))
+        .args(["-q", "-s", "--noproxy", "*", "-m", "1", "-T", "-", &site.url("/")])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("soyocurl did not start");
+    let open = client.stdin.take();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = client.try_wait().expect("lost") {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = client.kill();
+            panic!("still waiting for standard input");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(open);
+    assert_eq!(status.code(), Some(28));
+}
+
+/// What a FIFO gives is uploaded, as the shell's <(command) has curl do; RFC
+/// 9112 §6.1: its length is not known, so it goes chunked.
+#[test]
+fn a_fifo_is_uploaded() {
+    let site = Site::new(|_, stream| respond(stream, 200, "", ""));
+    let fifo = directory("fifo").join("pipe");
+    assert!(Command::new("mkfifo").arg(&fifo).status().expect("no mkfifo").success());
+    let path = fifo.display().to_string();
+    for option in [["-T", &path], ["-F", &format!("f=@{path}")]] {
+        let writer = std::thread::spawn({
+            let fifo = fifo.clone();
+            move || std::fs::write(fifo, "from a pipe")
+        });
+        assert_eq!(curl(&["--noproxy", "*", "-m", "30", option[0], option[1], &site.url("/")], "").0, 0, "{option:?}");
+        writer.join().expect("panicked").expect("not written");
+    }
+    let seen = site.seen();
+    assert_eq!(seen[0].body, b"from a pipe");
+    assert!(String::from_utf8_lossy(&seen[1].body).contains("\r\n\r\nfrom a pipe\r\n"));
+    // CURLE_READ_ERROR: a directory has no content to send.
+    assert_eq!(curl(&["--noproxy", "*", "-T", &fifo.parent().expect("no parent").display().to_string(), &site.url("/")], "").0, 26);
+}
+
+/// curl's --limit-rate is "for both downloads and uploads".
+#[test]
+fn an_upload_is_held_to_the_rate() {
+    let site = Site::new(|_, stream| respond(stream, 200, "", ""));
+    let file = directory("rate").join("body");
+    let content = "x".repeat(3000);
+    std::fs::write(&file, &content).expect("not written");
+    for option in [["-T", &file.display().to_string()], ["-d", &content]] {
+        let started = Instant::now();
+        assert_eq!(curl(&["--noproxy", "*", "--limit-rate", "4000", option[0], option[1], &site.url("/")], "").0, 0);
+        assert!(started.elapsed() > Duration::from_millis(400), "sent in {:?}", started.elapsed());
+    }
+    assert!(site.seen().iter().all(|request| request.body == content.as_bytes() && request.head.contains("content-length: 3000\r\n")));
+}
+
+/// CURLE_PARTIAL_FILE for a body cut short, however it was framed (RFC 9112
+/// §8), and CURLE_BAD_CONTENT_ENCODING for one that does not decode.
+#[test]
+fn a_broken_body_has_its_own_exit_status() {
+    let site = Site::new(|request, stream| match request.target() {
+        "/chunked" => stream.write_all(b"HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n").is_ok() && false,
+        "/length" => stream.write_all(b"HTTP/1.1 200 X\r\nContent-Length: 10\r\n\r\nhello").is_ok() && false,
+        _ => respond(stream, 200, "Content-Encoding: gzip\r\n", "not gzip at all"),
+    });
+    assert_eq!(curl(&["--noproxy", "*", &site.url("/chunked")], ""), (18, "hello".to_owned()));
+    assert_eq!(curl(&["--noproxy", "*", &site.url("/length")], ""), (18, "hello".to_owned()));
+    assert_eq!(curl(&["--noproxy", "*", "--compressed", &site.url("/gzip")], ""), (61, String::new()));
+}
+
+/// An argument this build cannot hold is refused, not sent as something else.
+#[test]
+fn octets_that_are_not_text_are_not_replaced() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let site = Site::new(|_, stream| respond(stream, 200, "", ""));
+    let run = |arguments: &[&std::ffi::OsStr]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_soyocurl")).args(["-q", "-s", "--noproxy", "*"]).args(arguments).arg(site.url("/")).output();
+        output.expect("soyocurl did not start").status.code()
+    };
+    let text = std::ffi::OsStr::new;
+    assert_eq!(run(&[text("--data-raw"), std::ffi::OsStr::from_bytes(b"\xff\xfe")]), Some(2));
+    let directory = directory("octets");
+    let (config, data) = (directory.join("config"), directory.join("data"));
+    std::fs::write(&config, b"data-raw = \"\xff\"\n").expect("not written");
+    assert_eq!(run(&[text("-K"), config.as_os_str()]), Some(26));
+    assert!(site.seen().is_empty());
+    // A comment is not read, and a file's octets go as they are.
+    std::fs::write(&config, b"# \xff\n").expect("not written");
+    std::fs::write(&data, b"\xff\xfe").expect("not written");
+    assert_eq!(run(&[text("-K"), config.as_os_str(), text("--data-binary"), text(&format!("@{}", data.display()))]), Some(0));
+    assert_eq!(site.seen()[0].body, b"\xff\xfe");
+}
+
+/// curl's -A: "if you give an empty argument to this option, it removes the
+/// header"; -H "Name;" sends the field without content, in place of curl's
+/// own.
+#[test]
+fn an_empty_field_replaces_the_built_in_one() {
+    let site = Site::new(|_, stream| respond(stream, 200, "", ""));
+    assert_eq!(curl(&["--noproxy", "*", "-A", "", "-H", "Accept;", &site.url("/")], "").0, 0);
+    let seen = site.seen();
+    assert!(!seen[0].has("user-agent"));
+    let accepts: Vec<&str> = seen[0].head.lines().filter(|line| line.starts_with("accept:")).map(str::trim_end).collect();
+    assert_eq!(accepts, ["accept:"]);
+}
+
+/// curl's -G: "if used in combination with -I, the POST data is instead
+/// appended to the URL with a HEAD request", in whichever order.
+#[test]
+fn get_and_head_take_data_into_the_url() {
+    let site = Site::new(|_, stream| stream.write_all(b"HTTP/1.1 200 X\r\nContent-Length: 0\r\n\r\n").is_ok());
+    for order in [["-G", "-I", "-d", "a=b"], ["-I", "-d", "a=b", "-G"], ["-d", "a=b", "-I", "-G"]] {
+        let mut arguments = vec!["--noproxy", "*"];
+        arguments.extend(order);
+        let url = site.url("/");
+        arguments.push(&url);
+        assert_eq!(curl(&arguments, "").0, 0, "{order:?}");
+    }
+    assert!(site.seen().iter().all(|request| request.head.starts_with("HEAD /?a=b ") && request.body.is_empty()));
+    assert_eq!(curl(&["--noproxy", "*", "-I", "-d", "a=b", "--next", &site.url("/")], "").0, 2);
+}
+
+/// curl's --netrc: a URL that names a user takes the password from the file,
+/// and a redirect's host its own entry; -u is for the first host alone.
+#[test]
+fn netrc_is_asked_for_each_host() {
+    let site = Site::new(|request, stream| match request.target() {
+        "/go" => respond(stream, 302, &format!("Location: http://other.test:{}/there\r\n", stream.local_addr().expect("no address").port()), ""),
+        _ => respond(stream, 200, "", ""),
+    });
+    let file = directory("netrc").join("netrc");
+    std::fs::write(&file, "machine 127.0.0.1 login me password mine\nmachine other.test login you password yours\n").expect("not written");
+    let (path, resolve) = (file.display().to_string(), format!("other.test:{}:127.0.0.1", site.port));
+    let fetch = |more: &[&str]| {
+        let mut arguments = vec!["--noproxy", "*", "-L", "--netrc-file", &path, "--resolve", &resolve];
+        arguments.extend(more);
+        let before = site.seen().len();
+        assert_eq!(curl(&arguments, "").0, 0);
+        let sent = |request: &Received| request.head.lines().find_map(|line| line.strip_prefix("authorization: basic ").map(str::to_owned));
+        site.seen()[before..].iter().map(sent).collect::<Vec<_>>()
+    };
+    let basic = |text: &str| Some(soyokaze::codecs::base64::Base64::encode(text.as_bytes()).to_ascii_lowercase());
+    assert_eq!(fetch(&[&format!("http://me@127.0.0.1:{}/", site.port)]), [basic("me:mine")]);
+    assert_eq!(fetch(&[&site.url("/go")]), [basic("me:mine"), basic("you:yours")]);
+    assert_eq!(fetch(&["-u", "a:b", &site.url("/go")]), [basic("a:b"), basic("you:yours")]);
+}
+
+/// curl's --no-keepalive turns off TCP's keepalive probes; connections are
+/// still used again (RFC 9112 §9.3).
+#[test]
+fn no_keepalive_is_about_probes() {
+    let site = Site::new(|_, stream| respond(stream, 200, "", ""));
+    let url = site.url("/");
+    assert_eq!(curl(&["--noproxy", "*", "--no-keepalive", "-w", "%{num_connects} ", &url, &url], ""), (0, "1 0 ".to_owned()));
+}
+
+/// curl shares its cookies between what --next separates, where the cookie
+/// engine is on.
+#[test]
+fn cookies_outlast_next() {
+    let site = Site::new(|_, stream| respond(stream, 200, "Set-Cookie: a=1\r\n", ""));
+    let url = site.url("/");
+    assert_eq!(curl(&["--noproxy", "*", "-b", "", &url, "--next", "-s", "--noproxy", "*", "-b", "", &url, "--next", "-s", "--noproxy", "*", &url], "").0, 0);
+    assert_eq!(site.seen().iter().map(|request| request.has("cookie")).collect::<Vec<_>>(), [false, true, false]);
+}
+
+/// curl's -w writes 0 for the version when there was no response.
+#[test]
+fn no_response_has_version_zero() {
+    assert_eq!(curl(&["--noproxy", "*", "-w", "%{http_version}", "http://127.0.0.1:1/"], ""), (7, "0".to_owned()));
+}
+
+/// curl's --retry writes the output file anew: what a failed attempt put
+/// after a file resumed at a given offset, or into one that was not there, is
+/// taken off it. With `-C -` the next attempt goes on from it instead.
+#[test]
+fn a_retry_does_not_add_to_what_a_failed_attempt_left() {
+    const CONTENT: &str = "0123456789";
+    let tries = Mutex::new(std::collections::HashMap::<String, u32>::new());
+    let site = Site::new(move |request, stream| {
+        let attempt = *tries.lock().expect("poisoned").entry(request.target().to_owned()).and_modify(|count| *count += 1).or_insert(1);
+        let from = request.head.lines().find_map(|line| line.strip_prefix("range: bytes=")?.trim_end_matches('-').parse::<usize>().ok());
+        let rest = &CONTENT[from.unwrap_or(0)..];
+        let range = from.map_or(String::new(), |from| format!("Content-Range: bytes {from}-9/10\r\n"));
+        let status = if from.is_some() { 206 } else { 200 };
+        match (request.target(), attempt) {
+            ("/busy", 1) => respond(stream, 503, "", "busybusybusybusy"),
+            ("/gone", 2) => false,
+            (_, 1) => {
+                let head = format!("HTTP/1.1 {status} X\r\n{range}Content-Length: {}\r\n\r\n{}", rest.len(), &rest[..3]);
+                stream.write_all(head.as_bytes()).is_ok() && false
+            }
+            _ => respond(stream, status, &range, rest),
+        }
+    });
+    let file = directory("retry").join("out");
+    let path = file.display().to_string();
+    for (target, held, resume, code, left) in [
+        ("/offset", Some("0123"), &["-C", "4"][..], 0, CONTENT),
+        ("/measured", Some("0123"), &["-C", "-"], 0, CONTENT),
+        ("/busy", None, &["-C", "-"], 0, CONTENT),
+        ("/whole", Some("old"), &[], 0, CONTENT),
+        ("/gone", Some("0123"), &["-C", "4"], 52, "0123"),
+    ] {
+        match held {
+            Some(held) => std::fs::write(&file, held).expect("not written"),
+            None => std::fs::remove_file(&file).expect("not removed"),
+        }
+        let url = site.url(target);
+        let mut arguments = vec!["--noproxy", "*", "--retry", "1", "--retry-delay", "0.01", "--retry-all-errors", "-o", &path, &url];
+        arguments.extend(resume);
+        assert_eq!(curl(&arguments, "").0, code, "{target}");
+        assert_eq!(std::fs::read_to_string(&file).expect("gone"), left, "{target}");
+    }
+    let ranges: Vec<bool> = site.seen().iter().filter(|request| request.target() == "/measured").map(|request| request.head.contains("bytes=7-")).collect();
+    assert_eq!(ranges, [false, true]);
+}
+
+/// curl's --no-clobber gives a file that exists another name once, not once
+/// for each --retry.
+#[test]
+fn a_retry_writes_the_same_file_again() {
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let site = Site::new(move |_, stream| match first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        true => respond(stream, 503, "", "busy, come back"),
+        false => respond(stream, 200, "", "good"),
+    });
+    let place = directory("clobber");
+    std::fs::write(place.join("out"), "mine").expect("not written");
+    let path = place.join("out").display().to_string();
+    let named =
+        curl(&["--noproxy", "*", "--no-clobber", "--retry", "1", "--retry-delay", "0.01", "-w", "%{filename_effective}", "-o", &path, &site.url("/")], "");
+    assert_eq!(named, (0, format!("{path}.1")));
+    let held = |name: &str| std::fs::read_to_string(place.join(name)).ok();
+    assert_eq!((held("out").as_deref(), held("out.1").as_deref(), held("out.2")), (Some("mine"), Some("good"), None));
+}
+
+/// CURLE_PARTIAL_FILE for a redirect's or a challenge's body that is cut
+/// short too; under --fail the status is the failure already.
+#[test]
+fn an_unwanted_body_has_to_come_whole() {
+    let site = Site::new(|request, stream| {
+        let head = match request.target() {
+            "/302" => "302 X\r\nLocation: /to",
+            "/401" => "401 X\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\"",
+            "/404" => "404 X",
+            _ => return respond(stream, 200, "", "there"),
+        };
+        stream.write_all(format!("HTTP/1.1 {head}\r\nContent-Length: 50\r\n\r\nabc").as_bytes()).is_ok() && false
+    });
+    for (target, code) in [("/302", 18), ("/401", 18), ("/404", 22)] {
+        assert_eq!(curl(&["--noproxy", "*", "-f", "-L", "--digest", "-u", "a:b", &site.url(target)], ""), (code, String::new()), "{target}");
+    }
+    assert_eq!(site.seen().len(), 3);
+}
+
+/// curl's operations share their cookies, and what a server said of one
+/// stands against a cookie file read after it.
+#[test]
+fn a_cookie_file_does_not_undo_what_a_server_said() {
+    let site = Site::new(|request, stream| match request.target() {
+        "/set" => respond(stream, 200, "Set-Cookie: a=live; Path=/\r\n", ""),
+        "/delete" => respond(stream, 200, "Set-Cookie: a=; Path=/; Max-Age=0\r\n", ""),
+        _ => respond(stream, 200, "", ""),
+    });
+    let place = directory("cookies-shared");
+    let file = |name: &str, value: &str| {
+        let path = place.join(name);
+        std::fs::write(&path, format!("127.0.0.1\tFALSE\t/\tFALSE\t0\ta\t{value}\n")).expect("not written");
+        path.display().to_string()
+    };
+    let (first, second) = (file("first", "one"), file("second", "two"));
+    for (target, sent) in [("/set", Some("a=live")), ("/delete", None), ("/neither", Some("a=two"))] {
+        let arguments = ["--noproxy", "*", "-b", &first, &site.url(target), "--next", "--noproxy", "*", "-b", &second, &site.url("/then")];
+        assert_eq!(curl(&arguments, "").0, 0);
+        let seen = site.seen();
+        let cookie = seen.last().expect("nothing sent").head.lines().find_map(|line| line.strip_prefix("cookie: ").map(str::to_owned));
+        assert_eq!(cookie.as_deref(), sent, "{target}");
+    }
+}
+
+/// curl sends an Authorization given with -H (or --oauth2-bearer) to the
+/// host first asked for, whenever it is asked, and nothing in its place to
+/// another.
+#[test]
+fn a_stated_authorization_is_for_the_first_host_alone() {
+    let site = Site::new(|request, stream| {
+        let port = stream.local_addr().expect("no address").port();
+        match request.target() {
+            "/go" => respond(stream, 302, &format!("Location: http://other.test:{port}/back\r\n"), ""),
+            "/back" => respond(stream, 302, &format!("Location: http://127.0.0.1:{port}/there\r\n"), ""),
+            _ => respond(stream, 200, "", ""),
+        }
+    });
+    let file = directory("stated").join("netrc");
+    std::fs::write(&file, "machine 127.0.0.1 login me password mine\nmachine other.test login you password yours\n").expect("not written");
+    let (path, resolve) = (file.display().to_string(), format!("other.test:{}:127.0.0.1", site.port));
+    for (option, value, sent) in [("-H", "Authorization: own", Some("own")), ("--oauth2-bearer", "own", Some("bearer own")), ("-H", "Authorization:", None)] {
+        let before = site.seen().len();
+        assert_eq!(curl(&["--noproxy", "*", "-L", "--netrc-file", &path, "--resolve", &resolve, option, value, &site.url("/go")], "").0, 0);
+        let fields: Vec<Option<String>> =
+            site.seen()[before..].iter().map(|request| request.head.lines().find_map(|line| line.strip_prefix("authorization: ").map(str::to_owned))).collect();
+        assert_eq!(fields, [sent.map(str::to_owned), None, sent.map(str::to_owned)], "{option} {value}");
+    }
+}
+
+/// curl's --digest sends no body until the challenge is met, so one that can
+/// be read only once goes out once; credentials in the URL are kept for a
+/// path the server redirects to.
+#[test]
+fn digest_holds_the_body_back() {
+    let site = Site::new(|request, stream| match request.target() {
+        "/go" => respond(stream, 307, "Location: /digest\r\n", ""),
+        "/digest" if !request.has("authorization") => respond(stream, 401, "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\n", "no"),
+        "/refused" => respond(stream, 403, "", "refused"),
+        _ => respond(stream, 200, "", "in"),
+    });
+    for (target, output, bodies) in
+        [("/digest", "in", &["", "stdin"][..]), ("/open", "in", &["", "stdin"]), ("/go", "in", &["", "", "stdin"]), ("/refused", "refused", &[""])]
+    {
+        let before = site.seen().len();
+        let url = format!("http://u:p@127.0.0.1:{}{target}", site.port);
+        assert_eq!(curl(&["--noproxy", "*", "-L", "--digest", "-T", "-", &url], "stdin"), (0, output.to_owned()), "{target}");
+        let sent: Vec<String> = site.seen()[before..].iter().map(|request| String::from_utf8_lossy(&request.body).into_owned()).collect();
+        assert_eq!(sent, bodies, "{target}");
+    }
+}
+
+/// curl takes the body of -d from a request a 301, 302 or 303 makes another
+/// of, whatever -X calls it, and keeps the method; that of -T it takes on a
+/// 303 alone.
+#[test]
+fn a_redirect_takes_the_body_whatever_the_method() {
+    let site = Site::new(|request, stream| match request.target()[1..].parse() {
+        Ok(status) => respond(stream, status, "Location: /to\r\n", ""),
+        Err(_) => respond(stream, 200, "", ""),
+    });
+    let file = directory("method").join("body");
+    std::fs::write(&file, "x").expect("not written");
+    let path = file.display().to_string();
+    for (status, method, option, value, body) in [
+        (302, "PUT", "-d", "x", ""),
+        (303, "POST", "-d", "x", ""),
+        (307, "POST", "-d", "x", "x"),
+        (302, "POST", "-T", path.as_str(), "x"),
+        (303, "POST", "-T", &path, ""),
+    ] {
+        assert_eq!(curl(&["--noproxy", "*", "-L", "-X", method, option, value, &site.url(&format!("/{status}"))], "").0, 0);
+        let last = site.seen().pop().expect("nothing sent");
+        assert!(last.head.starts_with(&format!("{method} /to ")), "{status} {option}: {}", last.head);
+        assert_eq!(last.body, body.as_bytes(), "{status} {option} {method}");
+    }
+}
+
+/// RFC 3986 §3.1 begins a URL with its scheme. As curl reads one, up to three
+/// slashes may follow; an empty Location leads nowhere.
+#[test]
+fn a_scheme_may_have_one_to_three_slashes() {
+    let locations = ["http:/", "http:///", "http:////", "http:", "mailto:", ""];
+    let site = Site::new(move |request, stream| match request.target()[1..].parse::<usize>() {
+        Ok(index) => {
+            let host =
+                if locations[index].starts_with("http") { format!("127.0.0.1:{}/to", stream.local_addr().expect("no address").port()) } else { String::new() };
+            respond(stream, 302, &format!("Location: {}{host}\r\n", locations[index]), "here")
+        }
+        Err(_) => respond(stream, 200, "", "there"),
+    });
+    for (index, outcome) in [(0, "there"), (0, "there"), (3, ""), (3, ""), (1, ""), (0, "here")].into_iter().enumerate() {
+        let before = site.seen().len();
+        assert_eq!(curl(&["--noproxy", "*", "-L", &site.url(&format!("/{index}"))], ""), (outcome.0, outcome.1.to_owned()), "{:?}", locations[index]);
+        assert_eq!(site.seen().len() - before, if outcome.1 == "there" { 2 } else { 1 }, "{:?}", locations[index]);
+        if index < 4 {
+            let given = curl(&["--noproxy", "*", &format!("{}127.0.0.1:{}/to", locations[index], site.port)], "");
+            assert_eq!(given, (outcome.0, outcome.1.to_owned()), "{:?} on the command line", locations[index]);
+        }
+    }
+}
+
+/// curl's -T is a method of its own: "you can only select one".
+#[test]
+fn an_upload_goes_with_no_other_method() {
+    let site = Site::new(|_, stream| respond(stream, 200, "", ""));
+    let url = site.url("/");
+    for more in [&["-d", "x"][..], &["-F", "a=b"], &["-I"], &["-G", "-d", "x"]] {
+        for upload in [["-T", "/dev/null"], ["-T", ""]] {
+            let mut arguments = vec!["--noproxy", "*", &url];
+            arguments.extend(more.iter().chain(&upload));
+            // An empty name uploads nothing, and so conflicts with nothing.
+            assert_eq!(curl(&arguments, "").0, if upload[1].is_empty() { 0 } else { 2 }, "{more:?} {upload:?}");
+        }
+    }
+    assert_eq!(site.seen().len(), 4);
+}
+
+/// curl's --max-filesize 0 sets no limit, --etag-compare with no file sends
+/// an empty tag, and --compressed fails on a coding it does not know
+/// (CURLE_BAD_CONTENT_ENCODING) once there is content in it.
+#[test]
+fn options_mean_what_curl_says_at_their_edges() {
+    let site = Site::new(|request, stream| match request.target() {
+        "/coded" => respond(stream, 200, "Content-Encoding: gzip, weird\r\n", "octets"),
+        "/plain" => respond(stream, 200, "Content-Encoding: identity\r\n", "octets"),
+        "/empty" => respond(stream, 200, "Content-Encoding: weird\r\n", ""),
+        _ => respond(stream, 200, "", "octets"),
+    });
+    assert_eq!(curl(&["--noproxy", "*", "--max-filesize", "0", &site.url("/")], ""), (0, "octets".to_owned()));
+    let absent = directory("edges").join("absent").display().to_string();
+    assert_eq!(curl(&["--noproxy", "*", "--etag-compare", &absent, &site.url("/")], "").0, 0);
+    assert!(site.seen()[1].head.contains("if-none-match: \"\"\r\n"));
+    for (target, more, code, output) in [
+        ("/coded", "--compressed", 61, ""),
+        ("/plain", "--compressed", 0, "octets"),
+        ("/empty", "--compressed", 0, ""),
+        ("/coded", "--no-compressed", 0, "octets"),
+    ] {
+        assert_eq!(curl(&["--noproxy", "*", more, &site.url(target)], ""), (code, output.to_owned()), "{target} {more}");
+    }
+}
+
+/// CURLE_SEND_ERROR for an upload the server cut off, though it had answered;
+/// but a refusal is an answer to what was sent, and curl sends no more of it.
+#[test]
+fn an_upload_cut_off_after_the_answer_is_a_failure() {
+    let file = directory("cut").join("body");
+    std::fs::write(&file, vec![b'x'; 32 << 20]).expect("not written");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("no listener");
+    let url = format!("http://{}/", listener.local_addr().expect("no address"));
+    std::thread::spawn(move || {
+        for (status, pause) in [("200 OK", 200), ("403 Forbidden", 200)].into_iter().chain([("403 Forbidden", 0); 6]) {
+            let (mut stream, _) = listener.accept().expect("no connection");
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\n\r\nhi").as_bytes());
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+    });
+    let upload = ["--noproxy", "*", "-T", &file.display().to_string(), &url];
+    assert_eq!(curl(&upload, ""), (55, "hi".to_owned()));
+    // However soon the server closes, and so whether the upload has failed
+    // by the time the answer is read or not.
+    for _ in 0..7 {
+        assert_eq!(curl(&upload, ""), (0, "hi".to_owned()));
+    }
+}
+
+/// --speed-limit is for the whole transfer: what is left of an upload once
+/// the server has answered as well.
+#[test]
+fn an_upload_that_stalls_after_the_answer_is_too_slow() {
+    let file = directory("stall").join("body");
+    std::fs::write(&file, vec![b'x'; 32 << 20]).expect("not written");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("no listener");
+    let url = format!("http://{}/", listener.local_addr().expect("no address"));
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("no connection");
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+        std::thread::sleep(Duration::from_secs(20));
+    });
+    let started = Instant::now();
+    assert_eq!(curl(&["--noproxy", "*", "-Y", "1000", "-y", "1", "-T", &file.display().to_string(), &url], "").0, 28);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
+/// A connection is used again after a large answer whatever its status, and
+/// an upload the server stops taking, having said it would close, succeeded as
+/// far as curl is concerned.
+#[test]
+fn an_answer_of_any_status_leaves_the_connection_in_use() {
+    let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("no listener");
+    let url = format!("http://{}/", listener.local_addr().expect("no address"));
+    let counted = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("no connection");
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut buffer = [0; 4096];
+                while stream.read(&mut buffer).is_ok_and(|read| read > 0) {
+                    let body = "x".repeat(200_000);
+                    let _ = stream.write_all(format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+                }
+            });
+        }
+    });
+    assert_eq!(curl(&["--noproxy", "*", &url, &url, &url], "").0, 0);
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let file = directory("closing").join("body");
+    std::fs::write(&file, vec![b'x'; 8 << 20]).expect("not written");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("no listener");
+    let url = format!("http://{}/", listener.local_addr().expect("no address"));
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("no connection");
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = std::io::copy(&mut stream, &mut std::io::sink());
+    });
+    assert_eq!(curl(&["--noproxy", "*", "-T", &file.display().to_string(), &url], ""), (0, "hi".to_owned()));
 }

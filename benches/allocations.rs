@@ -78,6 +78,8 @@ fn session(role: Role) -> H3Session {
 fn response() -> Message {
     let mut response = Section::response().message(Version::V3_0);
     response.body = Some(Body::Data(Payload::of(13)));
+    // The fixture's own length is another body's.
+    response.headers.set("content-length", "13");
     response
 }
 

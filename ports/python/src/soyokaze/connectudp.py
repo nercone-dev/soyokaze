@@ -16,13 +16,15 @@ when they fit, which may be lost as UDP is.
 
 import ctypes
 
-from typing import Callable, ClassVar, List, Optional, Sequence, Tuple, Union
+from typing import Callable, ClassVar, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from . import ffi
 from .errors import ClosedError, Error, InvalidError
 from .ffi import library
 from .runtime import Handle, Runtime
 from .types import Headers, Message, Request
+
+T = TypeVar("T")
 
 class Capsule:
     """One capsule (RFC 9297 §3.2): a type and a value."""
@@ -32,7 +34,7 @@ class Capsule:
 
     def __init__(self, kind: int, value: bytes) -> None:
         self.kind: int = kind
-        self.value: bytes = bytes(value)
+        self.value: bytes = ffi.Library.octets(value)
 
     @classmethod
     def datagram(cls, payload: bytes) -> "Capsule":
@@ -60,7 +62,7 @@ class Capsule:
         Raises :class:`LimitError <soyokaze.errors.LimitError>` for a capsule
         longer than ``max_capsule_size``, type and length included.
         """
-        octets = bytes(data)
+        octets = ffi.Library.octets(data)
         kind, value, read, error = ctypes.c_uint64(), ffi.Slice(), ctypes.c_size_t(), Error.out()
         status = library.soyokaze_capsule_decode(octets, len(octets), max_capsule_size, ctypes.byref(kind), ctypes.byref(value), ctypes.byref(read), ctypes.byref(error))
         try:
@@ -177,7 +179,9 @@ class UDPProxySession:
     """An open UDP proxying tunnel, from either end: what one end sends, the
     other receives.
 
-    One task may :meth:`receive` while another :meth:`send` s. Each payload
+    One task may :meth:`receive` while another :meth:`send` s. A cancelled
+    call gives up, and the direction it was in is then fit only for
+    :meth:`close`; the other carries on. Each payload
     goes under Context ID 0 (RFC 9298 §5); a datagram under any other is
     dropped. Dropping the object closes the tunnel once no call is using it.
     """
@@ -207,12 +211,12 @@ class UDPProxySession:
         runs over HTTP/3."""
         return self.settled_unreliable
 
-    async def offload(self, call: Callable[..., int], lane: Handle, *arguments: object) -> int:
-        """Awaits ``call`` with the session pointer and ``arguments``, after
-        the calls queued before it in ``lane``; a cancelled call is made to
-        give up."""
+    async def offload(self, call: Callable[[int], T], lane: Handle, interrupt: Callable[[int], object]) -> T:
+        """Awaits ``call`` with the session pointer, after the calls queued
+        before it in ``lane``; a cancelled call is made to give up through
+        ``interrupt``, one of the ``_interrupt`` functions."""
         shared = (self.native,) if self.runtime is None else (self.native, self.runtime.native)
-        return await Handle.offload(lambda: call(self.native.current(), *arguments), exclusive=lane, shared=shared, interrupt=lambda _: self.native.interrupt(library.soyokaze_udp_session_interrupt))
+        return await Handle.offload(lambda: call(self.native.current()), exclusive=lane, shared=shared, interrupt=lambda _: self.native.interrupt(interrupt))
 
     async def send(self, payload: bytes) -> None:
         """Sends one UDP payload.
@@ -225,9 +229,9 @@ class UDPProxySession:
         been reset: no datagram is sent for a stream whose send side is not
         open (RFC 9297 §2.1).
         """
-        octets = bytes(payload)
+        octets = ffi.Library.octets(payload)
         error = Error.out()
-        status = await self.offload(library.soyokaze_udp_session_send, self.sending, octets, len(octets), ctypes.byref(error))
+        status = await self.offload(lambda session: library.soyokaze_udp_session_send(session, octets, len(octets), ctypes.byref(error)), self.sending, library.soyokaze_udp_session_interrupt_send)
         Error.raise_for(status, error)
 
     async def receive(self, timeout: Optional[float] = None) -> Optional[bytes]:
@@ -249,13 +253,17 @@ class UDPProxySession:
                 return None
             return out.take()
 
-        shared = (self.native,) if self.runtime is None else (self.native, self.runtime.native)
-        return await Handle.offload(lambda: receive(self.native.current()), exclusive=self.receiving, shared=shared, interrupt=lambda _: self.native.interrupt(library.soyokaze_udp_session_interrupt))
+        return await self.offload(receive, self.receiving, library.soyokaze_udp_session_interrupt_receive)
 
     async def close(self) -> None:
-        """Closes the tunnel in this direction."""
+        """Closes the tunnel in this direction, whatever was cancelled before.
+
+        A payload the peer has part of is finished first, which waits for it
+        to read. Cancelled meanwhile, this ends the tunnel at once instead,
+        in both directions.
+        """
         error = Error.out()
-        status = await self.offload(library.soyokaze_udp_session_close, self.sending, ctypes.byref(error))
+        status = await self.offload(lambda session: library.soyokaze_udp_session_close(session, ctypes.byref(error)), self.sending, library.soyokaze_udp_session_interrupt)
         Error.raise_for(status, error)
 
 class UDPProxyRequest:
@@ -357,12 +365,15 @@ class UDPProxyPolicy:
         Raises :class:`InvalidError` for a network that does not parse.
         """
         native = Handle(library.soyokaze_udp_policy_new(), library.soyokaze_udp_policy_free, "policy")
-        for deny, networks in ((False, self.allow), (True, self.deny)):
-            for network in networks:
-                encoded = ffi.Library.encoded(network)
-                if not library.soyokaze_udp_policy_add(native.peek(), deny, encoded, len(encoded)):
-                    native.release()
-                    raise InvalidError(f"{network!r} is not a network")
+        try:
+            for deny, networks in ((False, self.allow), (True, self.deny)):
+                for network in networks:
+                    encoded = ffi.Library.encoded(network)
+                    if not library.soyokaze_udp_policy_add(native.peek(), deny, encoded, len(encoded)):
+                        raise InvalidError(f"{network!r} is not a network")
+        except BaseException:
+            native.release()
+            raise
         library.soyokaze_udp_policy_set_allow_internal(native.peek(), self.allow_internal)
         return native
 

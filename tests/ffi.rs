@@ -45,6 +45,7 @@ mod c {
             pub fn soyokaze_headers_is_empty(headers: *const Headers) -> bool;
             pub fn soyokaze_headers_len(headers: *const Headers) -> usize;
             pub fn soyokaze_headers_name(headers: *const Headers, index: usize) -> Slice;
+            pub fn soyokaze_headers_prepend(headers: *mut Headers, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool;
             pub fn soyokaze_headers_remove(headers: *mut Headers, name: *const u8, name_len: usize) -> bool;
             pub fn soyokaze_headers_set(headers: *mut Headers, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool;
             pub fn soyokaze_headers_value(headers: *const Headers, index: usize) -> Slice;
@@ -151,6 +152,7 @@ mod c {
             pub fn soyokaze_cookie_build(cookie: *const Cookie) -> Buffer;
             pub fn soyokaze_cookie_count(cookie: *const Cookie) -> usize;
             pub fn soyokaze_cookie_get(cookie: *const Cookie, name: *const u8, name_len: usize) -> Slice;
+            pub fn soyokaze_cookie_parse_bytes(value: *const u8, value_len: usize) -> *mut Cookie;
             pub fn soyokaze_cookie_name(cookie: *const Cookie, index: usize) -> Slice;
             pub fn soyokaze_cookie_value(cookie: *const Cookie, index: usize) -> Slice;
             pub fn soyokaze_cookiejar_cookie(jar: *const CookieJar, url: *const URL) -> Buffer;
@@ -967,6 +969,7 @@ mod c {
             use soyokaze::types::{Message, Request, Response, Version};
             unsafe extern "C" {
                 pub fn soyokaze_callback_count_in_flight(count: *const CallbackCount) -> usize;
+                pub fn soyokaze_callback_count_seal(count: *const CallbackCount);
                 pub fn soyokaze_raw_socket_address(socket: *const RawSocket) -> soyokaze::ffi::Buffer;
                 pub fn soyokaze_raw_socket_descriptor(socket: *const RawSocket) -> i32;
                 pub fn soyokaze_raw_socket_from_descriptor(transport: i32, descriptor: i32, out: *mut *mut RawSocket, error: *mut *mut ErrorHandle) -> Status;
@@ -2219,7 +2222,7 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(crate::c::Slice, 16, 8, { data: 0, len: 8 });
     layout!(crate::c::Buffer, 24, 8, { data: 0, len: 8, capacity: 16 });
     layout!(crate::c::types::Port, 24, 8, { kind: 0, number: 4, path: 8, path_len: 16 });
-    layout!(crate::c::types::Limits, 368, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, read_chunk_size: 48, stream_chunk_size: 56, idle_capacity: 64, max_pending_handshakes: 72, handshake_timeout: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112, inline_body_size: 120, max_concurrent_streams: 128, max_connection_buffer_size: 136, max_premature_resets: 144, max_encoder_table_size: 152, max_idle_frames: 160, h2_progress_octets: 168, h2_linger_timeout: 176, output_high_water: 184, max_requests_per_connection: 192, qpack_block_timeout: 200, qpack_feedback_delay: 208, qpack_feedback_timeout: 216, max_peer_uni_streams: 224, max_outstanding_sections: 228, max_blocked_streams: 232, tunnel_backlog: 236, command_backlog: 240, websocket_linger_timeout: 248, websocket_max_fragments: 256, max_cookies: 260, max_cookies_per_domain: 264, max_hsts_entries: 268, quic_ack_hold: 272, min_body_rate: 280, body_rate_grace: 288, zstd_level: 296, brotli_quality: 300, brotli_window: 304, deflate_level: 308, keepalive_interval: 312, keepalive_timeout: 320, h2_fair_share: 328, max_queued_datagrams: 332, max_datagram_size: 336, max_capsule_size: 344, websocket_deflate: 352, websocket_deflate_no_context_takeover: 353, h2_initial_window_size: 356, h2_max_send_frame_size: 360, disable_grease: 364, disable_content_codings: 365 });
+    layout!(crate::c::types::Limits, 376, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, read_chunk_size: 48, stream_chunk_size: 56, idle_capacity: 64, max_pending_handshakes: 72, handshake_timeout: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112, inline_body_size: 120, max_concurrent_streams: 128, max_connection_buffer_size: 136, max_premature_resets: 144, max_encoder_table_size: 152, max_idle_frames: 160, h2_progress_octets: 168, h2_linger_timeout: 176, output_high_water: 184, max_requests_per_connection: 192, qpack_block_timeout: 200, qpack_feedback_delay: 208, qpack_feedback_timeout: 216, max_peer_uni_streams: 224, max_outstanding_sections: 228, max_blocked_streams: 232, tunnel_backlog: 236, command_backlog: 240, websocket_linger_timeout: 248, websocket_max_fragments: 256, max_cookies: 260, max_cookies_per_domain: 264, max_hsts_entries: 268, quic_ack_hold: 272, min_body_rate: 280, body_rate_grace: 288, zstd_level: 296, brotli_quality: 300, brotli_window: 304, deflate_level: 308, keepalive_interval: 312, keepalive_timeout: 320, h2_fair_share: 328, max_queued_datagrams: 332, max_datagram_size: 336, max_capsule_size: 344, websocket_deflate: 352, websocket_deflate_no_context_takeover: 353, h2_initial_window_size: 356, h2_max_send_frame_size: 360, disable_grease: 364, disable_content_codings: 365, h1_linger_timeout: 368 });
     layout!(crate::c::api::gate::Rate, 16, 8, { period: 0, count: 8 });
     layout!(crate::c::api::server::Rate, 16, 8, { period: 0, count: 8 });
     layout!(crate::c::cookies::StoredCookie, 88, 8, { name: 0, value: 16, domain: 32, host_only: 48, path: 56, secure: 72, expires_in: 80 });
@@ -2227,7 +2230,7 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(crate::c::tls::TLSConfig, 56, 8, { ciphers: 0, groups: 16, signature_algorithms: 32, prefer_server_ciphers: 48, session_tickets: 49, early_data: 50, certificate_compression: 51, minimum_version: 52 });
     layout!(crate::c::tls::Security, 32, 8, { secure: 0, early_data: 1, tls: 2, tls_version: 4, tls_group: 8, tls_cipher: 12, quic: 16, quic_version: 24 });
     layout!(crate::c::tls::ECHEntry, 32, 8, { host: 0, config_list: 16 });
-    layout!(crate::c::api::client::ClientLimits, 376, 8, { message: 0, connection_timeout: 368 });
+    layout!(crate::c::api::client::ClientLimits, 384, 8, { message: 0, connection_timeout: 376 });
     layout!(crate::c::api::client::ClientConfig, 320, 8, { versions: 0, version_count: 8, limits: 16, secure: 24, cookies: 25, hsts: 26, roots: 32, root_count: 40, tls: 48, ech: 56, ech_count: 64, max_informational_responses: 72, request_timeout: 80, connection_attempt_delay: 88, max_redirects: 96, disable_pool: 100, pool_idle_per_origin: 104, pool_idle_total: 108, pool_idle_timeout: 112, total_timeout: 120, identity: 128, unix_sockets: 136, unix_socket_count: 144, proxy: 152, no_proxy: 168, proxy_from_environment: 184, resolver: 192, resolver_context: 200, max_tls_sessions: 208, disable_tls_resumption: 212, disable_alt_svc: 213, max_retries: 216, retry_non_idempotent: 220, retry_statuses: 224, retry_status_count: 232, retry_backoff: 240, retry_max_backoff: 248, retry_max_retry_after: 256, credentials: 264, credential_count: 272, basic_over_plaintext: 280, expect_timeout: 288, redirect_policy: 296, redirect_context: 304, role: 312 });
     layout!(crate::c::api::client::OriginPath, 32, 8, { origin: 0, path: 16 });
     layout!(crate::c::api::client::OriginCredentials, 48, 8, { origin: 0, username: 16, password: 32 });
@@ -2235,7 +2238,7 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(crate::c::websocket::FrameHead, 24, 8, { fin: 0, opcode: 1, masked: 2, mask: 3, start: 8, length: 16 });
     layout!(crate::c::websocket::WebSocketLimits, 64, 8, { max_message_size: 0, websocket_max_fragments: 8, websocket_linger_timeout: 16, read_timeout: 24, write_timeout: 32, read_chunk_size: 40, idle_capacity: 48, websocket_deflate: 56, websocket_deflate_no_context_takeover: 57, deflate_level: 60 });
     layout!(crate::c::api::server::HandlerCallbacks, 80, 8, { context: 0, on_request: 8, accept_websocket: 16, on_websocket: 24, websocket_any_origin: 32, on_connection: 40, accept_udp_proxy: 48, on_udp_proxy: 56, udp_proxy_template: 64 });
-    layout!(crate::c::api::server::ServerLimits, 424, 8, { message: 0, backlog: 368, max_connections: 372, max_connections_per_ip: 376, max_connection_rate: 384, rate_count: 392, max_connection_history: 400, worker_stack_size: 408, max_pending_handshakes_per_ip: 416 });
+    layout!(crate::c::api::server::ServerLimits, 432, 8, { message: 0, backlog: 376, max_connections: 380, max_connections_per_ip: 384, max_connection_rate: 392, rate_count: 400, max_connection_history: 408, worker_stack_size: 416, max_pending_handshakes_per_ip: 424 });
     layout!(crate::c::api::server::ServerConfig, 232, 8, { versions: 0, version_count: 8, limits: 16, identity: 24, certificate: 32, key: 48, tls: 64, ech: 72, hsts: 80, reuseport: 88, uds_mode: 92, address: 96, ipv6_prefix: 112, accept_backoff_initial: 120, accept_backoff_maximum: 128, ticket_rotation: 136, disable_quic_retry: 144, shutdown_timeout: 152, client_auth_roots: 160, client_auth_root_count: 168, client_auth_required: 176, server_names: 184, server_name_count: 192, proxy_protocol: 200, observer: 208, omit_server_header: 224 });
     layout!(crate::c::api::server::Observer, 16, 8, { context: 0, on_event: 8 });
     layout!(crate::c::api::server::NamedIdentity, 24, 8, { name: 0, identity: 16 });
@@ -2243,7 +2246,7 @@ fn every_struct_crossing_the_boundary_has_the_layout_the_header_declares() {
     layout!(crate::c::proxyprotocol::ProxyProtocol, 32, 8, { sources: 0, timeout: 8, max_size: 16, disable_v1: 24, disable_v2: 25 });
     layout!(crate::c::multipart::MultipartLimits, 24, 8, { max_parts: 0, max_header_size: 4, max_part_size: 8, max_size: 16 });
     layout!(crate::c::multipart::MultipartEventOut, 40, 8, { kind: 0, headers: 8, data: 16 });
-    layout!(crate::c::versions::h1::H1Limits, 160, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, inline_body_size: 48, max_concurrent_streams: 56, read_chunk_size: 64, stream_chunk_size: 72, idle_capacity: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112, min_body_rate: 120, body_rate_grace: 128, zstd_level: 136, brotli_quality: 140, brotli_window: 144, deflate_level: 148, content_codings: 152 });
+    layout!(crate::c::versions::h1::H1Limits, 168, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_start_line_size: 24, max_headers_size: 32, max_header_count: 40, max_chunk_header_size: 44, inline_body_size: 48, max_concurrent_streams: 56, read_chunk_size: 64, stream_chunk_size: 72, idle_capacity: 80, read_timeout: 88, write_timeout: 96, receive_timeout: 104, send_timeout: 112, min_body_rate: 120, body_rate_grace: 128, zstd_level: 136, brotli_quality: 140, brotli_window: 144, deflate_level: 148, content_codings: 152, linger_timeout: 160 });
     layout!(crate::c::versions::h2::H2Limits, 224, 8, { max_message_size: 0, max_message_body_size: 8, max_decompressed_body_size: 16, max_headers_size: 24, max_header_count: 32, max_concurrent_streams: 36, max_connection_buffer_size: 40, max_premature_resets: 48, max_idle_frames: 52, output_high_water: 56, max_encoder_table_size: 64, read_chunk_size: 72, stream_chunk_size: 80, idle_capacity: 88, read_timeout: 96, write_timeout: 104, receive_timeout: 112, send_timeout: 120, progress_octets: 128, linger_timeout: 136, min_body_rate: 144, body_rate_grace: 152, zstd_level: 160, brotli_quality: 164, brotli_window: 168, deflate_level: 172, keepalive_interval: 176, keepalive_timeout: 184, fair_share: 192, initial_window_size: 196, max_send_frame_size: 200, max_requests_per_connection: 208, content_codings: 216 });
     layout!(crate::c::versions::h2::Header, 24, 8, { length: 0, kind: 4, flags: 8, stream_id: 16 });
     layout!(crate::c::versions::h2::Parameter, 8, 4, { id: 0, value: 4 });
@@ -4639,6 +4642,53 @@ mod boundaries {
         }
     }
 
+    /// What a binding whose interpreter is ending asks for: the server runs
+    /// on, and calls nothing.
+    #[test]
+    fn a_sealed_count_lets_no_callback_start() {
+        use crate::c::api::server::soyokaze_callback_count_seal;
+        use std::sync::mpsc::RecvTimeoutError;
+
+        let gate = Gate { inside: AtomicUsize::new(0), most: AtomicUsize::new(0), open: AtomicBool::new(false) };
+        let runtime = soyokaze_runtime_new(2);
+        let server = unsafe { soyokaze_server_new(ptr::null()) };
+        let mut handle = ptr::null_mut();
+        let handler = handler(wait_at, None, &gate as *const _ as *mut c_void);
+        assert_eq!(unsafe { soyokaze_server_serve(runtime, server, &handler, &LOOPBACK, 1, &mut handle, ptr::null_mut()) }, Status::Ok);
+        let port = unsafe { soyokaze_server_handle_port(handle) };
+        let count = unsafe { soyokaze_server_handle_callbacks(handle) };
+
+        let running = ask(port, 1);
+        until("no callback ran", || gate.inside.load(Ordering::SeqCst) == 1);
+        unsafe { soyokaze_callback_count_seal(count) };
+        assert_eq!(unsafe { soyokaze_callback_count_in_flight(count) }, 1, "one already running is not stopped, and is still counted");
+
+        let (sent, answered) = std::sync::mpsc::channel();
+        let asking = std::thread::spawn(move || {
+            for answer in ask(port, 1) {
+                let _ = sent.send(answer.join().unwrap());
+            }
+        });
+        match answered.recv_timeout(Duration::from_secs(10)) {
+            Ok(answer) => assert!(answer.starts_with(b"HTTP/1.1 500"), "answered as though the callback had failed"),
+            Err(RecvTimeoutError::Timeout) => panic!("a request after the seal waits for a callback"),
+            Err(failure) => panic!("{failure}"),
+        }
+        asking.join().unwrap();
+        assert_eq!(gate.most.load(Ordering::SeqCst), 1, "no callback starts after the seal");
+
+        gate.open.store(true, Ordering::SeqCst);
+        until("the count never fell", || unsafe { soyokaze_callback_count_in_flight(count) } == 0);
+        for answer in running {
+            answer.join().unwrap();
+        }
+        unsafe { soyokaze_callback_count_seal(ptr::null()) };
+        assert_eq!(unsafe { soyokaze_server_handle_close(runtime, handle, 5.0) }, Status::Ok);
+        unsafe { soyokaze_callback_count_free(count) };
+        unsafe { soyokaze_server_free(server) };
+        unsafe { soyokaze_runtime_free(runtime) };
+    }
+
     /// Entered and left by the callback below.
     struct Gate {
         inside: AtomicUsize,
@@ -4945,4 +4995,65 @@ mod boundaries {
         unsafe { soyokaze_buffer_free(buffer) };
         assert!(Buffer::of(bytes::Bytes::new()).data.is_null());
     }
+}
+
+/// Half an identity was meant to serve TLS: refused, not served in plaintext.
+#[test]
+fn a_certificate_or_a_key_alone_is_refused() {
+    use crate::c::api::server::{ServerConfig, soyokaze_server_free, soyokaze_server_new};
+
+    let half = Slice::text("half");
+    for (certificate, key, accepted) in [(half, Slice::ABSENT, false), (Slice::ABSENT, half, false), (half, half, true), (Slice::ABSENT, Slice::ABSENT, true)] {
+        let server = unsafe { soyokaze_server_new(&ServerConfig { certificate, key, ..ServerConfig::DEFAULT }) };
+        assert_eq!(!server.is_null(), accepted);
+        unsafe { soyokaze_server_free(server) };
+    }
+}
+
+/// As any other text in the configuration: a list passed over would send to
+/// the proxy what it was to skip.
+#[test]
+fn a_no_proxy_list_that_is_not_utf_8_is_refused() {
+    use crate::c::api::client::{ClientConfig, soyokaze_client_free, soyokaze_client_new};
+
+    for (list, accepted) in [(&b"internal.test"[..], true), (&b""[..], true), (&b"internal.test,\xff"[..], false)] {
+        let no_proxy = Slice { data: list.as_ptr(), len: list.len() };
+        let client = unsafe { soyokaze_client_new(&ClientConfig { no_proxy, ..ClientConfig::DEFAULT }) };
+        assert_eq!(!client.is_null(), accepted, "{list:?}");
+        unsafe { soyokaze_client_free(client) };
+    }
+}
+
+#[test]
+fn a_bit_past_the_last_is_zero() {
+    for (index, expected) in [(0, 1), (31, 1 << 31), (32, 0), (u32::MAX, 0)] {
+        assert_eq!(soyokaze::types::Headers::bit(true, index), expected);
+        assert_eq!(soyokaze::types::Headers::bit(false, index), 0);
+    }
+}
+
+#[test]
+fn a_prepended_field_comes_before_every_other() {
+    use crate::c::types::{soyokaze_headers_append, soyokaze_headers_free, soyokaze_headers_name, soyokaze_headers_new, soyokaze_headers_prepend};
+
+    let headers = soyokaze_headers_new();
+    let ((accept, accept_len), (host, host_len), (value, value_len)) = (text("accept"), text("Host"), text("x"));
+    assert!(unsafe { soyokaze_headers_append(headers, accept, accept_len, value, value_len) });
+    assert!(unsafe { soyokaze_headers_prepend(headers, host, host_len, value, value_len) });
+    assert_eq!(read(unsafe { soyokaze_headers_name(headers, 0) }), Some(&b"host"[..]));
+    assert!(!unsafe { soyokaze_headers_prepend(headers, ptr::null(), 0, value, value_len) });
+    assert!(!unsafe { soyokaze_headers_prepend(ptr::null_mut(), host, host_len, value, value_len) });
+    unsafe { soyokaze_headers_free(headers) };
+}
+
+#[test]
+fn a_cookie_that_is_not_utf_8_leaves_the_others() {
+    use crate::c::cookies::{soyokaze_cookie_build, soyokaze_cookie_free, soyokaze_cookie_parse, soyokaze_cookie_parse_bytes};
+
+    let value = b"a=1; b=\xff; c=3";
+    assert!(unsafe { soyokaze_cookie_parse(value.as_ptr(), value.len()) }.is_null());
+    let cookie = unsafe { soyokaze_cookie_parse_bytes(value.as_ptr(), value.len()) };
+    assert_eq!(take(unsafe { soyokaze_cookie_build(cookie) }), b"a=1; c=3");
+    unsafe { soyokaze_cookie_free(cookie) };
+    assert!(unsafe { soyokaze_cookie_parse_bytes(ptr::null(), 0) }.is_null());
 }

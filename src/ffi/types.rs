@@ -1243,7 +1243,7 @@ pub unsafe extern "C" fn soyokaze_message_move_body(to: *mut Message, from: *mut
 
 /// Sends one piece of a body, blocking while the stream is full.
 ///
-/// Returns `SOYOKAZE_STATUS_CLOSED` once nothing will read the stream — the
+/// Returns `SOYOKAZE_CLOSED` once nothing will read the stream — the
 /// message was dropped, the peer went away, or the send failed — so the
 /// producer knows to stop. Must not be called on one of the runtime's own
 /// threads.
@@ -1603,6 +1603,10 @@ pub struct Limits {
     /// `disable_grease`, so the struct keeps its size; false, the default,
     /// negotiates and decodes.
     pub disable_content_codings: bool,
+    /// In seconds, how long a closing HTTP/1.x server reads and discards what
+    /// the client still sends. Added after 2.0.0, so zero takes the default
+    /// (10 s); a negative value does not linger.
+    pub h1_linger_timeout: f64,
 }
 
 impl Limits {
@@ -1688,6 +1692,7 @@ impl Limits {
             h2_max_send_frame_size: if self.h2_max_send_frame_size == 0 { defaults.h2_max_send_frame_size } else { self.h2_max_send_frame_size },
             grease: defaults.grease && !self.disable_grease,
             content_codings: defaults.content_codings && !self.disable_content_codings,
+            h1_linger_timeout: Double::parse(self.h1_linger_timeout, defaults.h1_linger_timeout),
         }
     }
 
@@ -1752,6 +1757,7 @@ impl Limits {
             h2_max_send_frame_size: limits.h2_max_send_frame_size,
             disable_grease: !limits.grease,
             disable_content_codings: !limits.content_codings,
+            h1_linger_timeout: Double::build(limits.h1_linger_timeout),
         }
     }
 
@@ -2543,6 +2549,27 @@ pub unsafe extern "C" fn soyokaze_headers_get_all_bytes(headers: Option<&Headers
         };
 
         Slice::maybe(headers.get_all_bytes(name).nth(index))
+    })
+}
+
+/// [`soyokaze_headers_append`], putting the field before every other.
+///
+/// # Safety
+///
+/// As [`soyokaze_headers_append`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_headers_prepend(headers: Option<&mut Headers>, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `name` is null or points to `name_len`
+        // readable octets; `value` is null or points to `value_len` readable
+        // octets; all of which outlive this call.
+        let (Some(headers), Some(name), Some(value)) = (headers, unsafe { Slice::borrow_text(name, name_len) }, unsafe { Slice::borrow(value, value_len) })
+        else {
+            return false;
+        };
+
+        headers.prepend(name, value);
+        true
     })
 }
 

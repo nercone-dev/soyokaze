@@ -114,6 +114,15 @@ pays nothing per request; where names fold but resolving a path gives the
 stored ones (probed too), a path without links costs nothing extra either,
 and only a link's own name takes reading its directory.
 
+A route's own path is held to the same form when the file is loaded
+(`PathPattern::read`). `/a//b` can equal no normalized path, so the route, and
+any `auth` on it, would silently never apply. `/adm%69n` equals only that of a
+request for `/adm%2569n`, which is hardly ever what was meant, so it is refused
+too, and `%25` is read as `%` to write one that is. Taking every escape as the
+characters it is made of was rejected, for the same silence; decoding every one,
+or normalizing the path, since the file would then not say what it does; and a
+warning, since `--check` has none and a start would pass over it.
+
 `strip_prefix` takes off whole segments for the same reason: with a prefix
 `/public`, stripping octets made `/publicadmin` into `/admin` and
 `/public../x` into `/../x`.
@@ -201,7 +210,9 @@ connection could be opened (nothing was sent), or when it is idempotent
 (RFC 9110 §9.2.2) and its body is replayable, after a connection failure. A
 response timeout is never retried (the server may be working on it) and is
 `504`. A pooled connection the server closed while idle is retried once on a
-fresh one without being held against the server. A failure while a client's
+fresh one without being held against the server. Fresh means dialled: taken
+from the pool again, it was often another the server had closed too, and a
+healthy server gave a `502`. A failure while a client's
 streamed body was being sent is not counted against the server either: the
 client may have gone away, exceeded `max_body_size` or be sending so slowly
 that the response timeout passed, and counting it would let clients push
@@ -225,7 +236,11 @@ client whose `TE` lists `trailers` has `TE: trailers` sent upstream (with
 `Connection: TE` over HTTP/1.1, §10.1.4): soyox passes trailer sections on,
 so it can say so for its client, and gRPC servers refuse requests without
 it. Forwarding fields: a client that is not a trusted proxy cannot
-pass any through (they are dropped, then soyox writes its own), and the kind
+pass any through (`Forwarding::screen` drops them, then soyox writes its
+own): not only the four soyox writes but every `X-Forwarded-*` and `X-Real-IP`,
+since frameworks build URLs from `-Port` and `-Prefix` and an audit found those
+passing. The screening comes before `request_headers`, or an operator could not
+set `X-Forwarded-Port` either. And the kind
 not configured is always dropped, so an upstream never reads a field nobody
 vouched for. A trusted proxy vouches only for the kind it writes
 (`forwarded_fields`); it passes the other through as its client sent it, so
@@ -275,6 +290,10 @@ between the check and the open could still escape; only someone who can
 already write in the root can do that, and closing it would need
 `openat2(RESOLVE_BENEATH)`, which macOS lacks. Missing, hidden and escaping
 paths are all `404`, so the answer does not reveal which.
+
+Only the path the client asked for is redirected to its slashed form. A
+`try_files` fallback that was a directory was too, which sent the client from
+`/x` to `/x/` to `/x//` without end.
 
 `FileResponse::serve_ranges` (the library) does ranges and conditionals.
 The lookup (links, metadata, index) is one trip to the blocking pool, and so
@@ -400,12 +419,8 @@ linear scan per request under the lock.
 
 ## Known limits and wanted library changes
 
-- Over HTTP/1.1 upstreams, the request body is sent whole before the
-  response is read (the library's `request`), so full-duplex upstreams stall
-  and the response timeout covers the upload. An early answer from an
-  upstream that then closes is lost with it: after a failed send the
-  library's HTTP/1.1 connection has no exchange to read a response for, so
-  soyox cannot ask for one, and answers `502`.
+- The response timeout covers the upload as well, over every version: it runs
+  from when the request begins to go out.
 - Nothing watches a client while its request is answered (the library's
   `Exchange::answer` awaits the handler alone), so a client that disconnects
   or resets its stream leaves the upstream exchange running until it ends or

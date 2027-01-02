@@ -98,6 +98,13 @@ impl ProxyHeader {
         };
 
         let invalid = || Error::Protocol("a PROXY line does not follow its grammar".into());
+
+        // §2.1: whatever follows UNKNOWN is to be ignored, so it is not read
+        // as text either.
+        if input[..end].strip_prefix(b"PROXY UNKNOWN").is_some_and(|rest| rest.is_empty() || rest.starts_with(b" ")) {
+            return Ok(Some((Self { version: 1, relayed: false, source: None, destination: None, tlvs: Vec::new() }, end + 2)));
+        }
+
         let line = std::str::from_utf8(&input[..end]).map_err(|_| invalid())?;
         let mut words = line.split(' ');
 
@@ -106,11 +113,6 @@ impl ProxyHeader {
         }
 
         let family = words.next().ok_or_else(invalid)?;
-        if family == "UNKNOWN" {
-            // §2.1: whatever follows UNKNOWN is to be ignored.
-            return Ok(Some((Self { version: 1, relayed: false, source: None, destination: None, tlvs: Vec::new() }, end + 2)));
-        }
-
         let parts: Vec<&str> = words.collect();
         let [source, destination, source_port, destination_port] = parts.as_slice() else {
             return Err(invalid());

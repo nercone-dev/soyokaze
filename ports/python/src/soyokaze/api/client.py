@@ -372,9 +372,9 @@ class ClientConfig:
 
         if self.unix_sockets is not None:
             sockets = [ffi.OriginPath(self.slice(origin, keepalive), self.slice(path, keepalive)) for origin, path in self.unix_sockets.items()]
-            array = (ffi.OriginPath * max(len(sockets), 1))(*sockets)
-            keepalive.append(array)
-            struct.unix_sockets = array
+            paths = (ffi.OriginPath * max(len(sockets), 1))(*sockets)
+            keepalive.append(paths)
+            struct.unix_sockets = paths
             struct.unix_socket_count = len(sockets)
 
         if self.proxy is not None:
@@ -623,7 +623,13 @@ class Connection:
             self.flag.interrupt(library.soyokaze_interrupter_raise)
         if not self.native:
             return
-        await Handle.offload(lambda: library.soyokaze_connection_close(self.runtime.native.current(), self.native.current()), exclusive=self.native, shared=(self.runtime.native,))
+        try:
+            await Handle.offload(lambda: library.soyokaze_connection_close(self.runtime.native.current(), self.native.current()), exclusive=self.native, shared=(self.runtime.native,))
+        except InvalidError:
+            # A call already running may consume the connection at any moment,
+            # after it was looked at above too: there is nothing to close then.
+            if self.native:
+                raise
 
 class Tunnel:
     """The byte stream under one exchange, as :meth:`Connection.tunnel`
@@ -662,7 +668,7 @@ class Tunnel:
 
     async def write(self, data: bytes) -> None:
         """Writes all of ``data`` into the tunnel and flushes it."""
-        octets = bytes(data)
+        octets = ffi.Library.octets(data)
 
         def write() -> None:
             error = Error.out()
@@ -914,9 +920,10 @@ class Client:
 
             return await self.offload(open)
 
-        fields = None if headers is None else (headers if isinstance(headers, Headers) else Headers(headers)).build()
         blobs = [ffi.Library.encoded(protocol) for protocol in protocols]
         slices = (ffi.Slice * max(len(blobs), 1))(*[ffi.Slice.of(blob) for blob in blobs])
+        # Last, since nothing but the call below frees it.
+        fields = None if headers is None else (headers if isinstance(headers, Headers) else Headers(headers)).build()
 
         def open_with(runtime: int, client: int) -> WebSocketConnection:
             out, error = ctypes.c_void_p(), Error.out()

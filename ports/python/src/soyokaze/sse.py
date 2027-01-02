@@ -15,7 +15,7 @@ ends it has arrived::
 import ctypes
 import threading
 
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 from . import ffi
 from .errors import Error, InvalidError
@@ -105,16 +105,29 @@ class EventStream:
     """The media type of an event stream, for ``Content-Type`` and
     ``Accept``."""
 
+    SHARED: int = 64
+    """The shortest ID, in octets, worth keeping from event to event; a
+    shorter one costs nothing to read again."""
+
     handle: Optional[int]
     lock: threading.Lock
+    recent: Optional[int]
+    """The last event with a long ID, kept so that its ID stays where it is:
+    an event whose ID is in the same place has the same one."""
+    recent_id: str
 
     def __init__(self, limits: Optional[EventLimits] = None) -> None:
         """An empty stream that holds no more than ``limits`` allow."""
         struct = None if limits is None else ctypes.byref(limits.build())
         self.lock = threading.Lock()
+        self.recent = None
+        self.recent_id = ""
         self.handle = library.soyokaze_event_stream_new(struct)
 
     def __del__(self) -> None:
+        if getattr(self, "recent", None):
+            library.soyokaze_event_free(self.recent)
+            self.recent = None
         if getattr(self, "handle", None):
             library.soyokaze_event_stream_free(self.handle)
             self.handle = None
@@ -147,8 +160,36 @@ class EventStream:
         error = Error.out()
         with self.lock:
             status: int = library.soyokaze_event_stream_next_event(self.handle, ctypes.byref(handle), ctypes.byref(error))
+            if handle.value:
+                return self.take(handle.value)
         Error.raise_for(status, error)
-        return None if not handle.value else Event.adopt(handle.value)
+        return None
+
+    def take(self, handle: int) -> Event:
+        """The value a ``soyokaze_event_t`` holds, taking the handle over.
+
+        A peer sets a long ID once and sends any number of events under it
+        for a few octets each. The library shares the ID among them, and so
+        is the string made of it here.
+        """
+        size, place = self.place(handle)
+        if size < self.SHARED:
+            return Event.adopt(handle)
+        if self.recent is None or self.place(self.recent) != (size, place):
+            previous, self.recent = self.recent, handle
+            self.recent_id = library.soyokaze_event_id(handle).text() or ""
+            if previous is not None:
+                library.soyokaze_event_free(previous)
+        event = Event(library.soyokaze_event_type(handle).text() or "", library.soyokaze_event_data(handle).text() or "", self.recent_id)
+        if handle != self.recent:
+            library.soyokaze_event_free(handle)
+        return event
+
+    @staticmethod
+    def place(handle: int) -> Tuple[int, int]:
+        """How long an event's ID is, and where the library holds it."""
+        held: ffi.Slice = library.soyokaze_event_id(handle)
+        return held.len, ctypes.cast(held.data, ctypes.c_void_p).value or 0
 
     def last_event_id(self) -> str:
         """The last event ID string (HTML §9.2.6), which a reconnecting

@@ -555,7 +555,8 @@ let config = ServerConfig {
 A name matches exactly, ignoring case, or as `*.` followed by the rest, which
 covers exactly one more label (`a.example.net`, not `a.b.example.net`). A
 client that names none of them, or no name at all, is served `identity`; with
-no `identity`, it is refused. The same applies on QUIC ports.
+no `identity`, it is refused, with the alert `unrecognized_name` for a name and
+`missing_extension` for none (RFC 6066 §3, RFC 8446 §9.2). The same applies on QUIC ports.
 
 `server.reload(identity, server_names)` replaces the identities on every port
 and worker the server serves or runs: handshakes that start afterwards see the

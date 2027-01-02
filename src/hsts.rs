@@ -7,11 +7,12 @@
 //!
 //! [`Client`]: crate::api::client::Client
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::altsvc::AltSvc;
 use crate::helpers::sync::Lock;
 use crate::helpers::text::Text;
 use crate::types::Limits;
@@ -97,48 +98,58 @@ impl HSTSPolicy {
     /// Reads a `Strict-Transport-Security` field value.
     ///
     /// Directive names are matched case-insensitively, and unrecognised ones
-    /// are ignored. Returns `None` when a directive repeats, when `max-age` is
-    /// missing, or when `max-age` is not a run of digits — a field that cannot
-    /// be trusted must not be acted on at all.
+    /// are ignored. Returns `None` when the value is not the grammar of RFC
+    /// 6797 §6.1, when any directive repeats, recognised or not, when
+    /// `max-age` is missing or is not a run of digits, or when
+    /// `includeSubDomains` has a value — a field that cannot be trusted must
+    /// not be acted on at all.
     pub fn parse(value: &str) -> Option<Self> {
         let mut policy = Self { max_age: -1, include_subdomains: false, preload: false };
-        let (mut seen_max_age, mut seen_include_subdomains, mut seen_preload) = (false, false, false);
+        let mut seen: HashSet<String> = HashSet::new();
+        let (bytes, mut at) = (value.as_bytes(), 0);
+        let skip = |at: &mut usize| *at += bytes[*at..].iter().take_while(|byte| matches!(byte, b' ' | b'\t')).count();
 
-        for directive in value.split(';') {
-            let directive = directive.trim();
-            if directive.is_empty() {
-                continue;
+        loop {
+            skip(&mut at);
+
+            if let Some(name) = AltSvc::token(bytes, &mut at) {
+                // RFC 6797 §6.1: every directive appears at most once, and its
+                // value is `token / quoted-string`; a field that is otherwise
+                // is invalid as a whole.
+                let name = name.to_ascii_lowercase();
+                skip(&mut at);
+
+                let mut given = None;
+                if bytes.get(at) == Some(&b'=') {
+                    at += 1;
+                    skip(&mut at);
+                    given = Some(match bytes.get(at) {
+                        Some(b'"') => AltSvc::quoted_string(bytes, &mut at)?,
+                        _ => AltSvc::token(bytes, &mut at)?.to_owned(),
+                    });
+                    skip(&mut at);
+                }
+
+                match (name.as_str(), given) {
+                    ("max-age", Some(digits)) if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) => {
+                        policy.max_age = digits.parse().unwrap_or(i64::MAX);
+                    }
+                    ("max-age", _) => return None,
+                    ("includesubdomains", None) => policy.include_subdomains = true,
+                    ("includesubdomains", Some(_)) => return None,
+                    ("preload", None) => policy.preload = true,
+                    _ => {}
+                }
+
+                if !seen.insert(name) {
+                    return None;
+                }
             }
 
-            let (name, rest) = match directive.split_once('=') {
-                Some((name, rest)) => (name.trim(), Some(rest.trim())),
-                None => (directive, None),
-            };
-
-            // RFC 6797 §6.1: every directive appears at most once; a field
-            // that repeats a known one is invalid as a whole.
-            if name.eq_ignore_ascii_case("max-age") {
-                if std::mem::replace(&mut seen_max_age, true) {
-                    return None;
-                }
-                // `token / quoted-string`: one pair of quotes may wrap the
-                // digits, and a quote with no partner fails the digit check.
-                let rest = rest?;
-                let digits = rest.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')).unwrap_or(rest);
-                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return None;
-                }
-                policy.max_age = digits.parse().unwrap_or(i64::MAX);
-            } else if name.eq_ignore_ascii_case("includesubdomains") {
-                if std::mem::replace(&mut seen_include_subdomains, true) {
-                    return None;
-                }
-                policy.include_subdomains = true;
-            } else if name.eq_ignore_ascii_case("preload") {
-                if std::mem::replace(&mut seen_preload, true) {
-                    return None;
-                }
-                policy.preload = true;
+            match bytes.get(at) {
+                Some(b';') => at += 1,
+                Some(_) => return None,
+                None => break,
             }
         }
 

@@ -22,6 +22,7 @@ These are not vulnerabilities:
 
 - a bug in a dependency that Soyokaze does not make worse;
 - denial of service within the documented limits;
-- an attack that needs control of the process already;
-- a timing leak in code that is documented as not constant time (the
-  table-based ciphers listed in [`.docs/security.md`](.docs/security.md)).
+- an attack that needs control of the process already.
+
+What is defended against, and where, is in
+[`.docs/security/`](.docs/security/README.md).

@@ -41,10 +41,12 @@ Python wheel.
   argument (false, zero, -1 for a signed count, an absent slice, an empty buffer,
   NULL). The handles that call was given may be left half-changed, and are fit
   only to be freed.
-- **Blocking calls refuse to run inside the library's own runtime**, as from a
-  handler or callback running on it, where waiting would stall the threads that
-  should make progress: such a call returns `SOYOKAZE_RUNTIME` rather than
-  aborting. `soyokaze_runtime_free` called there shuts the runtime down without
+- **Blocking calls refuse to run on a thread that drives the runtime**, where
+  waiting would stall the threads that should make progress: such a call returns
+  `SOYOKAZE_RUNTIME` rather than aborting. A server's observer, a client's
+  `redirect_policy` and an interim callback are called on such threads. The
+  callbacks of a `soyokaze_handler_t` and a client's `resolver` are not: each has a
+  thread it may block, so it may make blocking calls of its own. `soyokaze_runtime_free` called there shuts the runtime down without
   waiting for its tasks.
 - **Text and octets in** go as a pointer and a length, never NUL-terminated, so a
   value may hold a NUL and need not be copied.
@@ -276,8 +278,10 @@ session carries its runtime, like a WebSocket:
 receive while another sends. `_receive` takes a timeout in seconds, where 0
 waits for ever and a negative number or NaN is `SOYOKAZE_INVALID`. It
 answers `SOYOKAZE_TIMEOUT` when nothing came and `SOYOKAZE_CLOSED` once the
-tunnel has ended. `_close` closes this end, `_interrupt` makes a blocked call
-give up, and `_unreliable` says whether payloads may travel in QUIC
+tunnel has ended. `_close` closes this end. `_interrupt_send` and
+`_interrupt_receive` make a blocked call in that direction give up, which leaves
+the other direction and `_close` working; `_interrupt` does so for every call, and
+makes `_close` end the tunnel at once rather than wait for the peer to read. `_unreliable` says whether payloads may travel in QUIC
 datagrams, which can be lost.
 
 `soyokaze_capsule_encode`/`_decode`, `soyokaze_capsule_protocol_present`/`_announce`
@@ -401,7 +405,7 @@ the switches that are on by default are spelled as `disable_*`:
 |---|---|
 | `identity` | `identity` (borrowed and copied) |
 | `unix_sockets`, `unix_socket_count` | `unix_sockets`, as `soyokaze_origin_path_t {origin, path}` |
-| `proxy`, `no_proxy`, `proxy_from_environment` | the same; a `proxy` that does not parse makes `soyokaze_client_new` return NULL |
+| `proxy`, `no_proxy`, `proxy_from_environment` | the same; a `proxy` that does not parse, or a `no_proxy` that is not UTF-8, makes `soyokaze_client_new` return NULL |
 | `resolver`, `resolver_context` | `resolver` (see below) |
 | `max_tls_sessions`, `disable_tls_resumption` | `max_tls_sessions` (0 takes 64; resumption off with the flag) |
 | `disable_alt_svc` | `alt_svc = false` |

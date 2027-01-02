@@ -3427,20 +3427,23 @@ async fn a_client_opens_no_request_after_goaway() {
     assert_eq!(session.open_request().ok(), Some(StreamID(0)), "a request may be opened before GOAWAY");
 
     session.on_control_bytes(&Frame::GoAway { id: 4 }.encode()).expect("the GOAWAY was refused");
-    assert!(matches!(session.open_request(), Err(Error::Closed)));
+    assert!(
+        matches!(session.open_request(), Err(Error::Stream { code: h3::Code::REQUEST_REJECTED, .. })),
+        "RFC 9114 §5.2: not sent, so safe to send elsewhere"
+    );
 
     let (connection, mut worker) = H3Connection::pair(session);
     let mut wire = Wire::default();
 
     let (reply, mut opened) = tokio::sync::oneshot::channel();
     worker.execute(&mut wire, H3Command::Open(reply)).expect("the refusal failed the connection");
-    assert!(matches!(opened.try_recv(), Ok(Err(Error::Closed))));
+    assert!(matches!(opened.try_recv(), Ok(Err(Error::Stream { code: h3::Code::REQUEST_REJECTED, .. }))));
 
     let request = Message::request(Method::GET, "/", Version::V3_0);
     worker.execute(&mut wire, H3Command::Send(request)).expect("the refusal failed the connection");
     assert!(wire.sent.iter().all(|(stream_id, _, _)| !quic::QUICStreamID::is_bidi(*stream_id)), "a request went out after GOAWAY: {:?}", wire.sent);
 
-    assert!(matches!(connection.open().await, Err(Error::Closed)), "the handle opened a stream after GOAWAY");
+    assert!(matches!(connection.open().await, Err(Error::Stream { code: h3::Code::REQUEST_REJECTED, .. })), "the handle opened a stream after GOAWAY");
 }
 
 // ---------------------------------------------------------------- MAX_PUSH_ID
@@ -4080,4 +4083,79 @@ async fn a_stream_given_up_unsent_is_still_closed() {
     worker.reset_stream(&mut wire, 4, &Error::stream(StreamID(4), h3::Code::REQUEST_CANCELLED, "given up"));
     assert_eq!(wire.sent, [(0, vec![], false), (4, vec![], false)]);
     assert_eq!(wire.resets, [(0, h3::Code::REQUEST_CANCELLED), (4, h3::Code::REQUEST_CANCELLED)]);
+}
+
+/// RFC 9114 §4.1.1: a client cancels a request it has sent whole by aborting
+/// the reading of its response, and the STOP_SENDING may arrive with the
+/// request or ahead of it. Nothing was processed, so nothing is; and a peer
+/// that does it over and over is cut off as one that resets streams is
+/// (CVE-2023-44487).
+#[tokio::test]
+async fn a_request_cancelled_before_it_was_read_is_never_handed_over() {
+    let limits = Limits { max_premature_resets: 3, ..limits() };
+    let (connection, mut worker) = H3Connection::pair(H3Session::new(Role::Origin, id(), limits));
+    let mut wire = Wire::default();
+
+    for stream_id in [0, 4, 8] {
+        wire.stopped_by_peer.insert(stream_id, h3::Code::REQUEST_CANCELLED);
+        arrive(&mut worker, &mut wire, stream_id, request_wire(), true);
+    }
+    assert!(told(&connection).await.is_none(), "a cancelled request was handed over");
+    assert_eq!(wire.stopped, [0, 4, 8].map(|stream_id| (stream_id, h3::Code::REQUEST_REJECTED)));
+    assert!(wire.resets.is_empty(), "RFC 9000 §13.3: QUIC reset the stream already, and that may not change");
+    assert_eq!(worker.session().stream_count(), 0);
+
+    arrive(&mut worker, &mut wire, 12, request_wire(), true);
+    assert!(matches!(told(&connection).await, Some(Ok(_))), "the next request was not served");
+
+    wire.stopped_by_peer.insert(16, h3::Code::REQUEST_CANCELLED);
+    wire.reads.entry(16).or_default().push_back(Ok((request_wire(), true)));
+    assert!(worker.drain_reads(&mut wire, &[16], &mut vec![0u8; 65_536]).is_err(), "cancelling without end cost the peer nothing");
+    assert_eq!(wire.closed, Some(h3::Code::EXCESSIVE_LOAD));
+}
+
+/// A tunnel reset while the worker is too busy to be told is still reset,
+/// with the code it was given, once it is dropped: RFC 9000 §2.4 leaves no
+/// other way to end it short, and a stream that never ends holds the
+/// connection open.
+#[tokio::test]
+async fn a_reset_given_up_part_way_still_resets_the_stream() {
+    use soyokaze::versions::connection::Stream;
+
+    let (connection, mut worker) = H3Connection::pair(H3Session::new(Role::Origin, id(), Limits { command_backlog: 1, ..limits() }));
+    let mut wire = Wire::default();
+    let (block, _) = section(&mut Encoder::new(), 0, &connect_fields());
+    arrive(&mut worker, &mut wire, 0, Frame::Headers(block.into()).encode(), false);
+    let mut response = Message::response(200, Version::V3_0);
+    response.stream_id = Some(StreamID(0));
+    connection.send_message(response).await.expect("the response was refused");
+    run(&mut worker, &mut wire).await;
+
+    // Claiming the tunnel fills the queue, so the reset has to wait.
+    let mut tunnel = connection.tunnel(StreamID(0)).expect("no tunnel");
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(10), tunnel.reset(h3::Code::CONNECT_ERROR)).await.is_err());
+    run(&mut worker, &mut wire).await;
+    drop(tunnel);
+    run(&mut worker, &mut wire).await;
+
+    assert_eq!(wire.resets, [(0, h3::Code::CONNECT_ERROR)]);
+    assert!(!worker.in_use(), "the stream is still held");
+}
+
+/// RFC 9114 §4.1.2: a message whose body is not the length it declares is
+/// malformed, and this end generates none; HTTP/2 and HTTP/1.1 refuse the
+/// same. RFC 9110 §8.6 lets a response to HEAD, and a 304, declare the
+/// length they leave out.
+#[test]
+fn a_body_that_is_not_its_declared_length_is_not_sent() {
+    for (method, status, body, sent) in [("GET", 200, 3, false), ("GET", 200, 10, true), ("GET", 200, 0, false), ("HEAD", 200, 0, true), ("GET", 304, 0, true)]
+    {
+        let mut session = server();
+        requested(&mut session, StreamID(0), method);
+        let mut response = Message::response(status, Version::V3_0);
+        response.stream_id = Some(StreamID(0));
+        response.headers.append("content-length", "10");
+        response.body = (body > 0).then(|| Body::Data(vec![1; body].into()));
+        assert_eq!(session.encode_message_into(StreamID(0), &mut response, &mut BytesMut::new()).is_ok(), sent, "{status} to {method} with {body} octets");
+    }
 }

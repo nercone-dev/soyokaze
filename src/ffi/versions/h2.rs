@@ -337,7 +337,7 @@ pub struct Header {
 }
 
 impl Kind {
-    /// The frame type a `soyokaze_h2_frame_type_t` number names, or `None`
+    /// The frame type a `soyokaze_h2_frame_kind_t` number names, or `None`
     /// when it names none.
     pub fn parse(code: i32) -> Option<FrameType> {
         u8::try_from(code).ok().and_then(FrameType::from_code)

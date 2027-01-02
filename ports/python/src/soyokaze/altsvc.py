@@ -95,12 +95,15 @@ class AltService:
     def same(self, other: "AltService") -> bool:
         """Whether ``other`` is the same alternative: the same protocol, host
         and port, whatever its freshness and ``persist``."""
-        mine, theirs = self.build(), other.build()
+        mine = self.build()
         try:
-            return bool(library.soyokaze_alt_service_same(mine, theirs))
+            theirs = other.build()
+            try:
+                return bool(library.soyokaze_alt_service_same(mine, theirs))
+            finally:
+                library.soyokaze_alt_service_free(theirs)
         finally:
             library.soyokaze_alt_service_free(mine)
-            library.soyokaze_alt_service_free(theirs)
 
     def alt_used(self, origin_host: str) -> str:
         """The ``Alt-Used`` value (RFC 7838 §5) naming this alternative, for
@@ -163,6 +166,11 @@ class AltSvc:
         handle = ctypes.c_void_p()
         error = Error.out()
         Error.raise_for(library.soyokaze_altsvc_parse(encoded, len(encoded), ctypes.byref(handle), ctypes.byref(error)), error)
+        return cls.adopt(handle.value or 0)
+
+    @classmethod
+    def adopt(cls, handle: int) -> "AltSvc":
+        """The value a ``soyokaze_altsvc_t`` holds, freeing the handle."""
         try:
             if library.soyokaze_altsvc_is_clear(handle):
                 return cls(None)
@@ -171,20 +179,34 @@ class AltSvc:
         finally:
             library.soyokaze_altsvc_free(handle)
 
+    def aged(self, age: int) -> "AltSvc":
+        """The field as it stands ``age`` seconds after it was generated (the
+        response's ``Age``, say): each alternative has that much less
+        freshness left, down to none (RFC 7838 §3.1)."""
+        built = self.build()
+        try:
+            library.soyokaze_altsvc_aged(built, age)
+        except BaseException:
+            library.soyokaze_altsvc_free(built)
+            raise
+        return AltSvc.adopt(built)
+
     def build(self) -> int:
         """A ``soyokaze_altsvc_t`` holding this value, owned by the caller
         and freed with ``soyokaze_altsvc_free``."""
         if self.is_clear:
             return int(library.soyokaze_altsvc_new_clear())
 
-        handles = [service.build() for service in self.services]
+        handles: List[int] = []
         try:
+            for service in self.services:
+                handles.append(service.build())
             # Any: a ctypes array type is built at run time.
             array: Any = (ctypes.c_void_p * max(len(handles), 1))(*handles)
             handle: Optional[int] = library.soyokaze_altsvc_new_services(array, len(handles))
         finally:
-            for service in handles:
-                library.soyokaze_alt_service_free(service)
+            for built in handles:
+                library.soyokaze_alt_service_free(built)
         if not handle:
             raise InvalidError("an Alt-Svc field names at least one alternative")
         return handle

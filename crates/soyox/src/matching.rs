@@ -12,6 +12,8 @@
 //! unreachable, and because a glob is written to pick out a few paths
 //! (`/assets/*.css`) where a prefix covers a subtree. See `.docs/soyox.md`.
 
+use crate::path::{PathError, RequestPath};
+
 /// A glob: `*` matches any run of characters but `/`, `**` any run at all,
 /// `?` one character but `/`, and everything else itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +153,53 @@ pub enum PathPattern {
 }
 
 impl PathPattern {
+    /// Reads `text`, as an exact path, a prefix or a glob is written in a
+    /// configuration: as the decoded, normalized path ([`RequestPath`]) that
+    /// routes are matched by, except that `%25` is a `%`.
+    ///
+    /// Any other escape is refused. Taken as the characters it is made of, it
+    /// would match only a name that holds them, which is hardly ever what was
+    /// meant, and the `access` or `auth` of its route would protect nothing.
+    /// `%25` is how to write one that is meant. A `%` that begins no escape
+    /// is itself. `//` and dot segments are refused since no normalized path
+    /// has them. `partial` is for a prefix, which may end inside a segment
+    /// (`/.` covers every hidden name).
+    ///
+    /// # Errors
+    ///
+    /// Returns a message giving what to write instead.
+    pub fn read(text: &str, partial: bool) -> Result<String, String> {
+        let mut path = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(index) = rest.find('%') {
+            path.push_str(&rest[..=index]);
+            rest = &rest[index + 1..];
+            let Some(digits) = rest.get(..2).filter(|digits| digits.bytes().all(|digit| digit.is_ascii_hexdigit())) else {
+                continue;
+            };
+            if digits != "25" {
+                let meant = match RequestPath::decode(text) {
+                    Ok(decoded) => format!("write {:?}", decoded.replace('%', "%25")),
+                    Err(PathError::BadEscape) => "write the character it stands for".to_owned(),
+                    Err(_) => "what it stands for is in no path".to_owned(),
+                };
+                return Err(format!("{text:?}: routes match the path decoded; {meant}, or %25{digits} for a name that holds \"%{digits}\" itself"));
+            }
+            rest = &rest[2..];
+        }
+        path.push_str(rest);
+
+        let whole = if partial { &path[..=path.rfind('/').unwrap_or(0)] } else { path.as_str() };
+        match RequestPath::remove_dot_segments(whole) {
+            Ok(normalized) if normalized == whole => Ok(path),
+            Ok(normalized) => Err(format!(
+                "{text:?} matches no path: dot segments and doubled slashes are taken out first; write {:?}",
+                format!("{normalized}{}", &path[whole.len()..]).replace('%', "%25")
+            )),
+            Err(_) => Err(format!("{text:?} matches no path: it leads above the root")),
+        }
+    }
+
     /// The rank of this kind of pattern: lower is tried first.
     pub fn rank(&self) -> u8 {
         match self {

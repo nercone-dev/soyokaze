@@ -333,3 +333,49 @@ fn semantic_errors_name_their_place() {
     let error = Harness::refuse("[global]\nshutdown_timeout = \"5 parsecs\"\n");
     assert!(error.contains("test.toml:2"), "{error}");
 }
+
+/// A route no request can reach protects nothing, and a field no connection
+/// will send (RFC 9110 §5.5) answers nothing: both are found when loading.
+#[test]
+fn what_could_never_work_is_refused_when_loaded() {
+    let text = |route: &str| {
+        format!("[[listener]]\nname = \"web\"\nprotocol = \"http\"\naddress = \"127.0.0.1:0\"\n[[server]]\ndefault = true\n[[server.route]]\n{route}\n")
+    };
+    let respond = "respond = { status = 200 }";
+    for (key, path) in [
+        ("prefix", "/adm%69n"),
+        ("prefix", "//admin"),
+        ("prefix", "/a/../admin"),
+        ("exact", "/a%20b"),
+        ("exact", "/a%2520%41"),
+        ("exact", "/a/./b"),
+        ("exact", "/a/.."),
+        ("exact", "/%00"),
+        ("glob", "/a//*.css"),
+        ("glob", "/%2A/*"),
+    ] {
+        let error = Harness::refuse(&text(&format!("{key} = \"{path}\"\n{respond}")));
+        assert!(error.contains(&format!("server[0].route[0].{key}: ")), "{key} {path}: {error}");
+    }
+    let error = Harness::refuse(&text("exact = \"/\"\nredirect = { status = 302, to = \"/x\\ny\" }"));
+    assert!(error.contains("redirect.to") && error.contains("control character"), "{error}");
+
+    Harness::run(async move {
+        // What can match is still taken: a name that holds a `%`, even one
+        // that begins an escape (written %25), and a prefix that ends inside a segment.
+        let paths = [
+            ("prefix", "/.", "/.git"),
+            ("exact", "/100%", "/100%25"),
+            ("exact", "/a b/", "/a%20b/"),
+            ("exact", "/a%2520b", "/a%2520b"),
+            ("prefix", "/50%25", "/50%25off"),
+            ("glob", "/%252*", "/%252A"),
+            ("glob", "/**/x?", "/a/xy"),
+        ];
+        for (key, path, target) in paths {
+            let soyox = Harness::start(&text(&format!("{key} = \"{path}\"\n{respond}"))).await;
+            assert_eq!(fetch(&Harness::url(&soyox, "web", target), "x").await.0, 200, "{key} {path}");
+            soyox.shutdown(Some(1.0)).await;
+        }
+    });
+}

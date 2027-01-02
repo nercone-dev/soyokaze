@@ -48,10 +48,14 @@ impl Failure {
     pub const BAD_DOWNLOAD_RESUME: u8 = 36;
     /// `CURLE_FILE_COULDNT_READ_FILE`.
     pub const FILE_COULDNT_READ_FILE: u8 = 37;
+    /// `CURLE_BAD_FUNCTION_ARGUMENT`.
+    pub const BAD_FUNCTION_ARGUMENT: u8 = 43;
     /// `CURLE_INTERFACE_FAILED`.
     pub const INTERFACE_FAILED: u8 = 45;
     /// `CURLE_TOO_MANY_REDIRECTS`.
     pub const TOO_MANY_REDIRECTS: u8 = 47;
+    /// `CURLE_SETOPT_OPTION_SYNTAX`.
+    pub const SETOPT_OPTION_SYNTAX: u8 = 49;
     /// `CURLE_GOT_NOTHING`.
     pub const GOT_NOTHING: u8 = 52;
     /// `CURLE_SSL_ENGINE_NOTFOUND`.
@@ -123,6 +127,14 @@ impl Failure {
                 Stage::Receive => Failure::new(Failure::RECV_ERROR, format!("Failure when receiving data from the peer: {}", message)),
                 _ => Failure::new(Failure::WEIRD_SERVER_REPLY, message.clone()),
             },
+            // The library has no variant of its own for a body that cannot
+            // be decoded; this is how `CodingError` begins.
+            Error::Protocol(message) if message.contains("content coding failed") => {
+                Failure::new(Failure::BAD_CONTENT_ENCODING, format!("Error while processing content unencoding: {}", message))
+            }
+            Error::Stream { reason, .. } if reason.contains("content coding failed") => {
+                Failure::new(Failure::BAD_CONTENT_ENCODING, format!("Error while processing content unencoding: {}", reason))
+            }
             Error::Protocol(message) => match stage {
                 Stage::Connect => Failure::new(Failure::COULDNT_CONNECT, message.clone()),
                 Stage::Proxy => Failure::new(Failure::PROXY, message.clone()),

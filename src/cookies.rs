@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use crate::codecs::date::{Civil, HTTPDate};
 use crate::codecs::punycode::Punycode;
 use crate::errors::Error;
+use crate::helpers::scan::Scan;
 use crate::helpers::sync::Lock;
 use crate::types::{Limits, URL};
 
@@ -83,20 +84,39 @@ impl Cookie {
     /// quotes (RFC 6265 §4.1.1) loses that one pair; a quote with no partner
     /// is kept as part of the value. Parsing never fails — a malformed field yields whatever
     /// pairs could be read from it.
+    ///
+    /// Only spaces and tabs are taken off a name and a value (RFC 6265bis
+    /// §5.6). Any other whitespace is part of them: a browser lets any origin
+    /// of a site set a cookie named U+2000 and then `__Host-session`, and
+    /// taking the U+2000 off would turn it into the cookie the prefix protects.
     pub fn parse(value: &str) -> Self {
-        let mut cookie = Self::new();
+        Self::parse_bytes(value.as_bytes())
+    }
 
-        for part in value.split(';') {
-            let Some((name, raw)) = part.split_once('=') else {
+    /// [`Cookie::parse`] for a field value as it arrived, which need not be
+    /// UTF-8.
+    ///
+    /// A pair that is not UTF-8 is skipped, and the others are still read: a
+    /// browser sends back whatever octets a site once set, and one such
+    /// cookie must not hide the session cookie beside it.
+    pub fn parse_bytes(value: &[u8]) -> Self {
+        let mut cookie = Self::new();
+        // A set, because a peer chooses how many names there are.
+        let mut seen: HashSet<&str> = HashSet::new();
+
+        for part in value.split(|octet| *octet == b';') {
+            let Some(equals) = part.iter().position(|octet| *octet == b'=') else {
                 continue;
             };
 
-            let name = name.trim();
-            if name.is_empty() || cookie.pairs.iter().any(|(key, _)| key == name) {
+            let (name, raw) = (Scan::trim_whitespace(&part[..equals]), Scan::trim_whitespace(&part[equals + 1..]));
+            let (Ok(name), Ok(raw)) = (std::str::from_utf8(name), std::str::from_utf8(raw)) else {
+                continue;
+            };
+            if name.is_empty() || !seen.insert(name) {
                 continue;
             }
 
-            let raw = raw.trim();
             let value = raw.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')).unwrap_or(raw);
             cookie.pairs.push((name.to_owned(), value.to_owned()));
         }
@@ -192,8 +212,7 @@ impl SetCookie {
     /// (RFC 6265bis §5.6.1, §5.6.2). Where an attribute repeats, the last
     /// that was not ignored stands (§5.7): an unrecognised `SameSite` value
     /// is the default enforcement (§5.6.7), and so replaces an earlier one.
-    ///
-    /// # Errors
+    /// Only spaces and tabs are taken off a name or a value (§5.6).
     ///
     /// A name-value pair with no `=` is a nameless cookie: the name is
     /// empty and the whole pair is the value (RFC 6265bis §5.6 step 3).
@@ -212,12 +231,13 @@ impl SetCookie {
             return Err(Error::Protocol("Set-Cookie carries a control character".into()));
         }
 
+        let whitespace = [' ', '\t'];
         let mut parts = value.split(';');
 
         let pair = parts.next().unwrap_or_default();
         let (name, value) = pair.split_once('=').unwrap_or(("", pair));
 
-        let (name, value) = (name.trim(), value.trim());
+        let (name, value) = (name.trim_matches(whitespace), value.trim_matches(whitespace));
         if name.len() + value.len() > Self::MAX_PAIR_SIZE {
             return Err(Error::Protocol(format!("Set-Cookie exceeds {} octets", Self::MAX_PAIR_SIZE)));
         }
@@ -226,8 +246,8 @@ impl SetCookie {
 
         for attribute in parts {
             let (key, raw) = match attribute.split_once('=') {
-                Some((key, raw)) => (key.trim().to_ascii_lowercase(), raw.trim()),
-                None => (attribute.trim().to_ascii_lowercase(), ""),
+                Some((key, raw)) => (key.trim_matches(whitespace).to_ascii_lowercase(), raw.trim_matches(whitespace)),
+                None => (attribute.trim_matches(whitespace).to_ascii_lowercase(), ""),
             };
 
             if raw.len() > Self::MAX_ATTRIBUTE_SIZE {

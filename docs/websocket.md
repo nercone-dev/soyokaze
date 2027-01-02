@@ -6,7 +6,7 @@ all three. The handshake differs by version and the framing does not:
 | Version | Handshake | Transport |
 |---|---|---|
 | HTTP/1.1 | `Upgrade` | The connection's transport is given up outright |
-| HTTP/2 | Extended `CONNECT` with `:protocol = websocket` | The whole connection becomes a tunnel over one stream |
+| HTTP/2 | Extended `CONNECT` with `:protocol = websocket` | One stream is tunnelled; the rest of the connection keeps running |
 | HTTP/3 | Extended `CONNECT` with `:protocol = websocket` | One stream is tunnelled; the rest of the connection keeps running |
 
 You are handed a `WebSocketConnection` either way.
@@ -66,6 +66,9 @@ websocket.write("hello").await?;
 let reply = websocket.read().await?;        // Option<WebSocketMessage>
 websocket.close(CloseCode::Normal, "").await;
 ```
+
+A server that speaks HTTP/2 or HTTP/3 but does not allow WebSocket over it is
+dialled once more over HTTP/1.1; see [WebSocket in Client](client.md#websocket).
 
 `ws` and `wss` URLs are used, and HSTS applies (`ws` is upgraded to `wss` for a
 known host).

@@ -60,7 +60,7 @@ class ProxyHeader(Serialized):
         header longer than ``max``."""
         if max <= 0:
             raise InvalidError("max must be positive")
-        octets = bytes(data)
+        octets = ffi.Library.octets(data)
         out, used, error = ctypes.c_void_p(), ctypes.c_size_t(), Error.out()
         Error.raise_for(library.soyokaze_proxy_header_parse(octets, len(octets), max, ctypes.byref(out), ctypes.byref(used), ctypes.byref(error)), error)
         if not out.value:
@@ -98,7 +98,7 @@ class ProxyHeader(Serialized):
         """Adds a record of type ``kind`` to the end, for version 2."""
         if not 0 <= kind <= 255:
             raise InvalidError("a record type is one octet")
-        octets = bytes(value)
+        octets = ffi.Library.octets(value)
         if library.soyokaze_proxy_header_add_tlv(self.handle, kind, octets, len(octets)) != 0:
             raise InvalidError("the record was refused")
 

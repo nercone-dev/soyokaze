@@ -463,10 +463,10 @@ async fn a_streamed_request_body_reaches_the_server() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_response_that_needs_no_request_body_arrives_while_the_body_is_still_open() {
-    // RFC 9113 §8.1 and RFC 9114 §4.1: a server may send a complete response
-    // before the request has all been sent. The client hands it over as soon
-    // as it arrives, rather than waiting for a request body that — here —
-    // never ends. HTTP/1.1 sends a request before it reads, so it is left out.
+    // RFC 9112 §9.5, RFC 9113 §8.1 and RFC 9114 §4.1: a server may send a
+    // complete response before the request has all been sent. The client hands
+    // it over as soon as it arrives, rather than waiting for a request body
+    // that — here — never ends.
     #[derive(Clone)]
     struct Early;
 
@@ -476,7 +476,7 @@ async fn a_response_that_needs_no_request_body_arrives_while_the_body_is_still_o
         }
     }
 
-    for version in [Version::V2_0, Version::V3_0] {
+    for version in [Version::V1_1, Version::V2_0, Version::V3_0] {
         let (handle, client, base) = match version {
             Version::V3_0 => {
                 let certificate = certificate();

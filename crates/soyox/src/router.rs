@@ -11,7 +11,7 @@ use soyokaze::tunnel::Tunnel;
 use soyokaze::{AnyConnection, Body, BodyStream, Connection, Error, Handler, Message, Observation, Request, Response, Shutdown};
 
 use crate::generation::{Action, Generation, ListenerSite, Route, Selection};
-use crate::headers::ForwardingFacts;
+use crate::headers::{Forwarding, ForwardingFacts};
 use crate::log::AccessRecord;
 use crate::metrics::Metrics;
 use crate::options::RequestFacts;
@@ -102,7 +102,10 @@ impl Context {
     pub fn of(generation: Arc<Generation>, index: usize, request: &Request) -> Self {
         let listener = &generation.listeners[index];
         let trusted = &listener.plan.trusted;
-        let peer = request.client.map(|address| address.ip());
+        // An IPv4 client of a socket that listens on `[::]` comes as
+        // `::ffff:a.b.c.d`; it is the same client, and is named the same way
+        // in logs, templates and what goes upstream.
+        let peer = request.client.map(|address| address.ip().to_canonical());
         let peer_trusted = trusted.trusts(peer);
         let forwarded = trusted.origin(request);
 
@@ -128,7 +131,7 @@ impl Context {
             index,
             started: Instant::now(),
             time: SystemTime::now(),
-            client: forwarded.address,
+            client: forwarded.address.map(|address| address.to_canonical()),
             peer,
             peer_trusted,
             original_host: forwarded.host,
@@ -178,22 +181,22 @@ impl Context {
         }
     }
 
+    /// What is known of the client, for the forwarding fields.
+    pub fn forwarding(&self) -> ForwardingFacts {
+        ForwardingFacts {
+            peer: self.peer,
+            peer_trusted: self.peer_trusted,
+            fields: self.listener().plan.trusted.fields,
+            client: self.client,
+            proto: self.scheme,
+            host: self.host_raw.clone(),
+            original_host: self.original_host.clone(),
+        }
+    }
+
     /// What a proxied request carries for `target`.
     pub fn outbound(&self, target: String) -> Outbound {
-        Outbound {
-            facts: ForwardingFacts {
-                peer: self.peer,
-                peer_trusted: self.peer_trusted,
-                fields: self.listener().plan.trusted.fields,
-                client: self.client,
-                proto: self.scheme,
-                host: self.host_raw.clone(),
-                original_host: self.original_host.clone(),
-            },
-            target,
-            client_host: self.host_raw.clone(),
-            via_name: self.generation.via_name.clone(),
-        }
+        Outbound { facts: self.forwarding(), target, client_host: self.host_raw.clone(), via_name: self.generation.via_name.clone() }
     }
 }
 
@@ -286,6 +289,9 @@ impl ListenerHandler {
                 let response = Response::new(405).with_header("allow", allow.join(", "));
                 return Outcome::of(route.options.finish(&facts, response, true).await);
             }
+        }
+        if let Action::Proxy(proxy) = &route.action {
+            Forwarding::screen(proxy.forwarded, &context.forwarding(), &mut request.headers);
         }
         route.options.prepare(&mut request.headers, context.identification());
         let (body, exceeded) = route.options.limit_body(request.body.take());
@@ -547,6 +553,7 @@ impl ListenerHandler {
         let mut connection = connection;
 
         let refusal = route.options.admit(&request, context.client).await;
+        Forwarding::screen(proxy.forwarded, &context.forwarding(), &mut request.headers);
         route.options.prepare(&mut request.headers, context.identification());
         let rest = route.pattern.rest(&path.normalized);
         let sent = Self::upstream_target(proxy, &path, &rest);

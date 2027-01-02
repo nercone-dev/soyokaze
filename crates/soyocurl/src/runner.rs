@@ -53,7 +53,12 @@ impl Runner {
                 return 2;
             }
         };
-        runtime.block_on(Runner::run(invocation))
+        let code = runtime.block_on(Runner::run(invocation));
+        // Dropping the runtime would wait for a read of standard input that
+        // is still blocked, long after --max-time or an early answer ended
+        // the transfer that wanted it.
+        runtime.shutdown_background();
+        code
     }
 
     /// Answers a refused command line, or one that asked for help.
@@ -86,12 +91,15 @@ impl Runner {
         let trace = Arc::new(Trace::new(&global));
         let mut code = 0u8;
         let mut number: u64 = 0;
+        // One for the run: curl shares cookies between the operations
+        // --next separates.
+        let cookies = Arc::new(crate::cookiefile::CookieEngine::default());
         for operation in invocation.operations {
             if !operation.has_url() {
                 continue;
             }
             let operation = Arc::new(operation);
-            let session = match Session::new(&operation, Arc::clone(&trace)) {
+            let session = match Session::new(&operation, Arc::clone(&trace), Arc::clone(&cookies)) {
                 Ok(session) => Arc::new(session),
                 Err(failure) => {
                     Report::error(&format!("({}) {}", failure.code, failure.message));
@@ -230,11 +238,7 @@ impl Runner {
         if !operation.skip_existing {
             return false;
         }
-        let Some(file) = &spec.output.file else { return false };
-        let path = match &operation.output_dir {
-            Some(directory) => format!("{}/{}", directory.trim_end_matches('/'), file),
-            None => file.clone(),
-        };
+        let Some(path) = Transfer::output_name(operation, spec, None) else { return false };
         let exists = std::path::Path::new(&path).exists();
         if exists {
             Report::note(&format!("skips transfer, \"{}\" exists locally", path));

@@ -1182,3 +1182,43 @@ async fn shutting_down_sends_goaway_before_the_streams_in_flight_finish() {
 
     closing.await.expect("the close failed");
 }
+
+/// RFC 4291 §2.5.5.2: an IPv4-mapped address carries the IPv4 one in its
+/// last 32 bits, so a mapped network's prefix counts 96 bits before them.
+#[test]
+fn a_network_written_in_the_mapped_form_holds_its_ipv4_addresses() {
+    use soyokaze::forwarded::IPNetwork;
+    let holds = |network: &str, address: &str| IPNetwork::parse(network).expect("a network").contains(address.parse().expect("an address"));
+
+    for address in ["10.1.2.3", "::ffff:10.1.2.3"] {
+        assert!(holds("::ffff:10.0.0.0/104", address), "{address}");
+        assert!(!holds("::ffff:11.0.0.0/104", address), "{address}");
+        assert!(holds("::ffff:0:0/96", address), "{address}");
+
+        assert!(holds("10.0.0.0/8", address), "{address}");
+    }
+    assert!(!holds("::ffff:10.0.0.0/104", "2001:db8::1"));
+    assert!(IPNetwork::parse("::ffff:10.0.0.0/8").is_err(), "every IPv4 address, where 10.0.0.0/8 was meant");
+}
+
+/// RFC 7239 §4: pairs are separated by `;`, and whitespace alone separates
+/// nothing.
+#[test]
+fn whitespace_does_not_separate_forwarded_pairs() {
+    use soyokaze::forwarded::Forwarded;
+    assert!(Forwarded::parse("for=192.0.2.1 proto=https", 9).is_err());
+    assert_eq!(Forwarded::parse("for=192.0.2.1 ; proto=https , for=b \t", 9).map(|elements| elements.len()).ok(), Some(2));
+}
+
+/// The PROXY protocol, §2.1: a receiver must ignore anything after
+/// `UNKNOWN` up to the CRLF, which need not be text.
+#[test]
+fn whatever_follows_an_unknown_proxy_line_is_ignored() {
+    use soyokaze::proxyprotocol::ProxyHeader;
+    for line in [&b"PROXY UNKNOWN\r\n"[..], b"PROXY UNKNOWN \xff\xfe anything\r\n"] {
+        let (header, used) = ProxyHeader::parse(line, 4096).expect("refused").expect("short");
+        assert!(!header.relayed);
+        assert_eq!(used, line.len());
+    }
+    assert!(ProxyHeader::parse(b"PROXY UNKNOWNS\r\n", 4096).is_err());
+}

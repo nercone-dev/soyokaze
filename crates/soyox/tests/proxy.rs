@@ -83,8 +83,16 @@ fn forwarding_fields_from_untrusted_clients_are_replaced() {
         let request = Request::new(Method::GET, Harness::url(&soyox, "web", "/"))
             .with_header("x-forwarded-for", "6.6.6.6")
             .with_header("forwarded", "for=6.6.6.6")
+            .with_header("x-forwarded-port", "1")
+            .with_header("x-forwarded-prefix", "/forged")
+            .with_header("x-forwarded-ssl", "on")
+            .with_header("x-real-ip", "6.6.6.6")
+            .with_header("x_real_ip", "6.6.6.6")
             .with_header("host", "site.test");
         let echo = Harness::text(Harness::client().send(request).await.expect("response")).await;
+        for name in ["x-forwarded-port", "x-forwarded-prefix", "x-forwarded-ssl", "x-real-ip", "x_real_ip"] {
+            assert!(field(&echo, name).is_empty(), "{name} was made up by the client");
+        }
         assert_eq!(field(&echo, "x-forwarded-for"), ["127.0.0.1"]);
         assert_eq!(field(&echo, "x-forwarded-proto"), ["http"]);
         assert_eq!(field(&echo, "x-forwarded-host"), ["site.test"]);
@@ -92,6 +100,43 @@ fn forwarding_fields_from_untrusted_clients_are_replaced() {
         assert_eq!(field(&echo, "host"), ["site.test"], "Host is kept by default");
         // RFC 9110 §7.6.3: a gateway sends Via on inbound requests.
         assert_eq!(field(&echo, "via"), ["1.1 soyox"]);
+        soyox.shutdown(Some(1.0)).await;
+        origin.close(Some(1.0)).await;
+    });
+}
+
+/// What the operator sets is not the client's, and a trusted proxy's fields
+/// of the kind it writes are kept.
+#[test]
+fn forwarding_fields_someone_vouches_for_are_passed_on() {
+    Harness::run(async {
+        let origin = Harness::echo().await;
+        let set = "[server.route.options.request_headers]\nset = { x-forwarded-port = \"443\" }\n";
+        for (global, set, port, real) in [("", set, vec!["443"], vec![]), ("trusted_proxies = [\"127.0.0.1\"]", "", vec!["8443"], vec!["203.0.113.7"])] {
+            let soyox = Harness::start(&format!("{}{set}", gateway(&[origin_url(&origin)], "", "", global))).await;
+            let request =
+                Request::new(Method::GET, Harness::url(&soyox, "web", "/")).with_header("x-forwarded-port", "8443").with_header("x-real-ip", "203.0.113.7");
+            let echo = Harness::text(Harness::client().send(request).await.expect("response")).await;
+            assert_eq!(field(&echo, "x-forwarded-port"), port);
+            assert_eq!(field(&echo, "x-real-ip"), real);
+            soyox.shutdown(Some(1.0)).await;
+        }
+        origin.close(Some(1.0)).await;
+    });
+}
+
+/// RFC 4291 §2.5.5.2: `::ffff:a.b.c.d` is how a socket for both families
+/// shows an IPv4 node, not another address.
+#[test]
+fn an_ipv4_client_of_a_dual_stack_listener_keeps_its_address() {
+    Harness::run(async {
+        let origin = Harness::echo().await;
+        let text = gateway(&[origin_url(&origin)], "", "forwarded = \"both\"", "").replace("127.0.0.1:0", "[::]:0");
+        let soyox = Harness::start(&text).await;
+        let url = format!("http://127.0.0.1:{}/", soyox.addresses("web")[0].port());
+        let echo = Harness::text(Harness::client().get(&url).await.expect("response")).await;
+        assert_eq!(field(&echo, "x-forwarded-for"), ["127.0.0.1"]);
+        assert!(field(&echo, "forwarded")[0].starts_with("for=127.0.0.1;"), "{echo}");
         soyox.shutdown(Some(1.0)).await;
         origin.close(Some(1.0)).await;
     });
@@ -330,6 +375,42 @@ fn only_idempotent_requests_are_retried_after_sending() {
         assert_eq!(answered.load(Ordering::SeqCst), 1);
         soyox.shutdown(Some(1.0)).await;
         origin.close(Some(1.0)).await;
+    });
+}
+
+/// RFC 9112 §9.5: a server may close an idle connection just as a request
+/// goes out on it. That says as much of every other idle one, so the request
+/// goes again on a new connection, and the server is not held to have failed.
+#[test]
+fn a_request_an_idle_connection_lost_is_sent_on_a_new_one() {
+    Harness::run(async {
+        // Answers one request a connection, and closes when a second comes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let together = Arc::new(tokio::sync::Barrier::new(3));
+        let (meeting, seen) = (Arc::clone(&together), Arc::new(AtomicUsize::new(0)));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (meeting, first) = (Arc::clone(&meeting), seen.fetch_add(1, Ordering::SeqCst) < 3);
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let _ = stream.read(&mut buffer).await;
+                    if first {
+                        meeting.wait().await;
+                    }
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    let _ = stream.read(&mut buffer).await;
+                });
+            }
+        });
+        let soyox = Harness::start(&gateway(&[url], "retries = 0\nmax_fails = 1", "", "")).await;
+        let target = Harness::url(&soyox, "web", "/");
+        let fetch = || async { Harness::client().get(&target).await.expect("response").status_code };
+        // Three at once, so three connections are left idle.
+        assert_eq!(tokio::join!(fetch(), fetch(), fetch()), (200, 200, 200));
+        assert_eq!(fetch().await, 200);
+        assert_eq!(rotation(&soyox), [true]);
+        soyox.shutdown(Some(1.0)).await;
     });
 }
 
@@ -811,5 +892,36 @@ fn a_trailer_section_after_a_body_with_a_length_is_forwarded_over_http2() {
         assert_eq!(response.trailers.as_ref().and_then(|trailers| trailers.get("grpc-status")), Some("0"));
         soyox.shutdown(Some(1.0)).await;
         origin.close(Some(1.0)).await;
+    });
+}
+
+/// RFC 9112 §9.5: an upstream may answer before it has read the whole
+/// request, and then close. Its answer goes to the client, and not a 502 for
+/// the upload that could not be finished.
+#[test]
+fn an_early_answer_from_an_upstream_reaches_the_client() {
+    Harness::run(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0u8; 1024];
+                let _ = stream.read(&mut head).await;
+                let answer = b"HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 3\r\n\r\nbig";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, answer).await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+
+        let soyox = Harness::start(&gateway(&[url], "", "", "")).await;
+        for _ in 0..3 {
+            let (sender, body) = soyokaze::BodyStream::channel(1, None);
+            sender.send("the first of many").await.expect("the body took nothing");
+            let request = Request::new(Method::POST, Harness::url(&soyox, "web", "/upload")).with_body(soyokaze::Body::Stream(body));
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(5), Harness::client().send(request)).await.expect("stalled").expect("response");
+            assert_eq!(answer.status_code, 413);
+            assert_eq!(Harness::text(answer).await, "big");
+        }
+        soyox.shutdown(Some(1.0)).await;
     });
 }

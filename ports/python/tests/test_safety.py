@@ -9,6 +9,7 @@ handle go — and check that each one ends in an exception or a result, never
 in freed memory.
 """
 
+import array
 import asyncio
 import gc
 import pathlib
@@ -24,11 +25,16 @@ from typing import Callable, List, Tuple
 import pytest
 
 import soyokaze
-from soyokaze import Client, ClientConfig, InvalidError, Limits, Message, Method, PlainTextResponse, Port, Request, Response, Server, Version
+from soyokaze import BodyStream, Client, ClientConfig, InvalidError, Limits, Message, Method, PlainTextResponse, Port, Request, Response, Server, Version
+from soyokaze.altsvc import AltService, AltSvc
 from soyokaze.api.cluster import Callbacks
+from soyokaze.auth import Challenge
+from soyokaze.connectudp import Capsule
+from soyokaze.runtime import Handle
+from soyokaze.websocket import Frame, Opcode
 from soyokaze.codecs import hpack, qpack
 from soyokaze.helpers.text import Text
-from soyokaze.types import Headers
+from soyokaze.types import Headers, InterimHooks
 from soyokaze.versions import h2, h3, quic
 
 def run_python(program: str) -> str:
@@ -707,9 +713,94 @@ def nested():
 
 second = nested()
 del second
-print(len(InterimHooks.hooks))
+print(len(InterimHooks.requests))
 """
     assert run_python(program).strip() == "0"
+
+def test_a_hook_that_refers_to_its_own_request_keeps_neither():
+    before = len(InterimHooks.requests)
+    request = Request(Method.GET, "http://a/")
+    request.interim = (lambda held: lambda response: print(held))(request)
+    message = Message.from_request(request)
+    gone = weakref.ref(request)
+    del request
+    gc.collect()
+    assert gone() is None, "the library's number for a request must not keep it"
+    assert len(InterimHooks.requests) == before
+    del message
+
+def test_a_request_collected_while_another_is_sent_does_not_stop_it():
+    # A collector that runs every few allocations, over requests in reference
+    # cycles: some are collected while a hook is being listed or let go.
+    program = """
+import faulthandler, gc, threading
+from soyokaze import Message, Request
+from soyokaze.types import InterimHooks
+faulthandler.dump_traceback_later(20, exit=True)
+gc.set_threshold(3, 1, 1)
+def send():
+    for _ in range(1500):
+        request = Request("GET", "/")
+        request.interim = lambda response: None
+        request.itself = request
+        Message.from_request(request)
+threads = [threading.Thread(target=send) for _ in range(4)]
+[thread.start() for thread in threads]
+[thread.join() for thread in threads]
+gc.collect()
+print(len(InterimHooks.requests))
+"""
+    assert run_python(program).strip() == "0"
+
+EXITING = """
+import asyncio, threading, time
+from soyokaze import PlainTextResponse, Port, Server
+from soyokaze.ffi import library
+
+inside = threading.Event()
+def handler(request):
+    inside.set()
+    time.sleep(DELAY)
+    print("returned", flush=True)
+    return PlainTextResponse("ok")
+
+async def main():
+    global server
+    server = await CALL
+
+asyncio.run(main())
+import socket
+peers = []
+def ask():
+    peer = socket.create_connection(("127.0.0.1", server.port))
+    peer.sendall(b"GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n")
+    peers.append(peer)
+ask()
+assert inside.wait(10)
+"""
+"""Leaves a server running, with one request in its handler, when it ends."""
+
+@pytest.mark.parametrize("call", ["Server().serve(handler, [Port.TCP(0)])", "Server().run(handler, [Port.TCP(0)], 2)"])
+def test_the_interpreters_exit_waits_for_a_callback_still_running(call: str):
+    program = EXITING.replace("CALL", call).replace("DELAY", "0.3")
+    # Asked for before the package registers its own, so run after it.
+    program = """
+import atexit
+@atexit.register
+def last():
+    print("running", library.soyokaze_server_callbacks_in_flight(), flush=True)
+    ask()
+    time.sleep(0.3)
+    print("started", library.soyokaze_server_callbacks_in_flight(), flush=True)
+""" + program
+    assert run_python(program).split("\n")[:3] == ["returned", "running 0", "started 0"], "no callback runs, and none starts, once the bindings let the interpreter go"
+
+def test_the_interpreters_exit_gives_up_on_a_callback_that_stays():
+    program = EXITING.replace("CALL", "Server().serve(handler, [Port.TCP(0)])").replace("DELAY", "60")
+    program += "from soyokaze.api.cluster import Callbacks\nCallbacks.patience = 0.1\n"
+    began = time.monotonic()
+    assert run_python(program) == ""
+    assert time.monotonic() - began < 30
 
 def test_a_forked_child_starts_over_and_refuses_what_it_inherited():
     program = """
@@ -791,3 +882,107 @@ async def test_a_close_refused_for_its_timeout_leaves_the_server_to_be_closed():
         assert server.handle is not None
         await server.close(1.0)
         assert server.handle is None
+
+async def test_closes_awaited_together_all_return():
+    # Each call is made by a worker, which may end one close between another's
+    # look at the handle and its claim on it.
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for _ in range(40):
+            server = await Server().serve(lambda request: PlainTextResponse("ok"), [Port.TCP(0)])
+            await asyncio.gather(*[server.close(1.0) for _ in range(4)])
+    finally:
+        sys.setswitchinterval(interval)
+
+async def test_a_close_that_loses_the_handle_as_it_claims_it_has_nothing_to_do(monkeypatch: pytest.MonkeyPatch):
+    """The same race, decided: the handle goes right before it is claimed."""
+    client_config = ClientConfig(versions=[Version.V1_1], secure=False)
+    server = await Server().serve(lambda request: PlainTextResponse("ok"), [Port.TCP(0)])
+    cluster = await Server().run(lambda request: PlainTextResponse("ok"), [Port.TCP(0)], 1)
+    connection = await Client(client_config).connect("127.0.0.1", Port.TCP(server.port))
+
+    offload = Handle.offload
+    for closing, close in ((connection, connection.close), (server, lambda: server.close(1.0)), (cluster, lambda: cluster.close(1.0))):
+        taken = closing.native.pointer
+
+        async def late(call: Callable[[], object], exclusive: Handle, **options: object) -> object:
+            exclusive.pointer = None
+            return await offload(call, exclusive=exclusive, **options)
+
+        monkeypatch.setattr(Handle, "offload", late)
+        await close()
+        monkeypatch.setattr(Handle, "offload", offload)
+        closing.native.pointer = taken
+
+    await connection.close()
+    await cluster.close(1.0)
+    await server.close(1.0)
+
+@pytest.mark.parametrize("wrong", [3, 2.5, None, ["a"]])
+def test_what_is_not_octets_is_refused_rather_than_made_into_them(wrong: object):
+    message = Message.request(Method.POST, "/", Version.V1_1)
+    for take in (message.set_body, lambda value: message.append_header("x", value), lambda value: Capsule(0, value), lambda value: Frame(Opcode.BINARY, value).encode()):
+        if wrong is None and take == message.set_body:
+            continue
+        with pytest.raises(TypeError):
+            take(wrong)
+
+@pytest.mark.parametrize("source", [b"hello", "hello", bytearray(b"hello"), memoryview(b"hello")])
+def test_a_body_in_hand_is_no_source_of_pieces(source: object):
+    with pytest.raises(TypeError):
+        BodyStream(source, 5, 4)
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_a_piece_that_is_not_octets_ends_the_stream(asynchronous: bool):
+    async def pieces():
+        yield 5
+
+    with pytest.raises(TypeError):
+        await BodyStream(pieces() if asynchronous else [5], None, 4).collect()
+
+def test_a_value_refused_part_way_frees_what_was_made_of_it(monkeypatch: pytest.MonkeyPatch):
+    made: List[str] = []
+    freed: List[str] = []
+
+    class Counting:
+        """The library, noting each of these handles as it comes and goes."""
+
+        def __getattr__(self, name: str) -> object:
+            function = getattr(soyokaze.ffi.library, name)
+            kind = name.rsplit("_", 1)[0]
+            if name.endswith(("_new", "_free")) and "error" not in name:
+                def noted(*arguments: object) -> object:
+                    (made if name.endswith("_new") else freed).append(kind)
+                    return function(*arguments)
+                return noted
+            return function
+
+    counting = Counting()
+    for module in (soyokaze.types, soyokaze.auth, soyokaze.altsvc, soyokaze.connectudp, soyokaze.codecs.fields):
+        monkeypatch.setattr(module, "library", counting)
+
+    headers = Headers()
+    headers.fields.append(("\ud800", b""))
+    good, bad = AltService("h2", None, 443), AltService("h2", "\ud800", 443)
+    policy = soyokaze.UDPProxyPolicy()
+    policy.allow = ["\ud800"]
+    attempts: List[Callable[[], object]] = [
+        headers.build,
+        lambda: soyokaze.codecs.fields.Fields.handle([("not a", "HeaderField")]),
+        Challenge("Basic", None, [("realm", "\ud800")]).build,
+        lambda: Challenge.preferred([Challenge("Basic"), Challenge("\ud800")]),
+        AltSvc([good, bad]).build,
+        lambda: good.same(bad),
+        policy.build,
+    ]
+    for attempt in attempts:
+        made.clear()
+        freed.clear()
+        with pytest.raises((UnicodeEncodeError, AttributeError)):
+            attempt()
+        assert made and sorted(made) == sorted(freed)
+
+def test_any_buffer_is_octets():
+    for data in (bytearray(b"\x01\x02"), memoryview(b"\x01\x02"), array.array("B", [1, 2]), soyokaze.Octets.from_slice(b"\x01\x02")):
+        assert Capsule(0, data).value == b"\x01\x02"

@@ -17,7 +17,7 @@ C and Python expect, and **C and Python are built and tested with the default
 features**. A build that leaves a feature out cannot leave out `ffi`'s code for it:
 the header and the ctypes layouts are fixed, so every function and every struct field
 stays, and what the feature would have done is refused at run time as
-`SOYOKAZE_ERROR_INVALID` (`Error::without`), exactly as in Rust. Building the
+`SOYOKAZE_INVALID` (`Error::without`), exactly as in Rust. Building the
 library with fewer features is therefore ABI-compatible, but not supported or tested:
 `ffi` asks for `full`. Rejected: an `ffi` that follows the features, which would make
 the same header mean different things in different builds.
@@ -159,6 +159,12 @@ callback goes through, refuses once it is sealed. That, and not waiting for ever
 task, is the guarantee: a task in a callback that never returns cannot be waited
 for under a deadline. The observer is configured on the server but counted per serve,
 so `CountedObserver::over` serves a copy of the server with its observer wrapped.
+The seal has a function of its own too, `soyokaze_callback_count_seal`, for a caller
+whose callbacks die before its servers do. An interpreter that exits with a server
+open is one: a library thread entering Python as it is taken down crashes the
+process. `Callbacks.silence`, registered with `atexit`, seals every count and waits
+up to `Callbacks.patience` for those running. Considered: closing the servers there
+(a close waits for connections, and for an event loop that has already stopped).
 A client's resolver is counted
 process-wide (`soyokaze_client_callbacks_in_flight`), since the client handle
 is the crate's `Client` itself and has nowhere to keep a per-client count.
@@ -184,15 +190,26 @@ that takes an integer to check its arguments (except a length right after its
 octets). Both raise `InvalidError`. A `from_param` that checks would be the ctypes
 way, but ctypes replaces whatever it raises with its own `ArgumentError`.
 
-**Growth after 2.0.0.** One configuration struct grew at its end:
-`soyokaze_server_limits_t` gained `max_pending_handshakes_per_ip`, so callers that use
-it rebuild against the matching header, as the rule for configuration structs says.
+**Growth after 2.0.0.** Configuration structs grew at their end, so callers that use
+them rebuild against the matching header, as the rule for configuration structs says.
+`soyokaze_server_limits_t` gained `max_pending_handshakes_per_ip`, and
+`soyokaze_limits_t` gained `h1_linger_timeout` (`double`, 0 taking the default), which
+makes it 376 octets and moves the fields after it in `soyokaze_client_limits_t` (384)
+and `soyokaze_server_limits_t` (432) by 8. The out-only view `soyokaze_h1_limits_t`
+gained `linger_timeout` at its end (168).
 Everything else is new functions, which cost a caller compiled against 2.0.0 nothing
 and are preferred where they will do, since a struct is read and written through the
 caller's own memory. New functions: `soyokaze_runtime_new_with`,
 `soyokaze_server_run_with`, `soyokaze_connection_interrupter`,
 `soyokaze_interrupter_raise`, `soyokaze_interrupter_free`,
-`soyokaze_message_fields`.
+`soyokaze_message_fields`, `soyokaze_callback_count_seal`,
+`soyokaze_udp_session_interrupt_send`, `soyokaze_udp_session_interrupt_receive`,
+`soyokaze_cookie_parse_bytes`, `soyokaze_headers_prepend`, `soyokaze_altsvc_aged`.
+
+**Half an identity is no identity at all.** `soyokaze_server_new` refuses a
+`certificate` without a `key`, and a `key` without a `certificate`. They used to be
+taken as neither, and a server meant for TLS then served TCP in plaintext: a mistake
+that must fail, not work.
 
 **The blocking threads are shared out (`CallbackSlots`).** Callbacks hold a blocking
 thread each until they return, and tokio reads files and resolves names on the same
@@ -414,9 +431,13 @@ slow observer slows the server (docs/python.md says so).
   keeps `server.config.limits.message` for `udp_proxy_limits`. A Rust
   `Handler` has no view of its server's config, but a C or Python caller
   should not have to say the same limits twice.
-- `soyokaze_udp_session_t` carries its runtime handle and an `Interrupt`,
-  like a WebSocket, so `_send` and `_receive` take no runtime and one thread
-  may block in `_receive` while another sends or interrupts.
+- `soyokaze_udp_session_t` carries its runtime handle and an `Interrupt` for each
+  direction, like a WebSocket, so `_send` and `_receive` take no runtime, one thread
+  may block in `_receive` while another sends, and giving up on one leaves the
+  other. One `Interrupt` for both was tried first: cancelling a Python `receive`
+  then broke `send`, and `close` too, so the tunnel could not be ended properly.
+  `_close` has a third, raised only by `_interrupt`, because it waits for the peer to
+  read what is left of a capsule; given up on, it aborts the tunnel instead.
 - `soyokaze_udp_policy_t` is a builder handle (`_new`, `_internet`, `_add`,
   `_set_allow_internal`) rather than a struct of arrays. Networks cross as
   text (`"10.0.0.0/8"`), which spares C callers `sockaddr` and prefix
@@ -514,7 +535,9 @@ Where Python intentionally differs from Rust (and why):
 |---|---|---|
 | `JSONResponse(obj)` serializes with `json.dumps` | `JSONResponse::new(text)` | The crate has no serializer; Python has one in the standard library |
 | `headers=` on a ready-made response replaces `Content-Type`/`Location` | `with_header` appends | Python has no `with_header`-style builder idiom on the constructors, and a duplicate `Content-Type` is never wanted |
-| WebSocket has no `split()` | `split()` into reader/writer | The Python socket is full duplex already: per-direction ordering is built in |
+| WebSocket has no `split()`, and so no `WebSocketWriter::drain` | `split()` into reader/writer | The Python socket is full duplex already: per-direction ordering is built in. The same holds for the C socket, and the server drains what its handlers leave |
+| `versions.common.Fields` has no `join_cookies`, `check_length`, `check_host` or `content_length`, and neither has C | Associated functions of `Fields` | They are steps of reading and writing a section. `Fields.into_message` and a connection's `send` take them, so a binding never holds the state between |
+| No `Client::release`, `Pool` or `checkout` | `Client::release(origin, connection, response)` | The pool is the client's own in both bindings: a request returns its connection by itself |
 | `websocket_any_origin: bool` | `WebSocketLimits::origins: Option<Origins>` | The ABI carries a boolean; a list of `'static` strings does not cross it |
 | `ClientConfig` pool as three arguments | `pool: PoolLimits` | Flattened for the keyword-argument style |
 | `client.get(url, headers=, params=, timeout=, total_timeout=)`; `send(request, timeout=, total_timeout=)` | `client.get(url).header(..).params(..).timeout(..)`, `RequestBuilder`; `send_with(request, RequestOptions)` | Keyword arguments are Python's builder. A builder object would need its own awaitable class for no gain |
@@ -539,7 +562,7 @@ Where Python intentionally differs from Rust (and why):
 | `UDPForwarder(policy, idle_timeout=None)` waits forever with `None` | `idle_timeout: f64`, 0 waits forever | `None` is the package's "no bound" for an optional timeout (as for `close`), and the C call takes a negative number for it |
 | `WebSocketConnection.deflate` is a `bool` | `deflate()` returns `Option<&Deflate>` with the agreed parameters | The parameters only matter to the compressor inside the crate; whether compression was agreed is what a caller acts on, and one `bool` crosses the ABI (`soyokaze_websocket_deflate`) |
 | `TrustedProxies(fields=ForwardingFields.X_FORWARDED)` | `TrustedProxies { fields, .. }` | Set through `soyokaze_trusted_proxies_set_fields` on the opaque handle, as `max_hops` is, so the handle's layout stays private |
-| `Request.interim` is a function called with each interim `Response`; there is no `Interim` class | `Request::interim: Option<Interim>`, made with `Interim::hook(f)` or `Interim::channel()` | The C ABI takes a callback (`soyokaze_message_set_interim_callback`); a Python request is turned into a native message only when sent (`Message.from_request`), so a server's own `Interim` never reaches it. The callback is a number looked up by one static trampoline (`InterimHooks`), so a late call from a library thread after the request is gone finds nothing rather than a freed ctypes function |
+| `Request.interim` is a function called with each interim `Response`; there is no `Interim` class | `Request::interim: Option<Interim>`, made with `Interim::hook(f)` or `Interim::channel()` | The C ABI takes a callback (`soyokaze_message_set_interim_callback`); a Python request is turned into a native message only when sent (`Message.from_request`), so a server's own `Interim` never reaches it. The callback is a number looked up by one static trampoline (`InterimHooks`), so a late call from a library thread after the request is gone finds nothing rather than a freed ctypes function. The number leads to the request, held weakly, and only the request holds the function: a registry of functions would keep for ever a request its own function refers to, and would need a lock that the collector can come back to on the same thread |
 | `BodyStream.trailers`, an attribute | `BodySender::set_trailers` | Python's `BodyStream` owns its sender and feeds it itself; the attribute is handed to it as the source ends (or at once, when given up front). `BodySender.set_trailers` exists as well |
 | No `soyokaze.blocking` | `soyokaze::blocking` | The package is `asyncio` throughout, and C calls already block; a second, synchronous Python API would double the surface for what `asyncio.run` gives |
 

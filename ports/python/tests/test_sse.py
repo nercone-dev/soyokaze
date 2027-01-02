@@ -89,3 +89,10 @@ def test_pushing_after_finish_is_refused() -> None:
     stream.finish()
     with pytest.raises(InvalidError):
         stream.push(b"data: a\n\n")
+
+def test_events_under_one_long_id_share_it() -> None:
+    long = "x" * 60_000
+    read = events([f"id:{long}\ndata\n\ndata\n\nid:{long}y\ndata\n\nid:z\ndata\n\nid:{long}\ndata:1\n\n"])
+    assert [event.id for event in read] == [long, long, long + "y", "z", long]
+    assert read[0].id is read[1].id, "a peer that sets an ID once would have it copied for every event"
+    assert read[4].data == "1"

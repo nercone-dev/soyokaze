@@ -41,6 +41,25 @@ pub unsafe extern "C" fn soyokaze_cookie_parse(value: *const u8, value_len: usiz
     })
 }
 
+/// [`soyokaze_cookie_parse`] for a field value as it arrived, which need not
+/// be UTF-8: a pair that is not is skipped, and the others are still read.
+/// Returns null only when `value` is null.
+///
+/// # Safety
+///
+/// As [`soyokaze_cookie_parse`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn soyokaze_cookie_parse_bytes(value: *const u8, value_len: usize) -> *mut Cookie {
+    crate::ffi::Guard::run(move || {
+        // SAFETY: the caller promises `value` is null or points to `value_len`
+        // readable octets, which outlive this call.
+        match unsafe { Slice::borrow(value, value_len) } {
+            Some(value) => Box::into_raw(Box::new(Cookie::parse_bytes(value))),
+            None => std::ptr::null_mut(),
+        }
+    })
+}
+
 /// Releases a [`Cookie`].
 ///
 /// # Safety

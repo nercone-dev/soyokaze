@@ -62,7 +62,8 @@
  *    later is chosen so that zero also takes its default.
  *  - Every `double` in a configuration struct that is passed in
  *    (soyokaze_limits_t, soyokaze_client_config_t, ...), and every timeout
- *    argument, follows one rule: zero takes the
+ *    argument but that of soyokaze_udp_session_receive (which says what it
+ *    does instead), follows one rule: zero takes the
  *    default, and a negative number stands for the Rust zero ("no bound",
  *    "wait forever", "no floor", "at once"); anything else means what the
  *    Rust field means. A boolean is named for the state that is not the
@@ -257,7 +258,7 @@ typedef struct {
 
     uint32_t max_idle_frames;
     uint64_t h2_progress_octets; /* payload octets that buy back one idle frame */
-    double h2_linger_timeout;    /* seconds an HTTP/2 close lingers after a connection error; negative does not */
+    double h2_linger_timeout;    /* seconds an HTTP/2 close reads and discards what the peer still sends; negative does not */
     uint64_t output_high_water;
 
     uint64_t max_requests_per_connection; /* served per connection lifetime; zero serves forever */
@@ -301,7 +302,9 @@ typedef struct {
     uint32_t h2_initial_window_size; /* flow control window each HTTP/2 stream gives the peer (SETTINGS_INITIAL_WINDOW_SIZE); 0 takes 1 MiB */
     uint32_t h2_max_send_frame_size; /* largest HTTP/2 frame this end sends, below the peer's SETTINGS_MAX_FRAME_SIZE; 0 takes 16384 */
     bool disable_grease;           /* true sends no values of no meaning where a protocol reserves them, such as HTTP/3's reserved settings (RFC 9114 §7.2.4.1); false sends them */
-    bool disable_content_codings;  /* true: a client connection adds no Accept-Encoding and decodes no response, handing the body and Content-Encoding over as received; false negotiates and decodes. In what was padding: the struct stays 368 octets */
+    bool disable_content_codings;  /* true: a client connection adds no Accept-Encoding and decodes no response, handing the body and Content-Encoding over as received; false negotiates and decodes */
+    /* Added after 2.0.0. */
+    double h1_linger_timeout;      /* seconds a closing HTTP/1.x server reads and discards what the client still sends; 0 takes 10, negative does not */
 } soyokaze_limits_t;
 
 soyokaze_limits_t soyokaze_limits_default(void);
@@ -503,6 +506,11 @@ soyokaze_slice_t soyokaze_headers_get_all_bytes(const soyokaze_headers_t *header
 bool soyokaze_headers_append(soyokaze_headers_t *headers,
                              const uint8_t *name, size_t name_len,
                              const uint8_t *value, size_t value_len);
+/* Added after 2.0.0. soyokaze_headers_append, putting the field before every
+ * other: RFC 9110 §7.2 has a user agent send Host first. */
+bool soyokaze_headers_prepend(soyokaze_headers_t *headers,
+                              const uint8_t *name, size_t name_len,
+                              const uint8_t *value, size_t value_len);
 /* The name must already be lowercase; one carrying an uppercase ASCII letter
  * is refused, since no lookup would ever find it. */
 bool soyokaze_headers_append_lowercase(soyokaze_headers_t *headers,
@@ -684,7 +692,7 @@ soyokaze_status_t soyokaze_message_compress_with(soyokaze_message_t *message, in
                                                  const soyokaze_encoder_settings_t *settings,
                                                  soyokaze_error_t **error);
 /* Decodes a body that arrived coded and takes Content-Encoding off it. `max`
- * bounds what the decoded body may reach; passing it is SOYOKAZE_STATUS_LIMIT.
+ * bounds what the decoded body may reach; passing it is SOYOKAZE_LIMIT.
  * A body still arriving is decoded as it is read instead, and the read is
  * where those failures are reported. A client decodes responses this way on
  * its own, so a large coded response arrives a piece at a time. */
@@ -818,7 +826,11 @@ int32_t soyokaze_byte_ranges_parse(const uint8_t *value, size_t value_len, uint6
 /* ----------------------------------------------------------------- cookies */
 
 soyokaze_cookie_t *soyokaze_cookie_new(void);
+/* NULL for a value that is not UTF-8. */
 soyokaze_cookie_t *soyokaze_cookie_parse(const uint8_t *value, size_t value_len);
+/* Added after 2.0.0. soyokaze_cookie_parse for a field value as it arrived: a
+ * pair that is not UTF-8 is skipped and the others are still read. */
+soyokaze_cookie_t *soyokaze_cookie_parse_bytes(const uint8_t *value, size_t value_len);
 void soyokaze_cookie_free(soyokaze_cookie_t *cookie);
 size_t soyokaze_cookie_count(const soyokaze_cookie_t *cookie);
 soyokaze_slice_t soyokaze_cookie_name(const soyokaze_cookie_t *cookie, size_t index);
@@ -1193,6 +1205,10 @@ soyokaze_altsvc_t *soyokaze_altsvc_new_clear(void);
 /* Each copied; NULL for an empty array or a NULL entry. */
 soyokaze_altsvc_t *soyokaze_altsvc_new_services(const soyokaze_alt_service_t *const *services, size_t count);
 void soyokaze_altsvc_free(soyokaze_altsvc_t *field);
+/* Added after 2.0.0. Takes `age` seconds (the response's Age, say) off the
+ * freshness of every alternative, down to none (RFC 7838 §3.1). False for a
+ * NULL field. */
+bool soyokaze_altsvc_aged(soyokaze_altsvc_t *field, uint64_t age);
 bool soyokaze_altsvc_is_clear(const soyokaze_altsvc_t *field);
 size_t soyokaze_altsvc_count(const soyokaze_altsvc_t *field);
 /* Borrowed from `field`, in the server's order of preference. */
@@ -1619,7 +1635,7 @@ typedef struct {
     const soyokaze_origin_path_t *unix_sockets; /* origins reached through a Unix socket instead of TCP */
     size_t unix_socket_count;
     soyokaze_slice_t proxy;               /* http://, https://, socks5:// or socks5h:// URL; absent goes direct */
-    soyokaze_slice_t no_proxy;            /* hosts the proxy skips, in the no_proxy syntax */
+    soyokaze_slice_t no_proxy;            /* hosts the proxy skips, in the no_proxy syntax; refused when not UTF-8 */
     bool proxy_from_environment;          /* true reads http_proxy, https_proxy, all_proxy and no_proxy when proxy is absent */
     soyokaze_resolve_t resolver;          /* NULL takes the platform's resolver */
     void *resolver_context;               /* passed to resolver as is */
@@ -1642,7 +1658,7 @@ typedef struct {
     /* Added after 0.9.0. */
     int32_t role;                         /* soyokaze_role_t the connections act as; 0 (a user agent) adds Accept-Encoding
                                            * and decodes, SOYOKAZE_ROLE_PROXY does neither; a role that sends no
-                                           * requests fails each connection with SOYOKAZE_ERROR_INVALID */
+                                           * requests fails each connection with SOYOKAZE_INVALID */
 } soyokaze_client_config_t;
 
 /* What a NULL config stands for; adjust it and pass it back. */
@@ -1880,12 +1896,24 @@ soyokaze_status_t soyokaze_client_udp_proxy(const soyokaze_runtime_t *runtime, c
 soyokaze_status_t soyokaze_udp_session_send(const soyokaze_udp_session_t *session,
                                             const uint8_t *data, size_t data_len, soyokaze_error_t **error);
 /* SOYOKAZE_CLOSED once the tunnel has closed; SOYOKAZE_TIMEOUT when nothing
- * came within `timeout` seconds (0 waits for ever), losing nothing. */
+ * came within `timeout` seconds, losing nothing. There is no default to take
+ * here, so this one timeout reads 0 as no bound and refuses a negative number
+ * or NaN with SOYOKAZE_INVALID. */
 soyokaze_status_t soyokaze_udp_session_receive(const soyokaze_udp_session_t *session, double timeout,
                                                soyokaze_buffer_t *out, soyokaze_error_t **error);
+/* Ends this end's side, finishing first a capsule the stream has part of,
+ * which waits for the peer to read. Works after either direction was
+ * interrupted. After soyokaze_udp_session_interrupt, or when it is called
+ * meanwhile, the tunnel is ended at once instead and this is
+ * SOYOKAZE_CLOSED. */
 soyokaze_status_t soyokaze_udp_session_close(const soyokaze_udp_session_t *session, soyokaze_error_t **error);
-/* As soyokaze_connection_interrupt, for a session. */
+/* As soyokaze_connection_interrupt, for a session: a send, receive or close
+ * waiting gives up with SOYOKAZE_CLOSED, and so does every later one. The
+ * _send and _receive forms, added after 2.0.0, do so for one direction, and
+ * leave the other and the close working. */
 void soyokaze_udp_session_interrupt(const soyokaze_udp_session_t *session);
+void soyokaze_udp_session_interrupt_send(const soyokaze_udp_session_t *session);
+void soyokaze_udp_session_interrupt_receive(const soyokaze_udp_session_t *session);
 soyokaze_slice_t soyokaze_udp_session_host(const soyokaze_udp_session_t *session);
 uint16_t soyokaze_udp_session_port(const soyokaze_udp_session_t *session);
 bool soyokaze_udp_session_unreliable(const soyokaze_udp_session_t *session);
@@ -2233,8 +2261,8 @@ typedef struct {
     size_t version_count;
     const soyokaze_server_limits_t *limits;
     const soyokaze_identity_t *identity;   /* takes precedence over certificate/key */
-    soyokaze_slice_t certificate;          /* DER or PEM; absent serves TCP in plaintext */
-    soyokaze_slice_t key;
+    soyokaze_slice_t certificate;          /* DER or PEM; absent, with key, serves TCP in plaintext */
+    soyokaze_slice_t key;                  /* one without the other is refused: soyokaze_server_new returns NULL */
     const soyokaze_tls_config_t *tls;      /* NULL takes every default */
     const soyokaze_ech_keys_t *ech;
     const soyokaze_hsts_policy_t *hsts;
@@ -2352,6 +2380,13 @@ size_t soyokaze_server_callbacks_in_flight(void);
 soyokaze_callback_count_t *soyokaze_server_handle_callbacks(const soyokaze_server_handle_t *handle);
 soyokaze_callback_count_t *soyokaze_cluster_callbacks(const soyokaze_cluster_t *cluster);
 size_t soyokaze_callback_count_in_flight(const soyokaze_callback_count_t *count);
+/* Added after 2.0.0. Lets no further callback of that server start, as a close
+ * does when it returns, for a caller whose callbacks are about to become
+ * unusable while the server still runs (a language runtime ending, say). The
+ * server answers what it would have asked a callback about as though the
+ * callback had failed. Callbacks queued or running already are not stopped:
+ * a zero count read after this is final. There is no undoing it. */
+void soyokaze_callback_count_seal(const soyokaze_callback_count_t *count);
 void soyokaze_callback_count_free(soyokaze_callback_count_t *count);
 /* The signal a server gives its connections when it starts closing, for a
  * callback to poll (say, a long-running on_websocket that does not read):
@@ -2553,6 +2588,7 @@ typedef struct {
     uint32_t brotli_window;
     uint32_t deflate_level;
     bool content_codings;    /* a client connection adds Accept-Encoding and decodes responses (added after 0.9.0) */
+    double linger_timeout;   /* seconds a closing server reads and discards what the client still sends (added after 2.0.0) */
 } soyokaze_h1_limits_t;
 
 /* How the length of a message body is determined. */
@@ -3016,7 +3052,7 @@ float soyokaze_compression_qvalue(const uint8_t *text, size_t text_len);
 
 /* Codes octets, and undoes it. Encoding refuses SOYOKAZE_COMPRESSION_AUTO,
  * which names no coding. Decoding produces at most `max` octets; passing it is
- * SOYOKAZE_STATUS_LIMIT and produces nothing. Free `out` with
+ * SOYOKAZE_LIMIT and produces nothing. Free `out` with
  * soyokaze_buffer_free. */
 soyokaze_status_t soyokaze_compression_encode(int32_t compression,
                                               const uint8_t *data, size_t data_len,

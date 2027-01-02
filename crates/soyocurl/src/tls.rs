@@ -239,9 +239,6 @@ impl TLSSetup {
             .client_builder(client.config.roots.as_deref().unwrap_or(&[]), &versions, client.config.identity.as_ref())
             .map_err(|error| Failure::from_error(&error, crate::failure::Stage::Connect))?;
         TLSSetup::customize(&mut builder, &options, pin_mismatch)?;
-        if operation.ech.as_deref() == Some("grease") {
-            crate::report::Report::note("ECH GREASE is sent by BoringSSL only when the server publishes no ECH configuration");
-        }
         let _ = client.connector.set(builder.build());
         if let Some(path) = &options.crlfile {
             // QUIC contexts verify against a store of the client's own.

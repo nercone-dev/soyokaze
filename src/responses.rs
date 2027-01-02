@@ -807,6 +807,12 @@ impl tokio::io::AsyncRead for ByteRangesBody {
 
         let this = &mut *self;
 
+        // No room asks for nothing, and a read that returns nothing into no
+        // room is not the end of the file.
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
         loop {
             match this.segments.front_mut() {
                 None => return Poll::Ready(Ok(())),

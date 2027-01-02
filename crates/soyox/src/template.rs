@@ -147,6 +147,24 @@ impl Template {
         Ok(Self { parts })
     }
 
+    /// Checks that this template can be a field's value: that none of its
+    /// literals holds a control character, which no connection would send.
+    /// The variables never do, since they come from a request that was read.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message showing the literal that does.
+    pub fn check_field(&self) -> Result<(), String> {
+        for part in &self.parts {
+            if let Part::Literal(text) = part
+                && text.chars().any(char::is_control)
+            {
+                return Err(format!("{text:?} holds a control character"));
+            }
+        }
+        Ok(())
+    }
+
     /// The pieces of this template.
     pub fn parts(&self) -> &[Part] {
         &self.parts

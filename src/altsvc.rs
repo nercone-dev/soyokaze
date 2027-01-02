@@ -318,6 +318,21 @@ impl AltSvc {
         std::str::from_utf8(&bytes[start..*at]).ok()
     }
 
+    /// The field as it stands `age` seconds after it was generated: each
+    /// alternative has that much less freshness left, down to none
+    /// (RFC 7838 §3.1).
+    pub fn aged(self, age: u64) -> Self {
+        match self {
+            Self::Clear => Self::Clear,
+            Self::Services(mut services) => {
+                for service in &mut services {
+                    service.max_age = service.max_age.saturating_sub(age);
+                }
+                Self::Services(services)
+            }
+        }
+    }
+
     /// Reads a `quoted-string` (RFC 9110 §5.6.4) at `at`, advancing past it,
     /// and returns its content with each `quoted-pair` unescaped.
     ///
