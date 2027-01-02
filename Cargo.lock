@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "soyocurl"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "boring",
  "bytes",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "soyokaze"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "boring",
  "boring-sys",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "soyox"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "boring",
  "bytes",
